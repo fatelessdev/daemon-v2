@@ -1,22 +1,32 @@
-import { DEFAULT_INHERITED_ENV_VARS } from '@modelcontextprotocol/client/stdio';
+import {
+  DEFAULT_INHERITED_ENV_VARS,
+  getDefaultEnvironment,
+} from '@modelcontextprotocol/client/stdio';
 
 import { SandboxMode } from '@factory/droid-sdk-core/protocol/settings';
 import { logInfo } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
+import { fetchWithMcpToolDispatchGuard } from '@/mcp/utils';
+import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { DROID_SANDBOXED_ENV } from '@/sandbox/constants';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import {
   PROXY_ENV_VAR_NAMES,
   withLowercaseProxyMirror,
 } from '@/sandbox/proxyEnv';
-import type { SandboxViolation } from '@/sandbox/types';
+import type {
+  SandboxLaunch,
+  SandboxLaunchRequest,
+  SandboxViolation,
+} from '@/sandbox/types';
 import { getSandboxService } from '@/services/SandboxService';
 
 import type { SandboxSettings } from '@factory/common/settings';
 import type { FetchLike } from '@modelcontextprotocol/client';
 
-const SHELL_PATH = '/bin/sh';
+/** cmd.exe metacharacters, escaped with ^ as cross-spawn does. */
+const CMD_META_CHARS = /([()\][%!^"`<>&|;, *?])/g;
 const MAX_SANDBOXED_MCP_REDIRECTS = 20;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // On a cross-origin redirect we replay only these non-secret protocol headers.
@@ -110,12 +120,31 @@ function allowlistSandboxedEnv(
   return { env: cleaned, dropped };
 }
 
-function quoteShellArg(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
-}
-
-function buildShellCommand(command: string, args: string[]): string {
-  return [command, ...args].map(quoteShellArg).join(' ');
+/**
+ * Run scripts through cmd.exe, as cross-spawn (the SDK's spawner) does.
+ * Native executables use direct argv instead.
+ */
+function buildWindowsCmdInvocation(
+  command: string,
+  args: string[]
+): Pick<SandboxLaunchRequest, 'file' | 'args' | 'windowsVerbatimArguments'> {
+  // A node_modules/.bin shim introduces a second cmd.exe parse.
+  const doubleEscape =
+    /(?:^|[\\/])node_modules[\\/]\.bin[\\/][^\\/]+\.cmd$/i.test(command);
+  const escapeArgument = (arg: string) => {
+    const escaped =
+      `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1')}"`.replace(
+        CMD_META_CHARS,
+        '^$1'
+      );
+    return doubleEscape ? escaped.replace(CMD_META_CHARS, '^$1') : escaped;
+  };
+  const line = [`"${command}"`, ...args.map(escapeArgument)].join(' ');
+  return {
+    file: 'cmd.exe',
+    args: ['/d', '/s', '/c', `"${line}"`],
+    windowsVerbatimArguments: true,
+  };
 }
 
 function createSandboxSetupUnavailableError(serverName: string): MetaError {
@@ -148,11 +177,15 @@ export async function prepareSandboxedMcpStdioServerArgs(serverArgs: {
   args: string[];
   env?: Record<string, string>;
   configuredEnvKeys?: string[];
+  cwd?: string;
 }): Promise<{
   name: string;
   command: string;
   args: string[];
   env?: Record<string, string>;
+  cwd?: string;
+  targetCommand?: string;
+  release?: SandboxLaunch['release'];
 }> {
   const sandboxService = getSandboxService();
   const { configuredEnvKeys, ...baseArgs } = serverArgs;
@@ -189,15 +222,44 @@ export async function prepareSandboxedMcpStdioServerArgs(serverArgs: {
     };
   }
 
-  const wrappedCommand = await sandboxService.wrapCommand(
-    buildShellCommand(baseArgs.command, baseArgs.args)
-  );
-
+  const workingDirectory = baseArgs.cwd ?? getAgentWorkingDirectory();
+  // Preserve the SDK's ordinary default environment, after filtering.
+  const childEnv = { ...getDefaultEnvironment(), ...env };
+  let invocation: Pick<
+    SandboxLaunchRequest,
+    'file' | 'args' | 'windowsVerbatimArguments'
+  > = { file: baseArgs.command, args: baseArgs.args };
+  if (process.platform === 'win32') {
+    const executable =
+      Bun.which(baseArgs.command, {
+        cwd: workingDirectory,
+        PATH: Object.entries(childEnv).findLast(
+          ([key]) => key.toLowerCase() === 'path'
+        )?.[1],
+      }) ?? baseArgs.command;
+    invocation = /\.(?:exe|com)$/i.test(executable)
+      ? { file: executable, args: baseArgs.args }
+      : buildWindowsCmdInvocation(executable, baseArgs.args);
+  }
+  const launch = await sandboxService.prepareLaunch({
+    ...invocation,
+    cwd: workingDirectory,
+    env: childEnv,
+  });
   return {
     ...baseArgs,
-    command: SHELL_PATH,
-    args: ['-c', wrappedCommand],
-    env,
+    cwd: launch.cwd,
+    command: launch.file,
+    args: launch.args,
+    ...(launch.file !== baseArgs.command
+      ? { targetCommand: baseArgs.command }
+      : {}),
+    env: Object.fromEntries(
+      Object.entries(launch.env).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined
+      )
+    ),
+    ...(launch.release ? { release: launch.release } : {}),
   };
 }
 
@@ -232,7 +294,8 @@ function stripCrossOriginHeaders(headers: HeadersInit | undefined): Headers {
 function createRedirectInit(
   init: RequestInit | undefined,
   status: number,
-  isCrossOrigin: boolean
+  isCrossOrigin: boolean,
+  preserveNativePolicy: boolean
 ): RequestInit {
   const nextInit: RequestInit = {
     ...(init ?? {}),
@@ -240,18 +303,43 @@ function createRedirectInit(
   };
   const method = nextInit.method?.toUpperCase();
   if (
-    status === 303 ||
+    (status === 303 &&
+      (!preserveNativePolicy || (method !== 'GET' && method !== 'HEAD'))) ||
     ((status === 301 || status === 302) && method === 'POST')
   ) {
     nextInit.method = 'GET';
     delete nextInit.body;
+    if (preserveNativePolicy) {
+      const headers = new Headers(nextInit.headers);
+      for (const name of [
+        'content-encoding',
+        'content-language',
+        'content-location',
+        'content-type',
+        'content-length',
+      ]) {
+        headers.delete(name);
+      }
+      nextInit.headers = headers;
+    }
   }
-  // Mirror fetch's cross-origin behavior: never replay server-scoped secrets to
-  // a different origin when following a redirect. Allowlist non-secret protocol
-  // headers rather than denylisting known-sensitive ones, so arbitrary
-  // configured secret headers cannot leak.
+  // Native transports retain their fetch header policy. Sandbox and OAuth
+  // callers keep the stricter allowlist for arbitrary server-scoped secrets.
   if (isCrossOrigin) {
-    nextInit.headers = stripCrossOriginHeaders(nextInit.headers);
+    if (preserveNativePolicy) {
+      const headers = new Headers(nextInit.headers);
+      for (const name of [
+        'authorization',
+        'proxy-authorization',
+        'cookie',
+        'cookie2',
+      ]) {
+        headers.delete(name);
+      }
+      nextInit.headers = headers;
+    } else {
+      nextInit.headers = stripCrossOriginHeaders(nextInit.headers);
+    }
   }
   return nextInit;
 }
@@ -317,7 +405,9 @@ export function assertMcpNetworkAccess({
  * initial URL, the effective response URL, and every redirect target. Drops the
  * credentialed `baseFetch` and secret headers once a redirect crosses origin,
  * and refuses a body-preserving cross-origin 307/308 so request bodies are not
- * replayed to another host.
+ * replayed to another host. With `preserveUnsandboxedPolicy`, a non-OAuth
+ * transport keeps native fetch redirect semantics while every send is still
+ * checked.
  *
  * @param baseUrl Resolves a relative initial request input.
  * @param baseFetch Credentialed fetch for same-origin hops; defaults to global fetch.
@@ -328,13 +418,20 @@ export function followSandboxedMcpRedirects({
   baseUrl,
   baseFetch,
   phases,
+  preserveUnsandboxedPolicy = false,
 }: {
   serverName: string;
   baseUrl: URL;
   baseFetch?: FetchLike;
   phases: { request: string; effective: string; redirect: string };
+  /**
+   * Keeps native fetch redirect semantics for a non-OAuth transport. Applies
+   * only without a `baseFetch` and without an active sandbox, which always
+   * gets the strict policy.
+   */
+  preserveUnsandboxedPolicy?: boolean;
 }): FetchLike {
-  const rawFetch: FetchLike = globalThis.fetch;
+  const rawFetch: FetchLike = fetchWithMcpToolDispatchGuard;
   const credentialedFetch: FetchLike = baseFetch ?? rawFetch;
 
   return async (input, init) => {
@@ -392,10 +489,15 @@ export function followSandboxedMcpRedirects({
 
       const isCrossOrigin =
         new URL(redirectUrl).origin !== new URL(effectiveUrl).origin;
+      const preserveNativePolicy =
+        preserveUnsandboxedPolicy &&
+        !baseFetch &&
+        !getSandboxService().isEnabled();
 
       // Refuse a body-preserving cross-origin redirect rather than replay the
       // request body to another origin.
       if (
+        !preserveNativePolicy &&
         isCrossOrigin &&
         (response.status === 307 || response.status === 308) &&
         requestInit?.body != null
@@ -417,7 +519,8 @@ export function followSandboxedMcpRedirects({
       requestInit = createRedirectInit(
         requestInit,
         response.status,
-        isCrossOrigin
+        isCrossOrigin,
+        preserveNativePolicy
       );
       if (isCrossOrigin) {
         activeFetch = rawFetch;

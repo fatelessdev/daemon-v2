@@ -56,14 +56,18 @@ function localCandidates(skills: readonly Skill[]): GuidelinesCandidate[] {
   }));
 }
 
-// SkillInfo carries no validation result, but validity depends only on the
-// name and body, both of which the listing carries.
+// SkillInfo carries no validation result, so the listed name, body and
+// frontmatter issues (absent from older daemons) are held to the local rules.
 function remoteCandidates(skills: readonly SkillInfo[]): GuidelinesCandidate[] {
   return skills.map((skill) => ({
     name: skill.name,
     usable:
       skill.enabled !== false &&
-      validateSkillDefinition(skill, skill.content ?? '').valid,
+      validateSkillDefinition({
+        metadata: skill,
+        systemPrompt: skill.content ?? '',
+        frontmatterIssues: skill.frontmatterIssues,
+      }).valid,
   }));
 }
 

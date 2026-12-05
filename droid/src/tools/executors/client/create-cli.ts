@@ -9,11 +9,13 @@ import {
 } from '@factory/droid-core/tools/types';
 import { TOOL_LLM_ID_CREATE } from '@factory/droid-sdk-core/protocol/tools';
 import { logException, Metrics } from '@factory/logging';
-import { ToolAbortError } from '@factory/logging/errors';
+import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import { SKILL_CREATION_TITLE_MARKER } from '@factory/utils/skills';
 
+import { FileDiffFormat, FileEditFailureKind } from '@/agent/file-edit/enums';
 import {
+  approvedWriteFor,
   failureKindToErrorType,
   validateFileForCreate,
   writeFileContent,
@@ -32,20 +34,35 @@ import {
   CliClientToolDependencies,
   CliClientSpecificToolDependencies,
 } from '@/tools/types';
+import { toFileDiffResult } from '@/utils/diffLinePayload';
 import { queueDynamicContext } from '@/utils/dynamicContextDiscovery';
 import { validateMissionFileContent } from '@/utils/missionFileValidation';
 
 import type { CreateToolResult } from '@factory/droid-sdk-core/protocol/tools';
 
 /**
- * Check if a file path is a skill file (SKILL.md in a .factory or .factory-dev skills directory)
+ * Check if a file path is a skill file: SKILL.md in a .factory or
+ * .factory-dev skills directory, or in an automation's own skills directory
+ * (`.factory[-dev]/automations/<automation>/skills/<skill>/SKILL.md`).
  */
 function isSkillFile(filePath: string): boolean {
   const normalized = path.normalize(filePath);
   // Match both .factory and .factory-dev, absolute and relative paths
-  return /(^|[/\\])\.factory(-dev)?[/\\]skills[/\\][^/\\]+[/\\]SKILL\.md$/i.test(
+  return /(^|[/\\])\.factory(-dev)?[/\\](?:automations[/\\][^/\\]+[/\\])?skills[/\\][^/\\]+[/\\]SKILL\.md$/i.test(
     normalized
   );
+}
+
+/**
+ * Count a skill written from a skill-creation session (the marker in the
+ * current session's title says so), whichever tool wrote it: the Create tool
+ * for a project or personal skill, EditAutomationFiles for an automation's.
+ */
+export function recordSkillCreationSuccess(): void {
+  const title = getSessionService().getSessionTitle();
+  if (title?.includes(SKILL_CREATION_TITLE_MARKER)) {
+    Metrics.addToCounter(Metric.SKILL_CREATE_SESSION_SUCCESS_COUNT, 1);
+  }
 }
 
 export class CreateCliExecutor implements ClientToolExecutor<
@@ -143,6 +160,7 @@ export class CreateCliExecutor implements ClientToolExecutor<
         // New files keep explicit model line endings. Existing files preserve
         // their line endings unless the model explicitly emits CRLF.
         lineEndingMode: 'auto',
+        approved: approvedWriteFor(dependencies.approvedConfirmation, filePath),
       });
 
       if (!writeResult.success) {
@@ -153,9 +171,16 @@ export class CreateCliExecutor implements ClientToolExecutor<
           // native encoding on overwrite) are LLM-correctable.
           errorType: failureKindToErrorType(writeResult.failureKind),
           llmError: writeResult.message,
-          userError: 'Failed to write file',
+          userError:
+            writeResult.failureKind === FileEditFailureKind.Approval
+              ? 'Not applied: differs from what was approved'
+              : 'Failed to write file',
         };
         return;
+      }
+
+      if (writeResult.diffFormat !== FileDiffFormat.Lines) {
+        throw new MetaError('Create requires a structured line diff');
       }
 
       // The write target's directory rules ride with the create result, so
@@ -167,25 +192,32 @@ export class CreateCliExecutor implements ClientToolExecutor<
 
       // Snapshot for rewind: on overwrite, stash the prior content so rewind
       // restores it; on fresh create, track the creation so rewind deletes it.
+      const toolCallId = dependencies.toolCallId || 'unknown';
       void getFileSnapshotService()
-        .captureToolFileChange({
-          filePath,
-          content: writeResult.wasNewFile
-            ? ''
-            : (writeResult.oldContentBuffer ?? writeResult.oldContent ?? ''),
-          toolCallId: dependencies.toolCallId || 'unknown',
-          operation: writeResult.wasNewFile ? 'create' : 'edit',
-        })
+        .captureToolFileChange(
+          writeResult.wasNewFile
+            ? {
+                filePath,
+                target: writeResult.target,
+                toolCallId,
+                operation: 'create',
+              }
+            : {
+                filePath,
+                content:
+                  writeResult.oldContentBuffer ?? writeResult.oldContent ?? '',
+                target: writeResult.target,
+                toolCallId,
+                operation: 'edit',
+              }
+        )
         .catch(() => {
           // Fire-and-forget: silently ignore snapshot errors
         });
 
       // Auto-register skills and open in IDE when a SKILL.md file is created
       if (isSkillFile(filePath)) {
-        const title = getSessionService().getSessionTitle();
-        if (title?.includes(SKILL_CREATION_TITLE_MARKER)) {
-          Metrics.addToCounter(Metric.SKILL_CREATE_SESSION_SUCCESS_COUNT, 1);
-        }
+        recordSkillCreationSuccess();
 
         try {
           // Refresh settings cache so the new skill is picked up
@@ -235,14 +267,17 @@ export class CreateCliExecutor implements ClientToolExecutor<
         filePath
       );
 
-      const resultPayload: CreateToolResult = {
-        success: true,
-        file_path: filePath,
-      };
-
-      if (systemReminder) {
-        resultPayload.systemReminder = systemReminder;
-      }
+      const resultPayload: CreateToolResult = writeResult.wasNewFile
+        ? {
+            success: true,
+            file_path: filePath,
+            ...(systemReminder && { systemReminder }),
+          }
+        : toFileDiffResult({
+            filePath,
+            diffLines: writeResult.diffLines,
+            systemReminder,
+          });
 
       yield {
         type: DraftToolFeedbackType.Result,

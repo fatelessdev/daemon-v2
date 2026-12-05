@@ -3,9 +3,11 @@ import path from 'path';
 import { MODEL_TEXT_BUDGET_BYTES } from '@factory/droid-core/tools/utils/constants';
 
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { DEFAULT_MAX_LINE_LENGTH } from '@/utils/constants';
 import {
   displayWidth as getDisplayWidth,
   sliceByDisplayWidth,
+  splitGraphemes,
 } from '@/utils/displayWidth';
 import type { FileLinesResult, TruncateCommandResult } from '@/utils/types';
 
@@ -133,6 +135,29 @@ export function outlineFileLines(
     : { text, note };
 }
 
+/** `filePath` relative to the working directory, or undefined for a path outside it. */
+export function pathInWorkingDirectory(filePath: string): string | undefined {
+  const cwd = getAgentWorkingDirectory();
+  const isSeparator = (character: string | undefined) =>
+    character === '/' || character === '\\';
+
+  // `/repo-copy` shares `/repo`'s prefix but is no directory of it.
+  if (
+    !filePath.startsWith(cwd) ||
+    !(
+      filePath.length === cwd.length ||
+      isSeparator(cwd.at(-1)) ||
+      isSeparator(filePath[cwd.length])
+    )
+  ) {
+    return undefined;
+  }
+  const relativePath = filePath.substring(cwd.length);
+  return isSeparator(relativePath[0])
+    ? relativePath.substring(1)
+    : relativePath;
+}
+
 /**
  * Truncates file paths by removing the working directory prefix.
  * Shows relative paths when possible for cleaner tool headers.
@@ -142,21 +167,16 @@ export function truncateFilePath(filePath: string): string {
     return filePath || '';
   }
 
-  const cwd = getAgentWorkingDirectory();
+  const relativePath = pathInWorkingDirectory(filePath);
+  if (relativePath !== undefined) return relativePath;
 
-  // If the path starts with the current working directory, make it relative
-  if (filePath.startsWith(cwd)) {
-    const relativePath = filePath.substring(cwd.length);
-    // Remove leading slash if present
-    return relativePath.startsWith('/')
-      ? relativePath.substring(1)
-      : relativePath;
-  }
-
-  // If not under current directory, show at most 2 parent dirs + filename
-  const parts = filePath.split('/').filter(Boolean);
+  // If not under current directory, show at most 2 parent dirs + filename,
+  // split on the separator the path is written with.
+  const separator =
+    !filePath.includes('/') && filePath.includes('\\') ? '\\' : '/';
+  const parts = filePath.split(separator).filter(Boolean);
   if (parts.length > 3) {
-    return `…/${parts.slice(-3).join('/')}`;
+    return `…${separator}${parts.slice(-3).join(separator)}`;
   }
   return filePath;
 }
@@ -164,19 +184,23 @@ export function truncateFilePath(filePath: string): string {
 /**
  * Truncates a single line to a maximum display width for safe display.
  * Uses display width (string-width) so CJK double-width characters are
- * counted correctly.
+ * counted correctly. The result is never wider than `maxLength`: a room
+ * narrower than the ellipsis gets as much of the ellipsis as fits.
  */
 export function truncateLongLine(
   line: string,
-  maxLength: number = 2000
+  maxLength: number = DEFAULT_MAX_LINE_LENGTH
 ): string {
   if (!line || getDisplayWidth(line) <= maxLength) {
     return line;
   }
 
-  // Reserve 3 columns for the ellipsis
-  const { slice } = sliceByDisplayWidth(line, maxLength - 3);
-  return `${slice}...`;
+  const ellipsis = '...'.slice(0, Math.max(0, maxLength));
+  const { slice } = sliceByDisplayWidth(line, maxLength - ellipsis.length);
+  // The slice keeps a first character wider than the room beside the ellipsis.
+  return getDisplayWidth(slice) + ellipsis.length > maxLength
+    ? ellipsis
+    : `${slice}${ellipsis}`;
 }
 
 const TAB_SPACES = '    ';
@@ -202,32 +226,40 @@ export function prepareDisplayLine(line: string): string {
  *
  * @param text - The text to truncate
  * @param maxWidth - Maximum display width (terminal columns) including ellipsis
+ * @param ellipsis - What stands in for the cut middle
  * @returns Truncated text with ellipsis in the middle, or original if within max width
  */
-export function truncateMiddle(text: string, maxWidth: number): string {
+export function truncateMiddle(
+  text: string,
+  maxWidth: number,
+  ellipsis = '...'
+): string {
   if (!text || getDisplayWidth(text) <= maxWidth) {
     return text || '';
   }
 
-  // Ensure we have at least room for ellipsis (3 columns)
-  if (maxWidth < 4) {
-    return '...';
+  // Without room for a column beside it, the ellipsis stands alone
+  const ellipsisWidth = getDisplayWidth(ellipsis);
+  if (maxWidth <= ellipsisWidth) {
+    return ellipsis;
   }
 
-  // Reserve 3 columns for ellipsis
-  const availableWidth = maxWidth - 3;
+  const availableWidth = maxWidth - ellipsisWidth;
 
   // Split available width between start and end
   // Slightly favor the end to preserve extensions and test indicators
   const startWidth = Math.floor(availableWidth * 0.45);
-  const endWidth = availableWidth - startWidth;
 
-  // Slice from the start by display width
-  const { slice: start } = sliceByDisplayWidth(text, startWidth);
+  // Slice from the start by display width. The slice keeps a first cluster
+  // wider than its share, which would overrun maxWidth: then no start is
+  // kept, and its room goes to the end.
+  const { slice } = sliceByDisplayWidth(text, startWidth);
+  const start = getDisplayWidth(slice) > startWidth ? '' : slice;
+  const endWidth = availableWidth - (start ? startWidth : 0);
 
   // For the end, we need to take from the end of the string by display width.
   // Iterate from the end of the string backwards to accumulate endWidth columns.
-  const chars = [...text]; // Spread to handle surrogate pairs correctly
+  const chars = splitGraphemes(text);
   let endStr = '';
   let endCurrentWidth = 0;
   for (let i = chars.length - 1; i >= 0; i--) {
@@ -239,7 +271,7 @@ export function truncateMiddle(text: string, maxWidth: number): string {
     endCurrentWidth += charWidth;
   }
 
-  return `${start}...${endStr}`;
+  return `${start}${ellipsis}${endStr}`;
 }
 
 /**

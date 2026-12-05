@@ -1,22 +1,15 @@
 import { z } from 'zod';
 
+import { ModelProvider, ReasoningEffort, SHIELD_MODEL_ID_VALUES } from '../llm';
+import { McpOAuthTokenEndpointAuthMethod } from '../mcp-oauth/enums';
 import {
   ByokProviderType,
   CustomModelAuthMode,
+  CustomModelAzureAuthMethod,
   CustomModelBedrockAuthMethod,
   CustomModelCredentialSource,
   SandboxMode,
 } from './enums';
-import {
-  ModelID,
-  ModelProvider,
-  ReasoningEffort,
-  ROUTER_MODEL_IDS,
-  SHIELD_MODEL_ID_VALUES,
-} from '../llm';
-import { McpOAuthTokenEndpointAuthMethod } from '../mcp-oauth/enums';
-
-import type { BuiltInModelID } from '../llm';
 
 const ReasoningEffortSchema = z.nativeEnum(ReasoningEffort);
 /**
@@ -37,6 +30,13 @@ export const CUSTOM_MODEL_CREDENTIAL_SOURCE_PROVIDERS: Readonly<
 > = {
   [CustomModelCredentialSource.ChatGptPlan]: [ModelProvider.OPENAI],
   [CustomModelCredentialSource.OpenRouterAccount]: [
+    ModelProvider.GENERIC_CHAT_COMPLETION_API,
+  ],
+  [CustomModelCredentialSource.GitHubCopilotPlan]: [
+    ModelProvider.OPENAI,
+    ModelProvider.GENERIC_CHAT_COMPLETION_API,
+  ],
+  [CustomModelCredentialSource.VercelAiGatewayAccount]: [
     ModelProvider.GENERIC_CHAT_COMPLETION_API,
   ],
 };
@@ -108,9 +108,15 @@ export const McpOAuthOptionsSchema = z
       })
       .optional(),
     callbackPort: z.number().int().min(1).max(65535).optional(),
+    /** Use localhost for local loopback sign-ins only, not relayed or remote sessions. */
+    useLocalhostCallback: z.boolean().optional(),
     tokenEndpointAuthMethod: z
       .nativeEnum(McpOAuthTokenEndpointAuthMethod)
       .optional(),
+    // The MCP SDK forces prompt=consent whenever offline_access is requested,
+    // which Entra ID tenants with user consent disabled reject for non-admins
+    // (AADSTS90095) even when admin consent already covers the scopes.
+    skipOfflineAccessConsentPrompt: z.boolean().optional(),
   })
   .superRefine((oauth, context) => {
     if (oauth.clientMetadataUrl && (oauth.clientId || oauth.clientSecret)) {
@@ -150,29 +156,6 @@ export const McpOAuthConfigSchema = z.union([
   z.literal(false),
   McpOAuthOptionsSchema,
 ]);
-
-const BuiltInModelIDSchema = z.custom<BuiltInModelID>(
-  (value) =>
-    typeof value === 'string' &&
-    Object.values(ModelID).some((modelId) => modelId === value) &&
-    !ROUTER_MODEL_IDS.some((routerId) => routerId === value),
-  {
-    message: 'Must be a supported built-in model ID.',
-  }
-);
-
-// Image models, transcription models, and Shield classifiers left `ModelID`
-// and lend a custom chat model no capabilities, so a stored `baseModelId`
-// naming one is dropped instead of failing the whole settings document.
-const CustomModelBaseModelIdSchema = z.preprocess(
-  (value) =>
-    typeof value === 'string' &&
-    (LEGACY_NON_CHAT_MODEL_IDS.includes(value) ||
-      SHIELD_MODEL_ID_VALUES.some((modelId) => modelId === value))
-      ? undefined
-      : value,
-  BuiltInModelIDSchema.optional()
-);
 
 // =============================================================================
 // Custom Model Schema (for managed/org-provisioned models)
@@ -283,6 +266,66 @@ const CustomModelBedrockSchema = z.object({
   requestMetadata: CustomModelBedrockRequestMetadataSchema.optional(),
 });
 
+// Service suffixes only: a credential sent to any `*.azure.com` host could
+// reach a gateway (API Management, App Service) that someone else owns.
+const AZURE_AI_HOST_PATTERN =
+  /^[a-z0-9][a-z0-9-]*\.(?:services\.ai|openai|cognitiveservices)\.azure\.com$/;
+
+/** Tenant IDs and domains only: the value becomes an Azure CLI argument. */
+export const AZURE_TENANT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
+
+/** True when `url` is an HTTPS Azure AI Foundry or Azure OpenAI endpoint. */
+export function isAzureAiEndpointUrl(url: string): boolean {
+  if (!URL.canParse(url)) return false;
+  const { protocol, hostname } = new URL(url);
+  return protocol === 'https:' && AZURE_AI_HOST_PATTERN.test(hostname);
+}
+
+const CustomModelAzureSchema = z.object({
+  /** Foundry resource name, served at `https://<resource>.services.ai.azure.com`. */
+  resource: z
+    .string()
+    .regex(
+      /^[a-z0-9][a-z0-9-]{1,62}$/,
+      'Enter the Azure resource name, not a URL.'
+    )
+    .optional(),
+  endpoint: z
+    .union([
+      z
+        .string()
+        .refine(
+          isAzureAiEndpointUrl,
+          'Use an https://<resource>.services.ai.azure.com, .openai.azure.com, or .cognitiveservices.azure.com endpoint.'
+        ),
+      z.string().regex(/^\$\{[A-Za-z_][A-Za-z0-9_]*\}$/),
+    ])
+    .optional(),
+  // A method added by a newer client reads as the default (API key) here.
+  authMethod: z
+    .nativeEnum(CustomModelAzureAuthMethod)
+    .optional()
+    .catch(undefined),
+  tenantId: z
+    .string()
+    .regex(AZURE_TENANT_ID_PATTERN, 'Enter a tenant ID or domain.')
+    .optional(),
+});
+
+/** Persisted-read shape: destinations are enforced when the model resolves. */
+const ManagedCustomModelAzureSchema = z.object({
+  resource: z.string().optional(),
+  endpoint: z.string().optional(),
+  authMethod: CustomModelAzureSchema.shape.authMethod,
+  tenantId: z.string().optional(),
+});
+
+export const AZURE_CUSTOM_MODEL_PROVIDERS: readonly ModelProvider[] = [
+  ModelProvider.ANTHROPIC,
+  ModelProvider.OPENAI,
+  ModelProvider.GENERIC_CHAT_COMPLETION_API,
+];
+
 /** Provider formats implemented by the custom-model runtime, not the catalog. */
 export const CustomModelProviderSchema = z.enum([
   ModelProvider.ANTHROPIC,
@@ -331,7 +374,7 @@ const CustomModelFieldsSchema = z.object({
   // project/folder settings or organization models. The allowed base URL is
   // checked by the runtime settings layer, which owns the provider URL table.
   credentialSource: CustomModelCredentialSourceSchema.describe(
-    'Factory-managed credential this model authenticates with instead of an API key. "chatgpt-plan" uses the ChatGPT plan, and "openrouter-account" the OpenRouter account, you connected to your Factory account.'
+    'Factory-managed credential, connected to your Factory account, that this model authenticates with instead of an API key. "chatgpt-plan" uses the ChatGPT plan, "openrouter-account" the OpenRouter account, "github-copilot-plan" the GitHub Copilot plan, and "vercel-ai-gateway-account" the Vercel AI Gateway account.'
   ).optional(),
   authMode: CustomModelAuthModeSchema.describe(
     'Authentication mode for the configured credential. "bearer" uses the Anthropic SDK authToken path; omitted or "provider-default" preserves native provider authentication.'
@@ -358,21 +401,50 @@ const CustomModelFieldsSchema = z.object({
   extraArgs: z.record(z.unknown()).optional(),
   noImageSupport: z.boolean().optional(),
   bedrock: CustomModelBedrockSchema.strict().optional(),
-  baseModelId: CustomModelBaseModelIdSchema,
-  // Router eligibility also requires a matching baseModelId and org policy.
-  useInRouter: z
-    .boolean()
-    .optional()
-    .describe(
-      'Opt this model into Auto Model routing when baseModelId matches a built-in model and organization policy permits BYOK routing.'
-    ),
+  // The runtime derives baseUrl (and, for Entra ID, the credential) from this
+  // block, so any authored baseUrl is ignored.
+  azure: CustomModelAzureSchema.optional(),
 });
+
+function refineAzureCustomModel(
+  model: Pick<z.infer<typeof CustomModelFieldsSchema>, 'apiKey' | 'bedrock'> & {
+    provider: ModelProvider;
+  },
+  azure: z.infer<typeof CustomModelAzureSchema>,
+  ctx: z.RefinementCtx
+): void {
+  const issue = (path: (string | number)[], message: string) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+  if ((azure.resource === undefined) === (azure.endpoint === undefined)) {
+    issue(['azure'], 'Set exactly one of azure.resource or azure.endpoint');
+  }
+  if (!AZURE_CUSTOM_MODEL_PROVIDERS.includes(model.provider)) {
+    issue(
+      ['provider'],
+      'azure custom models require provider "anthropic", "openai", or "generic-chat-completion-api"'
+    );
+  }
+  if (model.bedrock) {
+    issue(['azure'], 'azure and bedrock cannot be combined');
+  }
+  const entraId = azure.authMethod === CustomModelAzureAuthMethod.EntraId;
+  if (entraId && model.apiKey !== undefined) {
+    issue(['apiKey'], 'Remove apiKey: Entra ID authentication replaces it');
+  }
+  if (!entraId && azure.tenantId !== undefined) {
+    issue(
+      ['azure', 'tenantId'],
+      'tenantId applies only to authMethod "entra-id"'
+    );
+  }
+}
 
 function refineCustomModelConfiguration(
   model: Omit<z.infer<typeof CustomModelFieldsSchema>, 'provider'> & {
     provider: ModelProvider;
   },
-  ctx: z.RefinementCtx
+  ctx: z.RefinementCtx,
+  authored = true
 ): void {
   if (model.credentialSource !== undefined) {
     if (model.apiKey !== undefined || model.apiKeyHelper !== undefined) {
@@ -385,7 +457,11 @@ function refineCustomModelConfiguration(
     }
     const providers =
       CUSTOM_MODEL_CREDENTIAL_SOURCE_PROVIDERS[model.credentialSource];
-    if (!providers.includes(model.provider) || model.bedrock !== undefined) {
+    if (
+      !providers.includes(model.provider) ||
+      model.bedrock !== undefined ||
+      model.azure !== undefined
+    ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['credentialSource'],
@@ -403,6 +479,10 @@ function refineCustomModelConfiguration(
       message:
         'bearer authentication requires an HTTP provider "anthropic" model',
     });
+  }
+  if (model.azure) {
+    if (authored) refineAzureCustomModel(model, model.azure, ctx);
+    return;
   }
   if (model.provider === ModelProvider.BEDROCK_CONVERSE && !model.bedrock) {
     ctx.addIssue({
@@ -450,28 +530,44 @@ function refineCustomModelConfiguration(
 }
 
 /**
- * Public configuration consumed by both authoring and runtime parsing.
- * Internal harness settings extend this contract outside the SDK.
- * Runtime must preserve this output, applying only runtime defaults and
- * environment resolution. Historical tolerance belongs in its compatibility
- * adapter, not in this contract.
- * Reject unknown fields rather than silently dropping a pasted override.
- * Environment references remain unresolved until the model is used.
+ * Builds the custom-model authoring (`configuration`) and persisted
+ * (`managed`) contracts around `builtInModelId`, the check a `baseModelId`
+ * must pass. The check is a parameter because the ModelID enum values must
+ * not reach the public SDK bundle; `@factory/common/settings` supplies it.
  */
-export const CustomModelConfigurationSchema =
-  CustomModelFieldsSchema.strict().superRefine(refineCustomModelConfiguration);
-
-export type CustomModelConfiguration = z.infer<
-  typeof CustomModelConfigurationSchema
->;
-
-/**
- * Persisted/wire compatibility, derived from the canonical fields so new
- * supported fields survive downstream settings validation too. Only these
- * historical constraints are relaxed; the editor never uses this schema.
- */
-export const ManagedCustomModelSchema =
-  CustomModelConfigurationSchema.innerType()
+export function createCustomModelSchemas<T extends z.ZodType<string>>(
+  builtInModelId: T
+) {
+  const CustomModelConfigurationSchema = CustomModelFieldsSchema.extend({
+    // Image models, transcription models, and Shield classifiers left
+    // `ModelID` and lend a custom chat model no capabilities, so a stored
+    // `baseModelId` naming one is dropped instead of failing the whole
+    // settings document.
+    baseModelId: z.preprocess(
+      (value) =>
+        typeof value === 'string' &&
+        (LEGACY_NON_CHAT_MODEL_IDS.includes(value) ||
+          SHIELD_MODEL_ID_VALUES.some((modelId) => modelId === value))
+          ? undefined
+          : value,
+      builtInModelId.optional()
+    ),
+    // Router eligibility also requires a matching baseModelId and org policy.
+    useInRouter: z
+      .boolean()
+      .optional()
+      .describe(
+        'Opt this model into Auto Model routing when baseModelId matches a built-in model and organization policy permits BYOK routing.'
+      ),
+  })
+    .strict()
+    .superRefine(refineCustomModelConfiguration);
+  /**
+   * Persisted/wire compatibility, derived from the canonical fields so new
+   * supported fields survive downstream settings validation too. Only these
+   * historical constraints are relaxed; the editor never uses this schema.
+   */
+  const managed = CustomModelConfigurationSchema.innerType()
     .extend({
       model: z.string(),
       provider: z.nativeEnum(ModelProvider),
@@ -483,15 +579,18 @@ export const ManagedCustomModelSchema =
       thinkingMaxTokens: z.number().optional(),
       extraHeaders: z.record(z.string()).optional(),
       bedrock: CustomModelBedrockSchema.optional(),
+      azure: ManagedCustomModelAzureSchema.optional(),
       // An unknown credential source must not grant one: the row reads as a
       // plain model with no Factory-managed credential.
       credentialSource:
         CustomModelCredentialSourceSchema.optional().catch(undefined),
     })
     .strip()
-    .superRefine(refineCustomModelConfiguration);
-
-export const CustomModelsSchema = z.array(ManagedCustomModelSchema);
+    .superRefine((model, ctx) =>
+      refineCustomModelConfiguration(model, ctx, false)
+    );
+  return { configuration: CustomModelConfigurationSchema, managed };
+}
 
 /** Secrets omitted from an editable projection, retained only by explicit intent. */
 export const CustomModelSecretPathSchema = z.union([
@@ -504,8 +603,14 @@ export const CustomModelSecretPathSchema = z.union([
 ]);
 export type CustomModelSecretPath = z.infer<typeof CustomModelSecretPathSchema>;
 
-function createProviderSchema(strict: boolean) {
-  const object = strict ? z.strictObject : z.object;
+function createProviderSchema({
+  strict,
+  stripUnknownKeys = !strict,
+}: {
+  strict: boolean;
+  stripUnknownKeys?: boolean;
+}) {
+  const object = stripUnknownKeys ? z.object : z.strictObject;
   const wire = z
     .enum([ModelProvider.ANTHROPIC, ModelProvider.BEDROCK_CONVERSE])
     .optional();
@@ -538,9 +643,9 @@ function createProviderSchema(strict: boolean) {
     object({
       ...ProviderCommonShape,
       type: z.literal(ByokProviderType.Bedrock),
-      bedrock: strict
-        ? CustomModelBedrockSchema.strict()
-        : CustomModelBedrockSchema,
+      bedrock: stripUnknownKeys
+        ? CustomModelBedrockSchema
+        : CustomModelBedrockSchema.strict(),
       wire: strict ? wire : wire.catch(undefined),
     }),
     object({
@@ -551,10 +656,38 @@ function createProviderSchema(strict: boolean) {
       ...ProviderCommonShape,
       type: z.literal(ByokProviderType.OpenRouterAccount),
     }),
+    object({
+      ...ProviderCommonShape,
+      type: z.literal(ByokProviderType.GitHubCopilot),
+    }),
+    // Cross-field Azure rules apply to the custom model rows it derives;
+    // persisted reads leave destination checks to resolution.
+    object({
+      ...ProviderCommonShape,
+      type: z.literal(ByokProviderType.Azure),
+      azure: strict
+        ? object(CustomModelAzureSchema.shape)
+        : ManagedCustomModelAzureSchema,
+      apiKey: z.string().optional(),
+      apiKeyHelper: z.string().optional(),
+      apiKeyHelperTtlMs: z.number().optional(),
+      extraHeaders: z.record(z.string()).optional(),
+    }),
+    object({
+      ...ProviderCommonShape,
+      type: z.literal(ByokProviderType.VercelAiGatewayAccount),
+    }),
   ]);
 }
-export const ProviderSchema = createProviderSchema(false);
-export const ModelProviderAuthoringSchema = createProviderSchema(true);
+export const ProviderSchema = createProviderSchema({ strict: false });
+export const ModelProviderAuthoringSchema = createProviderSchema({
+  strict: true,
+});
+/** Server write requests: canonical values, unknown keys stripped for version skew. */
+export const ModelProviderWriteSchema = createProviderSchema({
+  strict: true,
+  stripUnknownKeys: true,
+});
 export type ModelProviderConfiguration = z.infer<typeof ProviderSchema>;
 
 // =============================================================================

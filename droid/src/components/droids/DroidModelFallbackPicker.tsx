@@ -13,8 +13,7 @@ import { COLORS } from '@/components/chat/themedColors';
 import { getWindowedListSlice } from '@/components/common/getWindowedListSlice';
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
-import { getAllowedModelIds } from '@/models/availability';
-import { listCustomModelIds } from '@/models/modelRegistry';
+import { getRunnableModelIds } from '@/models/availability';
 import { getSettingsService } from '@/services/SettingsService';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
@@ -54,17 +53,11 @@ export function DroidModelFallbackPicker({
   });
 
   // The router ("auto") is excluded: a droid fallback should resolve to a
-  // concrete model rather than re-routing. Custom models are filtered through
-  // validateModelAccess so only org-permitted models are offered.
-  const models = useMemo(() => {
-    const settings = getSettingsService();
-    const allowedCustom = listCustomModelIds().filter(
-      (id) => settings.validateModelAccess(id).allowed
-    );
-    return [...getAllowedModelIds(), ...allowedCustom].filter(
-      (modelId) => !isRouterModel(modelId)
-    );
-  }, []);
+  // concrete model rather than re-routing.
+  const models = useMemo(
+    () => getRunnableModelIds().filter((modelId) => !isRouterModel(modelId)),
+    []
+  );
 
   // Surface any existing fallback so the user sees the current replacement and
   // can keep or change it.

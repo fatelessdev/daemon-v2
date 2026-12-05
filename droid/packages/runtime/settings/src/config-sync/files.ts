@@ -8,11 +8,10 @@ import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@facto
 import { logWarn } from '@factory/logging';
 import { getErrorCode } from '@factory/utils/errors';
 
-import { ConfigSyncError } from './errors';
-import { FileLockTimeoutError } from '../../../auth/src/storage/common/errors';
-import { withFileLock } from '../../../auth/src/storage/common/fileLock';
+import { FileLockTimeoutError, withFileLock } from '../../../file-lock/src';
 import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import { writeSettingsFile } from '../userSettingsFiles';
+import { ConfigSyncError } from './errors';
 
 import type { ConfigCapturedFile, ConfigFileRead } from './types';
 import type { Stats } from 'node:fs';
@@ -222,13 +221,17 @@ function configReadPath(rootPath: string, relativePath: string): string {
   return path.join(rootPath, ...segments);
 }
 
+function assertRegularFile(stat: Stats): void {
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
+    throw new ConfigSyncError(
+      'Configuration sync requires a regular file',
+      ConfigSyncFailureReason.UnsafePath
+    );
+}
+
 function assertReadableFile(stat: Stats, maxBytes: number): void {
-  if (
-    !stat.isFile() ||
-    stat.isSymbolicLink() ||
-    stat.nlink !== 1 ||
-    stat.size > maxBytes
-  )
+  assertRegularFile(stat);
+  if (stat.size > maxBytes)
     throw new ConfigSyncError(
       'Configuration sync requires a bounded regular file',
       ConfigSyncFailureReason.UnsafePath
@@ -283,6 +286,37 @@ function assertConfigDirectorySync(directory: string): void {
   }
 }
 
+/** Initial import admission checks safe occupancy, not the obstacle's payload. */
+export function statConfigFileIfPresent(
+  rootPath: string,
+  relativePath: string
+): Stats | undefined {
+  let before: Stats | undefined;
+  try {
+    const filePath = configReadPath(rootPath, relativePath);
+    const directory = path.dirname(filePath);
+    assertConfigDirectorySync(directory);
+    before = fsSync.lstatSync(filePath);
+    assertRegularFile(before);
+    assertConfigDirectorySync(directory);
+    assertStableFile(before, fsSync.lstatSync(filePath));
+    return before;
+  } catch (error) {
+    if (error instanceof ConfigSyncError) throw error;
+    if (getErrorCode(error) === 'ENOENT') {
+      if (!before) return undefined;
+      throw new ConfigSyncError(
+        'Configuration file disappeared during import',
+        ConfigSyncFailureReason.LocalChanged
+      );
+    }
+    throw new ConfigSyncError(
+      'Configuration sync could not safely inspect a local destination',
+      ConfigSyncFailureReason.StorageUnavailable
+    );
+  }
+}
+
 /** Bounded directory enumeration for capture and synchronous final publication checks. */
 export function readConfigDirectorySync(options: {
   directory: string;
@@ -322,7 +356,13 @@ export function readConfigDirectorySync(options: {
   }
 }
 
-/** Final bounded read for commit guards, with no event-loop yield before the caller's commit. */
+/**
+ * Bounded, no-follow capture. Recheck the open descriptor, the pathname, and
+ * its ancestors so a changing file fails instead of publishing a truncated or
+ * mixed snapshot. Synchronous on purpose: config files commit by renaming in
+ * this process, and on Windows a rename cannot replace a file that is open, so
+ * the descriptor never stays open across an event-loop turn.
+ */
 export function readConfigFileSync({
   rootPath,
   relativePath,
@@ -331,8 +371,10 @@ export function readConfigFileSync({
 }: ConfigFileRead): ConfigCapturedFile | undefined {
   try {
     const filePath = configReadPath(rootPath, relativePath);
+    const directory = path.dirname(filePath);
+    // This walk includes rootPath; repeat it only at the open/read stability boundaries.
     try {
-      assertConfigDirectorySync(path.dirname(filePath));
+      assertConfigDirectorySync(directory);
     } catch (error) {
       if (allowMissing && getErrorCode(error) === 'ENOENT') return undefined;
       throw error;
@@ -345,6 +387,7 @@ export function readConfigFileSync({
       throw error;
     }
     assertReadableFile(before, maxBytes);
+    // Nonblocking prevents a raced FIFO replacement from hanging before fstat.
     const fd = fsSync.openSync(
       filePath,
       constants.O_RDONLY +
@@ -353,6 +396,7 @@ export function readConfigFileSync({
     );
     try {
       const opened = fsSync.fstatSync(fd);
+      assertConfigDirectorySync(directory);
       assertStableFile(before, opened);
       const bytes = Buffer.alloc(before.size + 1);
       let length = 0;
@@ -369,74 +413,12 @@ export function readConfigFileSync({
       }
       const after = fsSync.fstatSync(fd);
       const current = fsSync.lstatSync(filePath);
+      assertConfigDirectorySync(directory);
       assertStableFile(before, after);
       assertStableFile(before, current);
       return capturedFile(bytes, length, before);
     } finally {
       fsSync.closeSync(fd);
-    }
-  } catch (error) {
-    if (error instanceof ConfigSyncError) throw error;
-    throw new ConfigSyncError(
-      'Configuration sync could not safely read a local file',
-      ConfigSyncFailureReason.StorageUnavailable
-    );
-  }
-}
-
-/**
- * Bounded, no-follow capture. Recheck the open descriptor and pathname so a
- * changing file fails instead of publishing a truncated or mixed snapshot.
- */
-export async function readConfigFile({
-  rootPath,
-  relativePath,
-  maxBytes,
-  allowMissing = false,
-}: ConfigFileRead): Promise<ConfigCapturedFile | undefined> {
-  try {
-    const filePath = configReadPath(rootPath, relativePath);
-    await assertConfigDirectory(rootPath, allowMissing);
-    await assertConfigDirectory(path.dirname(filePath), allowMissing);
-    let before: Stats;
-    try {
-      before = await fs.lstat(filePath);
-    } catch (error) {
-      if (allowMissing && getErrorCode(error) === 'ENOENT') return undefined;
-      throw error;
-    }
-    assertReadableFile(before, maxBytes);
-    // Nonblocking prevents a raced FIFO replacement from hanging before fstat.
-    const file = await fs.open(
-      filePath,
-      constants.O_RDONLY +
-        (constants.O_NOFOLLOW ?? 0) +
-        (constants.O_NONBLOCK ?? 0)
-    );
-    try {
-      const opened = await file.stat();
-      await assertConfigDirectory(path.dirname(filePath));
-      assertStableFile(before, opened);
-      const buffer = Buffer.alloc(before.size + 1);
-      let length = 0;
-      while (length < buffer.length) {
-        const { bytesRead } = await file.read(
-          buffer,
-          length,
-          buffer.length - length,
-          length
-        );
-        if (bytesRead === 0) break;
-        length += bytesRead;
-      }
-      const after = await file.stat();
-      const current = await fs.lstat(filePath);
-      await assertConfigDirectory(path.dirname(filePath));
-      assertStableFile(before, after);
-      assertStableFile(before, current);
-      return capturedFile(buffer, length, before);
-    } finally {
-      await file.close();
     }
   } catch (error) {
     if (error instanceof ConfigSyncError) throw error;

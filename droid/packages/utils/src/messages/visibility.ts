@@ -1,4 +1,8 @@
 import {
+  COMPACTION_NOTICE_MESSAGE_ID_PREFIX,
+  type CompactionStateEvent,
+  CompactionSummaryKind,
+  type DroidMessageEvent,
   SessionListingEventTimestampSchema,
   SessionListingMessageEventSchema,
   SessionListingTextBlockSchema,
@@ -16,6 +20,7 @@ import {
   FactoryDroidMessage,
   MessageRole,
   MessageVisibility,
+  isSystemNotice,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import {
@@ -132,6 +137,7 @@ export function projectSessionListingMessage(value: unknown): {
   if (
     isUserVisible &&
     message.role === MessageRole.User &&
+    !isSystemNotice(message) &&
     (message.visibility ?? MessageVisibility.Both) === MessageVisibility.Both
   ) {
     if (typeof message.content === 'string') {
@@ -228,12 +234,132 @@ export function isPersistedHookMessage<
   return isPersistedHookMessageImpl(msg);
 }
 
+const COMPACTED_TOKENS_MARKER = 'compacted-';
+const COMPACTED_TOKENS_SEGMENT = new RegExp(
+  `^${COMPACTED_TOKENS_MARKER}([1-9]\\d*)$`
+);
+
+/**
+ * Id of the notice persisted at a compaction boundary. `compactedTokens` is
+ * the provider-measured input of the summarization request that produced the
+ * summary; a count that is missing or not positive is left out rather than
+ * recorded as zero.
+ */
+export function getCompactionNoticeMessageId(
+  compactionId: string,
+  compactedTokens: number | undefined
+): string {
+  const tokens =
+    compactedTokens !== undefined && compactedTokens > 0
+      ? `${COMPACTED_TOKENS_MARKER}${Math.round(compactedTokens)}`
+      : '';
+  return `${COMPACTION_NOTICE_MESSAGE_ID_PREFIX}${tokens}:${compactionId}`;
+}
+
+/** The compaction a notice id marks, if it is one. */
+export function parseCompactionNoticeMessageId(
+  messageId: string
+): { compactionId: string; compactedTokens: number | undefined } | undefined {
+  if (!messageId.startsWith(COMPACTION_NOTICE_MESSAGE_ID_PREFIX)) {
+    return undefined;
+  }
+  const rest = messageId.slice(COMPACTION_NOTICE_MESSAGE_ID_PREFIX.length);
+  const separator = rest.indexOf(':');
+  const tokens = COMPACTED_TOKENS_SEGMENT.exec(
+    rest.slice(0, Math.max(separator, 0))
+  )?.[1];
+  return {
+    compactionId: rest.slice(separator + 1),
+    compactedTokens: tokens === undefined ? undefined : Number(tokens),
+  };
+}
+
+/**
+ * Prefix of the user-only notice the CLI records when someone changes a
+ * session's model or autonomy level. Renderers recognize the notice by it and
+ * show its text, which the CLI writes in its own language, as a plain
+ * caption: the text names a person, and a name is never markup. The value
+ * predates the autonomy notice and stays, since saved sessions carry it.
+ */
+const SETTING_CHANGE_NOTICE_MESSAGE_ID_PREFIX =
+  '__internal__system-notice__model-change:';
+
+/** The id of a setting change notice, unique per change. */
+export function getSettingChangeNoticeMessageId(uniqueId: string): string {
+  return `${SETTING_CHANGE_NOTICE_MESSAGE_ID_PREFIX}${uniqueId}`;
+}
+
+export function isSettingChangeNoticeMessageId(messageId: string): boolean {
+  return messageId.startsWith(SETTING_CHANGE_NOTICE_MESSAGE_ID_PREFIX);
+}
+
+/**
+ * One key for every notice of a compaction: the record's projected notice and
+ * a persisted copy differ in id once the persisted one carries a count.
+ */
+export function getCompactionNoticeKey(messageId: string): string | undefined {
+  const notice = parseCompactionNoticeMessageId(messageId);
+  return notice && getCompactionNoticeMessageId(notice.compactionId, undefined);
+}
+
+/**
+ * The compaction notice for an LLM compaction record, to place where the
+ * record sits in the transcript. Older transcripts have only the record; newer
+ * ones also persist the notice, and readers keep one copy per
+ * `getCompactionNoticeKey`.
+ * Clients render the notice from its id; the text is for older clients.
+ * A record that opens the transcript (a `/handoff` session, or a shared copy
+ * made from a summary) gets none, since it marks no earlier messages.
+ */
+export function getCompactionNoticeEvent(
+  record: Pick<CompactionStateEvent, 'id' | 'timestamp' | 'summaryKind'>,
+  { followsMessage }: { followsMessage: boolean }
+): DroidMessageEvent | undefined {
+  if (
+    !followsMessage ||
+    (record.summaryKind ?? CompactionSummaryKind.LlmSummary) !==
+      CompactionSummaryKind.LlmSummary
+  ) {
+    return undefined;
+  }
+  return {
+    type: 'message',
+    // A record holds no compacted count, so its notice shows none.
+    id: getCompactionNoticeMessageId(record.id, undefined),
+    timestamp: record.timestamp,
+    message: {
+      // Matches how a persisted user-only notice reads back from disk.
+      role: MessageRole.User,
+      visibility: MessageVisibility.UserOnly,
+      content: [
+        {
+          type: 'text',
+          text: 'Conversation history has been compacted - previous messages may be summarized.',
+        },
+      ],
+    },
+  };
+}
+
 /**
  * Check if a message should be visible to the LLM based on its visibility setting.
  */
 export function shouldBeVisibleToLLM(msg: FactoryDroidMessage): boolean {
   const visibility = getVisibilityFromLegacyMessage(msg);
   return visibility !== MessageVisibility.UserOnly;
+}
+
+/**
+ * A System row only the model reads, such as a background Task or Script
+ * result, as opposed to a notice the user also sees.
+ */
+export function isHiddenSystemMessage(
+  msg: Pick<FactoryDroidMessage, 'role' | 'visibility'>
+): boolean {
+  return (
+    msg.role === MessageRole.System &&
+    msg.visibility === MessageVisibility.LLMOnly
+  );
 }
 
 /**

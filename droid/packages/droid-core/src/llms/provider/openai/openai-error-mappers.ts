@@ -3,12 +3,11 @@ import { z } from 'zod';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
-import { getChatGptPlanApiErrorCode } from './chatgpt-plan/utils';
-import { throwMappedOpenAIChunkError } from './throwMappedOpenAIChunkError';
 import {
   LLMContentModerationError,
   LLMContextLengthExceededError,
   LLMError,
+  LLMGatewayStreamResetError,
   LLMInternalError,
   LLMInvalidRequestError,
   LLMOverloadedError,
@@ -22,6 +21,14 @@ import {
   extractUpstreamRequestIdFromError,
 } from '../../errors';
 import { OpenAI } from '../../openai-reexport';
+import { getChatGptPlanApiErrorCode } from './chatgpt-plan/utils';
+import { throwMappedOpenAIChunkError } from './throwMappedOpenAIChunkError';
+
+/**
+ * Code an OpenAI-compatible gateway streams when its own HTTP/2 connection to
+ * the upstream provider resets mid-response.
+ */
+const UPSTREAM_HTTP2_STREAM_ERROR_CODE = 'upstream_http2_stream_error';
 
 type OpenAIResponsesErrorDetails = {
   message: string;
@@ -149,10 +156,10 @@ function mapResponsesErrorDetailsToLLMError({
   // stream with no HTTP status. Only these explicit semantic codes qualify;
   // an HTTP client rejection remains authoritative even if the body disagrees.
   const transientCode = providerCode ?? type;
-  if (
+  const isServiceUnavailable =
     transientCode === 'service_unavailable' ||
-    transientCode === 'internal_server_error'
-  ) {
+    transientCode === 'service_unavailable_error';
+  if (isServiceUnavailable || transientCode === 'internal_server_error') {
     if (
       status !== undefined &&
       status >= 400 &&
@@ -166,10 +173,9 @@ function mapResponsesErrorDetailsToLLMError({
     }
     if (status === undefined || status < 400) {
       const safeCause = new MetaError('OpenAI stream error');
-      const mapped =
-        transientCode === 'service_unavailable'
-          ? new LLMOverloadedError({ cause: safeCause })
-          : new LLMInternalError({ cause: safeCause });
+      const mapped = isServiceUnavailable
+        ? new LLMOverloadedError({ cause: safeCause })
+        : new LLMInternalError({ cause: safeCause });
       return mapped.withLocalDiagnosticMessage(message);
     }
   }
@@ -200,6 +206,17 @@ function mapResponsesErrorDetailsToLLMError({
     return new LLMInternalError({ cause });
   }
 
+  // The gateway's upstream connection broke; the request itself was valid.
+  // A frame that carries a status keeps the status handling below.
+  if (
+    providerCode === UPSTREAM_HTTP2_STREAM_ERROR_CODE &&
+    status === undefined
+  ) {
+    return new LLMGatewayStreamResetError({
+      cause: new MetaError('OpenAI stream error'),
+    }).withLocalDiagnosticMessage(message);
+  }
+
   if (
     codelessErrorKind === 'stream' &&
     !providerCode &&
@@ -227,8 +244,17 @@ function mapResponsesErrorDetailsToLLMError({
         ? `${statusCode} ${message}`
         : `${messagePrefix}: ${message}`;
 
+  // Recovery matchers read the provider's own words, which a semantic-code
+  // summary leaves out; they stay in the local diagnostic only.
+  const diagnosticMessage = errorMessage.includes(message)
+    ? errorMessage
+    : `${errorMessage}: ${message}`;
+
   if (!numericClassificationCode) {
-    return new LLMInvalidRequestError({ message: errorMessage, cause });
+    return new LLMInvalidRequestError({
+      message: errorMessage,
+      cause,
+    }).withLocalDiagnosticMessage(diagnosticMessage);
   }
 
   const telemetrySafeMessage = `${numericClassificationCode} ${messagePrefix}`;
@@ -252,7 +278,7 @@ function mapResponsesErrorDetailsToLLMError({
     return new LLMInvalidRequestError({
       message: telemetrySafeMessage,
       cause: errorEvent,
-    }).withLocalDiagnosticMessage(errorMessage);
+    }).withLocalDiagnosticMessage(diagnosticMessage);
   }
 
   try {
@@ -262,7 +288,7 @@ function mapResponsesErrorDetailsToLLMError({
       logWarn('[LLM] Failed to map OpenAI error event to LLM error', { error });
       return new LLMUnknownError({ cause: error });
     }
-    return error.withLocalDiagnosticMessage(errorMessage);
+    return error.withLocalDiagnosticMessage(diagnosticMessage);
   }
 }
 

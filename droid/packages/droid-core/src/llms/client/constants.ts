@@ -1,3 +1,5 @@
+import { DROID_TOOL_NAMES } from '@factory/droid-sdk-core/protocol/tools';
+
 import type { SendApiProviderMessageResult } from './types';
 import type { CacheLabel } from '@factory/droid-sdk-core/protocol/sessionV2';
 
@@ -6,10 +8,16 @@ export const MODEL_INFERENCE_POLICY_BLOCKED_MESSAGE =
 export const MODEL_CONFIGURATION_UNAVAILABLE_MESSAGE =
   'Custom model configuration is unavailable';
 
+/** The global STS endpoint that checks a Bedrock model's AWS credentials. */
+export const AWS_STS_ORIGIN = 'https://sts.amazonaws.com';
+
 // API key placeholder for proxy authentication
 // When using Factory's proxy, authentication is handled via headers, not API key
 
 export const PROXY_API_KEY_PLACEHOLDER = 'placeholder';
+
+/** Longest Script input a streamed preview shows; the complete input still runs. */
+export const SCRIPT_PARTIAL_INPUT_MAX_LENGTH = 32_768;
 
 /**
  * `defaultHeaders` for SDK clients that call the Factory proxy. A null value
@@ -74,8 +82,7 @@ export const CACHE_PIN_BLOCK_ID = 'prompt-cache-pin';
  * and Bedrock Converse have no tool-result role: both fold consecutive user
  * messages into one turn, and the newer Claude models then treat the human
  * request as a continuation of the tool exchange, answering it in thinking
- * and emitting only the next tool call. Never persisted or rendered; the id
- * prefix lets request-index mapping recognise the inserted entries.
+ * and emitting only the next tool call. Never persisted or rendered.
  */
 export const TURN_BOUNDARY_TEXT = '---';
 export const TURN_BOUNDARY_ID_PREFIX = 'turn-boundary:';
@@ -105,19 +112,26 @@ export const MID_CONVERSATION_TOOL_CHANGES_BETA_FLAG =
   'mid-conversation-tool-changes-2026-07-01';
 
 /** Synthetic Anthropic tool that keeps deferred loading active before loads. */
-export const DEFERRED_TOOL_PLACEHOLDER_NAME = 'DeferredToolPlaceholder';
-
-export const MID_CONVERSATION_EFFORT_BETA_FLAG =
-  'mid-conversation-effort-2026-08-01';
+export const DEFERRED_TOOL_PLACEHOLDER_NAME =
+  DROID_TOOL_NAMES.DeferredToolPlaceholder;
 
 /**
  * Path of the OpenAI Images edits operation, relative to the SDK base URL.
- * The generations counterpart is owned by the SDK (`images.generate`); edits
- * are dialed with the generic `post` verb because the upstream operation is
- * multipart while the Factory proxy takes an inline JSON body it can
- * validate (see `buildImageEditParams`).
+ * Edits are dialed with the generic `post` verb because the upstream
+ * operation is multipart while the Factory proxy takes an inline JSON body it
+ * can validate (see `buildImageEditParams`).
  */
 export const OPENAI_IMAGE_EDITS_PATH = '/images/edits';
+
+/**
+ * Path of the OpenAI Images generations operation. Dialed with `post` rather
+ * than `images.generate` because the SDK's request type lacks the GPT Image
+ * 2.6 controls (`complexity`, SVG and GIF output, frame settings).
+ */
+export const OPENAI_IMAGE_GENERATIONS_PATH = '/images/generations';
+
+/** Media type of SVG documents returned by the Images API. */
+export const SVG_MEDIA_TYPE = 'image/svg+xml';
 
 /** Anthropic's default five-minute prompt-cache policy. */
 export const FIVE_MINUTE_CACHE_CONTROL = {
@@ -140,3 +154,23 @@ export const CROSS_ORIGIN_REDIRECT_BLOCKED_MESSAGE =
 // Hosted HTTP sends only (not Prem, BYOK or the Responses WebSocket); leaves
 // ~1 MB under the 4,500,000-byte route limit for system, tools and text.
 export const MANAGED_INLINE_MEDIA_BYTES_BUDGET = 3_500_000;
+
+/**
+ * Custom-model headers whose values are protocol metadata, not credentials.
+ * Their values (`application/json`, an API version date) also appear in
+ * ordinary log lines, so they are not registered for redaction.
+ */
+export const NON_CREDENTIAL_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'accept',
+  'anthropic-beta',
+  'anthropic-version',
+  'content-type',
+  'openai-beta',
+  'user-agent',
+]);
+
+export const MAX_IMAGES_IN_CONVERSATION = 10;
+export const MAX_PDFS_IN_CONVERSATION = 5;
+
+/** The notice a request with a full image or PDF window carries. */
+export const MEDIA_LIMIT_REMINDER = `<system-reminder>Media limit: only the ${MAX_IMAGES_IN_CONVERSATION} most recent images and ${MAX_PDFS_IN_CONVERSATION} most recent PDFs stay in context. Write down what you need from each one as you view it; do not re-open any you have already viewed.</system-reminder>`;

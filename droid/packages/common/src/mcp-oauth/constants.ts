@@ -22,24 +22,46 @@ const MCP_OAUTH_LOOPBACK_REDIRECT_URIS = [
   `http://127.0.0.1:${MCP_OAUTH_CALLBACK_START_PORT}/callback`,
   `http://127.0.0.1:${MCP_OAUTH_CALLBACK_START_PORT + 1}/callback`,
   `http://127.0.0.1:${MCP_OAUTH_CALLBACK_START_PORT + 2}/callback`,
+  // Announced with `oauth.useLocalhostCallback`, for servers that reject IP
+  // literal redirect URIs.
+  'http://localhost/callback',
+  `http://localhost:${MCP_OAUTH_CALLBACK_START_PORT}/callback`,
+  `http://localhost:${MCP_OAUTH_CALLBACK_START_PORT + 1}/callback`,
+  `http://localhost:${MCP_OAUTH_CALLBACK_START_PORT + 2}/callback`,
 ] as const;
 
-const MCP_OAUTH_HOSTED_CALLBACK_BASE_URLS = [
-  'https://dev.app.factory.ai',
-  'https://staging.app.factory.ai',
-  'https://preprod.app.factory.ai',
-  'https://app.factory.ai',
-  'https://dev.app.eu.factory.ai',
-  'https://staging.app.eu.factory.ai',
-  'https://preprod.app.eu.factory.ai',
-  'https://app.eu.factory.ai',
-  'http://localhost:3002',
-  'http://127.0.0.1:3002',
+const MCP_OAUTH_HOSTED_CALLBACK_ORIGINS = [
+  { baseUrl: 'https://dev.app.factory.ai', productionTier: false },
+  { baseUrl: 'https://staging.app.factory.ai', productionTier: true },
+  { baseUrl: 'https://preprod.app.factory.ai', productionTier: true },
+  { baseUrl: 'https://app.factory.ai', productionTier: true },
+  { baseUrl: 'https://dev.app.eu.factory.ai', productionTier: false },
+  { baseUrl: 'https://staging.app.eu.factory.ai', productionTier: true },
+  { baseUrl: 'https://preprod.app.eu.factory.ai', productionTier: true },
+  { baseUrl: 'https://app.eu.factory.ai', productionTier: true },
+  { baseUrl: 'http://localhost:3002', productionTier: false },
+  { baseUrl: 'http://127.0.0.1:3002', productionTier: false },
 ] as const;
 
-const MCP_OAUTH_WEB_REDIRECT_URIS = MCP_OAUTH_HOSTED_CALLBACK_BASE_URLS.map(
-  (baseUrl) => `${baseUrl}/mcp/oauth/callback`
+const MCP_OAUTH_HOSTED_CALLBACKS = MCP_OAUTH_HOSTED_CALLBACK_ORIGINS.map(
+  ({ baseUrl, productionTier }) => ({
+    redirectUri: `${baseUrl}/mcp/oauth/callback`,
+    productionTier,
+  })
 );
+
+const MCP_OAUTH_WEB_REDIRECT_URIS = MCP_OAUTH_HOSTED_CALLBACKS.map(
+  ({ redirectUri }) => redirectUri
+);
+
+/**
+ * The published web callbacks that production-tier deployments serve, the
+ * only web callbacks a production-tier Prem accepts.
+ */
+export const MCP_OAUTH_PRODUCTION_TIER_WEB_REDIRECT_URIS =
+  MCP_OAUTH_HOSTED_CALLBACKS.filter(({ productionTier }) => productionTier).map(
+    ({ redirectUri }) => redirectUri
+  );
 
 /** Redirect URI allow-list published by Factory Droid's CIMD document. */
 export const MCP_OAUTH_CLIENT_REDIRECT_URIS = [

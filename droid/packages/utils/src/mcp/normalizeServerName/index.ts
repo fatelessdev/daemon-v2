@@ -48,6 +48,34 @@ export function normalizeServerName(name: string): string {
 }
 
 /**
+ * The identity of an organization MCP server name. Organization names are
+ * already the keys Droid uses, and names that differ only in case read as
+ * the same server to members.
+ */
+export function toOrgMcpServerNameKey(name: string): string {
+  return name.toLowerCase();
+}
+
+/**
+ * Whether `names` holds a name Droid keys like `name`, apart from
+ * `replacedName` itself. Organization servers and user servers (cloud)
+ * follow this one rule: Prem refuses such a name on write, and a client
+ * hides a user server (cloud) whose name an organization server takes.
+ */
+export function isMcpServerNameKeyTaken(
+  names: Iterable<string>,
+  name: string,
+  replacedName?: string
+): boolean {
+  const key = toOrgMcpServerNameKey(name);
+  for (const other of names) {
+    if (other !== replacedName && toOrgMcpServerNameKey(other) === key)
+      return true;
+  }
+  return false;
+}
+
+/**
  * Re-keys a server-config map by normalized name. Destructive on collision:
  * when two raw names normalize identically, the later entry wins, matching
  * the override order of the settings hierarchy that produced the map. Use

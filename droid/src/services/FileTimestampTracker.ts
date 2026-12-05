@@ -10,6 +10,8 @@ import type { FileObservation } from '@/services/types';
 
 interface FileTimestampEntry {
   mtime: Date;
+  /** The position `mark()` gave this entry when it was recorded. */
+  accessSeq: number;
   toolCallId: string;
   operation: 'read' | 'edit' | 'create';
 }
@@ -47,6 +49,10 @@ export class FileTimestampTracker {
 
   private clearedAt = 0;
 
+  // Each recent context row's position in the same order: an access
+  // recorded at a later position followed the row.
+  private contextRowSeqs = new Map<string, number>();
+
   static getInstance(): FileTimestampTracker {
     if (!FileTimestampTracker.instance) {
       FileTimestampTracker.instance = new FileTimestampTracker();
@@ -73,6 +79,9 @@ export class FileTimestampTracker {
       if (this.superseded(absolutePath, observedAt)) return false;
       this.fileTimestamps.set(absolutePath, {
         mtime: stats.mtime,
+        // Recorded, not observed: an access whose stat began before a context
+        // row and finished after it still followed that row.
+        accessSeq: this.mark(),
         toolCallId,
         operation,
       });
@@ -240,14 +249,28 @@ export class FileTimestampTracker {
     return this.fileTimestamps.get(absolutePath);
   }
 
-  /**
-   * Clear all tracked timestamps (useful for testing or session reset)
-   */
+  /** Records that a context row was written after every operation marked so far. */
+  recordContextRow(rowId: string): void {
+    // A missing entry already reads as "before every operation".
+    if (this.lastOperation === 0) return;
+    this.contextRowSeqs.set(rowId, this.lastOperation);
+    if (this.contextRowSeqs.size > this.maxRecentOperations) {
+      this.contextRowSeqs.delete(this.contextRowSeqs.keys().next().value!);
+    }
+  }
+
+  /** True if access `accessSeq` followed `rowId`; unrecorded rows predate it. */
+  accessFollowsContextRow(accessSeq: number, rowId: string): boolean {
+    return accessSeq > (this.contextRowSeqs.get(rowId) ?? 0);
+  }
+
+  /** Clear tracked timestamps and context rows, never the operation order. */
   clearAll(): void {
     this.fileTimestamps.clear();
     this.operations.clear();
     this.clearedAt = this.mark();
     this.recentOperations = [];
+    this.contextRowSeqs.clear();
     logInfo('[FileTimestampTracker] Cleared all tracked timestamps', {});
   }
 

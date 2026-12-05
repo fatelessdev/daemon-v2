@@ -2,21 +2,25 @@ import { Box, Text } from 'ink';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
-import { logException } from '@factory/logging';
+import { formatShellCommand } from '@factory/utils/git';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { STANDARD_FILTERABLE_MENU_CONTENT_HEIGHT } from '@/components/common/constants';
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { sanitizeHookDisplayText } from '@/components/hooks/sanitizeHookDisplayText';
-import { getHooksManagerService } from '@/services/HooksManagerService';
+import {
+  describeHooksSaveError,
+  getHooksManagerService,
+} from '@/services/HooksManagerService';
 import type { HookCommandRecord } from '@/services/types';
+
+import type { HookSettings } from '@factory/common/settings';
 
 interface HookActionsFlowProps {
   record: HookCommandRecord;
   onEdit: () => void;
-  onComplete: () => void;
+  onComplete: (copies: HookSettings) => void;
   onBack: () => void;
 }
 
@@ -31,24 +35,23 @@ export function HookActionsFlow({
   const { t } = useTranslation();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const editable =
-    record.scope === SettingsLevel.User ||
-    record.scope === SettingsLevel.Project;
-  const actions: Action[] = editable ? ['edit', 'delete', 'back'] : ['back'];
+  const source = sanitizeHookDisplayText(
+    record.settingsFile
+      ? `${record.sourceLabel} ${record.settingsFile}`
+      : record.sourceLabel
+  );
+  const actions: Action[] = record.readOnly
+    ? ['back']
+    : ['edit', 'delete', 'back'];
 
   const deleteHook = async () => {
-    if (
-      record.scope !== SettingsLevel.User &&
-      record.scope !== SettingsLevel.Project
-    ) {
-      return;
-    }
+    if (record.readOnly) return;
     try {
-      await getHooksManagerService().deleteHook(record.scope, record);
-      onComplete();
+      onComplete(await getHooksManagerService().deleteHook(record));
     } catch (deleteError) {
-      logException(deleteError, 'Failed to delete hook command');
-      setError(t('common:hooksManager.failedToSave'));
+      setError(
+        describeHooksSaveError(deleteError, t, 'Failed to delete hook command')
+      );
       setConfirmDelete(false);
     }
   };
@@ -100,8 +103,7 @@ export function HookActionsFlow({
         {record.eventName}
       </Text>
       <Text>
-        {t('common:hooksManager.scopeLabel')}:{' '}
-        {sanitizeHookDisplayText(record.sourceLabel)}
+        {t('common:hooksManager.scopeLabel')}: {source}
       </Text>
       <Text>
         {t('common:hooksManager.matcherLabel')}:{' '}
@@ -117,6 +119,12 @@ export function HookActionsFlow({
         {t('common:hooksManager.commandLabel')}:{' '}
         {sanitizeHookDisplayText(record.command)}
       </Text>
+      {record.args && (
+        <Text>
+          {t('common:hooksManager.argsLabel')}:{' '}
+          {sanitizeHookDisplayText(formatShellCommand(record.args))}
+        </Text>
+      )}
       <Text>
         {t('common:hooksManager.timeoutLabel')}:{' '}
         {record.timeout ?? t('common:hooksManager.defaultTimeout')}
@@ -150,11 +158,18 @@ export function HookActionsFlow({
         )}
       </Box>
       {error && <Text color={COLORS.error}>{error}</Text>}
-      {!editable && (
+      {record.readOnly && (
         <Text color={COLORS.text.muted}>
           {record.scope === 'plugins'
             ? t('common:hooksManager.pluginsReadOnly')
-            : t('common:hooksManager.effectiveReadOnly')}
+            : record.scope === 'effective'
+              ? t('common:hooksManager.effectiveReadOnly')
+              : record.shadowed
+                ? t('common:hooksManager.shadowedReadOnly', {
+                    event: record.eventName,
+                    source,
+                  })
+                : t('common:hooksManager.settingsFileReadOnly', { source })}
         </Text>
       )}
     </MenuContainer>

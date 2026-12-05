@@ -6,10 +6,6 @@ import {
   TOOL_LLM_ID_TASK,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import {
-  DEFAULT_TASK_TOOL_DESCRIPTION,
-  TASK_REMOTE_EXECUTION_HEADING,
-} from './constants';
 import { createTool } from '../../create-tool';
 import {
   ComplexityTier,
@@ -18,8 +14,12 @@ import {
   ToolUIGroupId,
 } from '../../enums';
 import { MODEL_TEXT_BUDGET_BYTES } from '../../utils/constants';
+import { DEFAULT_TASK_TOOL_DESCRIPTION } from './constants';
 
-import type { InputJSONSchema } from '../../types';
+// Script declarations cut parameter docs past 320 characters, so the whole
+// contract has to fit inside that cap.
+const TIME_LIMIT_MINUTES_DESCRIPTION =
+  "Limit in minutes, enforced by the harness. In its last quarter the subagent sees the time left; at the limit it is told to report, and 2 minutes later it is stopped with its report so far returned. Set it a bit above the piece's expected time. Foreground only. If omitted, a default may apply; results show the limit.";
 
 function buildTaskToolSchema() {
   return z.object({
@@ -54,75 +54,28 @@ function buildTaskToolSchema() {
       .describe(
         'Task ID (session ID) from a previous invocation to resume with full context preserved'
       ),
+    time_limit_minutes: z
+      .number()
+      .optional()
+      .describe(TIME_LIMIT_MINUTES_DESCRIPTION),
   });
 }
 
-const machineNameShape = {
-  machine_name: z
-    .string()
-    .optional()
-    .describe(
-      "Optional name of a cloud computer to run the subagent on. When omitted, the subagent runs on the local machine. Only use the user's preferred computer from the tool description, a name the user provided, or a name returned by the ListComputers tool."
-    ),
-};
-
 /**
- * The Task tool's model-facing description and schema without cloud-computer
- * targeting: no remote-execution section and no machine_name parameter.
+ * Creates the Task tool. The description here is the session-independent
+ * base; the CLI's tool catalog composes the one the model reads from the
+ * session each turn.
  */
-export function withoutTaskRemoteExecution({
-  description,
-  inputSchema,
-}: {
-  description: string;
-  inputSchema: InputJSONSchema;
-}): { description: string; inputSchema: InputJSONSchema } {
-  const remoteSectionStart = description.indexOf(
-    `\n${TASK_REMOTE_EXECUTION_HEADING}`
-  );
-  const { machine_name: _machineName, ...properties } = inputSchema.properties;
-  return {
-    description:
-      remoteSectionStart === -1
-        ? description
-        : description.slice(0, remoteSectionStart),
-    inputSchema: { ...inputSchema, properties },
-  };
-}
-
-interface CreateTaskCliToolOptions {
-  description?: string;
-  enableRemoteExecution?: boolean;
-}
-
-/**
- * Creates a task CLI tool with an optional custom description.
- * If no description is provided, uses the default description.
- * When enableRemoteExecution is true, exposes the machine_name param for
- * cloud-computer targeting.
- */
-export function createTaskCliTool(options?: string | CreateTaskCliToolOptions) {
-  const description =
-    typeof options === 'string' ? options : options?.description;
-  const enableRemoteExecution =
-    typeof options === 'object'
-      ? (options.enableRemoteExecution ?? false)
-      : false;
-
-  const taskToolSchema = buildTaskToolSchema();
-  const taskToolSchemaWithRemote = taskToolSchema.extend(machineNameShape);
-
+export function createTaskCliTool() {
   return createTool({
     id: 'task-cli',
     llmId: TOOL_LLM_ID_TASK,
     uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
     displayName: 'Task',
-    description: description || DEFAULT_TASK_TOOL_DESCRIPTION,
+    description: DEFAULT_TASK_TOOL_DESCRIPTION,
     executionLocation: ToolExecutionLocation.Client,
     modelResultBudgetBytes: MODEL_TEXT_BUDGET_BYTES,
-    inputSchema: enableRemoteExecution
-      ? taskToolSchemaWithRemote
-      : taskToolSchema,
+    inputSchema: buildTaskToolSchema(),
     outputSchemas: {
       result: z
         .string()
@@ -149,6 +102,6 @@ export function createTaskCliTool(options?: string | CreateTaskCliToolOptions) {
 /**
  * Default instance kept for backward compatibility. Consumers of this
  * instance match on its identity (`id`/`llmId`); the tool the model actually
- * sees is built per-registration by TaskToolManager once the runtime is up.
+ * sees is registered by TaskToolManager once the runtime is up.
  */
 export const taskCliTool = createTaskCliTool();

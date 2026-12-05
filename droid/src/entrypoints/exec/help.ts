@@ -90,9 +90,11 @@ export async function printExecHelp(): Promise<void> {
 
   const modelsHelp = buildModelsHelp(modelIds, defaultModelId, customModels);
   const modelDetailsHelp = buildModelDetailsHelp(modelIds);
-  const streamJsonRpcIgnoredFlagsHelp = STREAM_JSONRPC_IGNORED_FLAGS.map(
-    ({ flag }) => `    ${flag}`
-  ).join('\n');
+  const streamJsonRpcIgnoredFlagsHelp = STREAM_JSONRPC_IGNORED_FLAGS.filter(
+    ({ hiddenFromHelp }) => !hiddenFromHelp
+  )
+    .map(({ flag }) => `    ${flag}`)
+    .join('\n');
 
   safeStdoutWriteLine(`Usage: droid exec [options] [prompt]
 

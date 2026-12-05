@@ -2,7 +2,8 @@ import { LogMetadata } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
-import { RipgrepFailure } from '@/utils/enums';
+import { ModelRefusalReason, RipgrepFailure } from '@/utils/enums';
+import type { FusionSelectionErrorParams } from '@/utils/types';
 
 /**
  * Error thrown when the VSCode CLI is not available
@@ -96,6 +97,22 @@ export class WindowsPowerShellNotFoundError extends Error {
 }
 
 /**
+ * A Fusion request the session cannot honor. The message is shown to the
+ * user as is, so it states what Fusion needs and what it got.
+ */
+export class FusionSelectionError extends MetaError {
+  constructor(params: FusionSelectionErrorParams) {
+    super(
+      params.kind === 'ineligible'
+        ? `Cannot use Fusion: expected an eligible session, but ${params.reason}`
+        : `Fusion requires ${params.field} ${params.expected}, but the request sets ${params.actual}.`
+    );
+    this.name = 'FusionSelectionError';
+    Object.setPrototypeOf(this, FusionSelectionError.prototype);
+  }
+}
+
+/**
  * The active organization or account changed before a request bound to
  * another went out.
  */
@@ -107,12 +124,49 @@ export class OrganizationSwitchedError extends MetaError {
   }
 }
 
+/**
+ * The caller's input names something that does not exist or cannot be used
+ * that way; the caller can fix the input and retry. Droid commands report it
+ * as `invalid_input` rather than as an unexpected failure.
+ */
+export class InvalidInputError extends MetaError {
+  constructor(message: string, options?: LogMetadata) {
+    super(message, options);
+    this.name = 'InvalidInputError';
+    Object.setPrototypeOf(this, InvalidInputError.prototype);
+  }
+}
+
 export class SessionNotFoundError extends MetaError {
   constructor(options: LogMetadata & { sessionId: string }) {
     const message = 'Session not found';
     super(message, options);
     this.name = 'SessionNotFoundError';
     Object.setPrototypeOf(this, SessionNotFoundError.prototype);
+  }
+}
+
+/**
+ * The transcript already holds a message's id with a different body or
+ * parent, so it refused to store the message again.
+ */
+export class SessionMessageConflictError extends MetaError {
+  constructor() {
+    super('Conflicting session message');
+    this.name = 'SessionMessageConflictError';
+    Object.setPrototypeOf(this, SessionMessageConflictError.prototype);
+  }
+}
+
+/**
+ * A session to continue that runs on another machine, which holds its
+ * transcript. The message says so to the user.
+ */
+export class SessionOnAnotherMachineError extends MetaError {
+  constructor(message: string, options: LogMetadata & { sessionId: string }) {
+    super(message, options);
+    this.name = 'SessionOnAnotherMachineError';
+    Object.setPrototypeOf(this, SessionOnAnotherMachineError.prototype);
   }
 }
 
@@ -146,5 +200,25 @@ export class UnreadableSettingsFileError extends MetaError {
     if (code === 'ENOENT') return 'not found';
     if (code === 'EACCES' || code === 'EPERM') return 'permission denied';
     return code ?? 'read failed';
+  }
+}
+
+/**
+ * An explicit model requested at session start was unknown or disallowed by
+ * organization policy. Expected caller input error: telemetry does not mark it
+ * as an internal fault, and the generic message keeps raw model IDs out of
+ * telemetry and logs.
+ */
+export class ModelRefusedError extends MetaError {
+  public readonly reason: ModelRefusalReason;
+
+  public readonly userMessage: string;
+
+  constructor(reason: ModelRefusalReason, userMessage: string) {
+    super('Model refused');
+    this.name = 'ModelRefusedError';
+    this.reason = reason;
+    this.userMessage = userMessage;
+    Object.setPrototypeOf(this, ModelRefusedError.prototype);
   }
 }

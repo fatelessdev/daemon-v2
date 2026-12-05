@@ -5,16 +5,22 @@ import {
   MessageRole,
   MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2/messages/enums';
-import { MessageAuthorSchema } from '@factory/droid-sdk-core/protocol/sessionV2/messages/schemas';
+import {
+  MessageAuthorSchema,
+  ScriptStepSchema,
+  ToolUseSchema,
+} from '@factory/droid-sdk-core/protocol/sessionV2/messages/schemas';
 
 import { CompactionSummaryKind } from './enums';
 
 import type {
   CompactionStateEvent,
+  DeferredToolsLoadedEvent,
   LocallyPersistedContentBlock,
   LocallyPersistedDocumentBlock,
   LocallyPersistedImageBlock,
   LocallyPersistedRedactedThinkingBlock,
+  LocallyPersistedScriptCall,
   LocallyPersistedTextBlock,
   LocallyPersistedThinkingBlock,
   LocallyPersistedToolResultBlock,
@@ -66,6 +72,7 @@ const LocallyPersistedThinkingBlockSchema = z.object({
     .optional(),
   thinking: z.string(),
   durationMs: z.number().optional(),
+  progressUpdate: z.boolean().optional(),
 }) satisfies z.ZodType<LocallyPersistedThinkingBlock>;
 
 const LocallyPersistedRedactedThinkingBlockSchema = z.object({
@@ -86,6 +93,7 @@ const LocallyPersistedToolUseBlockSchema = z.object({
     .object({
       run_id: z.string(),
       outer_tool_use_id: z.string(),
+      seen: z.number().optional(),
     })
     .optional(),
 }) satisfies z.ZodType<LocallyPersistedToolUseBlock>;
@@ -148,33 +156,73 @@ export const LocallyPersistedContentBlockSchema: z.ZodType<LocallyPersistedConte
   ]);
 
 /**
- * Message-level `responded_by`, keyed by tool use id. It sits beside the
- * tool_result blocks rather than inside them because released readers parse
- * those blocks strictly and would drop the message; a malformed entry or map
- * drops only attribution.
- * Parsed from entries into a Map because `z.record` silently drops a
- * `__proto__` key, and a Map lookup never reaches inherited properties.
+ * A message's map keyed by tool use id. An entry that fails the `value`
+ * schema is dropped, and a malformed map reads as empty. Entries are read
+ * off the raw object because the copy `z.record` parses assigns its keys,
+ * which loses a tool use id named `__proto__`.
  */
-export const LocallyPersistedRespondedBySchema = z
-  .preprocess(
-    (value) =>
-      typeof value === 'object' && value !== null && !Array.isArray(value)
-        ? Object.entries(value)
-        : value,
-    z.array(
-      z.tuple([z.string(), MessageAuthorSchema.optional().catch(undefined)])
-    )
-  )
-  .transform(
-    (entries) =>
+const toolUseMapSchema = <T>(value: z.ZodType<T, z.ZodTypeDef, unknown>) =>
+  z.unknown().transform(
+    (map): Map<string, T> =>
       new Map(
-        entries.flatMap(([toolUseId, author]) =>
-          author ? [[toolUseId, author] as const] : []
-        )
+        typeof map === 'object' && map !== null && !Array.isArray(map)
+          ? Object.entries(map).flatMap(([toolUseId, entry]) => {
+              const parsed = value.safeParse(entry);
+              return parsed.success ? [[toolUseId, parsed.data] as const] : [];
+            })
+          : []
       )
-  )
-  .optional()
-  .catch(undefined);
+  );
+
+/**
+ * A message's `scriptCalls` map. A site and a step are read as the tool use
+ * reads `scriptExecution.site` and `.step`, so a reload restores every site
+ * the message held, except that a number in either must be finite: a line's
+ * `1e999` reads as Infinity, which is sent as null, and the tool use reads
+ * no null. An entry without a site is dropped whole. A step that is not one
+ * is dropped alone, and the entry is built key by key, since zod keeps a key
+ * its input held even when the value it parsed to is undefined.
+ */
+export const ScriptCallsSchema = toolUseMapSchema(
+  z
+    .object({
+      site: ToolUseSchema.shape.scriptExecution
+        .unwrap()
+        .shape.site.unwrap()
+        .finite(),
+      step: ScriptStepSchema.extend({
+        offset: ScriptStepSchema.shape.offset.finite(),
+      })
+        .optional()
+        .catch(undefined),
+    })
+    .transform(({ site, step }): LocallyPersistedScriptCall =>
+      step === undefined ? { site } : { site, step }
+    )
+);
+
+/**
+ * A message's `modelOnlyToolResults`. Tolerant: an entry that is not a tool
+ * use id is dropped, and a value that is not a list reads as none.
+ */
+export const ModelOnlyToolResultsSchema = z
+  .unknown()
+  .transform(
+    (ids): ReadonlySet<string> =>
+      new Set(
+        Array.isArray(ids)
+          ? ids.filter((id): id is string => typeof id === 'string')
+          : []
+      )
+  );
+
+/**
+ * A message's `responded_by` map. It sits beside the tool_result blocks
+ * rather than inside them because released readers parse those blocks
+ * strictly and would drop the message.
+ */
+export const LocallyPersistedRespondedBySchema =
+  toolUseMapSchema(MessageAuthorSchema);
 
 /**
  * Complete common contract for a persisted compaction boundary.
@@ -197,10 +245,16 @@ export const CompactionStateEventSchema = (
       })
       .optional(),
     removedCount: z.number(),
-    loadedDeferredToolNames: z.array(z.string()).optional(),
     uiRenderCutoffMessageId: z.string().optional(),
   }) satisfies z.ZodType<CompactionStateEvent>
 ).passthrough();
+
+/** A persisted record of deferred tools the host loaded. */
+export const DeferredToolsLoadedEventSchema: z.ZodType<DeferredToolsLoadedEvent> =
+  z.object({
+    type: z.literal('deferred_tools_loaded'),
+    tools: z.array(z.string()),
+  });
 
 /**
  * The persisted message fields needed to project a session-listing row.
@@ -222,6 +276,7 @@ export const SessionListingMessageEventSchema =
     message: z
       .object({
         role: z.nativeEnum(MessageRole),
+        systemNotice: z.literal(true).optional().catch(undefined),
         content: z.union([z.string(), z.array(z.unknown())]),
         visibility: z.nativeEnum(MessageVisibility).optional(),
         isUserVisible: z.boolean().optional(),
@@ -230,6 +285,29 @@ export const SessionListingMessageEventSchema =
       })
       .passthrough(),
   });
+
+/**
+ * A persisted message row read only for its block list. Every other field
+ * passes through, so a row can be rewritten without losing what it carries.
+ */
+export const PersistedMessageBlocksRowSchema = z
+  .object({
+    type: z.literal('message'),
+    message: z.object({ content: z.array(z.unknown()) }).passthrough(),
+  })
+  .passthrough();
+
+/**
+ * A persisted document block that names a file on the machine that wrote the
+ * transcript. Only the path is required, so no other field's shape can hide
+ * one.
+ */
+export const PersistedDocumentPathBlockSchema = z
+  .object({
+    type: z.literal('document'),
+    source: z.object({ path: z.string() }).passthrough(),
+  })
+  .passthrough();
 
 /** Text block projection for legacy arrays that may also hold unknown blocks. */
 export const SessionListingTextBlockSchema = z

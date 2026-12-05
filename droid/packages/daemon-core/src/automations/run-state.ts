@@ -7,7 +7,7 @@
  * 2. Mark them as failed with appropriate diagnostic context
  * 3. Avoid creating duplicate completion records
  *
- * State files are stored in .factory/run-state/<automationId>.json
+ * State files are stored in .factory/run-state/runs/<automationId>/<runId>.json
  *
  * The run session markers at the end of this module are the same idea for
  * the runs the daemon executes as droid sessions (AutomationSyncService):
@@ -16,18 +16,18 @@
  */
 
 import * as fs from 'fs';
+import * as path from 'path';
 
 import { AutomationRunStatus } from '@factory/common/api/v0/automations';
 import { AUTOMATION_RUN_EXECUTION_LOCATIONS } from '@factory/common/automations';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { isAutomationRunTriggerSource } from '@factory/utils/automations';
 
+import { describeRunRecordFailure } from './automation-state';
 import { createMarkerStore, isProcessWriterAlive } from './marker-store';
 import {
-  InFlightRunStateSchema,
   clearInFlightRun,
   getInFlightRuns,
-  getRunStateDirPath,
   getRunStateFilePath,
 } from './run-state-helpers';
 import { InFlightRunSessionMarkerSchema } from './schemas';
@@ -48,8 +48,8 @@ import type {
 /**
  * Mark a run as started by creating a persistent state file.
  *
- * This creates a .factory/run-state/<automationId>.json file that persists
- * across restarts. If the desktop restarts while the run is in progress,
+ * This creates a .factory/run-state/runs/<automationId>/<runId>.json file that
+ * persists across restarts. If the desktop restarts while the run is in progress,
  * this file allows us to detect and recover the interrupted run.
  *
  * @param basePath - Base path containing .factory directory
@@ -62,11 +62,10 @@ export function markRunStarted(
   const { automationId, runId, startedAt, triggerSource, triggerContext } =
     options;
 
-  const stateDir = getRunStateDirPath(basePath);
-  const stateFilePath = getRunStateFilePath(basePath, automationId);
+  const stateFilePath = getRunStateFilePath(basePath, automationId, runId);
 
   // Ensure state directory exists
-  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(path.dirname(stateFilePath), { recursive: true });
 
   // Create state object
   const state: InFlightRunState = {
@@ -94,9 +93,10 @@ export function markRunStarted(
       fs.unlinkSync(tempPath);
     } catch (cleanupErr) {
       // Ignore cleanup errors
-      logWarn('[Automation] Run state failed to clean up temp file', {
-        cause: cleanupErr,
-      });
+      logWarn(
+        '[Automation] Run state failed to clean up temp file',
+        describeRunRecordFailure(cleanupErr)
+      );
     }
     throw err;
   }
@@ -113,7 +113,7 @@ export function markRunStarted(
  *
  * @param basePath - Base path containing .factory directory
  * @param automationId - Automation ID
- * @param runId - Run ID (used for validation logging)
+ * @param runId - Run ID
  * @param options - Optional completion details
  */
 export function markRunCompleted(
@@ -122,33 +122,10 @@ export function markRunCompleted(
   runId: string,
   options?: MarkRunCompletedOptions
 ): void {
-  const stateFilePath = getRunStateFilePath(basePath, automationId);
+  const stateFilePath = getRunStateFilePath(basePath, automationId, runId);
 
   try {
-    // Check if file exists and validate runId
     if (fs.existsSync(stateFilePath)) {
-      try {
-        const content = fs.readFileSync(stateFilePath, 'utf-8');
-        const state = InFlightRunStateSchema.parse(JSON.parse(content));
-
-        // Warn if runId doesn't match (possible inconsistency)
-        if (state.runId !== runId) {
-          logWarn('[Automation] Run state runId mismatch during completion', {
-            automationId,
-            runId,
-            errorMessage: `Expected runId ${state.runId}, got ${runId}`,
-          });
-        }
-      } catch (readErr) {
-        // If we can't read the file, just proceed with deletion
-        logWarn(
-          '[Automation] Run state failed to read state file during completion',
-          {
-            cause: readErr,
-          }
-        );
-      }
-
       fs.unlinkSync(stateFilePath);
 
       logInfo('[Automation] Run state marked run completed', {
@@ -206,7 +183,7 @@ export async function recoverInterruptedRuns(
         });
 
         // Clear the state file
-        clearInFlightRun(basePath, automationId);
+        clearInFlightRun(basePath, run);
 
         logInfo('[Automation] Run state recovered interrupted run', {
           automationId,
@@ -231,7 +208,7 @@ export async function recoverInterruptedRuns(
         );
 
         // Still clear the state file to avoid repeated recovery attempts
-        clearInFlightRun(basePath, automationId);
+        clearInFlightRun(basePath, run);
         return null;
       }
     })

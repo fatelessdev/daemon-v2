@@ -2,6 +2,7 @@ import { constants as osConstants } from 'node:os';
 
 import { ROOT_CONTEXT, SpanStatusCode } from '@opentelemetry/api';
 
+import { OperationCanceledError } from '@factory/daemon-sdk';
 import {
   getSentryAdapter,
   logError,
@@ -16,11 +17,12 @@ import {
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
 
-import { MCP_SERVER_KILL_GRACE_MS } from '@/mcp/constants';
+import { MCP_SERVER_TEARDOWN_BOUND_MS } from '@/mcp/constants';
 import {
   getAgentRuntimeScope,
   runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
+import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import {
   ExitDestination,
   ExitEnvelopeKind,
@@ -40,8 +42,6 @@ import { type ShutdownContext } from '@/utils/types';
 
 import type { Attributes, Context } from '@opentelemetry/api';
 
-// Keep MCP cleanup timeout above the MCP SIGTERM grace window so SIGKILL escalation can complete.
-const MCP_CLEANUP_TIMEOUT_MS = 3000;
 const MCP_CLEANUP_TIMEOUT_BUFFER_MS = 2000;
 const SHUTDOWN_HOOK_TIMEOUT_MS = 10000;
 /**
@@ -50,6 +50,12 @@ const SHUTDOWN_HOOK_TIMEOUT_MS = 10000;
  */
 const CORE_SHUTDOWN_STEPS_BUDGET_MS = 1_000;
 const FINAL_FACTORY_EXPORT_RESERVE_MS = 250;
+/**
+ * How long the shutdown step may wait for a startup cohort still resolving
+ * at exit, and how much of the steps' deadline that wait leaves the flushes,
+ * both measured once, when the step starts. The wait is best effort.
+ */
+const STARTUP_COHORT_WAIT_MS = 100;
 /**
  * How long a demanded exit keeps waiting for a reader to take the remaining
  * output. Matches the TUI's own forced-exit timer.
@@ -112,6 +118,8 @@ type ExitPhaseTiming = { phase: ShutdownPhase; startMs: number; endMs: number };
 
 type ExitTimeline = {
   trigger: ShutdownTrigger;
+  /** The signal whose exit request started the exit, when nothing marked a trigger first. */
+  signal?: ShutdownSignal;
   startMs: number;
   phases: ExitPhaseTiming[];
 };
@@ -273,8 +281,10 @@ function recordExitPhases(
 }
 
 /**
- * `stageTimeoutMs` replaces the grace-derived budget in a handed-off exit,
- * where the courier reaps whatever servers are still running.
+ * Servers close in parallel, so one teardown bound covers them all. Each
+ * close releases its server before the first await, so abandoning the wait
+ * cannot leak one: exiting releases whatever is left. `stageTimeoutMs`
+ * replaces the budget in a handed-off exit.
  */
 async function cleanupMcpWithTimeout(
   mcpService: McpService | null,
@@ -284,13 +294,9 @@ async function cleanupMcpWithTimeout(
     return ShutdownOutcome.Success;
   }
 
-  const serverCount = Object.keys(mcpService.listServers()).length;
   const cleanupTimeoutMs =
     stageTimeoutMs ??
-    Math.max(
-      MCP_CLEANUP_TIMEOUT_MS,
-      serverCount * MCP_SERVER_KILL_GRACE_MS + MCP_CLEANUP_TIMEOUT_BUFFER_MS
-    );
+    MCP_SERVER_TEARDOWN_BOUND_MS + MCP_CLEANUP_TIMEOUT_BUFFER_MS;
 
   const cleanupPromise = Promise.resolve()
     .then(() => mcpService.cleanup())
@@ -317,10 +323,7 @@ async function cleanupMcpWithTimeout(
     stageTimeoutMs === undefined &&
     process.env.FACTORY_ENV !== 'production'
   ) {
-    logError('MCP cleanup timed out', {
-      timeout: cleanupTimeoutMs,
-      count: serverCount,
-    });
+    logError('MCP cleanup timed out', { timeout: cleanupTimeoutMs });
   }
   return result;
 }
@@ -372,6 +375,14 @@ async function runCoreShutdownStep(
   }
 }
 
+/** How a process whose exit code is known only at its end concludes it. */
+interface ExitConclusion {
+  /** Read once deferred work has settled; a read, so it cannot fail. */
+  code(): number;
+  /** Explains the code. Failing here changes neither the code nor the exit. */
+  say(): void;
+}
+
 class ShutdownCoordinator {
   private hooks = new Map<string, ShutdownHookEntry>();
 
@@ -399,6 +410,9 @@ class ShutdownCoordinator {
   /** Restores the shell's terminal modes before a handed-off exit. */
   private restoreTerminal: (() => void) | undefined;
 
+  /** Takes the UI off the screen before `restoreTerminal`. */
+  private leaveUi: (() => void) | undefined;
+
   /** Monotonic start of a handed-off exit's schedule, once one started. */
   private exitScheduleStartMs: number | undefined;
 
@@ -409,6 +423,8 @@ class ShutdownCoordinator {
   private turnCancellation: Promise<void> = Promise.resolve();
 
   private exitPromise: Promise<void> | undefined;
+
+  private conclusion: ExitConclusion | undefined;
 
   /** `name` is a stable code-defined identifier, never user content or a command. */
   registerHook(
@@ -464,6 +480,16 @@ class ShutdownCoordinator {
   }
 
   /**
+   * From now on `leaveUi` runs right before `restoreTerminal` on every
+   * handed-off exit, so an exit that skipped the UI's own quit (a signal, the
+   * deadline) still stops it drawing and leaves its exit notice on the main
+   * screen. It must do nothing once the UI has left.
+   */
+  useUiExit(leaveUi: () => void): void {
+    this.leaveUi = leaveUi;
+  }
+
+  /**
    * Waits on `work` until `stage` ends, then stops waiting; the work runs on
    * until the process exits. Outside a handed-off exit, waits on `work`.
    * Past its stage, takes `work`'s result only if it has already settled: a
@@ -514,6 +540,14 @@ class ShutdownCoordinator {
    */
   get exitSignal(): AbortSignal {
     return this.exiting.signal;
+  }
+
+  /**
+   * What started this process's exit, once one started: the signal that did,
+   * else `cli.shutdown`'s trigger. Set before `exitSignal` aborts.
+   */
+  get exitCause(): ShutdownTrigger | ShutdownSignal | undefined {
+    return this.exitTimeline?.signal ?? this.exitTimeline?.trigger;
   }
 
   /** Settles once the owner's steps have, at once when no owner ran any. */
@@ -625,7 +659,14 @@ class ShutdownCoordinator {
       });
     });
 
-    for (const signal of [ShutdownSignal.SIGTERM, ShutdownSignal.SIGHUP]) {
+    // Unhandled, Windows Ctrl+Break (SIGBREAK) terminates the process
+    // outright, skipping hooks such as the update drain. Elsewhere it is
+    // never delivered.
+    for (const signal of [
+      ShutdownSignal.SIGTERM,
+      ShutdownSignal.SIGHUP,
+      ShutdownSignal.SIGBREAK,
+    ]) {
       process.on(signal, () => {
         void this.requestExit({
           reason: ShutdownReason.Other,
@@ -653,13 +694,30 @@ class ShutdownCoordinator {
    * Records a demand to stop: an OS signal, or an owner that has given up on
    * graceful teardown. Ordinary exits drain stdio without bound; a demand
    * bounds that drain to a grace period, so a reader that never drains the
-   * pipe cannot pin the process. Repeated demands do not shorten it: the
-   * `when-exit` dependency re-raises the first signal it observes, so that
-   * one reaches the handlers twice and a count cannot tell a user's repeat
-   * apart.
+   * pipe cannot pin the process. Repeated demands do not shorten it.
    */
   requestTermination(): void {
     this.terminationDemanded.resolve();
+  }
+
+  /**
+   * Ends every exit of this process with `conclusion`'s code, and reaches that
+   * end even when teardown or the output after it fails. An exit that has
+   * already begun keeps the code it began with.
+   */
+  concludeExitWith(conclusion: ExitConclusion): void {
+    if (!this.exiting.signal.aborted) this.conclusion = conclusion;
+  }
+
+  /**
+   * Ends the process after a second fatal error: at once with 1, unless its
+   * exit is concluded, which it then joins, bounding only its wait for a
+   * reader.
+   */
+  abandonExit(): Promise<void> {
+    if (!this.conclusion) return process.exit(1);
+    this.requestTermination();
+    return this.requestExit({ reason: ShutdownReason.Other, exitCode: 1 });
   }
 
   /**
@@ -672,10 +730,13 @@ class ShutdownCoordinator {
     trigger: ShutdownTrigger,
     atMs: number = performance.now()
   ): void {
+    const first = !this.exitTimeline && !this.shutdownPromise;
+    if (first) {
+      this.exitTimeline = { trigger, startMs: atMs, phases: [] };
+      this.exitPhaseBoundaryMs = atMs;
+    }
     this.exiting.abort();
-    if (this.exitTimeline || this.shutdownPromise) return;
-    this.exitTimeline = { trigger, startMs: atMs, phases: [] };
-    this.exitPhaseBoundaryMs = atMs;
+    if (!first) return;
     this.startExitSchedule(atMs);
     // The owner's own teardown runs before `requestExit`; loading what
     // shutdown needs meanwhile takes the import off the exit path.
@@ -715,7 +776,6 @@ class ShutdownCoordinator {
   }
 
   requestExit(context: ShutdownContext): Promise<void> {
-    this.exiting.abort();
     if (context.signal) this.requestTermination();
     if (this.shutdownPromise) {
       if (this.shutdownExitCode === 0 && context.exitCode !== 0) {
@@ -730,14 +790,17 @@ class ShutdownCoordinator {
 
     const requestedAtMs = performance.now();
     this.endExitPhase(ShutdownPhase.ExitRequest);
-    const timeline: ExitTimeline = this.exitTimeline ?? {
+    this.exitTimeline ??= {
       trigger: context.signal ? ShutdownTrigger.Signal : ShutdownTrigger.Other,
+      signal: context.signal,
       startMs: requestedAtMs,
       phases: [],
     };
+    const timeline = this.exitTimeline;
+    this.exiting.abort();
     this.startExitSchedule(timeline.startMs);
 
-    const shutdown = async (): Promise<void> => {
+    const teardown = async (): Promise<void> => {
       const onSchedule = this.exitScheduleStartMs !== undefined;
       let shutdownDeadline: number | undefined;
       const getShutdownDeadline = (): number => {
@@ -814,6 +877,13 @@ class ShutdownCoordinator {
           );
         }
       }
+    };
+    const shutdown = async (): Promise<void> => {
+      // Teardown escapes only when a logger fails inside a catch, so the escape
+      // is not logged again. A concluded exit finishes regardless.
+      await teardown().catch((error: unknown) => {
+        if (!this.conclusion) throw error;
+      });
       await this.finishExit();
     };
 
@@ -837,38 +907,64 @@ class ShutdownCoordinator {
   private finishExit(): Promise<void> {
     this.exitPromise ??= (async () => {
       // It runs first: the terminal input quarantine is deferred work that
-      // must still own the terminal's modes.
+      // must still own the terminal's modes. It cannot reject: deferExit
+      // keeps only promises that cannot reject.
       await this.settleDeferredExitWork();
-      if (this.handsOffExitWork) {
-        try {
-          this.restoreTerminal?.();
-        } catch (error) {
-          logException(error, '[ShutdownCoordinator] Terminal restore failed');
-        }
-        try {
-          const collaborators = await loadShutdownCollaborators();
-          const { CliTelemetryClient, openExitSpool } = collaborators;
-          // A deadline exit can get here before shutdown diverted anything.
-          this.openExitHandoff(collaborators);
+      try {
+        if (this.conclusion) {
+          this.shutdownExitCode = this.conclusion.code();
           try {
-            // Diverted, the flush completes in place, so what was logged
-            // since the teardown flush (the deadline warning, say) still
-            // reaches the spool and the local log.
-            await CliTelemetryClient.getInstance().forceFlush();
-          } catch (error) {
-            logException(error, '[ShutdownCoordinator] Final log flush failed');
+            this.conclusion.say();
+          } catch {
+            // The code stands. Not logged: a logger can be what failed.
           }
-          await openExitSpool().dispatch();
-        } catch (error) {
-          logException(error, '[ShutdownCoordinator] Exit handoff failed');
         }
+        if (this.handsOffExitWork) {
+          try {
+            this.leaveUi?.();
+          } catch (error) {
+            logException(error, '[ShutdownCoordinator] Leaving the UI failed');
+          }
+          try {
+            this.restoreTerminal?.();
+          } catch (error) {
+            logException(
+              error,
+              '[ShutdownCoordinator] Terminal restore failed'
+            );
+          }
+          try {
+            const collaborators = await loadShutdownCollaborators();
+            const { CliTelemetryClient, openExitSpool } = collaborators;
+            // A deadline exit can get here before shutdown diverted anything.
+            this.openExitHandoff(collaborators);
+            try {
+              // Diverted, the flush completes in place, so what was logged
+              // since the teardown flush (the deadline warning, say) still
+              // reaches the spool and the local log.
+              await CliTelemetryClient.getInstance().forceFlush();
+            } catch (error) {
+              logException(
+                error,
+                '[ShutdownCoordinator] Final log flush failed'
+              );
+            }
+            await openExitSpool().dispatch();
+          } catch (error) {
+            logException(error, '[ShutdownCoordinator] Exit handoff failed');
+          }
+        }
+        // Shutdown work is budgeted because lost telemetry is acceptable; the
+        // command's own output is not, so an ordinary exit waits for the reader
+        // without bound. Only a termination demand shortens that wait.
+        await this.drainStdioUntilTerminated();
+        // Work deferred while the handoff and the drain ran is held for too.
+        await this.settleDeferredExitWork();
+      } catch (error) {
+        // A concluded exit has its code; failing output cannot take it back.
+        if (!this.conclusion) throw error;
+        await this.settleDeferredExitWork();
       }
-      // Shutdown work is budgeted because lost telemetry is acceptable; the
-      // command's own output is not, so an ordinary exit waits for the reader
-      // without bound. Only a termination demand shortens that wait.
-      await this.drainStdioUntilTerminated();
-      // Work deferred while the handoff and the drain ran is held for too.
-      await this.settleDeferredExitWork();
       process.exitCode = this.shutdownExitCode;
       process.exit(this.shutdownExitCode);
     })();
@@ -1040,7 +1136,26 @@ class ShutdownCoordinator {
         ShutdownPhase.StartupClose,
         getStepsDeadline(),
         async () => {
-          ensureStartupRootClosedForShutdown();
+          const cohortSettled = ensureStartupRootClosedForShutdown();
+          // The flushes share this deadline, so the wait is sized to leave
+          // them at least as long as it may take. A handed-off exit's whole
+          // schedule is shorter than that, so it never waits.
+          const waitMs = Math.min(
+            STARTUP_COHORT_WAIT_MS,
+            getStepsDeadline() - Date.now() - STARTUP_COHORT_WAIT_MS
+          );
+          if (waitMs <= 0) return;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            await Promise.race([
+              cohortSettled,
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, waitMs);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
         }
       );
 
@@ -1139,6 +1254,30 @@ export function initShutdownCoordinator(): void {
 
 export function getShutdownCoordinator(): ShutdownCoordinator {
   return coordinator;
+}
+
+/**
+ * The rule: a process that is going away starts no session, no turn and no
+ * process that takes its place. It binds a process whose own runtime mode is
+ * the default (the TUI, and the headless `droid daemon`, which never sets
+ * one), which the replacement launch relies on, and never an agent's scope.
+ */
+export function startsRefused(): boolean {
+  return (
+    coordinator.exitSignal.aborted &&
+    !getAgentRuntimeScope() &&
+    !getDroidRuntimeService().isAgentProcess()
+  );
+}
+
+/**
+ * Throws the caller's own cancellation when {@link startsRefused}. A start
+ * asks after its last await, before its transcript is written or its session
+ * becomes the current one: an await between the two is a window in which the
+ * exit can still commit.
+ */
+export function assertMayStart(operation: string): void {
+  if (startsRefused()) throw new OperationCanceledError(operation);
 }
 
 export const __testing = Object.freeze({ loadShutdownCollaborators });

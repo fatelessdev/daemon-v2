@@ -26,8 +26,6 @@ import {
 } from '@factory/runtime/environment';
 
 import {
-  applyAgentEnvironmentOverrides,
-  getAgentProcessHost,
   getAgentScopedService,
   getAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
@@ -35,7 +33,12 @@ import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescri
 import { buildSandboxConfig } from '@/sandbox/buildSandboxConfig';
 import { DROID_SANDBOXED_ENV } from '@/sandbox/constants';
 import { DroidSandboxManager } from '@/sandbox/DroidSandboxManager';
-import type { SandboxViolation } from '@/sandbox/types';
+import type {
+  SandboxLaunch,
+  SandboxLaunchRequest,
+  SandboxReinitialization,
+  SandboxViolation,
+} from '@/sandbox/types';
 import {
   computeWholeProcessPolicyHash,
   validateWholeProcessSandboxChildRuntime,
@@ -52,6 +55,7 @@ import type { SandboxSettings } from '@factory/common/settings';
 // =============================================================================
 
 export class SandboxService {
+  /** The manager that confines launches, or none. Written only by {@link publish}. */
   private manager: DroidSandboxManager | null = null;
 
   private initialized = false;
@@ -64,6 +68,11 @@ export class SandboxService {
 
   private initializationSettled: Promise<void> = Promise.resolve();
 
+  private launchPolicyGeneration = 0;
+
+  /** Settles when every requested reload has finished, in request order. */
+  private reloadsSettled: Promise<void> = Promise.resolve();
+
   // Launch-independent hash of the whole-process policy active in this process.
   // Used on reload to detect whether a changed policy would need a restart.
   private wholeProcessPolicyHash: string | null = null;
@@ -73,22 +82,49 @@ export class SandboxService {
     port: number | undefined;
   }) => Promise<boolean>;
 
-  private reinitListeners = new Set<() => void | Promise<void>>();
+  private reinitListeners = new Set<
+    (change: SandboxReinitialization) => void | Promise<void>
+  >();
 
   /**
    * Subscribe to sandbox reinitialization. Fired after {@link reinitialize}
    * changes the effective sandbox state so dependents (e.g. already-spawned
    * stdio MCP servers) can re-apply confinement. Returns an unsubscribe fn.
    */
-  onReinitialized(listener: () => void | Promise<void>): () => void {
+  onReinitialized(
+    listener: (change: SandboxReinitialization) => void | Promise<void>
+  ): () => void {
     this.reinitListeners.add(listener);
     return () => this.reinitListeners.delete(listener);
   }
 
-  private async notifyReinitialized(): Promise<void> {
+  private getEnforcementState(): string {
+    return `${this.enabled}:${this.initialized ? this.mode : null}:${this.manager !== null}`;
+  }
+
+  /**
+   * Changes on every {@link publish}. Every initialization, and every
+   * reinitialization that changes anything, publishes its manager (or none),
+   * so a process launched before one is never mistaken for one launched
+   * after it. A reload that keeps sandboxing off publishes nothing.
+   */
+  get launchGeneration(): number {
+    return this.launchPolicyGeneration;
+  }
+
+  /** Assign the manager, moving {@link launchGeneration} with it. */
+  private publish(manager: DroidSandboxManager | null): void {
+    this.manager = manager;
+    this.launchPolicyGeneration += 1;
+  }
+
+  private async notifyReinitialized(priorEnforcement: string): Promise<void> {
+    const change: SandboxReinitialization = {
+      enforcementChanged: priorEnforcement !== this.getEnforcementState(),
+    };
     for (const listener of this.reinitListeners) {
       try {
-        await listener();
+        await listener(change);
       } catch (error) {
         logWarn('[SandboxService] Reinitialization listener failed', {
           cause: error instanceof Error ? error.message : String(error),
@@ -137,7 +173,7 @@ export class SandboxService {
       // A detached startup caller may render before initialization settles.
       // Publish the intended policy immediately so any synchronous check that
       // bypasses the first-tool join fails closed rather than reading "off."
-      this.manager = null;
+      this.publish(null);
       this.enabled = true;
       this.initialized = true;
       this.mode = settings.mode ?? SandboxMode.PerCommand;
@@ -149,7 +185,7 @@ export class SandboxService {
       sandboxAskCallback
     ).catch((error) => {
       if (settings?.enabled) {
-        this.manager = null;
+        this.publish(null);
         this.enabled = true;
         this.initialized = true;
         this.mode = settings.mode ?? SandboxMode.PerCommand;
@@ -177,7 +213,7 @@ export class SandboxService {
     // "sandbox off" path, not an init outcome worth an enforcement trace.
     if (!settings?.enabled) {
       logInfo('[SandboxService] Sandbox not enabled, skipping initialization');
-      this.manager = null;
+      this.publish(null);
       this.enabled = false;
       this.initialized = false;
       this.mode = null;
@@ -187,7 +223,9 @@ export class SandboxService {
     }
 
     if (getAgentRuntimeScope()) {
-      throw new MetaError('Sandboxing requires a separate agent process');
+      throw new MetaError(
+        'Sandboxing requires a separate agent process (start a new session to get one)'
+      );
     }
 
     // Wrap in an owned span so init outcomes are always attached to a span;
@@ -219,7 +257,7 @@ export class SandboxService {
           // genuinely converges: the identity-checked refresh rewrote the
           // org disk cache during this run, and the next bootstrap seals
           // with it.
-          this.manager = null;
+          this.publish(null);
           this.enabled = true;
           this.mode = SandboxMode.WholeProcess;
           this.initialized = true;
@@ -256,7 +294,7 @@ export class SandboxService {
           const config = buildSandboxConfig(settings);
           const manager = new DroidSandboxManager();
           manager.activateAlreadySandboxed(config);
-          this.manager = manager;
+          this.publish(manager);
           this.enabled = true;
           this.mode = SandboxMode.WholeProcess;
           this.initialized = true;
@@ -298,14 +336,14 @@ export class SandboxService {
         // Initialize the manager (starts SRT proxies, optionally with domain ask callback)
         await manager.initialize(config, undefined, sandboxAskCallback);
 
-        this.manager = manager;
+        this.publish(manager);
         this.enabled = true;
         this.mode = mode;
         this.initialized = true;
         this.unavailableReason = null;
 
         if (!manager.isActive()) {
-          this.manager = null;
+          this.publish(null);
           this.unavailableReason = 'sandbox runtime did not become active';
           logWarn(
             '[SandboxService] Sandbox runtime unavailable after startup',
@@ -330,7 +368,7 @@ export class SandboxService {
             cause: error instanceof Error ? error.message : String(error),
           }
         );
-        this.manager = null;
+        this.publish(null);
         this.enabled = true;
         this.mode = mode;
         this.initialized = true;
@@ -355,9 +393,19 @@ export class SandboxService {
 
   /**
    * Reinitialize the sandbox with updated settings, preserving the ask callback.
-   * Called after org settings reload to apply new policies.
+   * Called after org settings reload to apply new policies. Each reload runs
+   * after the previous one, shutdown included, so the latest settings are the
+   * ones left published.
    */
-  async reinitialize(
+  reinitialize(settings: SandboxSettings | undefined | null): Promise<void> {
+    const reload = this.reloadsSettled.then(() =>
+      this.reinitializeNow(settings)
+    );
+    this.reloadsSettled = reload.catch(() => undefined);
+    return reload;
+  }
+
+  private async reinitializeNow(
     settings: SandboxSettings | undefined | null
   ): Promise<void> {
     // Startup initialization is detached from render, but a session CWD
@@ -366,6 +414,7 @@ export class SandboxService {
     // session-directory manager and overwrite it.
     await this.waitForInitialization().catch(() => undefined);
 
+    const priorEnforcement = this.getEnforcementState();
     const currentlyWholeProcess = this.mode === SandboxMode.WholeProcess;
     const nextRequiresWholeProcess =
       settings?.enabled === true && settings.mode === SandboxMode.WholeProcess;
@@ -389,21 +438,18 @@ export class SandboxService {
         return;
       }
 
-      if (this.manager) {
-        await this.manager.shutdown();
-      }
-      this.manager = null;
       this.enabled = true;
       this.initialized = true;
       this.mode = SandboxMode.WholeProcess;
       this.wholeProcessPolicyHash = null;
       this.unavailableReason =
         'whole-process sandbox policy changed; restart required to apply it';
+      await this.unpublishManager();
       logWarn(
         '[SandboxService] Reloaded sandbox policy differs from the active whole-process guard; enforcement is unavailable and side-effecting work will fail closed until restart',
         { cause: this.unavailableReason }
       );
-      await this.notifyReinitialized();
+      await this.notifyReinitialized(priorEnforcement);
       return;
     }
 
@@ -414,34 +460,28 @@ export class SandboxService {
       // enforcement disabled (fail-open). Instead mark the sandbox unavailable
       // so side-effecting work fails closed until the user restarts under the
       // supervisor.
-      if (this.manager) {
-        await this.manager.shutdown();
-      }
-      this.manager = null;
       this.enabled = true;
       this.initialized = true;
       this.mode = SandboxMode.WholeProcess;
       this.wholeProcessPolicyHash = null;
       this.unavailableReason =
         'whole-process sandbox requires a restart to take effect';
+      await this.unpublishManager();
       logWarn(
         '[SandboxService] Reloaded policy requires whole-process sandbox, which cannot be applied to a running process; enforcement is unavailable and side-effecting work will fail closed until restart',
         { cause: this.unavailableReason }
       );
-      await this.notifyReinitialized();
+      await this.notifyReinitialized(priorEnforcement);
       return;
     }
+
+    // A reload that keeps sandboxing off changes no launch input, so it
+    // keeps the launch generation, and every worker parked under it.
+    if (!this.enabled && !settings?.enabled) return;
 
     const wasEnabled = this.enabled;
     const priorMode = this.mode;
 
-    // Shut down the existing manager (including the SRT process-wide singleton)
-    // before re-creating so updated org policies are actually applied. initialize()
-    // owns failure handling and fail-closes (enabled with no manager) on error.
-    if (this.manager) {
-      await this.manager.shutdown();
-    }
-    this.manager = null;
     // If the sandbox was active, stay "enabled but unavailable" during the async
     // reload (checks fail closed with no manager) instead of flipping
     // enabled=false, which would let a concurrent tool slip through the disabled
@@ -451,13 +491,17 @@ export class SandboxService {
     this.mode = wasEnabled ? priorMode : null;
     this.unavailableReason = wasEnabled ? 'sandbox policy is reloading' : null;
     this.wholeProcessPolicyHash = null;
+    // Shut down the existing manager (including the SRT process-wide singleton)
+    // before re-creating so updated org policies are actually applied. initialize()
+    // owns failure handling and fail-closes (enabled with no manager) on error.
+    await this.unpublishManager();
 
     try {
       await this.initialize(settings, this.savedAskCallback);
     } catch (error) {
       // Fail closed if `initialize` throws: policy intended-on, runtime
       // unavailable, so the state is well-defined before listeners run.
-      this.manager = null;
+      this.publish(null);
       this.enabled = true;
       this.mode = settings?.mode ?? SandboxMode.PerCommand;
       this.initialized = true;
@@ -472,7 +516,7 @@ export class SandboxService {
     // Only notify when sandboxing is involved on either side, so disabled→disabled
     // reinits (e.g. cwd changes) don't needlessly re-spawn MCP servers.
     if (wasEnabled || this.enabled) {
-      await this.notifyReinitialized();
+      await this.notifyReinitialized(priorEnforcement);
     }
   }
 
@@ -503,7 +547,25 @@ export class SandboxService {
     };
   }
 
-  private isUnavailable(): boolean {
+  /**
+   * Stop serving the manager before shutting it down, so a check or launch
+   * during the shutdown fails closed instead of reaching a manager that is
+   * releasing its runtime. Callers set the state the missing manager stands
+   * for first: the generation this publishes is what a launch reads to name
+   * the policy it ran under, so it must not be seen with the state before.
+   */
+  private async unpublishManager(): Promise<void> {
+    const manager = this.manager;
+    this.publish(null);
+    await manager?.shutdown();
+  }
+
+  /**
+   * Whether sandboxing is required but its runtime is unavailable, including
+   * while initialization is in flight. Sandboxed work fails closed until an
+   * initialization publishes a manager.
+   */
+  isUnavailable(): boolean {
     return this.enabled && !this.manager;
   }
 
@@ -564,7 +626,7 @@ export class SandboxService {
     } catch (error) {
       this.unavailableReason =
         error instanceof Error ? error.message : String(error);
-      this.manager = null;
+      this.publish(null);
       return this.makeUnavailableFileViolation(filePath, operation);
     }
   }
@@ -599,7 +661,7 @@ export class SandboxService {
     } catch (error) {
       this.unavailableReason =
         error instanceof Error ? error.message : String(error);
-      this.manager = null;
+      this.publish(null);
       return {
         canonicalDirectory: directoryPath,
         deniedEntries: new Set(entryNames),
@@ -622,47 +684,28 @@ export class SandboxService {
     } catch (error) {
       this.unavailableReason =
         error instanceof Error ? error.message : String(error);
-      this.manager = null;
+      this.publish(null);
       return this.makeUnavailableNetworkViolation(url);
     }
   }
 
   /**
-   * Wrap a command with OS-level sandbox restrictions.
-   * Throws if sandboxing is required but unavailable.
+   * What to spawn (shell:false) for a process with its final cwd and
+   * environment. The active OS backend chooses how to confine it; without
+   * one the request comes back unchanged. Throws if sandboxing is required
+   * but unavailable.
    */
-  async wrapCommand(command: string): Promise<string> {
+  async prepareLaunch(request: SandboxLaunchRequest): Promise<SandboxLaunch> {
     if (this.isUnavailable()) {
       throw new Error(this.getUnavailableMessage('command execution'));
     }
-    if (!this.manager) return command;
-    return this.manager.wrapCommand(command);
-  }
-
-  /**
-   * Return a shell-false spawn descriptor suitable for processes that require
-   * inherited extra stdio descriptors while remaining sandboxed.
-   */
-  async wrapCommandArgv(
-    command: string,
-    directArgv: readonly string[]
-  ): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }> {
-    if (this.isUnavailable()) {
-      throw new Error(this.getUnavailableMessage('command execution'));
-    }
-    if (this.manager) {
-      const descriptor = await this.manager.wrapCommandArgv(
-        command,
-        directArgv
-      );
-      return {
-        ...descriptor,
-        env: applyAgentEnvironmentOverrides(descriptor.env),
-      };
-    }
+    if (this.manager) return this.manager.prepareLaunch(request);
     return {
-      argv: [...directArgv],
-      env: getAgentProcessHost().env(),
+      file: request.file,
+      args: [...request.args],
+      cwd: request.cwd,
+      env: request.env,
+      windowsVerbatimArguments: request.windowsVerbatimArguments ?? false,
     };
   }
 
@@ -674,6 +717,12 @@ export class SandboxService {
   getProxyEnv(): Record<string, string> {
     if (!this.manager) return {};
     return this.manager.getProxyEnv();
+  }
+
+  /** @see DroidSandboxManager.getWrappedCommandEnvNames */
+  getWrappedCommandEnvNames(): string[] {
+    if (!this.manager) return [];
+    return this.manager.getWrappedCommandEnvNames();
   }
 
   /**
@@ -786,10 +835,7 @@ export class SandboxService {
    * No-op if sandbox is not initialized.
    */
   async shutdown(): Promise<void> {
-    if (this.manager) {
-      await this.manager.shutdown();
-    }
-    this.manager = null;
+    await this.unpublishManager();
     this.enabled = false;
     this.initialized = false;
     this.mode = null;

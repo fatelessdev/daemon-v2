@@ -1,4 +1,4 @@
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import fs from 'node:fs/promises';
 import { promisify } from 'util';
 
@@ -6,10 +6,7 @@ import {
   MissionReadinessGateState,
   ReadinessLevel,
 } from '@factory/common/agentReadiness';
-import {
-  fetchPreviousReadinessReportResult,
-  getLocalReadinessReportPath,
-} from '@factory/droid-core/api/readiness';
+import { getLocalReadinessReportPath } from '@factory/droid-core/api/readiness';
 import {
   readMissionReadinessWarningShownFolders,
   recordMissionReadinessWarningShown,
@@ -21,12 +18,12 @@ import {
   inspectMissionRepo,
 } from '@factory/utils/agentReadiness';
 
-import { isAirgapEnabled } from '@/environment';
+import { fetchPreviousReadinessReportResult } from '@/api/readiness';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 
 import type { MissionReadinessGateResult } from '@factory/utils/agentReadiness';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 5000;
 /**
  * Upper bound on the readiness-report lookup so Mission entry can never stall
@@ -57,7 +54,7 @@ async function runGitCommand(
   cwd: string
 ): Promise<string | null> {
   try {
-    const { stdout } = await execAsync(`git ${args.join(' ')}`, {
+    const { stdout } = await execFileAsync('git', args, {
       cwd,
       timeout: GIT_TIMEOUT_MS,
     });
@@ -89,7 +86,6 @@ export async function evaluateMissionReadinessForCwd(
         ...(repoRoot
           ? { localReportPath: getLocalReadinessReportPath(repoRoot) }
           : {}),
-        skipRemote: isAirgapEnabled(),
       }),
       REPORT_FETCH_TIMEOUT_MS
     );

@@ -9,6 +9,8 @@ export const PaginationQuerySchema = z
         const num = Number(val);
         return !Number.isNaN(num) && num >= 1 && num <= 100;
       }, 'Limit must be a number between 1 and 100')
+      // Stores page by whole rows; Firestore rejects a fractional limit.
+      .transform((val) => String(Math.floor(Number(val))))
       .describe('Maximum number of items to return (1-100)'),
     cursor: z.string().optional().describe('Cursor for pagination'),
   })

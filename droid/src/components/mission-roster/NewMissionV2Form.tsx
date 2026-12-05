@@ -3,9 +3,13 @@ import { useEffect, useRef, useState } from 'react';
 
 import { SandboxEnvironmentStatus } from '@factory/common/api/v0/environments/enums';
 import { MISSION_TITLE_MAX_LENGTH } from '@factory/common/api/v0/missions';
-import { MissionMachineTargetKind } from '@factory/common/session';
 import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
+import { MissionMachineTargetKind } from '@factory/droid-sdk-core/protocol/session';
 import { assertNever } from '@factory/utils/errors';
+import {
+  hasMissionMachineSizeChoice,
+  missionMachineSize,
+} from '@factory/utils/mission';
 
 import {
   getMissionDefaultsAccess,
@@ -42,6 +46,8 @@ import type {
   NewDroidWorktree,
 } from '@/components/droids-view/types';
 import {
+  getMachineDaemonVersionLabel,
+  getPickerVersionColumnWidth,
   getMachineKindLabel,
   getMachineStateLabel,
   getWorktreeUnavailableMessage,
@@ -49,6 +55,7 @@ import {
   safeErrorText,
 } from '@/components/droids-view/utils';
 import { MissionDefaultsEditor } from '@/components/mission-defaults/MissionDefaultsEditor';
+import { formatMissionDefaultsSize } from '@/components/mission-defaults/utils';
 import {
   NewMissionV2ReviewRow,
   NewMissionV2Step,
@@ -73,6 +80,7 @@ import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { MachineFolderKind, MachineKind } from '@/services/machines/enums';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import type { MachineEntry, MachineFolder } from '@/services/machines/types';
+import { MissionSharedFolderAccess } from '@/services/mission-v2/enums';
 import {
   checkMissionLeadFolder,
   getDefaultMissionLeadChoiceIndex,
@@ -82,6 +90,7 @@ import {
   isMissionLeadChoiceStartable,
   listMissionLeadFolders,
   missionLeadChoiceKey,
+  readMissionSharedFolderAccess,
 } from '@/services/mission-v2/lead';
 import type { MissionLeadChoice } from '@/services/mission-v2/types';
 import { usePacedStore } from '@/utils/changeSignal';
@@ -118,6 +127,12 @@ function choiceName(choice: MissionLeadChoice): string {
     default:
       return assertNever(choice);
   }
+}
+
+function choiceVersion(choice: MissionLeadChoice): string | undefined {
+  return choice.kind === MissionMachineTargetKind.Computer
+    ? getMachineDaemonVersionLabel(choice.machine.daemonVersion)
+    : undefined;
 }
 
 /** The machine whose folder the lead starts in; a template's fresh computer keeps its default folder. */
@@ -192,7 +207,24 @@ export function NewMissionV2Form({
   const missionDefaults = useMissionDefaults();
   const userDefaults =
     missionDefaults.settings ?? (missionDefaults.settled ? null : undefined);
-  const defaultsSettled = userDefaults !== undefined;
+  // It also waits for where the organization lets shared folders live,
+  // which decides whether those machines apply.
+  const [sharedFolders, setSharedFolders] =
+    useState<MissionSharedFolderAccess>();
+  useMountEffect(() => {
+    let current = true;
+    const settle = (access: MissionSharedFolderAccess) => {
+      if (current) setSharedFolders(access);
+    };
+    readMissionSharedFolderAccess().then(settle, () =>
+      settle(MissionSharedFolderAccess.Unreadable)
+    );
+    return () => {
+      current = false;
+    };
+  });
+  const defaultsSettled =
+    userDefaults !== undefined && sharedFolders !== undefined;
   const [step, setStep] = useState(
     draft ? NewMissionV2Step.Machine : NewMissionV2Step.Name
   );
@@ -274,6 +306,7 @@ export function NewMissionV2Form({
     machines,
     templates,
     userDefaults,
+    sharedFolders,
   });
   const thisMachine = machines.find(
     ({ kind }) => kind === MachineKind.ThisMachine
@@ -754,6 +787,14 @@ export function NewMissionV2Form({
     DROIDS_VIEW_PICKER_COLUMN_MAX_WIDTH,
     Math.max(0, ...choices.map((choice) => displayWidth(choiceName(choice))))
   );
+  const versionColumnWidth = getPickerVersionColumnWidth({
+    versionLabels: choices.map(choiceVersion),
+    room: getMenuContentWidth(width) - 2 - nameWidth - 2,
+    trailingWidth: Math.max(
+      0,
+      ...choices.map((choice) => displayWidth(choiceDetail(choice, local)))
+    ),
+  });
   const { windowStart, visibleItems } = getWindowedListSlice({
     items: choices,
     selectedIndex,
@@ -787,9 +828,37 @@ export function NewMissionV2Form({
     );
   }
 
+  // Every agent machine on an environment the server offers a choice of
+  // sizes for, sized or not, so a machine left at the default size reads as
+  // such. While sizing is off the offer is the default alone; a size stored
+  // before an offer shrank still shows.
+  const sizedMachines =
+    selected.kind === MissionMachineTargetKind.Local
+      ? []
+      : snapshot.machines.flatMap(({ label, target }) => {
+          if (target.kind !== MissionMachineTargetKind.Template) return [];
+          const offer = templates.find(
+            ({ id }) => id === target.templateId
+          )?.computerSizes;
+          if (!hasMissionMachineSizeChoice(offer, missionMachineSize(target))) {
+            return [];
+          }
+          return [
+            t('common:newMission.reviewSize', {
+              machine: safeDroidText(label),
+              size: formatMissionDefaultsSize(
+                missionMachineSize(target),
+                offer
+              ),
+            }),
+          ];
+        });
   const reviewLabels = {
     orchestrator: t('common:newMission.reviewOrchestrator'),
     agents: t('common:missionSettings.agentsRunOn'),
+    ...(sizedMachines.length > 0 && {
+      sizes: t('common:newMission.reviewSizes'),
+    }),
   };
   const reviewLabelWidth = Math.max(
     ...Object.values(reviewLabels).map(displayWidth)
@@ -892,6 +961,14 @@ export function NewMissionV2Form({
                   truncateEndByDisplayWidth(choiceName(choice), nameWidth),
                   nameWidth
                 )}
+                {versionColumnWidth > 0 ? (
+                  <Text color={COLORS.text.muted}>
+                    {padEndByDisplayWidth(
+                      ` ${choiceVersion(choice) ?? ''}`,
+                      versionColumnWidth
+                    )}
+                  </Text>
+                ) : null}
                 {'  '}
                 <Text color={COLORS.text.muted}>
                   {choiceDetail(choice, local)}
@@ -919,7 +996,11 @@ export function NewMissionV2Form({
               </Text>
             ) : (
               <Text color={COLORS.text.muted} wrap="wrap">
-                {getMissionAgentMachinesSummary(selected, snapshot)}
+                {getMissionAgentMachinesSummary({
+                  choice: selected,
+                  snapshot,
+                  sharedFolders,
+                })}
               </Text>
             )}
           </Box>
@@ -980,6 +1061,14 @@ export function NewMissionV2Form({
                 ? t('common:missionSettings.agentsLeadOnly')
                 : getMissionAgentMachinesValue(snapshot)
             )}
+            {sizedMachines.map((line, index) => (
+              <Box key={`${index}:${line}`}>
+                {reviewTerm(
+                  index === 0 ? (reviewLabels.sizes ?? '') : '',
+                  line
+                )}
+              </Box>
+            ))}
           </Box>
           {reviewRows.map((row, index) => (
             <PickerRow key={row} selected={index === reviewIndex}>

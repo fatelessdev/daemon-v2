@@ -1,6 +1,11 @@
 import { AuditEventType } from './enums';
 
 export const AUDIT_LOG_DEFAULT_PAGE_SIZE = 25;
+export const AUDIT_LOG_MAX_PAGE_SIZE = 100;
+/** The employee support viewer reads full pages unless it asks for fewer. */
+export const SUPPORT_AUDIT_LOG_DEFAULT_PAGE_SIZE = 100;
+/** Longest event type or source value a support listing filter accepts. */
+export const SUPPORT_AUDIT_LOG_FILTER_MAX_LENGTH = 128;
 
 /**
  * `organization` query value that merges the active org with every org below

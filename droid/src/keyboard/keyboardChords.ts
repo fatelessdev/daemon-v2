@@ -35,6 +35,7 @@ const CTRL_LETTER_CHORD_IDS = {
   n: 'ctrl-n',
   o: 'ctrl-o',
   p: 'ctrl-p',
+  q: 'ctrl-q',
   r: 'ctrl-r',
   s: 'ctrl-s',
   t: 'ctrl-t',
@@ -163,6 +164,14 @@ function matchesDroidsViewToggle(event: KeyEvent): boolean {
   );
 }
 
+// Only macOS types ∑ for Option+W; elsewhere it is a character to insert.
+function matchesWorkstreamSidebarToggle(event: KeyEvent): boolean {
+  return (
+    isAltLetter(event, 'w') ||
+    (process.platform === 'darwin' && isOptionGlyph(event, '∑'))
+  );
+}
+
 // The Option+E dead key arrives as a bare acute accent, or, in terminals
 // with Option configured as Meta, as an Alt-family acute accent (ESC ´).
 function matchesApprovalDetailsToggle(event: KeyEvent): boolean {
@@ -201,6 +210,13 @@ function isTranscriptScrollKey(
   return isKey(event, key, { altFamily: true, ctrl: false, shift: false });
 }
 
+function isTranscriptJumpKey(
+  event: KeyEvent,
+  key: NamedKey.UpArrow | NamedKey.DownArrow
+): boolean {
+  return isKey(event, key, { altFamily: true, ctrl: false, shift: true });
+}
+
 function matchesAnyTranscriptScrollKey(event: KeyEvent): boolean {
   return (
     isTranscriptScrollKey(event, NamedKey.UpArrow) ||
@@ -226,6 +242,7 @@ const keyboardChords = {
   ctrlN: createCtrlLetterChord('n'),
   ctrlO: createCtrlLetterChord('o'),
   ctrlP: createCtrlLetterChord('p'),
+  ctrlQ: createCtrlLetterChord('q'),
   ctrlR: createCtrlLetterChord('r'),
   ctrlS: createCtrlLetterChord('s'),
   ctrlT: createCtrlLetterChord('t'),
@@ -388,6 +405,17 @@ const keyboardChords = {
     matcher: (event: KeyEvent) =>
       isTranscriptScrollKey(event, NamedKey.PageDown),
   },
+  transcriptJumpOldest: {
+    id: 'transcript-jump-oldest',
+    label: 'Alt/Option+Shift+↑',
+    matcher: (event: KeyEvent) => isTranscriptJumpKey(event, NamedKey.UpArrow),
+  },
+  transcriptJumpNewest: {
+    id: 'transcript-jump-newest',
+    label: 'Alt/Option+Shift+↓',
+    matcher: (event: KeyEvent) =>
+      isTranscriptJumpKey(event, NamedKey.DownArrow),
+  },
   transcriptScrollAny: {
     id: 'transcript-scroll-any',
     label: 'Alt+↑ / Alt+↓ / Alt+PageUp / Alt+PageDown',
@@ -412,6 +440,11 @@ const keyboardChords = {
     id: 'droids-view-toggle',
     label: 'Alt/Option+S',
     matcher: matchesDroidsViewToggle,
+  },
+  workstreamSidebarToggle: {
+    id: 'workstream-sidebar-toggle',
+    label: 'Alt/Option+W',
+    matcher: matchesWorkstreamSidebarToggle,
   },
   autoCompactionToggle: {
     id: 'auto-compaction-toggle',
@@ -486,7 +519,10 @@ const keyboardChords = {
   lineStartNavigation: createTextEditingIntentChord({
     id: 'line-start-navigation',
     label: 'Shift+← / Cmd+← / Ctrl+A',
-    intents: [TextEditingIntent.MoveLineStart],
+    intents: [
+      TextEditingIntent.MoveLineStart,
+      TextEditingIntent.MoveInputStart,
+    ],
   }),
   lineEndNavigation: createTextEditingIntentChord({
     id: 'line-end-navigation',
@@ -606,6 +642,25 @@ export function formatChordLabelForHelp(
     .split('+')
     .map((part) => pickPlatformKeyName(part, platform))
     .join(' + ');
+}
+
+const MAC_MODIFIER_GLYPHS: Readonly<Record<string, string>> = {
+  Ctrl: '⌃',
+  Option: '⌥',
+  Shift: '⇧',
+};
+
+/** Key-hint spelling of a single-chord label: `Alt/Option+Shift+↓` → `⌥⇧↓` on macOS, `Alt+Shift+↓` elsewhere. */
+export function formatChordLabelForKeyHint(
+  label: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const parts = label
+    .split('+')
+    .map((part) => pickPlatformKeyName(part, platform));
+  return platform === 'darwin'
+    ? parts.map((part) => MAC_MODIFIER_GLYPHS[part] ?? part).join('')
+    : parts.join('+');
 }
 
 /** Footer spelling of a single-chord label: `Alt/Option+S` → `option+s` on macOS. */

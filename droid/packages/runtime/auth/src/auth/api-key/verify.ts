@@ -20,12 +20,29 @@ import type {
   IdentityRequest,
   RuntimeAuthConfig,
 } from '../common/types';
-import type { SessionAttribution } from '@factory/common/api/cli';
+import type {
+  SessionAttribution,
+  WhoamiResponse,
+} from '@factory/common/api/cli';
 
 interface VerifyApiKeyOptions {
   request?: IdentityRequest;
   signal?: AbortSignal;
   activeOrganizationId?: string;
+}
+
+export function toAuthedUser(data: WhoamiResponse): AuthedUserProfile {
+  return {
+    userId: data.userId,
+    email: '',
+    orgId: data.orgId,
+    region: data.region,
+    inferenceRegion: data.inferenceRegion,
+    premBaseHostV2: data.premBaseHostV2,
+    isOnPrem: data.isOnPrem,
+    isEnterprise: data.isEnterprise,
+    principalKind: data.principalKind,
+  };
 }
 
 /**
@@ -100,18 +117,7 @@ export async function verifyApiKeyIdentity(
 
   const { data } = result;
   return {
-    profile: {
-      userId: data.userId,
-      email: '',
-      orgId: data.orgId,
-      region: data.region,
-      inferenceRegion: data.inferenceRegion,
-      premBaseHost: data.premBaseHost,
-      premBaseHostV2: data.premBaseHostV2,
-      isOnPrem: data.isOnPrem,
-      isEnterprise: data.isEnterprise,
-      principalKind: data.principalKind,
-    },
+    profile: toAuthedUser(data),
     ...(attribution && data.attribution && { attribution: data.attribution }),
   };
 }

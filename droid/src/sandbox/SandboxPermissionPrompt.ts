@@ -658,27 +658,32 @@ async function resolveWholeProcessDomainDecision(params: {
   const options = getSandboxPromptOptions(violation);
 
   // Race between user response and timeout.
-  // clearTimeout ensures no late side-effects after settlement.
+  // clearTimeout ensures no late side-effects after settlement. The timeout
+  // also withdraws the prompt: an open request reads as waiting on the user
+  // until it is answered or aborted.
+  const withdrawPrompt = new AbortController();
   let timeoutId: ReturnType<typeof setTimeout>;
   const timeoutPromise = new Promise<{
     approvedToolIds: string[];
     outcome: ToolConfirmationOutcome;
   }>((resolve) => {
-    timeoutId = setTimeout(
-      () =>
-        resolve({
-          approvedToolIds: [],
-          outcome: ToolConfirmationOutcome.Cancel,
-        }),
-      DOMAIN_PROMPT_TIMEOUT_MS
-    );
+    timeoutId = setTimeout(() => {
+      resolve({
+        approvedToolIds: [],
+        outcome: ToolConfirmationOutcome.Cancel,
+      });
+      withdrawPrompt.abort();
+    }, DOMAIN_PROMPT_TIMEOUT_MS);
   });
 
   try {
-    const permissionPromise = requestFn({
-      toolUses: [confirmationInfo],
-      options,
-    });
+    const permissionPromise = requestFn(
+      {
+        toolUses: [confirmationInfo],
+        options,
+      },
+      withdrawPrompt.signal
+    );
 
     const result = await Promise.race([permissionPromise, timeoutPromise]);
     clearTimeout(timeoutId!);

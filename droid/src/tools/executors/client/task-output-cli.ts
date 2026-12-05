@@ -20,26 +20,16 @@ import { DelegationCore } from '@/services/delegation/DelegationCore';
 import { getSessionService } from '@/services/SessionService';
 import {
   describeAgentTurnCompletionReason,
+  describeStoppedScriptCalls,
   getTaskCompletionCategoryFromReason,
 } from '@/services/task-invocations/completion';
 import {
   TASK_OUTCOME_RECOVERY_INITIAL_DELAY_MS,
   TASK_OUTCOME_RECOVERY_MAX_DELAY_MS,
 } from '@/services/task-invocations/constants';
-import {
-  TaskCompletionCategory,
-  TaskOutcomeRecoveryPolicy,
-  TaskOutcomeRecoveryUnavailableReason,
-} from '@/services/task-invocations/enums';
+import { TaskCompletionCategory } from '@/services/task-invocations/enums';
 import { getTaskInvocationOutcomeService } from '@/services/task-invocations/TaskInvocationOutcomeService';
-import {
-  getTaskInvocationByChildSessionId,
-  isResumableTaskInvocationStatus,
-} from '@/services/task-invocations/taskInvocationStore';
-import type {
-  DurableTurnRecoveryResult,
-  TaskInvocationState,
-} from '@/services/task-invocations/types';
+import { getTaskInvocationByChildSessionId } from '@/services/task-invocations/taskInvocationStore';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -57,24 +47,11 @@ import {
 import {
   readNewSessionStateProgressUpdates,
   readSessionFinalTextFromTranscript,
+  readSessionTurnFinalTextFromTranscript,
 } from '@/utils/sessionStateProgress';
 
 const MAX_TIMEOUT = 1200000;
 const TASK_POLL_INTERVAL_MS = 500;
-// Long enough to connect to or wake the owning computer, short enough that an
-// unreachable one does not stall the tool call.
-const REMOTE_TASK_RECOVERY_BUDGET_MS = 10_000;
-// Only these mean the owning computer never answered. Any other unavailable
-// answer came from a reachable computer without a result for the turn, so the
-// child may still be running and relaunching it could duplicate its work.
-const REMOTE_TASK_UNREACHABLE_REASONS: ReadonlySet<TaskOutcomeRecoveryUnavailableReason> =
-  new Set([
-    TaskOutcomeRecoveryUnavailableReason.RemoteUnreachable,
-    TaskOutcomeRecoveryUnavailableReason.ReadFailed,
-    TaskOutcomeRecoveryUnavailableReason.DeadlineExceeded,
-    TaskOutcomeRecoveryUnavailableReason.Canceled,
-  ]);
-
 function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
@@ -98,75 +75,6 @@ function buildTaskOutputMetadataUpdate(task: {
       ...(task.subagentType ? { subagent_type: task.subagentType } : {}),
       ...(task.description ? { description: task.description } : {}),
     },
-  };
-}
-
-async function recoverRemoteTaskTurn(
-  invocation: TaskInvocationState,
-  machineId: string,
-  signal: AbortSignal | undefined
-): Promise<DurableTurnRecoveryResult | undefined> {
-  const { promptMessageId } = invocation;
-  if (!promptMessageId) {
-    return undefined;
-  }
-  return await getTaskInvocationOutcomeService()
-    .recoverDurableTurnOutcome({
-      parentSessionId: invocation.parentSessionId,
-      taskInvocationId: invocation.taskInvocationId,
-      childSessionId: invocation.childSessionId,
-      promptMessageId,
-      machineId,
-      policy: TaskOutcomeRecoveryPolicy.ConnectRemote,
-      deadlineAtMs: Date.now() + REMOTE_TASK_RECOVERY_BUDGET_MS,
-      ...(signal && { signal }),
-    })
-    .catch((error) => {
-      // Recovery answers `unavailable` for every failure it owns, so a throw
-      // is a defect; report the computer as unreachable rather than failing.
-      logWarn('[Tool] Remote task recovery threw', {
-        sessionId: invocation.parentSessionId,
-        taskId: invocation.childSessionId,
-        machineId,
-        cause: error,
-      });
-      return undefined;
-    });
-}
-
-function buildRemoteTaskUnavailableResult(
-  invocation: TaskInvocationState,
-  machineId: string,
-  recovery: DurableTurnRecoveryResult | undefined
-): DraftToolFeedback<string, ToolStreamingUpdate> {
-  const taskId = invocation.childSessionId;
-  const reason =
-    recovery?.status === 'unavailable' ? recovery.reason : undefined;
-  logWarn('[Tool] Remote task result unavailable', {
-    sessionId: invocation.parentSessionId,
-    taskId,
-    machineId,
-    state: invocation.status,
-    outcome: recovery?.status,
-    reason,
-    ...(recovery?.status === 'unavailable' &&
-      recovery.cause !== undefined && { cause: recovery.cause }),
-  });
-  if (reason !== undefined && !REMOTE_TASK_UNREACHABLE_REASONS.has(reason)) {
-    return {
-      type: DraftToolFeedbackType.Result,
-      isError: true,
-      errorType: ToolExecutionErrorType.ToolInternalError,
-      llmError: `Task ${taskId} runs on remote computer ${machineId}, which has no result for it yet, so it may still be running there. TaskOutput cannot follow its progress from that computer. Call TaskOutput again later; do not launch the task again unless you know it stopped.`,
-      userError: `Task "${taskId}" on remote computer ${machineId} has no result yet`,
-    };
-  }
-  return {
-    type: DraftToolFeedbackType.Result,
-    isError: true,
-    errorType: ToolExecutionErrorType.ToolInternalError,
-    llmError: `Task ${taskId} ran on remote computer ${machineId}, and its result has not reached this session (it is still recorded as ${invocation.status}). TaskOutput could not fetch it from that computer. If the result arrives later, TaskOutput will return it; launch the task again if you need it now.`,
-    userError: `Task "${taskId}" on remote computer ${machineId} is unreachable`,
   };
 }
 
@@ -215,38 +123,9 @@ export class TaskOutputCliExecutor implements ClientToolExecutor<
       getSessionBackedTaskFromInvocation(
         getTaskInvocationByChildSessionId(taskId)
       );
-    let sessionTask =
+    const sessionTask =
       getSessionBackedTaskFromState(sessionStateManager, taskId) ??
       readDurableTask();
-    // A remote child reports its completion over a live connection that is
-    // not reattached after this session reloads, so ask its computer for the
-    // turn's outcome once; a recovered outcome lands on the durable record.
-    const remoteInvocation = sessionTask
-      ? undefined
-      : getTaskInvocationByChildSessionId(taskId);
-    const remoteMachineId = remoteInvocation?.machineId;
-    if (
-      remoteInvocation &&
-      remoteMachineId &&
-      remoteInvocation.parentSessionId === dependencies.sessionId &&
-      isResumableTaskInvocationStatus(remoteInvocation.status)
-    ) {
-      const recovery = await recoverRemoteTaskTurn(
-        remoteInvocation,
-        remoteMachineId,
-        dependencies.abortSignal
-      );
-      sessionTask =
-        recovery?.status === 'recovered' ? readDurableTask() : undefined;
-      if (!sessionTask) {
-        yield buildRemoteTaskUnavailableResult(
-          remoteInvocation,
-          remoteMachineId,
-          recovery
-        );
-        return;
-      }
-    }
     if (!sessionTask) {
       const availableIds = listSessionBackedTaskIds(sessionStateManager).filter(
         (availableTaskId) => discoverableTaskIds.has(availableTaskId)
@@ -321,9 +200,8 @@ export class TaskOutputCliExecutor implements ClientToolExecutor<
       // on user input: keeping the parent alive then would block the daemon's
       // coordinated inactivity pause, which must reap the parent so a later
       // resume can re-issue the pending request.
-      // The live snapshot above can say Running forever: a remote child's
-      // terminal notification is lost for good when the relay drops it across
-      // an agent-side reconnect, and nothing then updates that snapshot. Ask
+      // The live snapshot above can say Running forever: a child's terminal
+      // notification can be lost, and nothing then updates that snapshot. Ask
       // the child's durable outcome instead of blocking until timeout. Kicked
       // off without awaiting, because the same gap that loses a notification
       // also makes this lookup fail or hang, and neither may stall the poll
@@ -496,21 +374,31 @@ export class TaskOutputCliExecutor implements ClientToolExecutor<
         )}`
       );
     }
+    if (
+      finalTask.status !== BackgroundTaskStatus.Running &&
+      durableInvocation?.stoppedScriptCalls
+    ) {
+      parts.push(
+        describeStoppedScriptCalls(durableInvocation.stoppedScriptCalls)
+      );
+    }
     // Live reads come from client-side state; once the child is closed that
     // state is gone and the output only exists in the child's session .jsonl
-    // transcript, so read it from disk for terminal tasks. Remote children
-    // have no local transcript (it lives on the owning machine), so fall
-    // back to the final output captured on the invocation record at turn
-    // completion.
+    // transcript, so read it from disk for terminal tasks. The row above
+    // describes one turn, so the report is read from that turn: the
+    // transcript's latest turn can be another prompt's, or an empty one opened
+    // by a notice written after the report.
+    const promptMessageId = durableInvocation?.promptMessageId;
     const finalOutput =
       readSessionBackedTaskFinalOutput({
         sessionStateManager,
         taskId,
-        afterMessageId: durableInvocation?.promptMessageId,
+        afterMessageId: promptMessageId,
       }) ||
       (finalTask.status !== BackgroundTaskStatus.Running
-        ? (await readSessionFinalTextFromTranscript(taskId)) ||
-          (getTaskInvocationByChildSessionId(taskId)?.finalOutput ?? '')
+        ? await (promptMessageId
+            ? readSessionTurnFinalTextFromTranscript(taskId, promptMessageId)
+            : readSessionFinalTextFromTranscript(taskId))
         : '');
     const permissionRejected =
       finalTask.completionReason ===

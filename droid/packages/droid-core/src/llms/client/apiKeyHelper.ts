@@ -19,6 +19,7 @@ import { logWarn, MetaError } from '@factory/logging';
 import { AuthenticationError } from '@factory/logging/errors';
 import { isAbortError } from '@factory/utils/function';
 
+import { extractErrorName } from '../errors';
 import {
   startAbortableInFlight,
   waitForAbortableInFlight,
@@ -28,7 +29,6 @@ import {
   execShellCommand,
   getAuthCommandFailureReason,
 } from './shellAuthCommand';
-import { extractErrorName } from '../errors';
 
 import type {
   AbortableInFlight,
@@ -41,6 +41,11 @@ const DEFAULT_TTL_MS = 5 * 60 * 1000;
 const FAILURE_COOLDOWN_MS = 60 * 1000;
 const MAX_CACHED_CONFIGURATIONS = 256;
 const AUTHENTICATION_PROGRESS_DELAY_MS = 150;
+// Below the CLI's own 5-minute refresh window, so a re-run always returns a
+// token that outlives this margin.
+const AZURE_TOKEN_EXPIRY_MARGIN_MS = 2 * 60 * 1000;
+// Shell exit codes for a missing command (POSIX sh, Windows cmd).
+const COMMAND_NOT_FOUND_EXIT_CODES = new Set([127, 9009]);
 
 interface CachedToken {
   credential: ApiKeyHelperCredential;
@@ -73,6 +78,11 @@ interface ApiKeyHelperResolutionOptions {
    * A foreground caller that joins the same work upgrades this policy.
    */
   cacheFailure?: boolean;
+  /**
+   * The command is the built-in Azure CLI token helper: its output carries
+   * the token expiry, and failures are explained in Azure terms.
+   */
+  azureCli?: boolean;
 }
 
 const tokenCache = new Map<string, CachedToken>();
@@ -185,16 +195,54 @@ export function invalidateApiKeyHelperCredential(
  * readiness notices) can split timeouts from exit failures without walking
  * the `cause` chain.
  */
-function toApiKeyHelperError(cause: unknown): AuthenticationError {
+function toApiKeyHelperError(
+  cause: unknown,
+  azureCli: boolean
+): AuthenticationError {
   const failureReason = getAuthCommandFailureReason(cause);
-  return new AuthenticationError(
-    failureReason === AuthCommandFailureReason.TimedOut
+  const timedOut = failureReason === AuthCommandFailureReason.TimedOut;
+  let message: string;
+  if (!azureCli) {
+    message = timedOut
       ? 'The configured apiKeyHelper command timed out.' +
-          ' Check that it completes without prompting and prints a valid token, then try again.'
+        ' Check that it completes without prompting and prints a valid token, then try again.'
       : 'Failed to obtain an API key from the configured apiKeyHelper command.' +
-          ' Check that the command runs and prints a valid token, then try again.',
-    { cause, failureReason }
-  );
+        ' Check that the command runs and prints a valid token, then try again.';
+  } else if (timedOut) {
+    message =
+      'The Azure CLI timed out getting a Microsoft Entra ID token. Check that' +
+      ' `az account get-access-token --scope https://ai.azure.com/.default`' +
+      ' completes without prompting, then try again.';
+  } else if (
+    cause instanceof MetaError &&
+    COMMAND_NOT_FOUND_EXIT_CODES.has(Number(cause.metadata?.statusCode))
+  ) {
+    message =
+      'The Azure CLI (az) was not found. Install it and sign in with `az login`' +
+      ' (or `az login --identity` / `az login --service-principal`), then try again.';
+  } else {
+    message =
+      'The Azure CLI could not get a Microsoft Entra ID token. Sign in with' +
+      ' `az login` (add `--tenant` for another tenant; use `az login --identity`' +
+      ' for a managed identity or `az login --service-principal` for a service' +
+      ' principal), then try again.';
+  }
+  return new AuthenticationError(message, { cause, failureReason });
+}
+
+/**
+ * Reads `az account get-access-token --query "[accessToken,expires_on]" -o tsv`
+ * output. Older CLIs without `expires_on` fall back to the helper TTL.
+ */
+function parseAzureCliToken(stdout: string): {
+  token: string;
+  expiresOnMs?: number;
+} {
+  const [token = '', expiresOn] = stdout.trim().split(/\s+/);
+  const seconds = Number(expiresOn);
+  return Number.isFinite(seconds) && seconds > 0
+    ? { token, expiresOnMs: seconds * 1000 }
+    : { token };
 }
 
 function nextGeneration(cacheKey: string): number {
@@ -259,7 +307,8 @@ function pruneCaches(now: number): void {
  */
 export function recordApiKeyHelperProviderRejection(
   configurationKey: string,
-  credential: ApiKeyHelperCredential
+  credential: ApiKeyHelperCredential,
+  { azureCli = false }: { azureCli?: boolean } = {}
 ): void {
   const identity = credentialCacheKeys.get(credential);
   if (identity?.configurationKey !== configurationKey) return;
@@ -270,7 +319,9 @@ export function recordApiKeyHelperProviderRejection(
   failureCache.set(cacheKey, {
     failedAt,
     error: new AuthenticationError(
-      'The configured apiKeyHelper produced credentials that the provider rejected. Check the helper output and provider settings, then try again.'
+      azureCli
+        ? 'Azure rejected the Microsoft Entra ID token. Check that the signed-in identity has the Cognitive Services User role on the Azure AI Foundry resource (role changes can take 5 minutes), then try again.'
+        : 'The configured apiKeyHelper produced credentials that the provider rejected. Check the helper output and provider settings, then try again.'
     ),
   });
   pruneCaches(failedAt);
@@ -294,6 +345,7 @@ export async function resolveApiKeyHelperCredential({
   signal,
   forceRefresh = false,
   cacheFailure = true,
+  azureCli = false,
 }: ApiKeyHelperResolutionOptions): Promise<ApiKeyHelperCredential> {
   const environment = { ...inputEnvironment };
   // Repository cwd must not select a relative helper or a Windows executable.
@@ -357,6 +409,7 @@ export async function resolveApiKeyHelperCredential({
         environment,
         signal,
         cacheFailure,
+        azureCli,
       });
     }
   }
@@ -379,7 +432,9 @@ export async function resolveApiKeyHelperCredential({
           statusCode: result.exitCode,
         });
       }
-      const token = result.stdout.trim();
+      const { token, expiresOnMs } = azureCli
+        ? parseAzureCliToken(result.stdout)
+        : { token: result.stdout.trim(), expiresOnMs: undefined };
       if (token.length === 0) {
         throw new MetaError('apiKeyHelper command produced no output', {
           failureReason: AuthCommandFailureReason.NoOutput,
@@ -390,7 +445,10 @@ export async function resolveApiKeyHelperCredential({
       const credentialGeneration =
         latestCredentialGeneration.get(cacheKey) ?? 0;
       if (generation > credentialGeneration) {
-        const expiresAt = Date.now() + ttlMs;
+        const expiresAt =
+          expiresOnMs === undefined
+            ? Date.now() + ttlMs
+            : expiresOnMs - AZURE_TOKEN_EXPIRY_MARGIN_MS;
         const staleGraceMs = Math.min(
           Math.max(ttlMs, FAILURE_COOLDOWN_MS),
           15 * 60 * 1000
@@ -398,7 +456,11 @@ export async function resolveApiKeyHelperCredential({
         tokenCache.set(cacheKey, {
           credential,
           expiresAt,
-          staleUntil: expiresAt + staleGraceMs,
+          // A token past its real expiry is never worth reusing.
+          staleUntil: Math.min(
+            expiresAt + staleGraceMs,
+            expiresOnMs ?? Number.POSITIVE_INFINITY
+          ),
           generation,
         });
         latestCredentialGeneration.set(cacheKey, generation);
@@ -407,7 +469,7 @@ export async function resolveApiKeyHelperCredential({
       return credential;
     } catch (error) {
       if (isAbortError(error)) throw error;
-      const wrapped = toApiKeyHelperError(error);
+      const wrapped = toApiKeyHelperError(error, azureCli);
       const failedAt = Date.now();
       if (
         failureCaching.enabled &&

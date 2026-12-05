@@ -1,6 +1,6 @@
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { DaemonClientMetaError } from '@factory/daemon-sdk';
 import {
+  AuthenticationError,
   HttpStatusCode,
   isFetchError,
   MetaError,
@@ -11,7 +11,6 @@ import {
   getFreshTokenWithSource,
   TokenSourceType,
 } from '@factory/runtime/auth';
-import { getFlag } from '@factory/runtime/feature-flags';
 import { isByomProvider } from '@factory/utils/computers';
 
 import { getComputerByName } from '@/api/computer';
@@ -65,9 +64,7 @@ export async function resolveConnectableComputer(
     id: computer.id,
     name: computer.name,
     relayClientUrl: computer.relayClientUrl,
-    computerIdentity: getFlag(FactoryFeatureFlags.EncryptedRelayTransport)
-      ? computer.computerIdentity
-      : undefined,
+    computerIdentity: computer.computerIdentity,
     providerType: computer.providerType,
     isManaged: !isByomProvider(computer.providerType),
   };
@@ -92,16 +89,6 @@ export async function getRelayActiveOrganizationId(): Promise<string | null> {
 }
 
 /**
- * Derive the relay base URL (`wss://relay.host`) from a computer's
- * `relayClientUrl` by keeping only scheme + host (dropping the route path).
- * {@link import('@factory/daemon-sdk').TunnelConnection} appends its own route.
- */
-export function deriveRelayBaseUrl(relayClientUrl: string): string {
-  const url = new URL(relayClientUrl);
-  return `${url.protocol}//${url.host}`;
-}
-
-/**
  * Map an error thrown by a computer command to a user-facing message:
  * auth failures and {@link MetaError}s become their canonical text, and any
  * other error is passed to the caller-supplied localized fallback.
@@ -111,8 +98,9 @@ export function formatComputerCommandError(
   fallback: (message: string) => string
 ): string {
   if (
-    isFetchError(error) &&
-    error.response.status === HttpStatusCode.Unauthorized
+    error instanceof AuthenticationError ||
+    (isFetchError(error) &&
+      error.response.status === HttpStatusCode.Unauthorized)
   ) {
     return getAuthErrorMessage();
   }

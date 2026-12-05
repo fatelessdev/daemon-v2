@@ -40,7 +40,9 @@
  *    </invoke>
  *
  *    `<invoke name="...">` is ordinary text that also appears in quoted docs
- *    and files, so other tool names stay visible instead of executing.
+ *    and files, so other tool names stay visible instead of executing. Only
+ *    closed invocations are recovered: the opener alone also shows up in
+ *    prose, and would otherwise swallow the rest of the message.
  *
  * 4. GLM (Zhipu) key/value form, which reuses the Hermes `<tool_call>` wrapper
  *    with a bare tool name and `<arg_key>`/`<arg_value>` pairs. Non-string
@@ -60,12 +62,20 @@
  * processor can recover the structured tool calls and keep the markers out of
  * visible/persisted text. The matchers cover the whole class (the
  * section/call/argument delimiters), not just the literal tokens from one
- * report, and tolerate truncated or argument-less calls.
+ * report, and, except where noted, tolerate truncated or argument-less calls.
+ * Both stream processors decide what to run and show through
+ * {@link decideNativeToolCallRecovery}.
  */
 
 import { TOOL_LLM_ID_ASK_USER } from '@factory/droid-sdk-core/protocol/tools';
 
-import type { NativeToolCallParseResult, ParsedNativeToolCall } from './types';
+import { LanguageModelFinishReason } from '../../streaming/enums';
+
+import type {
+  NativeToolCallParseResult,
+  NativeToolCallRecovery,
+  ParsedNativeToolCall,
+} from './types';
 
 // Kimi / Moonshot tokenizer DSL (CL-564).
 const TOOL_CALLS_SECTION_BEGIN = '<|tool_calls_section_begin|>';
@@ -87,12 +97,33 @@ const CLAUDE_ASK_USER_INVOKE_OPEN = '<invoke name="AskUser">';
  * trailing partial prefixes so a marker split across SSE chunks is never
  * surfaced as visible text.
  */
-const SECTION_OPENERS = [
+const SECTION_OPENERS: readonly string[] = [
   TOOL_CALLS_SECTION_BEGIN,
   HERMES_TOOL_CALL_OPEN,
   HERMES_FUNCTION_OPEN,
   CLAUDE_ASK_USER_INVOKE_OPEN,
 ];
+
+/** A streamed delta split into what may be shown now and what stays withheld. */
+type WithheldTextSplit = { visible: string; buffered: string };
+
+/**
+ * Openers to scan for, together with the longest one's length. A withheld partial
+ * prefix is always shorter than the longest opener, so {@link appendToWithheld}'s
+ * guard is sound only for the list its length was derived from; deriving it here
+ * keeps the pair from drifting apart.
+ */
+type OpenerSet = { openers: readonly string[]; longestOpener: number };
+
+function toOpenerSet(openers: readonly string[]): OpenerSet {
+  return {
+    openers,
+    longestOpener: Math.max(...openers.map((opener) => opener.length)),
+  };
+}
+
+const SECTION_OPENER_SET = toOpenerSet(SECTION_OPENERS);
+const CLAUDE_ASK_USER_OPENER_SET = toOpenerSet([CLAUDE_ASK_USER_INVOKE_OPEN]);
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -129,10 +160,7 @@ function trailingMarkerPrefixLength(buffer: string, marker: string): number {
 function splitVisibleFromOpeners(
   buffer: string,
   openers: readonly string[]
-): {
-  visible: string;
-  buffered: string;
-} {
+): WithheldTextSplit {
   let sectionIndex = -1;
   for (const opener of openers) {
     const index = buffer.indexOf(opener);
@@ -158,30 +186,56 @@ function splitVisibleFromOpeners(
 }
 
 /**
- * Split a running text buffer into the portion that is safe to surface as
- * visible assistant text now, and the portion that must stay buffered because
- * it is — or might still become — a native tool-call envelope.
+ * A withheld partial prefix is always shorter than the longest opener, so
+ * withheld text at least that long starts with an opener and stays withheld
+ * whole. Append without scanning it: on Bun the opener scans (`indexOf`,
+ * `startsWith`) over the concatenation flatten the rope into a full copy.
+ */
+function appendToWithheld(
+  withheld: string,
+  text: string,
+  { openers, longestOpener }: OpenerSet
+): WithheldTextSplit {
+  if (withheld.length >= longestOpener) {
+    return { visible: '', buffered: withheld + text };
+  }
+  return splitVisibleFromOpeners(withheld + text, openers);
+}
+
+/**
+ * Split withheld text plus a streamed delta into the portion that is safe to
+ * surface as visible assistant text now, and the portion that must stay
+ * buffered because it is — or might still become — a native tool-call
+ * envelope.
+ *
+ * `withheld` must be this function's previous `buffered` result for the same
+ * stream (`''` to start); an arbitrary long string would be withheld whole
+ * without a scan.
  *
  * Once an opener marker is present, everything from it onward stays buffered for
  * {@link parseNativeToolCallsFromText} to handle at finalization.
  */
-export function splitVisibleFromNativeToolCallText(buffer: string): {
-  visible: string;
-  buffered: string;
-} {
-  return splitVisibleFromOpeners(buffer, SECTION_OPENERS);
+export function splitVisibleFromNativeToolCallText(
+  withheld: string,
+  text: string
+): WithheldTextSplit {
+  return appendToWithheld(withheld, text, SECTION_OPENER_SET);
 }
 
 /**
  * Like {@link splitVisibleFromNativeToolCallText}, but withholds only the
  * Claude AskUser invocation wrapper. Native Anthropic streams never carry the
  * Kimi or Hermes envelopes, and Claude prose may legitimately contain them.
+ *
+ * `withheld` must be this function's previous `buffered` result for the same
+ * stream (`''` to start); an arbitrary long string would be withheld whole
+ * without a scan.
  */
-export function splitVisibleFromClaudeAskUserText(buffer: string): {
-  visible: string;
-  buffered: string;
-} {
-  return splitVisibleFromOpeners(buffer, [CLAUDE_ASK_USER_INVOKE_OPEN]);
+export function splitVisibleFromClaudeAskUserText(
+  withheld: string,
+  text: string
+): WithheldTextSplit {
+  return appendToWithheld(withheld, text, CLAUDE_ASK_USER_OPENER_SET);
 }
 
 /** Remove every recognized Kimi tool-call section (complete or truncated). */
@@ -230,11 +284,9 @@ function parseKimiNativeToolCalls(text: string): NativeToolCallParseResult {
     ) {
       const [, rawCallId, rawArguments] = callMatch;
       if (rawCallId === undefined || rawArguments === undefined) continue;
-      const nativeCallId = rawCallId.trim();
-      const name = extractToolName(nativeCallId);
+      const name = extractToolName(rawCallId);
       if (!name) continue;
       toolCalls.push({
-        nativeCallId,
         name,
         argumentsJson: rawArguments.trim(),
       });
@@ -319,7 +371,6 @@ function parseHermesFunctionCallsFromSection(
     const name = extractToolName(rawName);
     if (!name) continue;
     toolCalls.push({
-      nativeCallId: rawName,
       name,
       argumentsJson: buildHermesArgumentsJson(functionBody),
     });
@@ -338,8 +389,7 @@ const GLM_TOOL_CALL_BODY_REGEXP =
  * (JSON, prose) is not treated as a call.
  */
 function parseGlmToolCallSection(
-  sectionBody: string,
-  ordinal: number
+  sectionBody: string
 ): ParsedNativeToolCall | undefined {
   const bodyMatch = GLM_TOOL_CALL_BODY_REGEXP.exec(sectionBody);
   if (!bodyMatch) return undefined;
@@ -363,10 +413,7 @@ function parseGlmToolCallSection(
     args[key] = coerceParameterValue(rawValue);
   }
 
-  // GLM reuses the bare tool name for every call, so the ordinal keeps
-  // repeated calls to the same tool from sharing a turn-scoped id.
   return {
-    nativeCallId: `${name}:${ordinal}`,
     name,
     argumentsJson: JSON.stringify(args),
   };
@@ -417,7 +464,7 @@ function parseGlmToolCalls(text: string): NativeToolCallParseResult {
   ) {
     const [, sectionBody] = sectionMatch;
     if (sectionBody === undefined) continue;
-    const toolCall = parseGlmToolCallSection(sectionBody, toolCalls.length);
+    const toolCall = parseGlmToolCallSection(sectionBody);
     if (!toolCall) continue;
     toolCalls.push(toolCall);
     matchedSectionRanges.push([sectionMatch.index, sectionRegExp.lastIndex]);
@@ -429,8 +476,7 @@ function parseGlmToolCalls(text: string): NativeToolCallParseResult {
 
 /**
  * AskUser's `questionnaire` is a string that may look like a JSON literal
- * (for example `1`), so only structured values such as `workstreamProposal`
- * are parsed as JSON.
+ * (for example `1`), so only structured values are parsed as JSON.
  */
 function coerceAskUserParameterValue(value: string): unknown {
   const parsed = coerceParameterValue(value);
@@ -461,7 +507,7 @@ export function parseClaudeAskUserInvokeCalls(
   text: string
 ): NativeToolCallParseResult {
   const invokeRegExp = new RegExp(
-    `${escapeRegExp(CLAUDE_ASK_USER_INVOKE_OPEN)}([\\s\\S]*?)(?:</invoke>|$)`,
+    `${escapeRegExp(CLAUDE_ASK_USER_INVOKE_OPEN)}([\\s\\S]*?)</invoke>`,
     'g'
   );
   const toolCalls: ParsedNativeToolCall[] = [];
@@ -474,7 +520,6 @@ export function parseClaudeAskUserInvokeCalls(
     const [, invokeBody] = invokeMatch;
     if (invokeBody === undefined) continue;
     toolCalls.push({
-      nativeCallId: `${TOOL_LLM_ID_ASK_USER}:${toolCalls.length}`,
       name: TOOL_LLM_ID_ASK_USER,
       argumentsJson: buildClaudeAskUserArgumentsJson(invokeBody),
     });
@@ -516,4 +561,49 @@ export function parseNativeToolCallsFromText(
   }
   if (claudeIndex !== -1) return parseClaudeAskUserInvokeCalls(text);
   return { toolCalls: [], cleanedText: text };
+}
+
+interface DecideNativeToolCallRecoveryOptions {
+  /** Withheld text that was parsed. */
+  text: string;
+  /** Result of parsing `text`, with tool names already resolved. */
+  parsed: NativeToolCallParseResult;
+  hasStructuredToolCalls: boolean;
+  finishReason: LanguageModelFinishReason | undefined;
+  allowedToolNames: ReadonlySet<string> | undefined;
+}
+
+/**
+ * Decide what to show and what to run for text withheld because it held
+ * native tool-call markup. Shared by the Chat Completions and native
+ * Anthropic stream processors so both treat the same text the same way.
+ */
+export function decideNativeToolCallRecovery({
+  text,
+  parsed,
+  hasStructuredToolCalls,
+  finishReason,
+  allowedToolNames,
+}: DecideNativeToolCallRecoveryOptions): NativeToolCallRecovery {
+  // A structured call means the model already made the real call; the markup
+  // is a duplicate of it or narration, so it is hidden rather than run.
+  if (parsed.toolCalls.length === 0 || hasStructuredToolCalls) {
+    return { toolCalls: [], visibleText: parsed.cleanedText };
+  }
+  // Recovery would replace ContentFilter with ToolCalls, so the caller would
+  // skip its moderation error and run the refused output as a tool call.
+  if (finishReason === LanguageModelFinishReason.ContentFilter) {
+    return { toolCalls: [], visibleText: text };
+  }
+  const unexposedToolCall = parsed.toolCalls.find(
+    (toolCall) => !allowedToolNames?.has(toolCall.name)
+  );
+  if (unexposedToolCall) {
+    return {
+      toolCalls: [],
+      visibleText: text,
+      unexposedToolName: unexposedToolCall.name,
+    };
+  }
+  return { toolCalls: parsed.toolCalls, visibleText: parsed.cleanedText };
 }

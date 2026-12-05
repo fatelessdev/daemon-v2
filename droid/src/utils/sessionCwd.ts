@@ -3,13 +3,17 @@ import path from 'path';
 
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import {
+  CheckoutRemovalInProgressError,
+  claimCheckout,
+} from '@factory/runtime/git';
 import { PluginMarketplaceManager } from '@factory/runtime/settings';
 import { expandTilde } from '@factory/runtime/shell';
 
 import {
+  getAgentProcessHost,
   getAgentRuntimeScope,
   getAgentWorkingDirectory,
-  setAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getFolderTrustService } from '@/services/FolderTrustService';
 import { getMcpServiceIfCreated } from '@/services/mcp/McpService';
@@ -35,6 +39,28 @@ async function reinitializeSandboxForCwd(): Promise<void> {
   }
 }
 
+async function runPluginInstallPass(
+  workingDirectory: string,
+  retryBackoff: boolean
+): Promise<void> {
+  try {
+    const { getRuntimeAuthConfig } = await import('@/environment');
+    if (getRuntimeAuthConfig().airgapEnabled) return;
+    if (getFolderTrustService().needsTrustPromptForPath(workingDirectory)) {
+      logWarn('[SessionCwd] Skipped plugin install for an untrusted folder');
+      return;
+    }
+    await PluginMarketplaceManager.getInstance().ensureInstalledForDirectory(
+      workingDirectory,
+      { retryBackoff }
+    );
+  } catch (error) {
+    logWarn('[SessionCwd] Failed to ensure plugins installed for directory', {
+      cause: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 /**
  * Start acquiring the marketplaces and plugins enabled for a working
  * directory and return the pass's true completion. Readers never wait on it:
@@ -52,21 +78,17 @@ async function reinitializeSandboxForCwd(): Promise<void> {
 export async function startPluginInstallPass(
   workingDirectory = getAgentWorkingDirectory()
 ): Promise<void> {
-  try {
-    const { getRuntimeAuthConfig } = await import('@/environment');
-    if (getRuntimeAuthConfig().airgapEnabled) return;
-    if (getFolderTrustService().needsTrustPromptForPath(workingDirectory)) {
-      logWarn('[SessionCwd] Skipped plugin install for an untrusted folder');
-      return;
-    }
-    await PluginMarketplaceManager.getInstance().ensureInstalledForDirectory(
-      workingDirectory
-    );
-  } catch (error) {
-    logWarn('[SessionCwd] Failed to ensure plugins installed for directory', {
-      cause: error instanceof Error ? error.message : String(error),
-    });
-  }
+  await runPluginInstallPass(workingDirectory, false);
+}
+
+/**
+ * `startPluginInstallPass` for the agent's working directory, retrying the
+ * marketplace installs a `backoff` stamp holds back. For a caller that knows
+ * repository access changed, which the sync fingerprint cannot see. Never
+ * rejects.
+ */
+export async function retryPluginInstallPass(): Promise<void> {
+  await runPluginInstallPass(getAgentWorkingDirectory(), true);
 }
 
 /**
@@ -91,6 +113,52 @@ export function createDirectoryPluginInstallPass(
       });
     return pass;
   };
+}
+
+/**
+ * Moves the current agent, claiming the checkouts containing `cwd` first: a
+ * checkout a removal has closed refuses with
+ * `CheckoutRemovalInProgressError`, and a removal that starts afterwards is
+ * refused by the claim, which the host holds from the move on.
+ *
+ * The agent enters the directory `cwd` resolves to now, which is the one
+ * claimed: a path through a link names another directory once the link is
+ * pointed elsewhere, and the claim would not follow it. Only links are
+ * resolved, by Node's own walk: the operating system's resolution
+ * (`fs.promises.realpath`) also respells what is no link, a Windows short
+ * name into its long one, and whatever compares paths as text would stop
+ * matching the directory the session was given.
+ */
+export async function setAgentWorkingDirectory(cwd: string): Promise<void> {
+  const directory = fs.realpathSync(cwd);
+  await getAgentProcessHost().chdir(directory, await claimCheckout(directory));
+}
+
+/**
+ * Holds the directory the current agent already runs in. Entrypoints call it
+ * once their working directory has settled; moves after that hold through
+ * `setAgentWorkingDirectory`.
+ */
+export async function holdAgentWorkingDirectory(): Promise<void> {
+  await setAgentWorkingDirectory(getAgentProcessHost().cwd());
+}
+
+/**
+ * Make `targetPath` the agent's working directory once the session's queued
+ * settings writes have landed; resolves to whether the directory changed.
+ * The change retires a scoped agent's settings authority and rescopes the
+ * process owner's root one in place, so a write still waiting for the
+ * settings-file lock would otherwise land, and decide its cloud sync, under
+ * the next directory's consent. Every mid-session directory change enters
+ * through here.
+ */
+export async function enterWorkingDirectory(
+  targetPath: string
+): Promise<boolean> {
+  if (targetPath === getAgentWorkingDirectory()) return false;
+  await getSessionService().settleSessionSettingsWrites();
+  await setAgentWorkingDirectory(targetPath);
+  return true;
 }
 
 /**
@@ -151,14 +219,17 @@ export async function applyCwdOverride(
   cwd: string,
   startPluginInstall: DirectoryPluginInstallPass = startPluginInstallPass
 ): Promise<void> {
-  await setAgentWorkingDirectory(cwd);
+  await enterWorkingDirectory(cwd);
   await rescopeSettingsAfterCwdChange();
   void startPluginInstall(cwd);
 }
 
-export function resolveWorkingDirectoryPath(inputPath: string): string {
+export function resolveWorkingDirectoryPath(
+  inputPath: string,
+  baseDirectory: string = getAgentWorkingDirectory()
+): string {
   const expandedPath = expandTilde(inputPath);
-  const resolvedPath = path.resolve(getAgentWorkingDirectory(), expandedPath);
+  const resolvedPath = path.resolve(baseDirectory, expandedPath);
 
   let stats: fs.Stats;
   try {
@@ -183,7 +254,10 @@ export function resolveWorkingDirectoryPath(inputPath: string): string {
     });
   }
 
-  return resolvedPath;
+  // Folder trust judges a symlink by where it lands, so the session must run
+  // there too. A lexical cwd would let settings discovery walk up to the
+  // repository containing the link instead of the one that was authorized.
+  return fs.realpathSync(resolvedPath);
 }
 
 async function reloadSlashCommandsForCwd(): Promise<void> {
@@ -192,15 +266,14 @@ async function reloadSlashCommandsForCwd(): Promise<void> {
 }
 
 async function doChangeWorkingDirectory(targetPath: string): Promise<void> {
-  if (targetPath !== getAgentWorkingDirectory()) {
-    try {
-      await setAgentWorkingDirectory(targetPath);
-    } catch (error) {
-      throw new MetaError('Failed to change working directory', {
-        path: targetPath,
-        cause: error,
-      });
-    }
+  try {
+    await enterWorkingDirectory(targetPath);
+  } catch (error) {
+    if (error instanceof CheckoutRemovalInProgressError) throw error;
+    throw new MetaError('Failed to change working directory', {
+      path: targetPath,
+      cause: error,
+    });
   }
 }
 
@@ -237,9 +310,10 @@ export async function changeSessionWorkingDirectory(
   await reloadSlashCommandsForCwd();
   void restartSystemInfoPrefetch();
 
-  const sessionService = getSessionService();
-  sessionService.updateSessionLastCwd(resolvedPath);
-  sessionService.markSystemInfoRefreshNeeded();
+  // Whether the environment block needs re-snapshotting is read off the
+  // transcript at turn assembly (AgentLoop), not flagged here: the same
+  // check covers forks and resumes into another directory.
+  getSessionService().updateSessionLastCwd(resolvedPath);
 
   return resolvedPath;
 }

@@ -1,9 +1,13 @@
+import { useLayoutEffect, useRef } from 'react';
+
 import { DroidEvent } from '@factory/daemon-sdk';
 import {
+  DROID_RUNNING_STATES,
   DroidWorkingState,
   SessionNotificationType,
 } from '@factory/droid-sdk-core/protocol/droid';
 
+import type { WorkstreamRunState } from '@/components/workstream-control/enums';
 import { WORKING_STATE_EVENTS } from '@/hooks/constants';
 import { useMountEffect } from '@/hooks/useMountEffect';
 import { createSessionStoreSubscribe } from '@/hooks/utils/sessionStoreSubscribe';
@@ -21,7 +25,18 @@ import {
 } from '@/utils/programStatus';
 
 /** Mount in a component keyed by sessionId. The daemon has no terminal. */
-export function useProgramStatusReporting(sessionId: string | null): void {
+export function useProgramStatusReporting(
+  sessionId: string | null,
+  workstream?: WorkstreamRunState
+): void {
+  // The roster can change between turns. Re-report without restarting the
+  // subscriptions, which would forget outstanding permissions and the last turn.
+  const updateWorkstream = useRef<
+    ((state?: WorkstreamRunState) => void) | undefined
+  >(undefined);
+  useLayoutEffect(() => {
+    updateWorkstream.current?.(workstream);
+  }, [workstream]);
   useMountEffect(() => {
     const adapter = getTuiDaemonAdapter();
     const readWorkingState = (): DroidWorkingState =>
@@ -36,19 +51,25 @@ export function useProgramStatusReporting(sessionId: string | null): void {
     let turnCompleted = false;
     let processExited = false;
     const permissions = new Set<string>();
+    let runState = workstream;
     const report = (): void => {
       reportProgramStatus(
-        processExited
-          ? { state: lastTurnState }
-          : deriveProgramStatus({
-              workingState,
-              permissionPending: permissions.size > 0,
-              questionPending: Boolean(
-                sessionId && getPendingAskUserRequestForSession(sessionId)
-              ),
-              lastTurnState,
-            })
+        deriveProgramStatus({
+          workingState: processExited ? DroidWorkingState.Idle : workingState,
+          permissionPending: !processExited && permissions.size > 0,
+          questionPending: Boolean(
+            !processExited &&
+            sessionId &&
+            getPendingAskUserRequestForSession(sessionId)
+          ),
+          lastTurnState,
+          workstream: runState,
+        })
       );
+    };
+    updateWorkstream.current = (next) => {
+      runState = next;
+      report();
     };
     const unsubscribeState = createSessionStoreSubscribe(
       sessionId,
@@ -56,9 +77,10 @@ export function useProgramStatusReporting(sessionId: string | null): void {
     )(() => {
       const nextState = readWorkingState();
       // Read every transition, including turns React batches into one render.
+      // A turn starts when work begins from Idle or from a resting prompt.
       if (
-        workingState === DroidWorkingState.Idle &&
-        nextState !== DroidWorkingState.Idle
+        !DROID_RUNNING_STATES.has(workingState) &&
+        DROID_RUNNING_STATES.has(nextState)
       ) {
         lastTurnState = ProgramStatusState.Idle;
         turnCompleted = false;
@@ -104,6 +126,7 @@ export function useProgramStatusReporting(sessionId: string | null): void {
     const unsubscribeQuestions = subscribeToAskUserChanges(report);
     report();
     return () => {
+      updateWorkstream.current = undefined;
       unsubscribe?.();
       unsubscribePermissions?.();
       controllerEvents.off(DroidEvent.PermissionResolved, onPermissionResolved);

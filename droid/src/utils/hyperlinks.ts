@@ -1,3 +1,10 @@
+import { execFileSync } from 'node:child_process';
+
+import chalk from 'chalk';
+
+import { BEL, C1_OSC8, C1_ST, ESC, OSC8 } from '@/utils/constants';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+
 const SUPPORTED_TERM_PROGRAMS = new Set([
   'iterm.app',
   'vscode',
@@ -5,9 +12,6 @@ const SUPPORTED_TERM_PROGRAMS = new Set([
   'ghostty',
   'herdr',
 ]);
-
-const OSC = '\u001B]';
-const BEL = '\u0007';
 
 const TMUX_MIN_OSC8_VERSION = { major: 3, minor: 4 };
 
@@ -44,6 +48,25 @@ function stripControlCharacters(value: string): string {
   return result;
 }
 
+/**
+ * tmux >= 3.4 parses OSC 8 but forwards it only to clients whose terminal it
+ * knows supports links (the `hyperlinks` terminal feature). For any other
+ * client it silently drops the link and leaves an unclickable label, so the
+ * plain-URL fallback is the only form the outer terminal can still open.
+ */
+function tmuxClientHasHyperlinksFeature(): boolean {
+  try {
+    const features = execFileSync(
+      'tmux',
+      ['display-message', '-p', '#{client_termfeatures}'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500 }
+    );
+    return features.trim().split(',').includes('hyperlinks');
+  } catch {
+    return false;
+  }
+}
+
 function tmuxSupportsHyperlinks(): boolean {
   // tmux only overrides TERM_PROGRAM from 3.2 onward, so anything else here is
   // the outer terminal leaking through an older tmux that strips OSC 8.
@@ -55,11 +78,12 @@ function tmuxSupportsHyperlinks(): boolean {
   if (!version) return false;
 
   const major = Number(version[1]);
-  if (major !== TMUX_MIN_OSC8_VERSION.major) {
-    return major > TMUX_MIN_OSC8_VERSION.major;
-  }
+  const parsesOsc8 =
+    major === TMUX_MIN_OSC8_VERSION.major
+      ? Number(version[2]) >= TMUX_MIN_OSC8_VERSION.minor
+      : major > TMUX_MIN_OSC8_VERSION.major;
 
-  return Number(version[2]) >= TMUX_MIN_OSC8_VERSION.minor;
+  return parsesOsc8 && tmuxClientHasHyperlinksFeature();
 }
 
 export function supportsTerminalHyperlinks(): boolean {
@@ -151,10 +175,119 @@ export function makeHyperlink(label: string, url: string): string {
   // Emitted raw rather than through ansi-escapes, which wraps OSC 8 in a tmux
   // DCS passthrough. Passthrough is opt-in (allow-passthrough is off by
   // default) and hides the link from tmux itself, whereas tmux >= 3.4 parses
-  // OSC 8 natively and re-emits it on redraw.
-  return `${OSC}8;;${sanitizedUrl}${BEL}${label}${OSC}8;;${BEL}`;
+  // OSC 8 natively and re-emits it on redraw. Terminals draw OSC 8 text
+  // like any other, so the underline is what marks it as clickable.
+  return `${OSC8};${sanitizedUrl}${BEL}${chalk.underline(label)}${OSC8};${BEL}`;
+}
+
+/**
+ * A link to a URL the CLI didn't write, labelled with that URL less any
+ * terminal controls it carries. `makeHyperlink` takes labels already styled,
+ * so it can't strip them itself.
+ */
+export function makeUrlHyperlink(url: string): string {
+  return makeHyperlink(
+    sanitizeTerminalDisplayText(url, { stripSgr: true }),
+    url
+  );
 }
 
 export function resetHyperlinkSupportCacheForTesting(): void {
   cachedSupportsTerminalHyperlinks = null;
+}
+
+const BARE_URL_PATTERN = /https?:\/\/[^\s<>"'`]+/g;
+const TRAILING_URL_PUNCTUATION = /[.,;:!?]$/;
+const URL_BRACKET_PAIRS: Readonly<Record<string, string>> = {
+  ')': '(',
+  ']': '[',
+  '}': '{',
+};
+
+/**
+ * A bare URL without the punctuation after it: sentence marks, and closing
+ * brackets the URL never opened, so `(https://x.org/A_(b))` keeps `A_(b)`.
+ */
+function trimBareUrl(url: string): string {
+  let trimmed = url;
+  for (;;) {
+    const last = trimmed.at(-1) ?? '';
+    const opener = URL_BRACKET_PAIRS[last];
+    if (opener !== undefined) {
+      const opened = trimmed.split(opener).length - 1;
+      const closed = trimmed.split(last).length - 1;
+      if (closed <= opened) return trimmed;
+    } else if (!TRAILING_URL_PUNCTUATION.test(last)) {
+      return trimmed;
+    }
+    trimmed = trimmed.slice(0, -1);
+  }
+}
+
+/**
+ * A bare URL that follows `(`, up to the `)` closing it, or undefined when
+ * none does. Links read "label (url)" where terminals lack OSC 8, and all
+ * the parentheses hold is the target, its own closing punctuation included.
+ */
+function getParenthesizedUrl(url: string): string | undefined {
+  let depth = 0;
+  for (let index = 0; index < url.length; index += 1) {
+    if (url[index] === '(') depth += 1;
+    if (url[index] === ')') depth -= 1;
+    if (depth < 0) return url.slice(0, index);
+  }
+  return undefined;
+}
+
+const OSC_TERMINATOR = new RegExp(`(?:${BEL}|${ESC}\\\\|${C1_ST})$`);
+
+/** The target an OSC 8 sequence opens a link to, '' when it closes one. */
+export function osc8Target(sequence: string): string | undefined {
+  const introducer = [OSC8, C1_OSC8].find((prefix) =>
+    sequence.startsWith(prefix)
+  );
+  if (introducer === undefined) return undefined;
+  const body = sequence.slice(introducer.length).replace(OSC_TERMINATOR, '');
+  // `params;URI`: the URI may itself hold semicolons.
+  return body.slice(body.indexOf(';') + 1);
+}
+
+/** `target` as a link to open from text the user didn't write: http(s) only. */
+export function getWebUrl(target: string): string | undefined {
+  const url = sanitizeHyperlinkUrl(target);
+  return url !== null && /^https?:/i.test(url) ? url : undefined;
+}
+
+/** The bare URLs `text` shows, as written, and the character each starts at. */
+function* getBareUrls(
+  text: string
+): Generator<{ text: string; start: number }> {
+  for (const match of text.matchAll(BARE_URL_PATTERN)) {
+    yield {
+      text:
+        (text[match.index - 1] === '('
+          ? getParenthesizedUrl(match[0])
+          : undefined) ?? trimBareUrl(match[0]),
+      start: match.index,
+    };
+  }
+}
+
+/**
+ * The bare http(s) URL in `text` that its character `offset` falls in, and
+ * the characters it takes, `end` excluded.
+ */
+export function getBareUrlAt(
+  text: string,
+  offset: number
+): { url: string; start: number; end: number } | undefined {
+  for (const { text: bare, start } of getBareUrls(text)) {
+    if (offset >= start && offset < start + bare.length) {
+      const url = getWebUrl(bare);
+      return url === undefined
+        ? undefined
+        : { url, start, end: start + bare.length };
+    }
+  }
+  return undefined;
 }

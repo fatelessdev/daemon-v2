@@ -4,20 +4,26 @@ import { DroidInteractionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { logInfo } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { SettingsManager } from '@factory/runtime/settings';
-import { isMissionPolicyUserAllowed } from '@factory/utils/mission';
+import {
+  isMissionPolicyUserAllowed,
+  MISSIONS_RESTRICTED_ACCESS_MESSAGE,
+  ORG_ACCESS_SETTINGS_UNVERIFIED_MESSAGE,
+  WORKSTREAMS_RESTRICTED_ACCESS_MESSAGE,
+} from '@factory/utils/mission';
 import {
   isMissionSessionMetadata,
   isMissionV2SessionMetadata,
 } from '@factory/utils/session';
 
+import { refreshDaemonSettingsRead } from './settings-read';
+
 /**
- * Enforce mission access policy at the daemon level.
- * Called before allowing a session to enter mission mode.
- * Reads the resolved settings (which include org-level missionPolicy)
- * and blocks restricted users. The policy governs Missions 1.0 only, so a
- * Missions 2.0 session passes whatever the policy says.
+ * Enforce the org's access policy before a session enters mission mode:
+ * Workstream Access (`workstreamPolicy`) for a Missions 2.0 session, Mission
+ * Access (`missionPolicy`) for a Missions 1.0 one, and block restricted
+ * users.
  *
- * @throws {MetaError} If the user is restricted from using missions
+ * @throws {MetaError} If the user is restricted from the session's kind
  */
 export async function enforceMissionPolicyForDaemon(
   interactionMode: DroidInteractionMode | undefined,
@@ -25,23 +31,30 @@ export async function enforceMissionPolicyForDaemon(
   decompSessionType?: DecompSessionType,
   tags?: SessionTag[]
 ): Promise<void> {
+  const isWorkstream = isMissionV2SessionMetadata({ tags });
   const isMissionEntry =
-    !isMissionV2SessionMetadata({ tags }) &&
-    (interactionMode === DroidInteractionMode.Mission ||
-      isMissionSessionMetadata({ decompSessionType, tags }));
+    isWorkstream ||
+    interactionMode === DroidInteractionMode.Mission ||
+    isMissionSessionMetadata({ decompSessionType, tags });
   if (!isMissionEntry) {
     return;
   }
 
   const settingsManager = SettingsManager.getInstance();
-  // Disk-intent re-read of missionPolicy; deliberately not refresh(), which
-  // also drops the org-settings cache (a managed-settings refetch per mission
-  // entry) and tears down folder watchers. See getDefaultSettings. Accepted
-  // trade: an org missionPolicy change reaches a running daemon only on
-  // restart or explicit refetchOrgSettings(); the freshness bound is CLI-2098.
-  settingsManager.invalidateResolvedCache();
-  const resolved = await settingsManager.getResolvedSettings();
-  const policy = resolved.general?.missionPolicy;
+  // Re-pulls a stale org snapshot in the background. The access read waits
+  // for the first org load to settle, since before it there is no org
+  // snapshot to rule on, then falls back to the saved copy.
+  await refreshDaemonSettingsRead(settingsManager);
+  const orgAccess = await settingsManager.readOrgAccessSettings();
+  if (!orgAccess.verified) {
+    throw new MetaError(ORG_ACCESS_SETTINGS_UNVERIFIED_MESSAGE, {
+      version: isWorkstream ? 2 : 1,
+      reason: 'org_access_settings_unverified',
+    });
+  }
+  const policy = isWorkstream
+    ? orgAccess.workstreamPolicy
+    : orgAccess.missionPolicy;
 
   if (!policy || !policy.restrictedAccess) {
     return;
@@ -55,11 +68,14 @@ export async function enforceMissionPolicyForDaemon(
     success: isAllowed,
     isEnabled: !policy.restrictedAccess,
     count: allowedUserIds.length,
+    version: isWorkstream ? 2 : 1,
   });
 
   if (!isAllowed) {
     throw new MetaError(
-      'Missions have been restricted by your organization admin. Contact your admin to request access.'
+      isWorkstream
+        ? WORKSTREAMS_RESTRICTED_ACCESS_MESSAGE
+        : MISSIONS_RESTRICTED_ACCESS_MESSAGE
     );
   }
 }

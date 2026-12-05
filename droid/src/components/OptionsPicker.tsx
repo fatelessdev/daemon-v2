@@ -3,7 +3,10 @@ import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { COLORS } from '@/components/chat/themedColors';
-import { FilterableMenuContainer } from '@/components/common/FilterableMenuContainer';
+import {
+  FilterableMenuContainer,
+  getFilterableMenuFrameRows,
+} from '@/components/common/FilterableMenuContainer';
 import { getMenuContentWidth } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { SelectableList } from '@/components/SelectableList';
@@ -24,10 +27,29 @@ import type {
 import type { Dispatch, SetStateAction } from 'react';
 
 interface OptionsPickerBaseProps {
-  request: PickOptionsRequestParams;
+  request: Omit<PickOptionsRequestParams, 'toolCallId'>;
   onComplete: (result: PickOptionsResult) => void;
   onCancel: () => void;
+  /**
+   * Set outside a session, where Esc cancels the command instead of stopping
+   * the agent. `reloads` says whether the caller reloads the rows on a
+   * `refresh` result; where it does not, Ctrl+R is unbound.
+   */
+  standalone?: { reloads: boolean };
+  /**
+   * Set by a session host that shows a reloaded picker as a new prompt, so
+   * Ctrl+R starts the form over there, as it always does outside a session.
+   */
+  reloadResets?: boolean;
   width?: number;
+  /** Without the focus, the picker takes no keys. */
+  isFocused?: boolean;
+  /**
+   * Rows the picker may take, help line included: its list gives up rows to
+   * fit, keeping one, and cuts each row to one line. Without it, the list
+   * takes ten options and wraps long ones.
+   */
+  maxRows?: number;
 }
 
 interface OptionsPickerControlledProps {
@@ -46,7 +68,7 @@ type OptionsPickerProps = OptionsPickerBaseProps &
 const VISIBLE_COUNT = 10;
 
 export function createOptionsPickerState(
-  request: PickOptionsRequestParams
+  request: Omit<PickOptionsRequestParams, 'toolCallId'>
 ): OptionsPickerState {
   return {
     search: request.initialSearch ?? '',
@@ -59,9 +81,9 @@ export function createOptionsPickerState(
  * Interactive list behind picker requests (the Slack channel choice). The rows, title
  * and hints come from the request, so the same panel serves any picker the
  * daemon sends over `droid.pick_options`. Typing filters, Space toggles the
- * highlighted row (multi mode), Enter confirms, Ctrl+R asks the tool for
- * fresh rows (it re-issues the request for the same tool call), and Esc
- * cancels the tool call.
+ * highlighted row (multi mode), Enter confirms, Ctrl+R asks the caller for
+ * fresh rows (a session's tool re-issues the request for the same tool
+ * call), and Esc cancels the tool call.
  *
  * Pass `state`/`onStateChange` to keep the form state alive across remounts;
  * without them the picker owns its state.
@@ -70,7 +92,11 @@ export function OptionsPicker({
   request,
   onComplete,
   onCancel,
+  standalone,
+  reloadResets,
   width,
+  isFocused = true,
+  maxRows,
   state: controlledState,
   onStateChange,
 }: OptionsPickerProps) {
@@ -80,6 +106,7 @@ export function OptionsPicker({
   );
   const { search, selectedIds, touched } = controlledState ?? internalState;
   const updateState = onStateChange ?? setInternalState;
+  const reloads = standalone?.reloads ?? true;
 
   // Row text comes from whatever directory the picker tool fetched (Slack
   // channel names, for one), so control bytes are stripped here, at the last
@@ -107,15 +134,17 @@ export function OptionsPicker({
   // multi-selection even while the filter matches nothing. In single mode the
   // highlight starts on the preselected row, so Enter keeps the current value
   // instead of swapping it for whichever row sorts first.
-  const { selectedIndex } = useMenuListSelection<PickOptionsRow>({
-    rows: filtered,
-    rowKey: (row) => row.id,
-    epoch: search,
-    anchorKey: request.multi ? null : (request.preselectedIds[0] ?? null),
-    onCancel,
-    enableCharKeys: false,
-    wrapAround: false,
-  });
+  const { selectedIndex, selectKey, hoverRow } =
+    useMenuListSelection<PickOptionsRow>({
+      rows: filtered,
+      rowKey: (row) => row.id,
+      epoch: search,
+      anchorKey: request.multi ? null : (request.preselectedIds[0] ?? null),
+      onCancel,
+      enableCharKeys: false,
+      wrapAround: false,
+      isActive: isFocused,
+    });
   const highlighted = filtered[selectedIndex];
 
   const setSearch = (next: string) => {
@@ -162,8 +191,23 @@ export function OptionsPicker({
     onComplete({ selectedIds: chosen.map((row) => row.id) });
   };
 
-  // The re-issued picker preselects whatever is sent back, so a single-select
-  // keeps its highlighted row the way a multi-select keeps its checks.
+  // A click highlights its row and then confirms it, or toggles it in a
+  // multi-select, as Space does there.
+  const pressRow = (index: number) => {
+    const row = filtered[index];
+    if (!row) return;
+    selectKey(row.id);
+    if (request.multi) {
+      toggle(row);
+    } else {
+      onComplete({ selectedIds: [row.id] });
+    }
+  };
+
+  // An older daemon re-issues the picker with whatever is sent back as its
+  // preselection, so a single-select keeps its highlighted row the way a
+  // multi-select keeps its checks. The droid command runner reads none of it
+  // and reloads the command's own panel.
   const refresh = () => {
     const kept = request.multi
       ? listedSelection()
@@ -176,7 +220,7 @@ export function OptionsPicker({
   useKeypressHandler(
     (event) => {
       const char = plainChar(event);
-      if (matchKeyboardChord(event, 'ctrl-r')) {
+      if (reloads && matchKeyboardChord(event, 'ctrl-r')) {
         refresh();
         return true;
       }
@@ -191,7 +235,7 @@ export function OptionsPicker({
       }
       return false;
     },
-    { layer: KeypressLayer.Navigation }
+    { layer: KeypressLayer.Navigation, isActive: isFocused }
   );
 
   const items: SelectableListItem[] = useMemo(
@@ -217,6 +261,40 @@ export function OptionsPicker({
     (id) => !rows.some((row) => row.id === id)
   ).length;
 
+  const title = sanitizeInlineText(request.title);
+  const hint =
+    request.hint !== undefined ? sanitizeInlineText(request.hint) : undefined;
+  let helpText: string;
+  if (!standalone && reloadResets) {
+    helpText = request.multi
+      ? t('common:optionsPicker.helpMultiReset')
+      : t('common:optionsPicker.helpSingleReset');
+  } else if (!standalone) {
+    helpText = request.multi
+      ? t('common:optionsPicker.helpMulti')
+      : t('common:optionsPicker.helpSingle');
+  } else if (reloads) {
+    helpText = request.multi
+      ? t('common:optionsPicker.helpMultiStandaloneRefresh')
+      : t('common:optionsPicker.helpSingleStandaloneRefresh');
+  } else {
+    helpText = request.multi
+      ? t('common:optionsPicker.helpMultiStandalone')
+      : t('common:optionsPicker.helpSingleStandalone');
+  }
+  let visibleCount = VISIBLE_COUNT;
+  if (maxRows !== undefined) {
+    // A multi-select's count sits a row under the list.
+    const frameRows =
+      getFilterableMenuFrameRows({
+        title,
+        description: hint,
+        helpText,
+        width,
+      }) + (request.multi ? 2 : 0);
+    visibleCount = Math.max(1, Math.min(VISIBLE_COUNT, maxRows - frameRows));
+  }
+
   let emptyText: string | null = null;
   if (rows.length === 0) {
     emptyText = request.emptyText
@@ -230,35 +308,36 @@ export function OptionsPicker({
 
   return (
     <FilterableMenuContainer
-      title={sanitizeInlineText(request.title)}
-      description={
-        request.hint !== undefined
-          ? sanitizeInlineText(request.hint)
-          : undefined
-      }
-      helpText={
-        request.multi
-          ? t('common:optionsPicker.helpMulti')
-          : t('common:optionsPicker.helpSingle')
-      }
+      title={title}
+      description={hint}
+      helpText={helpText}
       searchValue={search}
+      searchFocused={isFocused}
       onSearchChange={setSearch}
       searchPlaceholder={t('common:optionsPicker.searchPlaceholder')}
       width={width}
     >
       {emptyText ? (
-        <Box height={VISIBLE_COUNT}>
+        <Box height={visibleCount}>
           <Text color={COLORS.text.muted}>{emptyText}</Text>
         </Box>
       ) : (
         <SelectableList
           items={items}
           selectedIndex={selectedIndex}
-          visibleCount={VISIBLE_COUNT}
-          minVisibleCount={VISIBLE_COUNT}
+          visibleCount={visibleCount}
+          minVisibleCount={visibleCount}
           marginTop={0}
           noBorder
           width={width === undefined ? undefined : getMenuContentWidth(width)}
+          truncateItems={maxRows !== undefined}
+          // A list shorter than four rows anchors on its last row, so the
+          // highlight never scrolls out of view.
+          anchorRow={
+            maxRows === undefined ? undefined : Math.min(3, visibleCount - 1)
+          }
+          onItemPress={isFocused ? pressRow : undefined}
+          onItemHover={hoverRow}
         />
       )}
       {request.multi && (

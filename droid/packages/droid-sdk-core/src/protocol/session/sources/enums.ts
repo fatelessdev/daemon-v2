@@ -7,6 +7,7 @@ export enum SessionPlatform {
   Linear = 'linear',
   MicrosoftTeams = 'microsoft-teams',
   GoogleChat = 'google-chat',
+  IMessage = 'imessage',
   ReadinessRemediation = 'readiness-remediation',
   ReadinessEvaluation = 'readiness-evaluation',
   Automation = 'automation',
@@ -33,6 +34,7 @@ export enum SessionOrigin {
   Linear = 'linear',
   MicrosoftTeams = 'microsoft-teams',
   GoogleChat = 'google-chat',
+  IMessage = 'imessage',
   SessionsApi = 'sessions_api',
   Api = 'api',
   Sdk = 'sdk',
@@ -41,6 +43,8 @@ export enum SessionOrigin {
   ReadinessEvaluation = 'readiness-evaluation',
   WikiGeneration = 'wiki-generation',
   WikiCiSetup = 'wiki-ci-setup',
+  /** Factory iOS app. */
+  Ios = 'ios',
 }
 
 /**
@@ -67,6 +71,7 @@ export enum SessionLocation {
   LinearAgentDelegation = 'Linear Agent Delegation',
   MicrosoftTeamsDelegation = 'Microsoft Teams Delegation',
   GoogleChatDelegation = 'Google Chat Delegation',
+  IMessageDelegation = 'iMessage Delegation',
   AgentReadinessDelegation = 'Agent Readiness - Delegation',
   ReadinessRemediationDelegation = 'Readiness Remediation - Delegation',
   WikiDelegation = 'Wiki - Delegation',

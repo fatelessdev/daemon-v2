@@ -16,8 +16,15 @@ import type {
 export class UnauthedDaemonConnection implements AuthGateConnection {
   private readonly serverTransport: ServerTransport;
 
-  public constructor(transport: ServerTransport) {
+  public readonly isExternalClientConnection: boolean;
+
+  public constructor(
+    transport: ServerTransport,
+    options: { isExternalClientConnection?: boolean } = {}
+  ) {
     this.serverTransport = transport;
+    this.isExternalClientConnection =
+      options.isExternalClientConnection === true;
   }
 
   isOpen(): boolean {

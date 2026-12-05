@@ -1,8 +1,6 @@
-import {
-  createTruncatedDiffLineMarker,
-  formatTruncatedItemsMarker,
-  normalizeDiffLineArray,
-} from '@/utils/diffLinePayload';
+import { formatTruncatedItemsMarker } from '@factory/utils/text';
+
+import { capDiffLines, normalizeDiffLineArray } from '@/utils/diffLinePayload';
 
 interface JsonCompactionOptions {
   maxStringLength: number;
@@ -49,19 +47,9 @@ function compactJsonValue(
   if (Array.isArray(value)) {
     const normalizedDiffLines = normalizeDiffLineArray(value);
     if (normalizedDiffLines) {
-      const compactedItems = normalizedDiffLines
-        .slice(0, options.maxArrayItems)
-        .map((item) => compactJsonValue(item, options));
-
-      if (normalizedDiffLines.length > options.maxArrayItems) {
-        compactedItems.push(
-          createTruncatedDiffLineMarker(
-            normalizedDiffLines.length - options.maxArrayItems
-          )
-        );
-      }
-
-      return compactedItems;
+      return capDiffLines(normalizedDiffLines, options.maxArrayItems).map(
+        (item) => compactJsonValue(item, options)
+      );
     }
 
     const compactedItems = value

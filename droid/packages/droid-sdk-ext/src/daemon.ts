@@ -1,80 +1,67 @@
-import { v4 as uuidv4 } from 'uuid';
-
+import resolveCallerCwd from '#resolve-caller-cwd';
 import {
+  ConnectionClosedError,
   DaemonSessionController,
   DroidEvent,
+  IPC_DAEMON_URL,
+  logWarn,
   MultiSessionStateManager,
-  toError,
 } from '@factory/daemon-sdk';
 import {
+  ConnectionFailureError,
+  ConnectionFailureReason,
   DEFAULT_CONNECTION_CONFIG,
   MACHINE_TYPE_CONFIG,
 } from '@factory/daemon-sdk/session';
+import { PeerProtocolTooOldError } from '@factory/droid-sdk-core/errors';
 import {
+  ConnectionState,
+  isLoopbackHost,
   LOCAL_MACHINE_ID,
   MachineType,
-  type DaemonListAvailableSessionsRequestParams,
-  type DaemonListAvailableSessionsResult,
-  type DaemonExecuteRewindRequest,
-  type DaemonForkSessionRequestParams,
+  SDK_DAEMON_PROTOCOL_VERSION,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import {
-  SessionNotificationType,
-  ToolConfirmationOutcome,
-  type CompactSessionResult,
-  type ExecuteRewindResult,
-  type ForkSessionResult,
-} from '@factory/droid-sdk-core/protocol/droid';
-import {
-  SessionOrigin,
-  SessionPlatform,
-} from '@factory/droid-sdk-core/protocol/session/sources/enums';
 import { ClientType } from '@factory/droid-sdk-core/protocol/shared';
 
-import { SDK_CLIENT_METADATA } from './constants.js';
+import { SDK_REQUEST_ATTRIBUTION } from './constants.js';
+import { createDaemonResources } from './daemon-resource-adapters.js';
 import {
-  createDaemonResources,
-  createSessionOperationsResource,
-  toSessionSummary,
-} from './daemon-resource-adapters.js';
+  bindSessionMessages,
+  createSessionsResource,
+  toDaemonSessionSummary,
+  type AvailableSession,
+  type SessionsResource,
+} from './daemon-sessions-resource.js';
+import { type AuthenticationError, ConnectionError } from './errors.js';
 import {
-  type DaemonResources,
-  type GetSessionMessagesOptions,
-  type SessionMessage,
-  type SessionOperationsResource,
-} from './daemon-resources.js';
+  cancelAskUserRequest,
+  cancelPermissionRequest,
+  type DroidSession,
+  type SessionLink,
+} from './session.js';
 import {
-  resolveAskUserHandler,
-  resolvePermissionHandler,
-  type ClientAskUserHandler,
-  type ClientPermissionHandler,
-  type HandlerOptions,
-} from './handlers.js';
+  daemonAuthenticationError,
+  droidTooOld,
+  floorRefusal,
+  type TooOldDroid,
+} from './utils.js';
 import {
-  SessionNotificationPayloadSchema,
-  InitializeSessionRequestParamsSchema,
-  LoadSessionRequestParamsSchema,
-  type SessionNotificationPayload,
-  type SessionSettings,
-} from './schemas/sdk-local.js';
-import { mergeSessionSettings, withSdkTag } from './utils.js';
-import {
-  streamFromClient,
-  type DroidStreamEvent,
-  type DroidStreamMessage,
-  type MessageBridge,
-  type MessageOptions,
-  type StreamableClient,
-} from './stream.js';
+  listWorkstreamRecords,
+  toOrchestratorOptions,
+  type WorkstreamSettings,
+  type WorkstreamSettingsUpdate,
+  type WorkstreamSummary,
+} from './workstreams.js';
 
-import type { SessionSummary } from './schemas/session-metadata.js';
+import type { DaemonResources, DistributiveOmit } from './daemon-resources.js';
+import type { HandlerOptions } from './handlers.js';
 import type {
+  FactoryDaemonConfig,
   FactoryDroidEvents,
+  IDaemonClient,
   PendingAskUserRequest,
   PendingPermission,
 } from '@factory/daemon-sdk';
-import type { z } from 'zod';
-import { ConcurrentStreamError, ConnectionError } from './exec-core/errors.js';
 
 export interface DaemonAuth {
   apiKey: string;
@@ -83,90 +70,14 @@ export interface DaemonAuth {
 export interface ConnectToDaemonOptions extends HandlerOptions {
   url: string;
   auth: DaemonAuth;
+  /**
+   * Called with each connection failure that reconnecting cannot fix, such as
+   * a rejected API key, at the first connection and at every reconnect. The
+   * error's `reason` is a `ConnectionFailureReason`. A droid below the SDK's
+   * protocol floor is not reported here: `connectToDaemon()` rejects, and a
+   * reconnect that reaches one ends the connection.
+   */
   onAuthenticationError?: (error: Error) => void;
-  onError?: (error: Error) => void;
-}
-
-const PublicCreateSessionParamsSchema =
-  InitializeSessionRequestParamsSchema.pick({
-    autoRejectPermissionRequests: true,
-    autonomyLevel: true,
-    blockOnMcpLoad: true,
-    cwd: true,
-    disableBuiltinSkills: true,
-    disabledToolIds: true,
-    interactionMode: true,
-    mcpServers: true,
-    modelId: true,
-    privacyLevel: true,
-    reasoningEffort: true,
-    specModeModelId: true,
-    specModeReasoningEffort: true,
-    structuredOutputFormat: true,
-    systemPrompt: true,
-    tags: true,
-    title: true,
-    worktree: true,
-    worktreeDir: true,
-  });
-
-type PublicCreateSessionParams = z.infer<
-  typeof PublicCreateSessionParamsSchema
->;
-
-export type CreateDaemonSessionOptions = PublicCreateSessionParams & {
-  sessionId?: string;
-  permissionHandler?: ClientPermissionHandler;
-  askUserHandler?: ClientAskUserHandler;
-};
-
-const PublicResumeSessionParamsSchema = LoadSessionRequestParamsSchema.pick({
-  autoRejectPermissionRequests: true,
-  disableBuiltinSkills: true,
-  disabledToolIds: true,
-  mcpServers: true,
-  messageLimit: true,
-  structuredOutputFormat: true,
-});
-
-type PublicResumeSessionParams = z.infer<
-  typeof PublicResumeSessionParamsSchema
->;
-
-export type ResumeDaemonSessionOptions = PublicResumeSessionParams & {
-  permissionHandler?: ClientPermissionHandler;
-  askUserHandler?: ClientAskUserHandler;
-};
-
-type AvailableSession = DaemonListAvailableSessionsResult['sessions'][number];
-
-export interface DaemonSessionSummary extends SessionSummary {
-  hostId?: AvailableSession['hostId'];
-  repoRoot?: string;
-  archivedTime?: Date;
-  parentSessionId?: string;
-  parentToolUseId?: string;
-  tags?: AvailableSession['tags'];
-  mission?: AvailableSession['mission'];
-  /** Artifacts the session created through integrations (PRs, issues, pages). */
-  artifacts?: AvailableSession['artifacts'];
-  getMessages(options?: GetSessionMessagesOptions): Promise<SessionMessage[]>;
-}
-
-export type ListDaemonSessionsOptions = Omit<
-  DaemonListAvailableSessionsRequestParams,
-  'limit'
-> & {
-  limit?: number;
-};
-
-export interface SessionsResource extends SessionOperationsResource {
-  list(options?: ListDaemonSessionsOptions): Promise<DaemonSessionSummary[]>;
-  create(options: CreateDaemonSessionOptions): Promise<ConnectedDroidSession>;
-  resume(
-    sessionId: string,
-    options?: ResumeDaemonSessionOptions
-  ): Promise<ConnectedDroidSession>;
 }
 
 export interface ConnectedDroid extends DaemonResources {
@@ -174,580 +85,45 @@ export interface ConnectedDroid extends DaemonResources {
   disconnect(): void;
 }
 
-interface SessionHandlers {
-  permissionHandler?: ClientPermissionHandler;
-  askUserHandler?: ClientAskUserHandler;
-  onError?: (error: Error) => void;
+/**
+ * What a connection's owner does as session handles come and go, and when
+ * the connection ends.
+ * @internal
+ */
+interface ConnectionLifetime {
+  /** Called with `true` when the first handle attaches and `false` when the last one detaches. */
+  onSessionHandles?(attached: boolean): void;
+  /** Called once, when the connection ends: `disconnect()`, or a close the controller will not recover from. */
+  onDisconnect?(): void;
 }
 
-function createSdkSessionAttribution(sessionId: string) {
-  return {
-    sessionOriginHint: SessionOrigin.Sdk,
-    sessionSource: {
-      platform: SessionPlatform.Api,
-      delegationSessionId: sessionId,
-    },
-  } as const;
-}
-
-export type ForkSessionOptions = Omit<
-  DaemonForkSessionRequestParams,
-  'sessionId'
->;
-export type RewindSessionParams = Omit<
-  DaemonExecuteRewindRequest['params'],
-  'sessionId'
->;
-export type RewindSessionResult = ExecuteRewindResult;
-
-export interface ConnectedDroidSession {
-  readonly id: string;
-  readonly settings: Readonly<SessionSettings>;
-  readonly cwd: string | undefined;
-  stream(
-    prompt: string,
-    options?: MessageOptions & { includePartialMessages?: false }
-  ): AsyncGenerator<DroidStreamMessage, void, undefined>;
-  stream(
-    prompt: string,
-    options: MessageOptions & { includePartialMessages: true }
-  ): AsyncGenerator<DroidStreamEvent, void, undefined>;
-  interrupt(): Promise<void>;
-  rename(title: string): Promise<void>;
-  compact(customInstructions?: string): Promise<CompactSessionResult>;
-  handoff(customInstructions?: string): Promise<CompactSessionResult>;
-  fork(options?: ForkSessionOptions): Promise<ForkSessionResult>;
-  rewind(params: RewindSessionParams): Promise<RewindSessionResult>;
-  /** Stop receiving events. The session keeps running in the daemon. */
-  detach(): Promise<void>;
-  /** End the session in the daemon, then detach. */
-  close(): Promise<void>;
-}
-
-async function cancelPermissionRequest(
-  controller: DaemonSessionController,
-  sessionId: string,
-  requestId: string,
-  onError?: (error: Error) => void
-): Promise<void> {
-  try {
-    await controller.respondToPermission({
-      permissionId: requestId,
-      sessionId,
-      selectedOption: ToolConfirmationOutcome.Cancel,
-    });
-  } catch (error) {
-    onError?.(toError(error));
-  }
-}
-
-async function cancelAskUserRequest(
-  controller: DaemonSessionController,
-  sessionId: string,
-  requestId: string,
-  onError?: (error: Error) => void
-): Promise<void> {
-  try {
-    await controller.respondToAskUser({
-      requestId,
-      sessionId,
-      result: { cancelled: true, answers: [] },
-    });
-  } catch (error) {
-    onError?.(toError(error));
-  }
-}
-
-type DaemonHandleStatus = 'attached' | 'replacing' | 'detached';
-
-class ConnectedDroidSessionImpl implements ConnectedDroidSession {
-  private readonly activeBridges = new Set<MessageBridge>();
-  private status: DaemonHandleStatus = 'attached';
-  private settingsSnapshot: SessionSettings | undefined;
-  private cwdSnapshot: string | undefined;
-  private pendingSettingsPatch: Record<string, unknown> | undefined;
-  private pendingCwd: string | undefined;
-
-  /** @internal */
-  constructor(
-    private readonly controller: DaemonSessionController,
-    readonly id: string,
-    private readonly handlers: SessionHandlers,
-    private readonly onDetach: (sessionId: string) => void
-  ) {}
-
-  get settings(): Readonly<SessionSettings> {
-    if (!this.settingsSnapshot) {
-      throw new ConnectionError('Session metadata is not initialized.');
-    }
-    return this.settingsSnapshot;
-  }
-
-  get cwd(): string | undefined {
-    return this.cwdSnapshot;
-  }
-
-  stream(
-    prompt: string,
-    options?: MessageOptions & { includePartialMessages?: false }
-  ): AsyncGenerator<DroidStreamMessage, void, undefined>;
-
-  stream(
-    prompt: string,
-    options: MessageOptions & { includePartialMessages: true }
-  ): AsyncGenerator<DroidStreamEvent, void, undefined>;
-
-  async *stream(
-    prompt: string,
-    options?: MessageOptions
-  ): AsyncGenerator<DroidStreamEvent, void, undefined> {
-    this.ensureAttached();
-    yield* streamFromClient(
-      this.createStreamableClient(),
-      this.id,
-      this.activeBridges,
-      prompt,
-      options
-    );
-  }
-
-  async interrupt(): Promise<void> {
-    this.ensureAttached();
-    await this.controller.interruptSession(this.id);
-  }
-
-  async rename(title: string): Promise<void> {
-    this.ensureAttached();
-    await this.controller.renameSession(this.id, title);
-  }
-
-  async compact(customInstructions?: string): Promise<CompactSessionResult> {
-    this.ensureAttached();
-    return this.controller.compactSession(this.id, customInstructions);
-  }
-
-  async handoff(customInstructions?: string): Promise<CompactSessionResult> {
-    return this.runReplacement(() =>
-      this.controller.compactSession(this.id, customInstructions, 'handoff')
-    );
-  }
-
-  async fork(options?: ForkSessionOptions): Promise<ForkSessionResult> {
-    return this.runReplacement(() =>
-      this.controller.forkSession(this.id, options)
-    );
-  }
-
-  async rewind(params: RewindSessionParams): Promise<RewindSessionResult> {
-    return this.runReplacement(() =>
-      this.controller.executeRewind(this.id, params)
-    );
-  }
-
-  async detach(): Promise<void> {
-    if (this.status === 'detached') return;
-    this.status = 'detached';
-    this.releaseHandleResources();
-    this.onDetach(this.id);
-  }
-
-  /** @internal */
-  setMetadata(settings: SessionSettings, cwd: string | undefined): void {
-    this.settingsSnapshot = this.pendingSettingsPatch
-      ? mergeSessionSettings(settings, this.pendingSettingsPatch)
-      : settings;
-    this.cwdSnapshot = this.pendingCwd ?? cwd;
-    this.pendingSettingsPatch = undefined;
-    this.pendingCwd = undefined;
-  }
-
-  /** @internal */
-  handleMetadataNotification(notification: unknown): void {
-    const parsed = SessionNotificationPayloadSchema.safeParse(notification);
-    if (!parsed.success) return;
-    if (!this.settingsSnapshot) {
-      this.bufferMetadataNotification(parsed.data);
-      return;
-    }
-    this.applyMetadataNotification(parsed.data);
-  }
-  private releaseBridges(): void {
-    for (const bridge of this.activeBridges) {
-      bridge.signalDone();
-      bridge.release();
-    }
-  }
-
-  private releaseHandleResources(): void {
-    this.pendingSettingsPatch = undefined;
-    this.pendingCwd = undefined;
-    this.releaseBridges();
-  }
-
-  private bufferMetadataNotification(
-    notification: SessionNotificationPayload
-  ): void {
-    if (notification.type === SessionNotificationType.SETTINGS_UPDATED) {
-      const patch = { ...this.pendingSettingsPatch };
-      for (const [key, value] of Object.entries(notification.settings)) {
-        if (value !== undefined) patch[key] = value;
-      }
-      this.pendingSettingsPatch = patch;
-    } else if (
-      notification.type ===
-      SessionNotificationType.SESSION_WORKING_DIRECTORY_CHANGED
-    ) {
-      this.pendingCwd = notification.cwd;
-    }
-  }
-
-  private applyMetadataNotification(
-    notification: SessionNotificationPayload
-  ): void {
-    if (notification.type === SessionNotificationType.SETTINGS_UPDATED) {
-      if (!this.settingsSnapshot) return;
-      this.settingsSnapshot = mergeSessionSettings(
-        this.settingsSnapshot,
-        notification.settings
-      );
-    } else if (
-      notification.type ===
-      SessionNotificationType.SESSION_WORKING_DIRECTORY_CHANGED
-    ) {
-      this.cwdSnapshot = notification.cwd;
-    }
-  }
-
-  async close(): Promise<void> {
-    this.ensureAttached();
-    await this.controller.closeSession(this.id);
-    await this.detach();
-  }
-
-  /** @internal */
-  disconnect(): void {
-    if (this.status === 'detached') return;
-    this.signalError(new Error('Droid connection disconnected'));
-    void this.detach();
-  }
-
-  // The daemon exempts permission and ask-user requests from its pending-request
-  // timeouts, on the assumption that a client always answers eventually. So
-  // every path out of these two methods has to send something back, including
-  // the one where the caller configured no handler at all.
-  private async cancelPermission(requestId: string): Promise<void> {
-    await cancelPermissionRequest(
-      this.controller,
-      this.id,
-      requestId,
-      (error) => this.reportError(error)
-    );
-  }
-
-  private async cancelAskUser(requestId: string): Promise<void> {
-    await cancelAskUserRequest(this.controller, this.id, requestId, (error) =>
-      this.reportError(error)
-    );
-  }
-
-  /** @internal */
-  async respondToPermission(permission: PendingPermission): Promise<void> {
-    const response = await resolvePermissionHandler(
-      this.handlers.permissionHandler,
-      {
-        toolUses: permission.toolUses,
-        options: permission.options,
-        associatedSessionIds: permission.associatedSessionIds,
-      },
-      (error) => this.handlers.onError?.(toError(error))
-    );
-    if (!response) {
-      await this.cancelPermission(permission.requestId);
-      return;
-    }
-
-    try {
-      await this.controller.respondToPermission({
-        permissionId: permission.requestId,
-        sessionId: this.id,
-        ...response,
-      });
-    } catch (error) {
-      this.handlers.onError?.(toError(error));
-      await this.cancelPermission(permission.requestId);
-    }
-  }
-
-  /** @internal */
-  async respondToAskUser(request: PendingAskUserRequest): Promise<void> {
-    const result = await resolveAskUserHandler(
-      this.handlers.askUserHandler,
-      {
-        toolCallId: request.toolCallId,
-        questions: request.questions,
-      },
-      (error) => this.handlers.onError?.(toError(error))
-    );
-    if (!result) {
-      await this.cancelAskUser(request.requestId);
-      return;
-    }
-
-    try {
-      await this.controller.respondToAskUser({
-        requestId: request.requestId,
-        sessionId: this.id,
-        result,
-      });
-    } catch (error) {
-      this.handlers.onError?.(toError(error));
-      await this.cancelAskUser(request.requestId);
-    }
-  }
-
-  private createStreamableClient(): StreamableClient {
-    return {
-      onNotification: (handler) => {
-        const listener: FactoryDroidEvents['sessionNotification'] = ({
-          sessionId,
-          notification,
-        }) => {
-          if (sessionId !== this.id) return;
-          const parsed =
-            SessionNotificationPayloadSchema.safeParse(notification);
-          if (parsed.success) handler(parsed.data);
-        };
-        this.controller.on(DroidEvent.SessionNotification, listener);
-        return () =>
-          this.controller.off(DroidEvent.SessionNotification, listener);
-      },
-      onError: (handler) => {
-        this.controller.on('error', handler);
-        return () => this.controller.off('error', handler);
-      },
-      addUserMessage: (params) =>
-        this.controller.addUserMessage(this.id, {
-          ...params,
-          userMessageSource: SessionOrigin.Sdk,
-        }),
-      interruptSession: () => this.controller.interruptSession(this.id),
-    };
-  }
-
-  private signalError(error: Error): void {
-    for (const bridge of this.activeBridges) bridge.signalError(error);
-  }
-
-  private reportError(error: Error): void {
-    this.signalError(error);
-    this.handlers.onError?.(error);
-  }
-
-  private async runReplacement<T>(operation: () => Promise<T>): Promise<T> {
-    this.ensureAttached();
-    if (this.activeBridges.size > 0) {
-      throw new ConcurrentStreamError(this.id);
-    }
-    this.status = 'replacing';
-
-    try {
-      return await operation();
-    } finally {
-      if (this.status === 'replacing') this.status = 'attached';
-    }
-  }
-
-  private ensureAttached(): void {
-    if (this.status !== 'attached') {
-      throw new ConnectionError(
-        this.status === 'replacing'
-          ? 'Session replacement is already in progress.'
-          : 'Session handle is detached.'
-      );
-    }
-  }
-}
-
-interface SessionsResourceImpl extends SessionOperationsResource {}
-
-function bindSessionMessages(
-  getMessages: SessionOperationsResource['getMessages'],
-  sessionId: string
-): DaemonSessionSummary['getMessages'] {
-  return (options) => getMessages(sessionId, options);
-}
-
-function toDaemonSessionSummary(
-  session: AvailableSession,
-  getMessages: DaemonSessionSummary['getMessages']
-): DaemonSessionSummary {
-  const { archivedAt, ...summary } = session;
-  const result: DaemonSessionSummary = {
-    ...toSessionSummary(summary),
-    archivedTime: archivedAt === undefined ? undefined : new Date(archivedAt),
-    getMessages,
-  };
-  Object.defineProperty(result, 'getMessages', {
-    enumerable: false,
-  });
-  return result;
-}
-
-class SessionsResourceImpl implements SessionsResource {
-  constructor(
-    private readonly controller: DaemonSessionController,
-    private readonly apiKey: string,
-    private readonly defaultHandlers: SessionHandlers,
-    private readonly registerSession: (
-      session: ConnectedDroidSessionImpl
-    ) => ConnectedDroidSessionImpl,
-    private readonly unregisterSession: (sessionId: string) => void,
-    private readonly ensureConnected: () => void
-  ) {
-    Object.assign(
-      this,
-      createSessionOperationsResource(controller, ensureConnected)
-    );
-  }
-
-  async list(
-    options: ListDaemonSessionsOptions = {}
-  ): Promise<DaemonSessionSummary[]> {
-    this.ensureConnected();
-    const result = await this.controller.listAvailableSessions({
-      ...options,
-      limit: options.limit ?? 20,
-    });
-    return result.sessions.map((session) =>
-      toDaemonSessionSummary(
-        session,
-        bindSessionMessages(this.getMessages, session.sessionId)
-      )
-    );
-  }
-
-  async create(
-    options: CreateDaemonSessionOptions
-  ): Promise<ConnectedDroidSession> {
-    this.ensureConnected();
-    const {
-      permissionHandler,
-      askUserHandler,
-      sessionId = uuidv4(),
-      tags,
-      ...sessionOptions
-    } = options;
-    const publicSessionOptions =
-      PublicCreateSessionParamsSchema.parse(sessionOptions);
-    if (!this.apiKey) throw new Error('No API key available');
-
-    const session = this.createHandle(sessionId, {
-      permissionHandler,
-      askUserHandler,
-    });
-    const sessionStateManager = this.controller.getSessionStateManager();
-    const hadSessionState =
-      sessionStateManager.getSessionManager(sessionId) !== null;
-    let registeredSessionState = false;
-    try {
-      sessionStateManager.markSessionLoading(sessionId, LOCAL_MACHINE_ID);
-      registeredSessionState = true;
-      const result = await this.controller.initializeSession({
-        ...publicSessionOptions,
-        sessionId,
-        machineId: LOCAL_MACHINE_ID,
-        token: this.apiKey,
-        tags: withSdkTag(tags),
-        ...createSdkSessionAttribution(sessionId),
-      });
-      session.setMetadata(
-        result.settings,
-        result.worktree?.path ?? publicSessionOptions.cwd
-      );
-      return session;
-    } catch (error) {
-      try {
-        if (registeredSessionState && !hadSessionState) {
-          sessionStateManager.removeSession(sessionId);
-        }
-      } finally {
-        await session.detach();
-      }
-      throw error;
-    }
-  }
-
-  async resume(
-    sessionId: string,
-    options: ResumeDaemonSessionOptions = {}
-  ): Promise<ConnectedDroidSession> {
-    this.ensureConnected();
-    const { permissionHandler, askUserHandler, ...loadOptions } = options;
-    const publicLoadOptions =
-      PublicResumeSessionParamsSchema.parse(loadOptions);
-    const session = this.createHandle(sessionId, {
-      permissionHandler,
-      askUserHandler,
-    });
-    try {
-      const result = await this.controller.loadSession({
-        ...publicLoadOptions,
-        sessionId,
-        ...createSdkSessionAttribution(sessionId),
-      });
-      session.setMetadata(result.settings, result.cwd);
-      return session;
-    } catch (error) {
-      await session.detach();
-      throw error;
-    }
-  }
-
-  private createHandle(
-    sessionId: string,
-    handlers: SessionHandlers
-  ): ConnectedDroidSessionImpl {
-    const session = new ConnectedDroidSessionImpl(
-      this.controller,
-      sessionId,
-      {
-        permissionHandler:
-          handlers.permissionHandler ?? this.defaultHandlers.permissionHandler,
-        askUserHandler:
-          handlers.askUserHandler ?? this.defaultHandlers.askUserHandler,
-        onError: this.defaultHandlers.onError,
-      },
-      this.unregisterSession
-    );
-    return this.registerSession(session);
-  }
-}
-
-interface ConnectedDroidImpl extends DaemonResources {}
-class ConnectedDroidImpl implements ConnectedDroid {
+class ConnectedDroidImpl implements Omit<
+  ConnectedDroid,
+  keyof DaemonResources
+> {
   readonly sessions: SessionsResource;
 
-  private readonly sessionHandles = new Map<
-    string,
-    ConnectedDroidSessionImpl
-  >();
+  private readonly sessionHandles = new Map<string, SessionLink>();
 
   private disconnected = false;
 
-  private readonly errorHandler: ((error: Error) => void) | undefined;
+  /** Permissions being answered: the handle chosen on arrival keeps one until it settles, and a re-announcement widening its surfaces is not a new prompt. */
+  private readonly openPermissionIds = new Set<string>();
 
   private readonly permissionHandler = (permission: PendingPermission) => {
+    if (this.openPermissionIds.has(permission.requestId)) return;
+    this.openPermissionIds.add(permission.requestId);
+    const release = () => {
+      this.openPermissionIds.delete(permission.requestId);
+    };
     const session = this.getPermissionSession(permission);
     if (session) {
-      void session.respondToPermission(permission);
+      void session.respondToPermission(permission).finally(release);
       return;
     }
-    void cancelPermissionRequest(
-      this.controller,
-      permission.sessionId,
-      permission.requestId,
-      this.errorHandler
-    );
+    void cancelPermissionRequest(this.controller, permission)
+      .catch(this.logFailedCancellation(permission))
+      .finally(release);
   };
 
   private readonly askUserHandler = (request: PendingAskUserRequest) => {
@@ -756,54 +132,116 @@ class ConnectedDroidImpl implements ConnectedDroid {
       void session.respondToAskUser(request);
       return;
     }
-    void cancelAskUserRequest(
-      this.controller,
-      request.sessionId,
-      request.requestId,
-      this.errorHandler
+    // A non-blocking (async) AskUser set stays pending for another client, as
+    // in respondToAskUser.
+    if (request.blocking === false) return;
+    void cancelAskUserRequest(this.controller, request).catch(
+      this.logFailedCancellation(request)
     );
   };
 
   private readonly sessionNotificationHandler: FactoryDroidEvents['sessionNotification'] =
     ({ sessionId, notification }) => {
-      this.sessionHandles
-        .get(sessionId)
-        ?.handleMetadataNotification(notification);
+      this.sessionHandles.get(sessionId)?.handleNotification(notification);
     };
 
-  constructor(
+  private readonly disconnectedHandler = (
+    code: number,
+    reason: string,
+    final: boolean
+  ) => {
+    const failure = this.controller.getConnectionStatus().lastConnectionFailure;
+    // The controller records a retryable failure for every close it did not
+    // ask for, so only one it will not retry says why the connection ended.
+    const cause =
+      this.refused(failure) ??
+      (failure?.retryable === false
+        ? failure
+        : new ConnectionClosedError(code, reason));
+    for (const [sessionId, session] of [...this.sessionHandles]) {
+      session.disconnect(
+        new ConnectionError(this.sessionEnded(sessionId), { cause })
+      );
+    }
+    if (final) this.disconnect();
+  };
+
+  private constructor(
     private readonly controller: DaemonSessionController,
     apiKey: string,
-    handlers: SessionHandlers
+    handlers: HandlerOptions,
+    private readonly lifetime: ConnectionLifetime,
+    private readonly sessionEnded: SessionEnded,
+    cwd: (path: string) => string,
+    private readonly refused: Refused
   ) {
-    this.sessions = new SessionsResourceImpl(
+    this.sessions = createSessionsResource({
       controller,
       apiKey,
-      handlers,
-      (session) => {
-        if (this.sessionHandles.has(session.id)) {
-          throw new Error(
-            `Session ${session.id} already has an attached handle`
-          );
+      defaultHandlers: handlers,
+      cwd,
+      registerSession: (session) => {
+        const { id } = session.handle;
+        if (this.sessionHandles.has(id)) {
+          throw new Error(`Session ${id} already has an attached handle`);
         }
-        this.sessionHandles.set(session.id, session);
-        return session;
+        this.sessionHandles.set(id, session);
+        if (this.sessionHandles.size === 1) {
+          this.lifetime.onSessionHandles?.(true);
+        }
       },
-      (sessionId) => this.sessionHandles.delete(sessionId),
-      () => this.ensureConnected()
-    );
-    Object.assign(
-      this,
-      createDaemonResources(controller, () => this.ensureConnected())
-    );
-    this.errorHandler = handlers.onError;
+      unregisterSession: (session) => {
+        const { id } = session.handle;
+        if (this.sessionHandles.get(id) !== session) return;
+        this.sessionHandles.delete(id);
+        if (this.sessionHandles.size === 0) {
+          this.lifetime.onSessionHandles?.(false);
+        }
+      },
+      ensureConnected: () => this.ensureConnected(),
+    });
     controller.on(DroidEvent.PermissionRequested, this.permissionHandler);
     controller.on(DroidEvent.AskUserRequested, this.askUserHandler);
     controller.on(
       DroidEvent.SessionNotification,
       this.sessionNotificationHandler
     );
-    if (this.errorHandler) controller.on('error', this.errorHandler);
+    controller.on(ConnectionState.Disconnected, this.disconnectedHandler);
+  }
+
+  static create(
+    controller: DaemonSessionController,
+    apiKey: string,
+    handlers: HandlerOptions,
+    lifetime: ConnectionLifetime,
+    sessionEnded: SessionEnded,
+    cwd: (path: string) => string,
+    refused: Refused
+  ): ConnectedDroid {
+    const droid = new ConnectedDroidImpl(
+      controller,
+      apiKey,
+      handlers,
+      lifetime,
+      sessionEnded,
+      cwd,
+      refused
+    );
+    // Composing here, not inside the constructor, lets the compiler check the
+    // ConnectedDroid shape from Object.assign's return type.
+    return Object.assign(
+      droid,
+      createDaemonResources(controller, () => droid.ensureConnected(), {
+        start: async (options) => {
+          droid.ensureConnected();
+          return await droid.sessions.create(toOrchestratorOptions(options));
+        },
+        list: async ({ includeArchived } = {}) =>
+          await droid.listWorkstreams(includeArchived),
+        updateSettings: async (orchestrator, patch) =>
+          await droid.updateWorkstreamSettings(orchestrator, patch),
+      })
+    );
   }
 
   disconnect(): void {
@@ -815,12 +253,14 @@ class ConnectedDroidImpl implements ConnectedDroid {
       DroidEvent.SessionNotification,
       this.sessionNotificationHandler
     );
-    if (this.errorHandler) this.controller.off('error', this.errorHandler);
-    for (const session of this.sessionHandles.values()) session.disconnect();
-    this.sessionHandles.clear();
+    this.controller.off(ConnectionState.Disconnected, this.disconnectedHandler);
+    for (const session of [...this.sessionHandles.values()]) {
+      session.disconnect(new Error('Droid connection disconnected'));
+    }
     const sessionStateManager = this.controller.getSessionStateManager();
     this.controller.destroy();
     sessionStateManager.clear();
+    this.lifetime.onDisconnect?.();
   }
 
   private ensureConnected(): void {
@@ -829,9 +269,57 @@ class ConnectedDroidImpl implements ConnectedDroid {
     }
   }
 
+  private async listWorkstreams(
+    includeArchived: boolean | undefined
+  ): Promise<WorkstreamSummary[]> {
+    this.ensureConnected();
+    const summarize = (session: AvailableSession) =>
+      toDaemonSessionSummary(
+        session,
+        bindSessionMessages(this.sessions.getMessages, session.sessionId)
+      );
+    const workstreams = await listWorkstreamRecords(
+      this.controller,
+      includeArchived
+    );
+    // Assigned rather than spread: a spread drops the non-enumerable getMessages.
+    return workstreams.map(({ orchestrator, settings, agents }) =>
+      Object.assign(summarize(orchestrator), {
+        settings,
+        agents: agents.map(summarize),
+      })
+    );
+  }
+
+  private async updateWorkstreamSettings(
+    orchestrator: DroidSession,
+    patch: WorkstreamSettingsUpdate
+  ): Promise<WorkstreamSettings> {
+    this.ensureConnected();
+    const session = this.sessionHandles.get(orchestrator.id);
+    if (session?.handle !== orchestrator) {
+      throw new ConnectionError('Session handle is detached.');
+    }
+    return await session.updateWorkstreamSettings(patch);
+  }
+
+  /** No handle is attached to hear that the cancellation failed, so it is logged. */
+  private logFailedCancellation({
+    sessionId,
+    requestId,
+  }: Pick<PendingPermission, 'sessionId' | 'requestId'>): (
+    cause: unknown
+  ) => void {
+    return (cause) =>
+      logWarn(
+        '[SDK] Cancelling a prompt for a session with no attached handle failed',
+        { sessionId, requestId, cause }
+      );
+  }
+
   private getPermissionSession(
     permission: PendingPermission
-  ): ConnectedDroidSessionImpl | undefined {
+  ): SessionLink | undefined {
     const owner = this.sessionHandles.get(permission.sessionId);
     if (owner) return owner;
     for (const sessionId of permission.associatedSessionIds) {
@@ -842,49 +330,230 @@ class ConnectedDroidImpl implements ConnectedDroid {
   }
 }
 
-/** @internal */
-function createConnectedDroid(
-  controller: DaemonSessionController,
-  apiKey: string,
-  handlers: SessionHandlers = {}
-): ConnectedDroid {
-  return new ConnectedDroidImpl(controller, apiKey, handlers);
+/** The part of a controller's config that names the daemon to reach. */
+type DaemonMachine = DistributiveOmit<
+  FactoryDaemonConfig,
+  | 'clientType'
+  | 'sdk'
+  | 'getCredential'
+  | 'getAccessToken'
+  | 'connectionTimeoutMs'
+  | 'requestTimeout'
+  | 'maxPollAttempts'
+  | 'maxReconnectAttempts'
+  | 'reconnectInterval'
+  | 'maxReconnectDelay'
+  | 'reconnectBackoffFactor'
+  | 'supportsTerminalRestoreOnLoad'
+>;
+
+/**
+ * What the error of a session's stream says when its connection closes for
+ * good. Only the connection's owner knows what ended and what starts again.
+ */
+type SessionEnded = (sessionId: string) => string;
+
+/**
+ * The error for a failure that is a refusal: the controller refusing a daemon
+ * too old for this SDK, in the words of the connection's owner, or the daemon
+ * refusing the API key.
+ */
+type Refused = (
+  failure: unknown
+) => ConnectionError | AuthenticationError | undefined;
+
+/** What the controller's refusal of a daemon below its minimum protocol was caused by. */
+function daemonTooOld(failure: unknown): PeerProtocolTooOldError | undefined {
+  return failure instanceof ConnectionFailureError &&
+    failure.originalError instanceof PeerProtocolTooOldError
+    ? failure.originalError
+    : undefined;
 }
 
-export async function connectToDaemon(
-  options: ConnectToDaemonOptions
-): Promise<ConnectedDroid> {
-  const getCredential = () => Promise.resolve({ apiKey: options.auth.apiKey });
+/**
+ * The ending of a session on a droid something else runs. Its URL stays out:
+ * one can carry a token in its query.
+ * @internal
+ */
+export function remoteSessionEnded(sessionId: string): string {
+  return `The connection to droid closed, so session ${sessionId} ended.`;
+}
+
+/** @internal */
+export interface ConnectDroidOptions {
+  machine: DaemonMachine;
+  apiKey: string;
+  /** How a refusal of a droid too old for this SDK names it and its update. */
+  tooOld: TooOldDroid;
+  sessionEnded: SessionEnded;
+  /** The client to reach the daemon through; a WebSocket to `machine.url` when omitted. */
+  daemonClient?: IDaemonClient;
+  /** Whether the controller reconnects after the connection drops. */
+  reconnect: boolean;
+  /** Answer the prompts of every session whose own options name no handler. */
+  handlers?: HandlerOptions;
+  lifetime?: ConnectionLifetime;
+  /** Cancels the connection attempt. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Connects to a daemon. The controller refuses one that predates what this
+ * SDK calls, at the first connection and at every reconnect: every
+ * connection, whoever started the daemon, passes through here.
+ * @internal
+ */
+export async function connectDroid({
+  machine,
+  apiKey,
+  tooOld,
+  sessionEnded,
+  daemonClient,
+  reconnect,
+  handlers = {},
+  lifetime = {},
+  signal,
+}: ConnectDroidOptions): Promise<ConnectedDroid> {
   const connectionConfig = {
     ...DEFAULT_CONNECTION_CONFIG,
-    ...MACHINE_TYPE_CONFIG[MachineType.Local],
+    ...MACHINE_TYPE_CONFIG[machine.machineType],
   };
   const controller = new DaemonSessionController({
     sessionStateManager: new MultiSessionStateManager(),
+    daemonClient,
     config: {
-      machineId: LOCAL_MACHINE_ID,
-      machineType: MachineType.Local,
-      url: options.url,
+      ...machine,
       clientType: ClientType.SDK,
-      sdk: SDK_CLIENT_METADATA,
-      getCredential,
-      onAuthenticationError: options.onAuthenticationError,
+      sdk: SDK_REQUEST_ATTRIBUTION.sdk,
+      mapResponseError: floorRefusal,
+      getCredential: () => Promise.resolve({ apiKey }),
       connectionTimeoutMs: connectionConfig.connectionTimeoutMs,
       requestTimeout: connectionConfig.requestTimeoutMs,
       maxPollAttempts: connectionConfig.maxPollAttempts,
-      maxReconnectAttempts: connectionConfig.maxReconnectAttempts,
+      maxReconnectAttempts: reconnect
+        ? connectionConfig.maxReconnectAttempts
+        : 0,
       reconnectInterval: connectionConfig.reconnectInitialDelayMs,
       maxReconnectDelay: connectionConfig.reconnectMaxDelayMs,
       reconnectBackoffFactor: connectionConfig.reconnectBackoffFactor,
       supportsTerminalRestoreOnLoad: false,
+      minimumPeerProtocolVersion: SDK_DAEMON_PROTOCOL_VERSION,
     },
   });
-
+  const refused: Refused = (failure) => {
+    const refusal = daemonTooOld(failure);
+    return refusal
+      ? droidTooOld(refusal, tooOld)
+      : daemonAuthenticationError(failure);
+  };
+  const cancel = () => controller.destroy();
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
-    await controller.attemptInitialConnection();
-    return createConnectedDroid(controller, options.auth.apiKey, options);
+    await controller.attemptInitialConnection(signal);
+    signal?.throwIfAborted();
+    return ConnectedDroidImpl.create(
+      controller,
+      apiKey,
+      handlers,
+      lifetime,
+      sessionEnded,
+      onThisMachine(machine) ? callerCwd : (cwd) => cwd,
+      refused
+    );
   } catch (error) {
     controller.destroy();
-    throw error;
+    throw refused(error) ?? error;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+/**
+ * Connects to a daemon that something else runs: desktop, a Computer, a
+ * server. `disconnect()` never stops that daemon. A daemon at a loopback
+ * address is taken to share this machine's files, so a `cwd` it is given,
+ * of a new session or of a `sessions.list()` filter, is resolved against
+ * this process's directory and drive; a daemon elsewhere resolves the path
+ * itself.
+ *
+ * @throws {AuthenticationError} If the daemon refuses `auth.apiKey`. An
+ * identity mismatch, or a verification the daemon could not finish, rejects
+ * as a `ConnectionFailureError` with its `reason` and `retryable`.
+ * @throws {ConnectionError} If the endpoint closes the connection during
+ * setup as a Computer's relay closes one that does not speak its protocol.
+ */
+export async function connectToDaemon(
+  options: ConnectToDaemonOptions
+): Promise<ConnectedDroid> {
+  try {
+    return await connectDroid({
+      machine: {
+        machineId: LOCAL_MACHINE_ID,
+        machineType: MachineType.Local,
+        url: options.url,
+        onAuthenticationError: (error) => {
+          if (!daemonTooOld(error)) {
+            options.onAuthenticationError?.(error);
+          }
+        },
+      },
+      apiKey: options.auth.apiKey,
+      tooOld: {
+        droid: 'The droid connectToDaemon() reached',
+        update: 'Run `droid update` on the machine that droid runs on.',
+      },
+      sessionEnded: remoteSessionEnded,
+      reconnect: true,
+      handlers: options,
+    });
+  } catch (error) {
+    throw relayRefusal(error) ?? error;
+  }
+}
+
+/**
+ * The error for a first connection the endpoint closed as a Computer's relay
+ * closes one whose first message is not its own handshake (close code 4005).
+ * The code alone does not prove the endpoint is a relay, so the message says
+ * what was seen. It carries neither the URL, whose query can hold a token,
+ * nor a cause that holds it.
+ */
+function relayRefusal(failure: unknown): ConnectionError | undefined {
+  return failure instanceof ConnectionFailureError &&
+    failure.reason === ConnectionFailureReason.RelayUnauthorized
+    ? new ConnectionError(
+        'The endpoint closed the daemon connection during setup. If this is a Computer relay, connectToDaemon() cannot use it. In Node, use createSession({ environment }) from @factory/droid-sdk/node.'
+      )
+    : undefined;
+}
+
+/** What the droid's `expandTilde` reads as its home: `~`, then the end, `/` or `\`. */
+const HOME_RELATIVE = /^~(?:$|[/\\])/;
+
+/**
+ * A `cwd` as a droid on this machine is to be told it, for a new session and
+ * a list filter alike, so that both name one directory. That droid trims the
+ * path and expands a leading home itself, then would resolve what is left
+ * against the directory and drive it was started on; this resolves it
+ * against the caller's. A build with no working directory, such as a browser
+ * bundle, gets a resolver that returns the path as given, which leaves it to
+ * the droid.
+ * @internal
+ */
+export function callerCwd(cwd: string): string {
+  const trimmed = cwd.trim();
+  return HOME_RELATIVE.test(trimmed) ? trimmed : resolveCallerCwd(trimmed);
+}
+
+/** Whether the daemon `machine` names runs on this machine: over IPC, or at a loopback address. */
+function onThisMachine(machine: DaemonMachine): boolean {
+  if (machine.machineType !== MachineType.Local) return false;
+  if (machine.url === IPC_DAEMON_URL) return true;
+  // Not `URL.canParse`: browsers this package targets lack it.
+  try {
+    return isLoopbackHost(new URL(machine.url).hostname);
+  } catch {
+    // The connection refuses an unparseable URL with its own error.
+    return false;
   }
 }

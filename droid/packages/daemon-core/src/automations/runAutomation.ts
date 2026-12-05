@@ -27,26 +27,16 @@ export async function runAutomation(
   let startedAt: string | undefined;
 
   try {
-    if (skeletonState.currentRuns.has(id)) {
-      return {
-        success: false,
-        error: {
-          code: AutomationErrorCode.RunInProgress,
-          message: `Automation '${id}' is already running`,
-        },
-      };
-    }
-
     runId = `run-${id}-${Date.now()}`;
     startedAt = new Date().toISOString();
 
-    skeletonState.currentRuns.set(id, runId);
+    skeletonState.currentRuns.set(runId, id);
 
     const discoveryResult = await discoverAllAutomations(basePath);
     const automation = getAutomationById(discoveryResult, id);
 
     if (!automation || !automation.isValid) {
-      skeletonState.currentRuns.delete(id);
+      skeletonState.currentRuns.delete(runId);
       return {
         success: false,
         error: notFoundError(id),
@@ -87,10 +77,10 @@ export async function runAutomation(
     if (runs.length > getMaxRunHistory()) runs.length = getMaxRunHistory();
     skeletonState.runHistory.set(id, runs);
 
-    skeletonState.currentRuns.delete(id);
+    skeletonState.currentRuns.delete(runId);
 
     try {
-      markRunCompleted(basePath, id, actualRunId, {
+      markRunCompleted(basePath, id, runId, {
         status: heartbeatResult.status,
         error: heartbeatResult.error,
       });
@@ -117,11 +107,10 @@ export async function runAutomation(
       automation: descriptorToRuntimeState(automation),
     };
   } catch (error) {
-    skeletonState.currentRuns.delete(id);
-
     logWarn('[Automation] Automation run failed', { cause: error });
 
     if (runId) {
+      skeletonState.currentRuns.delete(runId);
       try {
         markRunCompleted(basePath, id, runId, {
           status: AutomationRunStatus.Failure,

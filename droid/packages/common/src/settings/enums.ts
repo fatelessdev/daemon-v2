@@ -1,3 +1,8 @@
+export enum OpenAiPspStorageMode {
+  FactoryManaged = 'factory_managed',
+  CustomerManaged = 'customer_managed',
+}
+
 export enum DiffMode {
   Github = 'github',
   Unified = 'unified',
@@ -44,6 +49,16 @@ export enum SoundFocusMode {
 export enum BuiltInSound {
   FX_OK01 = 'fx-ok01',
   FX_ACK01 = 'fx-ack01',
+}
+
+/** What settings load did with a hook settings entry it reports. */
+export enum HookSettingsIssueOutcome {
+  /** The entry is not loaded, along with every hook nested in it. */
+  Ignored = 'ignored',
+  /** The hook loads with the invalid option unset, so that option takes its default. */
+  Defaulted = 'defaulted',
+  /** The group loads unchanged, but its matcher, or one name in it, can never match. */
+  NeverMatches = 'never-matches',
 }
 
 export enum TodoDisplayMode {
@@ -104,4 +119,15 @@ export enum SubagentSoundBehavior {
   Play = 'play',
   Quiet = 'quiet',
   Skip = 'skip',
+}
+
+/**
+ * A skill validity rule outside the frontmatter schema that a skill broke.
+ * Clients label it in the reader's language; `errors` carries the English.
+ */
+export enum SkillDefinitionIssue {
+  MissingName = 'missing_name',
+  InvalidNameCharacters = 'invalid_name_characters',
+  NameWithoutLetterOrNumber = 'name_without_letter_or_number',
+  MissingSystemPrompt = 'missing_system_prompt',
 }

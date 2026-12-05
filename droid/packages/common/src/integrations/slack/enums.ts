@@ -8,6 +8,19 @@ export enum SlackMessageSource {
 }
 
 /**
+ * A Slack event that can start a Slack automation's run. A config lists the
+ * ones it starts on in `triggerOn`.
+ */
+export enum SlackTriggerEvent {
+  /** A message a person posts. */
+  UserMessages = 'user_messages',
+  /** A message a bot or app posts. */
+  BotMessages = 'bot_messages',
+  /** One of the config's `reactionEmojis` added to a message. */
+  EmojiReactions = 'emoji_reactions',
+}
+
+/**
  * Why a wildcard channel pattern was rejected (see `channelPatterns.ts`).
  */
 export enum SlackChannelPatternError {
@@ -23,4 +36,26 @@ export enum SlackChannelPatternError {
    * and equally `*-*`, which is the same rule with a hyphen in it.
    */
   TooBroad = 'too_broad',
+}
+
+/**
+ * Lifecycle of the Slack app Factory creates for one agent profile.
+ */
+export enum SlackProfileAppState {
+  /** Recorded; Slack has not created the app yet. */
+  Creating = 'creating',
+  /** Slack created the app; it is not installed in the workspace yet. */
+  Created = 'created',
+  /** The install is waiting for a workspace admin to approve it. */
+  PendingApproval = 'pending_approval',
+  /** Installed; the app can receive events and post. */
+  Installed = 'installed',
+  /** A step failed; `stateDetail` names it. A retry resumes from here. */
+  Failed = 'failed',
+  /** Removed from the workspace in Slack; the app itself still exists. */
+  Uninstalled = 'uninstalled',
+  /** Factory is deleting the app in Slack. */
+  Deleting = 'deleting',
+  /** Deleted in Slack and its secrets wiped; a new app may replace it. */
+  Deleted = 'deleted',
 }

@@ -9,7 +9,10 @@ import { logWarn } from '@factory/logging';
 import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { BackgroundTasksFocusReturn } from '@/components/enums';
-import type { BackgroundTaskItem, ToolExecution } from '@/hooks/types';
+import type {
+  BackgroundTaskItem,
+  UseBackgroundTasksParams,
+} from '@/hooks/types';
 import { useBackgroundTasks } from '@/hooks/useBackgroundTasks';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { getI18n } from '@/i18n/index';
@@ -19,10 +22,6 @@ import { getSessionService } from '@/services/SessionService';
 import { truncateLine } from '@/utils/text-utils';
 
 type PanelView = 'collapsed' | 'expanded' | 'detail';
-
-function capitalize(str: string): string {
-  return str.charAt(0).toUpperCase() + str.slice(1);
-}
 
 interface ParsedOutputLine {
   prefix: string;
@@ -117,7 +116,7 @@ function parseOutputLine(raw: string): ParsedOutputLine {
 }
 
 interface BackgroundTasksPanelProps {
-  getToolExecutions: () => Map<string, ToolExecution>;
+  getCalls: UseBackgroundTasksParams['getCalls'];
   isFocused: boolean;
   onFocusReturn: (reason: BackgroundTasksFocusReturn) => void;
   onCancelTool?: (toolId: string) => void;
@@ -128,7 +127,6 @@ interface BackgroundTasksPanelProps {
 }
 
 const DETAIL_MAX_UPDATES = 10;
-const ITEM_PREFIX = 'bash: ';
 
 function formatAge(startTime?: number): string {
   if (!startTime) return '';
@@ -183,7 +181,7 @@ function DetailView({
       return true;
     }
     if (matchKeyboardChord(event, 'kill-task')) {
-      onKill();
+      if (!isKilling) onKill();
       return true;
     }
     return false;
@@ -221,8 +219,7 @@ function DetailView({
     <Box flexDirection="column" marginLeft={1} width={width - 2}>
       <Box>
         <Text color={COLORS.primary} bold>
-          {ITEM_PREFIX}
-          {capitalize(item.label)}
+          {item.label}
         </Text>
         {item.pid && (
           <Text color={COLORS.text.muted}>
@@ -359,7 +356,7 @@ function DetailView({
 }
 
 export function BackgroundTasksPanel({
-  getToolExecutions,
+  getCalls,
   isFocused,
   onFocusReturn,
   onCancelTool,
@@ -368,12 +365,13 @@ export function BackgroundTasksPanel({
   width,
 }: BackgroundTasksPanelProps) {
   const { t } = useTranslation('common');
-  const { items, refresh } = useBackgroundTasks({ getToolExecutions });
+  const { items, refresh } = useBackgroundTasks({ getCalls });
   const hasTasks = items.length > 0;
   useEffect(() => {
     onHasTasksChange?.(hasTasks);
   }, [hasTasks, onHasTasksChange]);
   const [view, setView] = useState<PanelView>('collapsed');
+  const [detailId, setDetailId] = useState<string | null>(null);
   const prevFocusedRef = useRef(false);
 
   // Canonical menu-list selection for the expanded task list. Identity-based,
@@ -386,7 +384,10 @@ export function BackgroundTasksPanel({
       // Re-anchor to the first row whenever focus changes (the old
       // setSelectedIndex(0) on focus gain).
       epoch: isFocused,
-      onSelect: () => setView('detail'),
+      onSelect: (item) => {
+        setDetailId(item.id);
+        setView('detail');
+      },
       onCancel: () => {
         setView('collapsed');
         onFocusReturn(BackgroundTasksFocusReturn.Escape);
@@ -413,13 +414,25 @@ export function BackgroundTasksPanel({
     }
   }, [isFocused, items.length, onFocusReturn]);
 
-  const [isKilling, setIsKilling] = useState(false);
+  // The detail view shows one task by its identity. When that task ends, the
+  // panel returns to the list rather than showing the next task with its kill
+  // key armed.
+  const detailItem =
+    view === 'detail' ? items.find((item) => item.id === detailId) : undefined;
+  if (view === 'detail' && !detailItem) {
+    setView('expanded');
+  }
+
+  // The rows whose stop the session has not answered yet.
+  const [stoppingIds, setStoppingIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
 
   const handleGracefulKill = useCallback(
     (item: BackgroundTaskItem) => {
-      setIsKilling(true);
       const sessionId = getSessionService().getCurrentSessionId();
       if (item.processId && sessionId) {
+        setStoppingIds((ids) => new Set(ids).add(item.id));
         void getTuiDaemonAdapter()
           .killBackgroundProcess(sessionId, item.processId)
           .then(({ killed }) => {
@@ -431,18 +444,18 @@ export function BackgroundTasksPanel({
             });
           })
           .finally(() => {
-            setIsKilling(false);
-            refresh();
-            setView('expanded');
+            setStoppingIds((ids) => {
+              const rest = new Set(ids);
+              rest.delete(item.id);
+              return rest;
+            });
           });
       } else if (item.toolId && onCancelTool) {
         onCancelTool(item.toolId);
-        setIsKilling(false);
         onProcessKilled?.(item.label);
         refresh();
         setView('expanded');
       } else {
-        setIsKilling(false);
         setView('expanded');
       }
     },
@@ -494,14 +507,14 @@ export function BackgroundTasksPanel({
     return null;
   }
 
-  if (view === 'detail' && items[selectedIndex]) {
+  if (detailItem) {
     return (
       <DetailView
-        item={items[selectedIndex]}
+        item={detailItem}
         width={width}
         onBack={() => setView('expanded')}
-        onKill={() => handleGracefulKill(items[selectedIndex])}
-        isKilling={isKilling}
+        onKill={() => handleGracefulKill(detailItem)}
+        isKilling={stoppingIds.has(detailItem.id)}
       />
     );
   }
@@ -520,8 +533,11 @@ export function BackgroundTasksPanel({
           ? ` ${t('common:backgroundTasks.pidLabel', { pid: item.pid })}`
           : '';
         const detailStr = item.detail ? `: ${item.detail}` : '';
+        // A line break is drawn as a space, so it cannot put the row on a
+        // second screen line. Wide characters still can: the cut counts
+        // UTF-16 units.
         const label = truncateLine(
-          `${ITEM_PREFIX}${capitalize(item.label)}${detailStr}${pidStr}`,
+          `${item.label}${detailStr}${pidStr}`.replaceAll('\n', ' '),
           width - 6
         );
 

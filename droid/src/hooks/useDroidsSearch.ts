@@ -62,14 +62,20 @@ export function useDroidsSearch(read: DroidsSearchReader | undefined) {
         if (request.signal.aborted) return;
         requestRef.current = undefined;
         const seen = new Set(droids.map((droid) => droid.sessionId));
+        // A page's row replaces an earlier one with its id, such as a local
+        // match a retry finds on its backend machine.
+        const incoming = new Map(
+          page.droids.map((droid) => [droid.sessionId, droid])
+        );
+        const failed = 'failed' in page;
         update({
           query: text,
-          status: DroidsSearchStatus.Done,
+          status: failed ? DroidsSearchStatus.Failed : DroidsSearchStatus.Done,
           droids: [
-            ...droids,
+            ...droids.map((droid) => incoming.get(droid.sessionId) ?? droid),
             ...page.droids.filter((droid) => !seen.has(droid.sessionId)),
           ],
-          cursors: page.cursors,
+          cursors: failed ? cursors : page.cursors,
         });
       },
       () => {

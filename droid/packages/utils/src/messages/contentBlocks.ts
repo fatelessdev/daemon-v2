@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { TOOL_RESULT_ERROR_PREFIX } from '@factory/common/sessionV2';
 import {
   buildUserMessageContentBlocks as buildUserMessageContentBlocksImpl,
   getToolResultBlocks as getToolResultBlocksImpl,
@@ -11,7 +12,10 @@ import {
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { MessageContentBlockType } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  isVisibleProgressUpdate,
+  MessageContentBlockType,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   ScriptRunResultSchema,
   TOOL_LLM_ID_SCRIPT,
@@ -21,7 +25,7 @@ import { logWarn } from '@factory/logging';
 
 import { isRecord } from '../json';
 
-import type { ToolResultImagePolicy } from './types';
+import type { ToolResultImagePolicy, VisibleContentPart } from './types';
 import type {
   Base64ImageSource,
   ContentBlock,
@@ -153,6 +157,36 @@ function isNonEmptyTextBlock(block: ContentBlock): block is TextBlock {
   );
 }
 
+/**
+ * A message's visible content in order: text blocks as answer parts (blank
+ * ones included, for callers that join them verbatim) and visible progress
+ * updates as notes. `hasAnswerText` says whether any answer part has
+ * non-blank text; notes stand in for the answer only when it is false.
+ */
+export function getVisibleContent(
+  blocks: readonly {
+    type?: string;
+    text?: string;
+    thinking?: string;
+    progressUpdate?: boolean;
+  }[]
+): { parts: VisibleContentPart[]; hasAnswerText: boolean } {
+  const parts: VisibleContentPart[] = [];
+  let hasAnswerText = false;
+  for (const block of blocks) {
+    if (
+      block.type === MessageContentBlockType.Text &&
+      typeof block.text === 'string'
+    ) {
+      parts.push({ kind: 'answer', text: block.text });
+      hasAnswerText ||= block.text.trim() !== '';
+    } else if (isVisibleProgressUpdate(block) && block.thinking) {
+      parts.push({ kind: 'note', text: block.thinking });
+    }
+  }
+  return { parts, hasAnswerText };
+}
+
 export function hasUsableTextContent(content: ContentBlock[]): boolean {
   return content.some(isNonEmptyTextBlock);
 }
@@ -220,6 +254,20 @@ export function stripSystemReminders(text: string): string {
 }
 
 /**
+ * `message` as the text of a failed tool result: under the `Error:` envelope,
+ * which is what a reload reads as error-ness. Idempotent, so it is safe at any
+ * boundary: a producer that already shaped its own text (an MCP server's
+ * message, a recorded result) keeps its one envelope instead of gaining a
+ * second. Enveloping twice is the failure this prevents, not a second
+ * producer.
+ */
+export function toolResultErrorMessage(message: string): string {
+  return message.startsWith(TOOL_RESULT_ERROR_PREFIX)
+    ? message
+    : `${TOOL_RESULT_ERROR_PREFIX} ${message}`;
+}
+
+/**
  * What a person sees for a tool result, on every surface: the tool's own
  * text, trimmed. A result's content carries nothing meant for the model
  * alone; that guidance travels beside it as the block's `modelContent`, so no
@@ -271,31 +319,22 @@ const PersistedScriptRunResultSchema = z.union([
 ]);
 
 /**
- * Parses the final Script result retained in a transcript: its snapshot, or
- * `{ status: 'completed' }` for a run that ends on its closing line.
+ * One text as a Script run's result: `{ status: 'completed' }` for its
+ * closing line, else its snapshot, with or without the `Error:` prefix
+ * ToolExecutor stores a failed snapshot under.
  */
-export function parsePersistedScriptRunResultContent(
-  content: ToolResultBlock['content'] | null | undefined
-) {
-  const text =
-    typeof content === 'string'
-      ? content
-      : Array.isArray(content)
-        ? [...content]
-            .reverse()
-            .find(
-              (block): block is TextBlock =>
-                block.type === MessageContentBlockType.Text
-            )?.text
-        : undefined;
-  if (text !== undefined && SCRIPT_COMPLETED_LINE.test(text)) {
+function parseScriptRunResultText(text: string) {
+  if (SCRIPT_COMPLETED_LINE.test(text)) {
     return { status: 'completed' as const };
   }
-  if (!text?.includes('"toolCallId"') || !text.includes('"status"')) {
+  const json = text.startsWith(TOOL_RESULT_ERROR_PREFIX)
+    ? text.slice(TOOL_RESULT_ERROR_PREFIX.length)
+    : text;
+  if (!json.includes('"toolCallId"') || !json.includes('"status"')) {
     return undefined;
   }
   try {
-    const parsed = PersistedScriptRunResultSchema.safeParse(JSON.parse(text));
+    const parsed = PersistedScriptRunResultSchema.safeParse(JSON.parse(json));
     return parsed.success ? parsed.data : undefined;
   } catch (error) {
     if (error instanceof SyntaxError) return undefined;
@@ -303,6 +342,52 @@ export function parsePersistedScriptRunResultContent(
   }
 }
 
+type ScriptRunResultReading = NonNullable<
+  ReturnType<typeof parseScriptRunResultText>
+>;
+
+/** Whether text is exactly one system-reminder block authored by the CLI. */
+export function isStandaloneSystemReminderText(text: string): boolean {
+  return (
+    text.startsWith(SYSTEM_REMINDER_START) && text.endsWith(SYSTEM_REMINDER_END)
+  );
+}
+
+/**
+ * The text a Script result's lifecycle is read from, with its index: a
+ * string as it is (index -1), or its last text block, which every Script
+ * result ends on (its closing line, status line or snapshot), whatever an
+ * earlier block says. Released readers take the same block, so nothing is
+ * ever written after it.
+ */
+function scriptLifecycleText(
+  content: ToolResultBlock['content'] | null | undefined
+): { text: string; index: number } | undefined {
+  if (typeof content === 'string') return { text: content, index: -1 };
+  if (!Array.isArray(content)) return undefined;
+  for (let index = content.length - 1; index >= 0; index -= 1) {
+    const block = content[index];
+    if (block?.type === MessageContentBlockType.Text) {
+      return { text: block.text, index };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Parses the final Script result retained in a transcript: its snapshot, or
+ * `{ status: 'completed' }` for a run that ends on its closing line, read
+ * from its lifecycle text. A result whose lifecycle text is neither is not a
+ * Script result.
+ */
+export function parsePersistedScriptRunResultContent(
+  content: ToolResultBlock['content'] | null | undefined
+): ScriptRunResultReading | undefined {
+  const lifecycle = scriptLifecycleText(content);
+  return lifecycle === undefined
+    ? undefined
+    : parseScriptRunResultText(lifecycle.text);
+}
 /** Recognizes Script results retained in transcripts. */
 export function isCanonicalScriptRunResultContent(
   content: ToolResultBlock['content'] | null | undefined
@@ -405,9 +490,10 @@ export function isScriptLifecycleToolName(toolName: string): boolean {
  * Normalize a Script or WaitForScript result for progress comparison: the
  * current terminal envelope's IDs, the Script's own log file and result
  * handles named in its output, and the wall-clock figures on its status or
- * progress line. Payload IDs, background tasks, artifact paths, and the
- * pending-call count remain significant; callers must keep the original
- * content for model-visible output and persistence.
+ * progress line, read from the lifecycle text (`scriptLifecycleText`).
+ * Payload IDs, background tasks, artifact paths, and the pending-call count
+ * remain significant; callers must keep the original content for
+ * model-visible output and persistence.
  */
 export function normalizeScriptProgressContent({
   toolUse,
@@ -417,14 +503,9 @@ export function normalizeScriptProgressContent({
   content: NonNullable<ToolResultBlock['content']>;
 }): NonNullable<ToolResultBlock['content']> {
   if (!isScriptLifecycleToolName(toolUse.name)) return content;
-  const lastBlock = typeof content === 'string' ? undefined : content.at(-1);
-  const text =
-    typeof content === 'string'
-      ? content
-      : lastBlock?.type === MessageContentBlockType.Text
-        ? lastBlock.text
-        : undefined;
-  if (text === undefined) return content;
+  const lifecycle = scriptLifecycleText(content);
+  if (lifecycle === undefined) return content;
+  const { text, index: lifecycleIndex } = lifecycle;
   const snapshot = normalizeTerminalSnapshot(text, toolUse.id);
   if (
     snapshot === undefined &&
@@ -440,7 +521,7 @@ export function normalizeScriptProgressContent({
   const label = `Script Output from ${toolUse.id}`;
   return content.map((block, index) => {
     if (block.type !== MessageContentBlockType.Text) return block;
-    if (snapshot !== undefined && index === content.length - 1) {
+    if (snapshot !== undefined && index === lifecycleIndex) {
       return { ...block, text: snapshot };
     }
     const unlabeled =

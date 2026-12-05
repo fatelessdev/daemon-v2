@@ -1,11 +1,10 @@
-import { listBackendSessionMessages, readBackendSession } from '@/api/sessions';
+import { listBackendSessionMessages } from '@/api/sessions';
 import { getRemoteComputerDaemonService } from '@/services/daemon/RemoteComputerDaemonService';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { scopedToOwner } from '@/services/droids-view/droidState';
 import { getLiveRemoteSessionStore } from '@/services/droids-view/LiveRemoteSessionStore';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import { getRoutableMachines } from '@/services/machines/utils';
-import { isMissionsV2TuiFlagEnabled } from '@/services/mission/missionV2Access';
 import {
   listLocalMissionRoster,
   listMissionRoster,
@@ -23,8 +22,10 @@ import {
   saveMissionPreviews,
 } from '@/services/mission-v2/previewCache';
 import { MissionRosterStore } from '@/services/mission-v2/rosterStore';
-import { resolveMissionV2Identity } from '@/services/mission-v2/session';
-import type { MissionRosterStoreDeps } from '@/services/mission-v2/types';
+import type {
+  MissionRosterFallback,
+  MissionRosterStoreDeps,
+} from '@/services/mission-v2/types';
 import { createChangeSignal } from '@/utils/changeSignal';
 
 /**
@@ -106,10 +107,14 @@ export class MissionRosterStores {
  */
 const getAdapterRosterStores = scopedToOwner(
   () => getTuiDaemonAdapter(),
-  (adapter) =>
-    new MissionRosterStores({
+  (adapter) => {
+    const fallback: MissionRosterFallback = {
+      backend: new Map(),
+      local: new Map(),
+    };
+    return new MissionRosterStores({
       listRoster: (identity, sessionMachineId) =>
-        listMissionRoster(identity, { machineId: sessionMachineId }),
+        listMissionRoster(identity, { machineId: sessionMachineId, fallback }),
       readLead: readMissionLead,
       listLocalRoster: listLocalMissionRoster,
       readAgentCwds: readMissionAgentCwds,
@@ -132,12 +137,14 @@ const getAdapterRosterStores = scopedToOwner(
       getHostComputerId: () =>
         getMachineInventory().getState().hostComputer?.id,
       getLiveSessions: getLiveRemoteSessionStore,
+      activity: adapter.getActivityStore(),
       holdConnections: (machineIds) =>
         getRemoteComputerDaemonService().holdMissionConnections(machineIds),
       loadPreviews: loadMissionPreviews,
       savePreviews: saveMissionPreviews,
       getMachines: () => getRoutableMachines(getMachineInventory().getState()),
-    })
+    });
+  }
 );
 
 export function getMissionRosterStores(): MissionRosterStores {
@@ -146,21 +153,4 @@ export function getMissionRosterStores(): MissionRosterStores {
 
 export function getMissionRosterStore(missionId: string): MissionRosterStore {
   return getAdapterRosterStores().get(missionId);
-}
-
-/**
- * Starts listing the mission of a session on another computer that a launch
- * resumes, from the tags its backend row carries, so the roster lists while
- * that computer connects and the session loads. Nothing outside a mission.
- */
-export async function primeMissionRoster(
-  sessionId: string,
-  machineId: string
-): Promise<void> {
-  if (!isMissionsV2TuiFlagEnabled()) return;
-  const row = await readBackendSession(sessionId);
-  const identity = resolveMissionV2Identity(row?.tags ?? undefined, sessionId);
-  if (identity) {
-    getMissionRosterStore(identity.missionId).prime(identity, machineId);
-  }
 }

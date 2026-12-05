@@ -1,7 +1,13 @@
 /** What an exit envelope asks the courier to deliver. */
 export enum ExitEnvelopeKind {
-  /** One HTTP POST, already serialized by its owner. */
+  /** One HTTP POST to a Factory collector, already serialized by its owner. */
   Http = 'http',
+  /**
+   * One HTTP POST to the customer collector, sealed with what configured
+   * that collector. A kind of its own, so a courier that knows no source to
+   * check counts the line unparseable instead of delivering it.
+   */
+  CustomerHttp = 'customer-http',
   /** Cloud sync requests the backend has not acknowledged. */
   CloudSync = 'cloud-sync',
   /** A child process tree still running when its owner exited. */
@@ -24,8 +30,10 @@ export enum ExitDestination {
   /** The product-metrics collector. */
   ProductMetrics = 'product-metrics',
   /**
-   * The customer collector, resolved as the customer telemetry client
-   * resolves it: the organization's managed settings, else the environment.
+   * The customer collector, resolved at delivery as a customer telemetry
+   * client built then would resolve it: from the telemetry block of the
+   * org settings the courier's process loads, or from the environment
+   * alone when they hold none.
    */
   CustomerTraces = 'customer-traces',
   CustomerMetrics = 'customer-metrics',
@@ -42,7 +50,12 @@ export enum ExitSpoolOperation {
 /** What became of one spooled envelope, as a courier reports it. */
 export enum ExitDeliveryOutcome {
   Delivered = 'delivered',
-  /** Too old, from another organization, or refused by the server. */
+  /**
+   * Too old, from another organization, refused by the server, Factory
+   * telemetry that consent now denies, customer telemetry sealed under a
+   * source that configures no usable collector in the courier's process, or
+   * a reap of which nothing shows as the processes handed over.
+   */
   Dropped = 'dropped',
   /** Undelivered at the courier's deadline and sealed for the next one. */
   Requeued = 'requeued',

@@ -2,12 +2,11 @@ import chalk from 'chalk';
 
 import { calculateFactoryTokenUsage } from '@factory/utils/usage';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { SlashCommand, CommandContext, CommandResult } from '@/commands/types';
 import { getI18n } from '@/i18n';
 import { getTuiModelConfig } from '@/models/config';
 import { PaneKind } from '@/panes/enums';
-import { getSessionService } from '@/services/SessionService';
-import { getSessionTokenUsage } from '@/utils/getSessionTokenUsage';
 import { formatCompactNumber } from '@/utils/tokenFormatting';
 import { canViewTokenUsage } from '@/utils/tokenUsageVisibility';
 
@@ -48,10 +47,10 @@ export const costCommand: SlashCommand = {
       return { handled: true };
     }
 
-    // Get token usage from SSM (daemon flow) with SessionService fallback
-    const tokenUsage = getSessionTokenUsage();
+    const session = getCommandSession(context);
+    const tokenUsage = session.getTokenUsage();
 
-    const modelConfig = getTuiModelConfig(getSessionService().getModel());
+    const modelConfig = getTuiModelConfig(session.getModelId());
     const factoryCreditUsageEstimate =
       tokenUsage.factoryCredits && tokenUsage.factoryCredits > 0
         ? tokenUsage.factoryCredits

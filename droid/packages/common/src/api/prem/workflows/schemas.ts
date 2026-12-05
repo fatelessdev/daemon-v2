@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { wireRole } from '@factory/droid-sdk-core/protocol/shared/wire-role';
+
 import {
   PrivateWorkflowKey,
   WorkflowIntakeKind,
@@ -92,3 +94,27 @@ export const WorkflowListResponseSchema = z
     schedules: z.array(WorkflowScheduleResponseSchema).max(50),
   })
   .strict();
+
+/** What the installation operator reads to keep each draining build's workers. */
+export const WorkflowBuildsStatusResponseSchema = wireRole(
+  z.object({
+    schemaVersion: z.literal(1),
+    builds: z.array(
+      z.object({
+        buildDigest: z.string(),
+        state: z.string(),
+        /** Images whose workers registered the build, newest last. */
+        imageDigests: z.array(z.string()),
+        /** A build's recorded qualification progress and result, if available. */
+        qualification: z
+          .object({
+            status: z.string(),
+            reason: z.string().nullable(),
+            finishedAt: z.string().nullable(),
+          })
+          .nullable(),
+      })
+    ),
+  }),
+  'write'
+);

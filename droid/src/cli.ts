@@ -21,13 +21,14 @@ import {
   getStartupTraceRecorder,
 } from '@factory/logging/tracing/startup';
 
+import { registerDroidCommandGroups } from '@/droid-commands/groups';
+import { registerCommand as registerAutomationCmd } from '@/entrypoints/automation/command';
 import { makeCommand as makeComputerCmd } from '@/entrypoints/computer/command';
 import { makeCommand as makeDaemonCmd } from '@/entrypoints/daemon/command';
 import { registerCommand as registerDatasetCmd } from '@/entrypoints/dataset/command';
 import { makeCommand as makeDoctorCmd } from '@/entrypoints/doctor/command';
 import { makeCommand as makeExecCmd } from '@/entrypoints/exec/command';
 import { makeCommand as makeExitCourierCmd } from '@/entrypoints/exit-courier/command';
-import { registerCommand as registerExperimentsCmd } from '@/entrypoints/experiments/command';
 import { makeCommand as makeMcpCmd } from '@/entrypoints/mcp/command';
 import { makeCommand as makePluginCmd } from '@/entrypoints/plugin/command';
 import { makeCommand as makePullRequestCmd } from '@/entrypoints/pull-request/command';
@@ -35,7 +36,6 @@ import { makeCommand as makeRecordTriageInputCmd } from '@/entrypoints/record-tr
 import { makeCommand as makeRulesCmd } from '@/entrypoints/rules/command';
 import { makeCommand as makeSearchCmd } from '@/entrypoints/search/command';
 import { makeCommand as makeSessionIndexRefreshCmd } from '@/entrypoints/session-index-refresh/command';
-import { makeCommand as makeSoftwareFactoryCmd } from '@/entrypoints/software-factory/command';
 import { registerCommand as registerSpaceCmd } from '@/entrypoints/space/command';
 import { makeCommand as makeStatuslineProbeCmd } from '@/entrypoints/statusline-probe/command';
 import {
@@ -48,7 +48,10 @@ import { makeCommand as makeWikiReadCmd } from '@/entrypoints/wiki-read/command'
 import { makeCommand as makeWikiSearchCmd } from '@/entrypoints/wiki-search/command';
 import { makeCommand as makeWikiUploadCmd } from '@/entrypoints/wiki-upload/command';
 import { loadCliDotenv } from '@/utils/cliDotenv';
-import { launchPathReader } from '@/utils/commanderParsers';
+import {
+  inheritedSettingsPath,
+  launchPathReader,
+} from '@/utils/commanderParsers';
 import { setLaunchArgv, setResolvedSubcommand } from '@/utils/startupProcess';
 import { drainStdio, trackStdioWrites } from '@/utils/stdioDrain';
 import type { LaunchPathReader } from '@/utils/types';
@@ -57,11 +60,14 @@ const program = new Command();
 
 /**
  * `launchArgv` is the command line as the run is launched from the current
- * directory: the scan reads `--settings` from it, and the sealed child is
- * re-executed with it.
+ * directory, which the sealed child is re-executed with.
+ * `runtimeSettingsPathInput` is the `--settings` dispatch parsed: the scan
+ * reads with it now, and the supervisor is handed it and reads with it again
+ * each time it refreshes the policy.
  */
 async function ensureWholeProcessSandboxBeforeEntrypoint(
-  launchArgv: string[]
+  launchArgv: string[],
+  runtimeSettingsPathInput: string | undefined
 ): Promise<void> {
   loadCliDotenv();
   await import('@/api/init');
@@ -71,7 +77,7 @@ async function ensureWholeProcessSandboxBeforeEntrypoint(
   } = await import('@/sandbox/wholeProcessSandboxSettings');
   const { UnreadableSettingsFileError } = await import('@/utils/errors');
   const sandboxSettings = await loadWholeProcessSandboxBootstrapSettings({
-    argv: launchArgv.slice(2),
+    runtimeSettingsPathInput,
   }).catch(async (error: unknown) => {
     if (!(error instanceof UnreadableSettingsFileError)) throw error;
     process.stderr.write(
@@ -91,7 +97,10 @@ async function ensureWholeProcessSandboxBeforeEntrypoint(
 
   const { ensureWholeProcessSandbox } =
     await import('@/sandbox/wholeProcessSandbox');
-  await ensureWholeProcessSandbox(sandboxSettings, { argv: launchArgv });
+  await ensureWholeProcessSandbox(sandboxSettings, {
+    argv: launchArgv,
+    runtimeSettingsPathInput,
+  });
 }
 
 /** The dispatch chain, root first. */
@@ -308,9 +317,8 @@ function anchorLaunchValue(
 
 /**
  * Anchors every path `command` read for one of its options marked with
- * `markLaunchPath`, in the parsed option and in its argv token. Commander
- * keeps the last value of a repeated option, and every value of a variadic
- * one in the order read, so those are the tokens anchored.
+ * `markLaunchPath`, in the parsed option and in its argv token. Anchor the
+ * last occurrence of the value Commander kept, or every variadic value.
  */
 function anchorLaunchPaths(
   argv: string[],
@@ -320,10 +328,13 @@ function anchorLaunchPaths(
   for (const option of command.options) {
     const reader = launchPathReader(option);
     if (reader === undefined) continue;
-    const read = values.filter((value) => value.option === option);
+    const parsed: unknown = command.getOptionValue(option.attributeName());
+    const read = values.filter(
+      (value) =>
+        value.option === option && (option.variadic || value.typed === parsed)
+    );
     const kept = option.variadic ? read : read.slice(-1);
     if (kept.length === 0) continue;
-    const parsed: unknown = command.getOptionValue(option.attributeName());
     const paths: unknown[] =
       option.variadic && Array.isArray(parsed) ? parsed : [parsed];
     const anchored = kept.map((value, position) =>
@@ -371,6 +382,17 @@ function anchorLaunchArguments(
   }
 }
 
+/**
+ * The command line dispatch parses. Commander answers `help <command>`
+ * itself, skipping the dispatch hooks that gate a flagged command and mount
+ * a droid command group, so it takes the `<command> --help` path instead.
+ */
+function dispatchArgv(): string[] {
+  return process.argv[2] === 'help'
+    ? [...process.argv.slice(0, 2), ...process.argv.slice(3), '--help']
+    : [...process.argv];
+}
+
 /** The `--cwd` dispatch could not enter, as resolved, and why. */
 interface RequestedWorkingDirectoryFailure {
   path: string;
@@ -398,7 +420,7 @@ function enterRequestedWorkingDirectory(actionCommand: Command): {
   argv: string[];
   failure?: RequestedWorkingDirectoryFailure;
 } {
-  const argv = [...process.argv];
+  const argv = dispatchArgv();
   const chain = dispatchChain(actionCommand);
   const given = (name: string): boolean =>
     chain.some((command) => command.getOptionValueSource(name) === 'cli');
@@ -462,10 +484,10 @@ program.addCommand(makeComputerCmd());
 program.addCommand(makeDoctorCmd());
 
 // Hidden commands
-registerExperimentsCmd(program);
+registerDroidCommandGroups(program);
 registerDatasetCmd(program);
-program.addCommand(makeSoftwareFactoryCmd(), { hidden: true });
 registerSpaceCmd(program);
+registerAutomationCmd(program);
 program.addCommand(makePullRequestCmd(), { hidden: true });
 program.addCommand(makeWikiReadCmd(), { hidden: true });
 program.addCommand(makeWikiSearchCmd(), { hidden: true });
@@ -558,7 +580,10 @@ export async function runCli(): Promise<void> {
             : String(cwdFailure.cause);
         program.error(`${message}\n${reason}`);
       }
-      await ensureWholeProcessSandboxBeforeEntrypoint(launchArgv);
+      await ensureWholeProcessSandboxBeforeEntrypoint(
+        launchArgv,
+        inheritedSettingsPath(actionCommand)
+      );
       recorder.endOperation(sandboxId, {
         outcome: StartupOperationOutcome.Success,
       });
@@ -571,7 +596,7 @@ export async function runCli(): Promise<void> {
   });
 
   try {
-    await program.parseAsync(process.argv);
+    await program.parseAsync(dispatchArgv());
     // Route the natural-exit path through the shutdown coordinator so pending
     // telemetry/customer-metrics flushes complete and the event loop drains.
     // TUI/exec/daemon either never resolve parseAsync or call exitWithCode

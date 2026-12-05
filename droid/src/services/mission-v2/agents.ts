@@ -1,14 +1,25 @@
 import { BackendRoute } from '@factory/common/api/backend';
 import {
   DroidExecutionStatus,
+  MissionAgentArchive,
   MissionAgentAttentionKind,
   MissionV2SessionKind,
 } from '@factory/common/session';
-import { isOneEditApart } from '@factory/droid-core/tools/definitions/cli/script';
-import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
+import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  decodeDisplayState,
+  DroidWorkingState,
+  type DroidDisplayState,
+} from '@factory/droid-sdk-core/protocol/droid';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
 import { logWarn } from '@factory/logging';
-import { MetaError } from '@factory/logging/errors';
+import { isFetchErrorWithStatus, MetaError } from '@factory/logging/errors';
 import { withTimeout } from '@factory/utils/function';
+import {
+  getMissionAgentMachineLabel,
+  getMissionAgentTemplateId,
+  matchMissionSessionIds,
+} from '@factory/utils/mission';
 import { promisePool } from '@factory/utils/promise';
 import {
   getMissionV2SessionTagMetadata,
@@ -31,10 +42,8 @@ import {
   RemoteCallSource,
   RemoteCallTarget,
 } from '@/services/droids-view/enums';
-import { MachineKind } from '@/services/machines/enums';
+import { readSessionMachineResolver } from '@/services/machines/locate';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
-import type { MachineEntry } from '@/services/machines/types';
-import { createRemoteMachineResolver } from '@/services/machines/utils';
 import {
   MISSION_AGENT_READ_CONCURRENCY,
   MISSION_AGENT_SETTINGS_READ_TIMEOUT_MS,
@@ -54,12 +63,14 @@ import {
   canListMissionSessionsElsewhere,
   getMissionStorageMode,
 } from '@/services/mission-v2/mode';
+import { getMissionMachineId } from '@/services/mission-v2/roster';
 import { missionAgentAttentionKind } from '@/services/mission-v2/session';
 import type {
   ListedMissionV2Session,
   MissionAgentRosterEntry,
   MissionAgentTarget,
   MissionLeadListing,
+  MissionRosterFallback,
   MissionRosterListing,
   MissionV2SessionsController,
   RemoteMissionV2Leads,
@@ -69,40 +80,46 @@ import { getSessionService } from '@/services/SessionService';
 import { getTaskInvocationByChildSessionId } from '@/services/task-invocations/taskInvocationStore';
 
 import type { Computer } from '@factory/common/api/v0/computers';
-import type {
-  MissionV2AgentModelSettings,
-  MissionV2SessionTagMetadata,
-} from '@factory/common/session';
+import type { ChildSession } from '@factory/common/api/v0/sessions';
+import type { MissionV2SessionTagMetadata } from '@factory/common/session';
 import type { DaemonSessionController } from '@factory/daemon-sdk';
 import type {
   DaemonAvailableSessionInfo,
   DaemonListAvailableSessionsRequestParams,
   DaemonOpenedSessionInfo,
 } from '@factory/droid-sdk-core/protocol/daemon';
+import type { MissionV2AgentModelSettings } from '@factory/droid-sdk-core/protocol/session';
 
 /** The daemon's largest session page. */
 const DAEMON_SESSION_PAGE_SIZE = 100;
 
 /**
  * Every session a daemon lists for `params`, following its cursors so the
- * result is not capped at one page. `machineId` names a remote daemon in the
- * error for a bad cursor.
+ * result is not capped at one page. When `sessionIds` are supplied, stop as
+ * soon as every requested row has been found. `machineId` names a remote
+ * daemon in the error for a bad cursor.
  */
 export async function listAllAvailableSessions(
   controller: Pick<DaemonSessionController, 'listAvailableSessions'>,
   params: Omit<DaemonListAvailableSessionsRequestParams, 'limit' | 'endBefore'>,
-  { machineId }: { machineId?: string } = {}
+  {
+    machineId,
+    sessionIds,
+  }: { machineId?: string; sessionIds?: ReadonlySet<string> } = {}
 ): Promise<DaemonAvailableSessionInfo[]> {
   const sessions: DaemonAvailableSessionInfo[] = [];
+  const missing = sessionIds && new Set(sessionIds);
   let endBefore: number | undefined;
-  for (;;) {
+  while (!missing || missing.size > 0) {
     const page = await controller.listAvailableSessions({
       ...params,
       limit: DAEMON_SESSION_PAGE_SIZE,
       ...(endBefore === undefined ? {} : { endBefore }),
     });
-    sessions.push(...page.sessions);
-    if (!page.hasMore) return sessions;
+    for (const row of page.sessions) {
+      if (!missing || missing.delete(row.sessionId)) sessions.push(row);
+    }
+    if (!page.hasMore || missing?.size === 0) break;
     if (
       page.nextCursor === undefined ||
       (endBefore !== undefined && page.nextCursor >= endBefore)
@@ -113,6 +130,7 @@ export async function listAllAvailableSessions(
     }
     endBefore = page.nextCursor;
   }
+  return sessions;
 }
 
 /**
@@ -135,7 +153,8 @@ export function getOpenedSessionParentId(
  * machine's, or another machine's through `remoteController`.
  */
 export async function listDaemonMissionV2Sessions(
-  remoteController?: MissionV2SessionsController
+  remoteController?: MissionV2SessionsController,
+  activeCandidates?: ReadonlySet<string>
 ): Promise<ListedMissionV2Session[]> {
   const controller =
     remoteController ??
@@ -147,6 +166,7 @@ export async function listDaemonMissionV2Sessions(
         Pick<
           DaemonOpenedSessionInfo,
           | 'workingState'
+          | 'activity'
           | 'pendingPermissionRequestCount'
           | 'pendingAskUserRequestCount'
         >
@@ -154,10 +174,19 @@ export async function listDaemonMissionV2Sessions(
   >();
   // Only Missions 2.0 sessions carry the tag the roster keys on, so the
   // daemon pages those alone instead of every session on disk.
-  for (const session of await listAllAvailableSessions(controller, {
-    includeArchived: true,
-    filter: { missionSessions: true, missionVersion: 'v2' },
-  })) {
+  // A hosted roster already knows its membership. Open workers need only
+  // the live read; the catalog carries restored prompts for closed workers.
+  const opened = activeCandidates && (await controller.listOpenedSessions({}));
+  const missing = activeCandidates && new Set(activeCandidates);
+  for (const row of opened ?? []) missing?.delete(row.sessionId);
+  for (const session of await listAllAvailableSessions(
+    controller,
+    {
+      includeArchived: !activeCandidates,
+      filter: { missionSessions: true, missionVersion: 'v2' },
+    },
+    { sessionIds: missing }
+  )) {
     sessions.set(session.sessionId, session);
   }
 
@@ -165,17 +194,19 @@ export async function listDaemonMissionV2Sessions(
   // an archived session's included: one archived with `force` can still run.
   const live = new Set<string>();
   // An agent whose own turn ended still works while a direct Task child runs.
-  const childWorkingStates = new Map<string, DroidWorkingState[]>();
-  for (const session of await controller.listOpenedSessions({
-    includeArchived: true,
-  })) {
+  const childWorkingStates = new Map<string, DroidDisplayState[]>();
+  for (const session of opened ??
+    (await controller.listOpenedSessions({
+      includeArchived: true,
+    }))) {
     live.add(session.sessionId);
     const parentSessionId = getOpenedSessionParentId(session);
     if (parentSessionId !== undefined) {
       const states = childWorkingStates.get(parentSessionId) ?? [];
-      states.push(session.workingState);
+      states.push(decodeDisplayState(session.workingState, session.activity));
       childWorkingStates.set(parentSessionId, states);
     }
+    if (activeCandidates && !activeCandidates.has(session.sessionId)) continue;
     sessions.set(session.sessionId, {
       ...sessions.get(session.sessionId),
       ...session,
@@ -194,7 +225,9 @@ export async function listDaemonMissionV2Sessions(
         ? (childWorkingStates.get(session.sessionId) ?? [])
         : [];
     const workingState = rollUpChildWorkingState(
-      session.workingState,
+      session.workingState === undefined
+        ? undefined
+        : decodeDisplayState(session.workingState, session.activity),
       children
     );
     const childAwaitsPermission = children.includes(
@@ -222,20 +255,31 @@ export async function listDaemonMissionV2Sessions(
     return [
       {
         identity,
-        archived: session.archivedAt !== undefined,
+        archivedAt: session.archivedAt ? Date.parse(session.archivedAt) : null,
         open: live.has(session.sessionId),
         entry: {
           sessionId: session.sessionId,
           title: session.title?.trim() || null,
           computerId: null,
+          templateId:
+            identity?.kind === MissionV2SessionKind.Agent
+              ? identity.templateId
+              : undefined,
+          machineLabel:
+            identity?.kind === MissionV2SessionKind.Agent
+              ? identity.machineLabel
+              : undefined,
           pullRequestArtifacts: getPullRequestArtifacts(session.artifacts),
           cwd: session.cwd ?? null,
+          // Waiting on background work runs to the model; only the TUI's
+          // roster tells the wait apart.
           status:
             workingState === undefined
               ? null
               : workingState === DroidWorkingState.Idle
                 ? DroidExecutionStatus.Idle
                 : DroidExecutionStatus.Running,
+          ...(workingState !== undefined && { workingState }),
           // A child's permission wait outranks the agent's own question.
           waitingOn: childAwaitsPermission
             ? MissionAgentAttentionKind.Permission
@@ -248,47 +292,10 @@ export async function listDaemonMissionV2Sessions(
           createdAt:
             session.createdAt === undefined ? null : session.createdAt * 1_000,
           updatedAt: session.updatedAt * 1_000,
-          ...(session.archivedAt !== undefined && { archived: true as const }),
         },
       },
     ];
   });
-}
-
-/**
- * The other machine a Missions 2.0 session's backend row runs on: the
- * inventory's computer for its host, as a row may carry only a host id, else
- * its recorded computer, which may be unlisted like a mission agent's.
- * Undefined for a session on this machine, including a row from this host
- * that still names a computer this machine was registered as before.
- */
-function buildMissionMachineResolver(
-  machines: readonly MachineEntry[],
-  localComputerId: string | undefined
-): (row: BackendSessionRow) => string | undefined {
-  const localHostId = machines.find(
-    ({ kind }) => kind === MachineKind.ThisMachine
-  )?.computer?.hostId;
-  const resolveListed = createRemoteMachineResolver(machines);
-  return (row) => {
-    if (row.hostId && row.hostId === localHostId) return undefined;
-    const machineId = resolveListed(row) ?? row.computerId ?? undefined;
-    return machineId === localComputerId ? undefined : machineId;
-  };
-}
-
-export async function createMissionMachineResolver(): Promise<
-  (row: BackendSessionRow) => string | undefined
-> {
-  const inventory = getMachineInventory();
-  const [localComputerId] = await Promise.all([
-    getMissionLocalComputerId(),
-    inventory.ensureLoaded(),
-  ]);
-  return buildMissionMachineResolver(
-    inventory.getState().machines,
-    localComputerId
-  );
 }
 
 interface BackendMissionV2LeadRow {
@@ -296,18 +303,27 @@ interface BackendMissionV2LeadRow {
   missionId: string;
 }
 
-/** Pages the backend's leads until `isDone` holds for those so far, or to the end. */
+/**
+ * Pages the backend's live or archived leads until `isDone` holds for those
+ * so far, or to the end. Each list is one archive state; a row the other
+ * list hands back, as a late archive can, stays out.
+ */
 async function pageBackendMissionV2LeadRows(
+  archived: boolean,
   isDone: (leads: readonly BackendMissionV2LeadRow[]) => boolean
 ): Promise<BackendMissionV2LeadRow[]> {
   const leads: BackendMissionV2LeadRow[] = [];
   for (let cursor: string | null = null; ;) {
-    const page = await listBackendSessionPage({ cursor, missionV2: true });
+    const page = await listBackendSessionPage({
+      cursor,
+      missionV2: true,
+      archived,
+    });
     for (const row of page.rows) {
       const pointer = getMissionV2SessionTagPointer(row.tags);
       if (
         pointer?.kind === MissionV2SessionKind.Orchestrator &&
-        row.archivedAt === undefined
+        Boolean(row.archivedAt) === archived
       ) {
         leads.push({ row, missionId: pointer.missionId });
       }
@@ -317,23 +333,32 @@ async function pageBackendMissionV2LeadRows(
   }
 }
 
-let leadRowsInFlight: Promise<readonly BackendMissionV2LeadRow[]> | undefined;
+const leadRowsInFlight = new Map<
+  boolean,
+  Promise<readonly BackendMissionV2LeadRow[]>
+>();
 
 /**
- * The unarchived Missions 2.0 leads among the backend's rows, newest first,
- * with their missions. A caller that starts while a full listing pages shares
- * it. Given `isDone`, a new listing stops at the first page after which the
- * leads so far satisfy it, and isn't shared, as it may be partial.
+ * The Missions 2.0 leads among the backend's rows in one archive state,
+ * newest first, with their missions. A caller that starts while a full
+ * listing of that state pages shares it. Given `isDone`, a new listing stops
+ * at the first page after which the leads so far satisfy it, and isn't
+ * shared, as it may be partial.
  */
 function listBackendMissionV2LeadRows(
+  archived: boolean,
   isDone?: (leads: readonly BackendMissionV2LeadRow[]) => boolean
 ): Promise<readonly BackendMissionV2LeadRow[]> {
-  if (leadRowsInFlight) return leadRowsInFlight;
-  if (isDone) return pageBackendMissionV2LeadRows(isDone);
-  leadRowsInFlight = pageBackendMissionV2LeadRows(() => false).finally(() => {
-    leadRowsInFlight = undefined;
-  });
-  return leadRowsInFlight;
+  const inFlight = leadRowsInFlight.get(archived);
+  if (inFlight) return inFlight;
+  if (isDone) return pageBackendMissionV2LeadRows(archived, isDone);
+  const listing = pageBackendMissionV2LeadRows(archived, () => false).finally(
+    () => {
+      leadRowsInFlight.delete(archived);
+    }
+  );
+  leadRowsInFlight.set(archived, listing);
+  return listing;
 }
 
 /**
@@ -354,8 +379,11 @@ function toRemoteMissionV2Leads(
   resolveMachine: (row: BackendSessionRow) => string | undefined
 ): ListedMissionV2Session[] {
   return leads.flatMap(({ row, missionId }) => {
-    const computerId = resolveMachine(row);
-    if (!computerId) return [];
+    const computerId = resolveMachine(row) ?? null;
+    // A live lead on this machine is the daemon's to list. An archived one is
+    // kept: the daemon knows only the archives made through it, so one made
+    // from another client still lists there as live.
+    if (!computerId && !row.archivedAt) return [];
     const status = row.droidStatus ?? null;
     return [
       {
@@ -363,7 +391,7 @@ function toRemoteMissionV2Leads(
           kind: MissionV2SessionKind.Orchestrator,
           missionId,
         },
-        archived: false,
+        archivedAt: row.archivedAt ? Date.parse(row.archivedAt) : null,
         entry: {
           sessionId: row.id,
           title: row.title?.trim() || null,
@@ -383,83 +411,45 @@ function toRemoteMissionV2Leads(
 /**
  * Missions 2.0 leads on other machines, newest first, as Cloud Sync recorded
  * them. The local daemon lists only this machine's sessions. Follows every
- * page, as the local listing is uncapped. Doesn't wait for the computer list:
- * until it loads, a lead is placed by its recorded computer alone, which
- * leaves out one known only by its host; `placed` lists them all once it
- * has loaded.
+ * page, as the local listing is uncapped. Waits for neither the computer list
+ * nor the archived leads, whose listing grows with the archive history:
+ * until the computer list loads, a lead is placed by its recorded computer
+ * alone, which leaves out one known only by its host. `placed` and
+ * `archived` list every lead known so far again as each arrives.
  */
 export async function listRemoteMissionV2Leads(): Promise<RemoteMissionV2Leads> {
   const inventory = getMachineInventory();
   const inventoryLoad = inventory.ensureLoaded();
-  const [localComputerId, rows] = await Promise.all([
-    getMissionLocalComputerId(),
-    listBackendMissionV2LeadRows(),
-  ]);
-  const place = () =>
-    toRemoteMissionV2Leads(
-      rows,
-      buildMissionMachineResolver(
-        inventory.getState().machines,
-        localComputerId
-      )
-    );
-  const leads = place();
-  return inventory.isLoaded()
-    ? { leads }
-    : { leads, placed: inventoryLoad.then(place) };
-}
-
-/**
- * Which of these Missions 2.0 leads the backend has archived. A daemon knows
- * only the archives made through it, so a lead archived from the desktop or
- * web app still lists there. Reads the archived list, as reading each session
- * would download its messages. The list runs newest update first, so it stops
- * at the oldest lead's creation, which none of them were updated before, or
- * once every lead is found. Hosted ignores the mission filter, so an old lead
- * pages through every archived session since it began; callers read this
- * after the list is on screen.
- */
-export async function readBackendArchivedSessionIds(
-  leads: readonly Pick<MissionAgentRosterEntry, 'sessionId' | 'createdAt'>[]
-): Promise<ReadonlySet<string>> {
-  const pending = new Set(leads.map(({ sessionId }) => sessionId));
-  const archived = new Set<string>();
-  const oldestCreatedAt = Math.min(
-    ...leads.map(({ createdAt }) => createdAt ?? 0)
+  // Caught before the live list is awaited, so a failure has its handler.
+  const archivedLoad = listBackendMissionV2LeadRows(true).catch(
+    (error: unknown): readonly BackendMissionV2LeadRow[] => {
+      logWarn('Failed to list archived Mission V2 leads', { error });
+      return [];
+    }
   );
-  let cursor: string | null = null;
-  while (pending.size > 0) {
-    const { rows, nextCursor } = await listBackendSessionPage({
-      cursor,
-      missionV2: true,
-      archived: true,
-    });
-    for (const { id } of rows) {
-      if (pending.delete(id)) archived.add(id);
-    }
-    const oldestRow = rows.at(-1);
-    if (!nextCursor || (oldestRow && oldestRow.updatedAt < oldestCreatedAt)) {
-      break;
-    }
-    cursor = nextCursor;
-  }
-  return archived;
-}
-
-/**
- * The computer a Missions 2.0 session on another machine runs on, a lead or
- * an agent, as Cloud Sync recorded it. Null for a session outside Missions
- * 2.0, one on this machine, or one the backend doesn't have.
- */
-export async function locateRemoteMissionV2Session(
-  sessionId: string
-): Promise<string | null> {
-  const [row, resolveMachine] = await Promise.all([
-    readBackendSession(sessionId),
-    createMissionMachineResolver(),
+  const [resolveAgainstMachines, live] = await Promise.all([
+    readSessionMachineResolver(),
+    listBackendMissionV2LeadRows(false),
   ]);
-  if (!row?.tags || !hasMissionV2SessionTag(row.tags)) return null;
-  return resolveMachine(row) ?? null;
+  let archived: readonly BackendMissionV2LeadRow[] = [];
+  const place = () => {
+    // The two lists don't share a snapshot, so a lead another client archived
+    // between their reads comes back in both: it is archived now, so only the
+    // archived row is kept.
+    const archivedIds = new Set(archived.map(({ row }) => row.id));
+    return toRemoteMissionV2Leads(
+      [...live.filter(({ row }) => !archivedIds.has(row.id)), ...archived],
+      resolveAgainstMachines()
+    );
+  };
+  return {
+    leads: place(),
+    ...(inventory.isLoaded() ? {} : { placed: inventoryLoad.then(place) }),
+    archived: archivedLoad.then((rows) => {
+      archived = rows;
+      return place();
+    }),
+  };
 }
 
 /**
@@ -467,8 +457,8 @@ export async function locateRemoteMissionV2Session(
  * missions that the listing lacks, such as a lead running on another
  * machine, by mission id. They come from the backend's lead listing, paged
  * only until every lead is found; only a lead it leaves out, such as an
- * archived one, is read on its own, as that read downloads every message. A
- * lead the backend can't read is left out.
+ * archived one, is read on its own, as one page lists many leads where a
+ * read costs a request per lead. A lead the backend can't read is left out.
  */
 export async function readUnlistedMissionLeadTitles(
   sessions: readonly ListedMissionV2Session[]
@@ -491,6 +481,7 @@ export async function readUnlistedMissionLeadTitles(
   };
   try {
     for (const { row, missionId } of await listBackendMissionV2LeadRows(
+      false,
       foundAll
     )) {
       if (!unlisted.delete(missionId)) continue;
@@ -646,7 +637,9 @@ async function readRemoteMissionLeadIdentity(
  * machine's saved copy, or the listing of the orchestrator's daemon, dialed
  * without waking a paused computer, reused for a while unless `fresh`, and
  * skipped for a while after that machine couldn't be read. Undefined when the
- * orchestrator's identity can't be read there.
+ * orchestrator's identity can't be read there. Unset settings move no
+ * agent, so a top-level session's agents keep their own model until it
+ * names one, and its clearing one is still recorded as taken up.
  */
 export async function readMissionAgentModelSettings(
   identity: MissionV2SessionTagMetadata,
@@ -656,7 +649,10 @@ export async function readMissionAgentModelSettings(
   const { missionId, orchestratorComputerId } = identity;
   const orchestrator =
     orchestratorComputerId &&
-    orchestratorComputerId !== (await getMissionLocalComputerId())
+    getMissionMachineId(
+      orchestratorComputerId,
+      await getMissionLocalComputerId()
+    ) !== LOCAL_MACHINE_ID
       ? await readRemoteMissionLeadIdentity(
           orchestratorComputerId,
           missionId,
@@ -665,8 +661,7 @@ export async function readMissionAgentModelSettings(
       : getMissionV2SessionTagMetadata(
           getSessionService().readSavedSessionTagsById(missionId)
         );
-  return orchestrator?.kind === MissionV2SessionKind.Orchestrator &&
-    orchestrator.missionId === missionId
+  return isMissionV2Lead(orchestrator) && orchestrator.missionId === missionId
     ? {
         agentModel: orchestrator.agentModel,
         agentReasoningEffort: orchestrator.agentReasoningEffort,
@@ -674,27 +669,194 @@ export async function readMissionAgentModelSettings(
     : undefined;
 }
 
+/**
+ * The server's row of an archived agent is its last record, not live state:
+ * an archived agent runs nothing and waits on no one, whatever that record
+ * says. A daemon's listing is live, so its archived agents keep their state.
+ */
+function asArchivedAgent(
+  entry: MissionAgentRosterEntry,
+  archived: MissionAgentArchive
+): MissionAgentRosterEntry {
+  return {
+    ...entry,
+    archived,
+    status: DroidExecutionStatus.Idle,
+    waitingOn: null,
+  };
+}
+
+/**
+ * A daemon-listed agent as the roster reads it. A daemon runs its sessions on
+ * its own machine, so an archived one kept it, and its live state stands: one
+ * archived with `force` can still run.
+ */
+export function daemonListedMissionAgent({
+  archivedAt,
+  entry,
+}: ListedMissionV2Session): MissionAgentRosterEntry {
+  return archivedAt === null
+    ? entry
+    : { ...entry, archived: MissionAgentArchive.ComputerKept };
+}
+
 function getMissionAgents(
   sessions: readonly ListedMissionV2Session[],
   missionId: string
 ): MissionAgentRosterEntry[] {
-  return sessions.flatMap(({ identity, entry }) =>
-    identity?.kind === MissionV2SessionKind.Agent &&
-    identity.missionId === missionId
-      ? [entry]
+  return sessions.flatMap((session) =>
+    session.identity?.kind === MissionV2SessionKind.Agent &&
+    session.identity.missionId === missionId
+      ? [daemonListedMissionAgent(session)]
       : []
   );
 }
 
+/** The backend owns routing and execution state; only idle rows need a queued-question lookup. */
+function canHaveLocalQuestion(agent: MissionAgentRosterEntry): boolean {
+  return !agent.archived && agent.status === DroidExecutionStatus.Idle;
+}
+
+function withLocalQuestions(
+  backend: readonly MissionAgentRosterEntry[],
+  local: readonly MissionAgentRosterEntry[]
+): MissionAgentRosterEntry[] {
+  const byId = new Map(local.map((agent) => [agent.sessionId, agent]));
+  return backend.map((agent) => {
+    const listed = byId.get(agent.sessionId);
+    return canHaveLocalQuestion(agent) &&
+      listed?.waitingOn === MissionAgentAttentionKind.AskUser &&
+      !listed.archived &&
+      listed.status !== DroidExecutionStatus.Running
+      ? { ...agent, waitingOn: listed.waitingOn }
+      : agent;
+  });
+}
+
+function withUnregisteredLocalAgents(
+  backend: readonly MissionAgentRosterEntry[],
+  local: readonly MissionAgentRosterEntry[]
+): MissionAgentRosterEntry[] {
+  const registered = new Set(backend.map((agent) => agent.sessionId));
+  return [
+    ...backend,
+    ...local.filter((agent) => !registered.has(agent.sessionId)),
+  ];
+}
+
 /**
- * Exactly one source per mode; multi-machine sync-off discovery is best
- * effort. A `registered` lead's agents come from the backend whatever its
- * tags say: its registration leaves out the machines that would name the
- * mission multi-machine.
+ * The mission's agents as the backend lists them. Children include Task
+ * subagents; only this mission's agents belong in the roster.
+ */
+async function listBackendMissionAgents(
+  missionId: string,
+  { includeUsage }: { includeUsage?: boolean } = {}
+): Promise<ChildSession[]> {
+  return (
+    await listChildSessions(missionId, {
+      includeAttention: true,
+      includeArtifacts: true,
+      includeUsage,
+    })
+  ).filter((child) => {
+    const pointer = getMissionV2SessionTagPointer(child.tags);
+    return (
+      pointer?.kind === MissionV2SessionKind.Agent &&
+      pointer.missionId === missionId
+    );
+  });
+}
+
+function toMissionAgentRosterEntry(
+  agent: ChildSession
+): MissionAgentRosterEntry {
+  const entry: MissionAgentRosterEntry = {
+    sessionId: agent.sessionId,
+    title: agent.title.trim() || null,
+    // Keep the routing key even if the computer record is gone; null routes locally.
+    computerId: agent.computerId,
+    templateId: getMissionAgentTemplateId(agent),
+    machineLabel: getMissionAgentMachineLabel(agent.tags),
+    pullRequestArtifacts: getPullRequestArtifacts(agent.artifacts),
+    cwd: null,
+    status: agent.status,
+    waitingOn: backendWaitingOn(agent.status, agent.attention),
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    usage: agent.usage,
+  };
+  if (agent.archivedAt === undefined) return entry;
+  // Deleting a computer archives its sessions, so an archived agent
+  // whose recorded computer has no record left was reclaimed with it.
+  return asArchivedAgent(
+    entry,
+    agent.computerId !== null && agent.computer === null
+      ? MissionAgentArchive.ComputerDeleted
+      : MissionAgentArchive.ComputerKept
+  );
+}
+
+function logUnavailableMissionAgentListings(
+  missionId: string,
+  backend: PromiseSettledResult<unknown>,
+  local: PromiseSettledResult<unknown>
+): void {
+  for (const listing of [backend, local]) {
+    if (listing.status === 'fulfilled') continue;
+    logWarn('Mission agent discovery is unavailable', {
+      missionId,
+      reason:
+        listing === backend ? 'backend_listing_failed' : 'local_listing_failed',
+      errorName:
+        listing.reason instanceof Error ? listing.reason.name : 'UnknownError',
+    });
+  }
+}
+
+/**
+ * Agents from a backend listing that can't be refreshed, with the live state
+ * of those a daemon lists now: one archived since may have been restored
+ * there. The backend's routing for them stands.
+ */
+function withLiveDaemonState(
+  backend: readonly MissionAgentRosterEntry[],
+  local: readonly ListedMissionV2Session[],
+  missionId: string
+): MissionAgentRosterEntry[] {
+  const live = new Map(
+    getMissionAgents(local, missionId).map((agent) => [agent.sessionId, agent])
+  );
+  return backend.map((entry) => {
+    const listed = live.get(entry.sessionId);
+    return listed
+      ? {
+          ...entry,
+          status: listed.status,
+          waitingOn: listed.waitingOn,
+          archived: listed.archived,
+        }
+      : entry;
+  });
+}
+
+/**
+ * A sync-off single-machine mission's agents come from this machine's daemon;
+ * a multi-machine one's from the backend plus this machine's agents the
+ * backend doesn't know, as best effort; any other mission's from the backend.
+ * A `registered` lead's agents come from the backend whatever its tags say:
+ * its registration leaves out the machines that would name the mission
+ * multi-machine.
+ * A fresh daemon listing always supplies queued questions for idle agents.
+ * Backend-only routing lookups skip the extra local read unless requested.
  */
 export async function listMissionAgentTargets(
   identity: MissionV2SessionTagMetadata,
-  options: { requireCompleteRoster?: boolean; registered?: boolean } = {}
+  options: {
+    requireCompleteRoster?: boolean;
+    registered?: boolean;
+    /** Consult this machine's daemon even when the backend lists membership. */
+    readLocalDaemon?: boolean;
+  } = {}
 ): Promise<MissionAgentRosterEntry[]> {
   const mode = getMissionStorageMode(identity);
   if (mode === MissionStorageMode.SyncOffSingleMachine && !options.registered) {
@@ -703,45 +865,67 @@ export async function listMissionAgentTargets(
       identity.missionId
     );
   }
-  try {
-    return (
-      await listChildSessions(identity.missionId, {
-        includeAttention: true,
-        includeArtifacts: true,
-      })
-    )
-      .filter((child) => {
-        // Children include Task subagents; only this mission's agents belong in the roster.
-        const pointer = getMissionV2SessionTagPointer(child.tags);
-        return (
-          pointer?.kind === MissionV2SessionKind.Agent &&
-          pointer.missionId === identity.missionId
+  if (mode !== MissionStorageMode.SyncOffMultiMachine) {
+    const agents = (await listBackendMissionAgents(identity.missionId)).map(
+      toMissionAgentRosterEntry
+    );
+    if (options.readLocalDaemon) {
+      let candidates = agents.filter(canHaveLocalQuestion);
+      if (!candidates.length) return agents;
+      try {
+        const localId = candidates.some((agent) => agent.computerId !== null)
+          ? await getMissionLocalComputerId()
+          : undefined;
+        candidates = candidates.filter(
+          (agent) =>
+            getMissionMachineId(agent.computerId, localId) === LOCAL_MACHINE_ID
         );
-      })
-      .map((agent) => ({
-        sessionId: agent.sessionId,
-        title: agent.title.trim() || null,
-        // Keep the routing key even if the computer record is gone; null routes locally.
-        computerId: agent.computerId,
-        pullRequestArtifacts: getPullRequestArtifacts(agent.artifacts),
-        cwd: null,
-        status: agent.status,
-        waitingOn: backendWaitingOn(agent.status, agent.attention),
-        createdAt: agent.createdAt,
-        updatedAt: agent.updatedAt,
-      }));
-  } catch (error) {
-    if (
-      mode !== MissionStorageMode.SyncOffMultiMachine ||
-      options.requireCompleteRoster
-    )
-      throw error;
-    logWarn('Mission agent discovery is unavailable', {
-      missionId: identity.missionId,
-      errorName: error instanceof Error ? error.name : 'UnknownError',
-    });
-    return [];
+        if (!candidates.length) return agents;
+        const local = await listDaemonMissionV2Sessions(
+          undefined,
+          new Set(candidates.map((agent) => agent.sessionId))
+        );
+        return withLocalQuestions(
+          agents,
+          getMissionAgents(local, identity.missionId)
+        );
+      } catch (error) {
+        logWarn("Couldn't read queued questions from the local daemon", {
+          missionId: identity.missionId,
+          cause: error,
+        });
+        const unknown = new Set(candidates.map((agent) => agent.sessionId));
+        return agents.map((agent) =>
+          unknown.has(agent.sessionId)
+            ? { ...agent, waitingOn: 'unknown' }
+            : agent
+        );
+      }
+    }
+    return agents;
   }
+  const [backend, local] = await Promise.allSettled([
+    listBackendMissionAgents(identity.missionId),
+    listDaemonMissionV2Sessions(),
+  ]);
+  if (options.requireCompleteRoster) {
+    for (const listing of [backend, local]) {
+      if (listing.status === 'rejected') throw listing.reason;
+    }
+  }
+  logUnavailableMissionAgentListings(identity.missionId, backend, local);
+  const agents =
+    backend.status === 'fulfilled'
+      ? backend.value.map(toMissionAgentRosterEntry)
+      : [];
+  const listed = getMissionAgents(
+    local.status === 'fulfilled' ? local.value : [],
+    identity.missionId
+  );
+  return withUnregisteredLocalAgents(
+    withLocalQuestions(agents, listed),
+    listed
+  );
 }
 
 /**
@@ -752,9 +936,8 @@ const backendAgentCwds = new Map<string, string>();
 
 /**
  * The mission's lead as the backend recorded it, for a roster whose listing
- * doesn't report the lead. The backend's session read returns every message,
- * so a long lead's can take far longer than the listing. Null when the read
- * fails; never rejects.
+ * doesn't report the lead: a request of its own, which can answer after the
+ * listing. Null when the read fails; never rejects.
  */
 export async function readMissionLead(
   missionId: string
@@ -766,6 +949,8 @@ export async function readMissionLead(
           title: row.title?.trim() || null,
           cwd: row.originalWorkingDirectory ?? null,
           pullRequestArtifacts: getPullRequestArtifacts(row.artifacts),
+          factoryCredits: row.factoryCredits,
+          createdAt: row.createdAt,
         }
       : null;
   } catch (error) {
@@ -841,6 +1026,7 @@ function getListedMissionRoster(
           title: lead.title,
           cwd: lead.cwd,
           pullRequestArtifacts: lead.pullRequestArtifacts,
+          createdAt: lead.createdAt ?? undefined,
         }
       : null,
     agents: getMissionAgents(sessions, missionId),
@@ -870,7 +1056,14 @@ export async function listLocalMissionRoster(
  */
 export async function listMissionRoster(
   identity: MissionV2SessionTagMetadata,
-  { machineId }: { machineId?: string } = {}
+  {
+    machineId,
+    fallback,
+  }: {
+    machineId?: string;
+    /** The owner's last listings, which answer for a source that fails. */
+    fallback?: MissionRosterFallback;
+  } = {}
 ): Promise<MissionRosterListing> {
   if (
     getMissionStorageMode(identity) === MissionStorageMode.SyncOffSingleMachine
@@ -880,40 +1073,79 @@ export async function listMissionRoster(
       identity.missionId
     );
   }
-  const agents = await listMissionAgentTargets(identity, {
-    requireCompleteRoster: true,
-  });
-  return { lead: null, agents: agents.map(withKnownCwd) };
-}
-
-/**
- * The ids among `candidates` that `requested` may name: the id itself, else
- * those it begins, else those one edit away, since models often shorten or
- * slightly mistype an opaque id. One match names a session; several are
- * ambiguous.
- */
-export function matchMissionSessionIds(
-  requested: string,
-  candidates: readonly string[]
-): string[] {
-  const ids = [...new Set(candidates)];
-  if (!requested || ids.includes(requested)) {
-    return ids.filter((id) => id === requested);
+  const { missionId } = identity;
+  const multiMachine =
+    getMissionStorageMode(identity) === MissionStorageMode.SyncOffMultiMachine;
+  // A lead on screen runs on `machineId`, whose daemon alone lists the
+  // agents it spawned before the workstream's first remote machine.
+  const daemonMachineId = isMissionV2Lead(identity) ? machineId : undefined;
+  const [backend, local] = await Promise.allSettled([
+    listBackendMissionAgents(missionId, { includeUsage: true }),
+    multiMachine ? listMachineMissionSessions(daemonMachineId) : [],
+  ]);
+  // A backend that refused the caller says nothing about agents it listed
+  // before, possibly for another account.
+  const lastBackend =
+    backend.status === 'rejected' &&
+    multiMachine &&
+    local.status === 'fulfilled' &&
+    !isFetchErrorWithStatus(backend.reason, [401, 403, 404])
+      ? fallback?.backend.get(missionId)
+      : undefined;
+  if (backend.status === 'rejected' && !lastBackend) throw backend.reason;
+  logUnavailableMissionAgentListings(missionId, backend, local);
+  // A source that can't be read answers with what it last listed: each lists
+  // agents the other may not, and those are unknown, not gone.
+  const localKey = `${missionId}\0${daemonMachineId ?? ''}`;
+  let listedLocal: ListedMissionV2Session[];
+  if (local.status === 'fulfilled') {
+    listedLocal = local.value.filter(
+      (session) =>
+        session.identity?.kind === MissionV2SessionKind.Agent &&
+        session.identity.missionId === missionId
+    );
+    fallback?.local.set(localKey, listedLocal);
+  } else {
+    listedLocal = fallback?.local.get(localKey) ?? [];
   }
-  const prefixed = ids.filter((id) => id.startsWith(requested));
-  return prefixed.length > 0
-    ? prefixed
-    : ids.filter((id) => isOneEditApart(requested, id));
+  let agents: MissionAgentRosterEntry[];
+  if (backend.status === 'fulfilled') {
+    fallback?.backend.set(missionId, backend.value);
+    agents = backend.value.map((agent) =>
+      withKnownCwd(toMissionAgentRosterEntry(agent))
+    );
+  } else {
+    agents = withLiveDaemonState(
+      (lastBackend ?? []).map((agent) =>
+        withKnownCwd(toMissionAgentRosterEntry(agent))
+      ),
+      listedLocal,
+      missionId
+    );
+  }
+  const listed = getMissionAgents(listedLocal, missionId);
+  return {
+    lead: null,
+    agents: withUnregisteredLocalAgents(
+      local.status === 'fulfilled'
+        ? withLocalQuestions(agents, listed)
+        : agents,
+      listed
+    ),
+  };
 }
 
 /**
  * The mission session `sessionId` names among the orchestrator and the
  * roster's agents, as {@link matchMissionSessionIds} matches it. `agent` is
- * its roster entry, null for the orchestrator.
+ * its roster entry, null for the orchestrator. An agent whose computer was
+ * deleted has no machine left to reach, so it is refused unless
+ * `includeGone`; one archived with its machine kept resolves like any other.
  */
 export async function findMissionSession(
   identity: MissionV2SessionTagMetadata,
-  sessionId: string
+  sessionId: string,
+  { includeGone = false }: { includeGone?: boolean } = {}
 ): Promise<{ sessionId: string; agent: MissionAgentRosterEntry | null }> {
   if (sessionId === identity.missionId) return { sessionId, agent: null };
   // A lookup failure is not proof that an agent is gone, so a best-effort
@@ -934,7 +1166,7 @@ export async function findMissionSession(
       ? agents.find((candidate) => candidate.sessionId === only)
       : undefined;
   if (!agent) {
-    throw new MissionTargetError(
+    throw MissionTargetError.unknown(
       'agent',
       agents.map((candidate) =>
         candidate.title
@@ -943,6 +1175,9 @@ export async function findMissionSession(
       ),
       { ambiguous: matches.length > 1 }
     );
+  }
+  if (!includeGone && agent.archived === MissionAgentArchive.ComputerDeleted) {
+    throw MissionTargetError.agentComputerDeleted();
   }
   return { sessionId: agent.sessionId, agent };
 }
@@ -955,7 +1190,7 @@ export async function resolveMissionAgentTarget({
   if (identity.kind === MissionV2SessionKind.Agent) {
     if (matchMissionSessionIds(sessionId, [identity.missionId]).length === 0) {
       throw new MetaError(
-        'Workstream agents may only send messages to the orchestrator',
+        'Agents may only send messages to the session that leads them',
         {
           missionId: identity.missionId,
           reason: 'agent_recipient_not_orchestrator',
@@ -967,11 +1202,17 @@ export async function resolveMissionAgentTarget({
       computerId: identity.orchestratorComputerId ?? null,
     };
   }
-  const { sessionId: resolved, agent } = await findMissionSession(
-    identity,
-    sessionId
-  );
-  return { sessionId: resolved, computerId: agent?.computerId ?? null };
+  const { agent } = await findMissionSession(identity, sessionId);
+  if (!agent) {
+    return { sessionId: identity.missionId, computerId: null };
+  }
+  return {
+    sessionId: agent.sessionId,
+    computerId: agent.computerId,
+    templateId: agent.templateId,
+    machineLabel: agent.machineLabel,
+    ...(agent.archived !== undefined && { archived: agent.archived }),
+  };
 }
 
 /**

@@ -20,6 +20,7 @@ import {
 } from './agent-readiness';
 
 import type {
+  CustomReadinessCriterionDefinition,
   FactoryAgentReadinessReport,
   SignalEvaluation,
   ReadinessCriterion,
@@ -36,11 +37,12 @@ interface FailingSignal {
 
 interface BuildReadinessFixPromptParams {
   repoUrl: string;
-  appBaseUrl: string;
+  appBaseUrl?: string;
   report: FactoryAgentReadinessReport | null;
   userArgs: string;
   airgapEnabled?: boolean;
   localReportPath?: string;
+  customCriteria: CustomReadinessCriterionDefinition[];
   /** Set when the session's working directory is not inside the repository. */
   repoPath?: string;
 }
@@ -146,6 +148,7 @@ export async function buildReadinessFixPrompt({
   userArgs,
   airgapEnabled,
   localReportPath,
+  customCriteria,
   repoPath,
 }: BuildReadinessFixPromptParams): Promise<string> {
   const repositoryLocation = repoPath
@@ -224,6 +227,8 @@ ${SYSTEM_REMINDER_END}`;
     appBaseUrl,
     airgapEnabled,
     localReportPath,
+    previousReport: report,
+    customCriteria,
     repoPath,
   });
 

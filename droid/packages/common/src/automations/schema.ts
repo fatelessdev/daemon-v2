@@ -1,12 +1,12 @@
 import { z } from 'zod';
 
+import { SlackAutomationSessionPrivacy } from '../api/v0/automations/enums';
 import { AUTOMATION_WEBHOOK_MAX_RUNS_PER_HOUR_CEILING } from './constants';
 import {
   AutomationCreationSource,
   AutomationPrivacyLevel,
   AutomationTemplateId,
 } from './enums';
-import { SlackAutomationSessionPrivacy } from '../api/v0/automations/enums';
 
 export const AutomationCreatedBySchema = z.object({
   name: z.string(),
@@ -90,6 +90,10 @@ export const AutomationsHeartbeatSchema = z.object({
   createdBy: AutomationCreatedBySchema.optional(),
   forkedFrom: z.string().optional(),
   creationSource: LenientCreationSource,
+  // The session whose agent created the automation. Create-only provenance:
+  // the sync honors it only when it creates the record, after checking the
+  // owner owns the session.
+  creationSessionId: LenientSessionId,
   // Existing session every run is delivered into (absent = a new session per
   // run). Carried to the cloud doc by the sync route under the same presence
   // rule as `tags`.
@@ -97,6 +101,31 @@ export const AutomationsHeartbeatSchema = z.object({
 });
 
 export type AutomationsHeartbeat = z.infer<typeof AutomationsHeartbeatSchema>;
+
+/**
+ * A user's correction of one run's outcome, as the daemon's `runs.json`
+ * records carry it under `override` and as the backend mirrors it into the
+ * cloud copy of that file, so a run reading the file on a fresh Computer
+ * sees what the daemon would have written. `status` is read as a plain
+ * string so an override written with a value a newer daemon added survives
+ * an older daemon's rewrites of the file; readers narrow it and ignore what
+ * they do not know. The daemon persists it with passthrough; a writer
+ * composes its own type from these declared fields.
+ */
+export const AutomationRunOutcomeOverrideFieldsSchema = z.object({
+  status: z.string(),
+  /** Opaque label of who changed it: a user id, email, or display name. */
+  changedBy: z.string(),
+  /** ISO timestamp of the change. */
+  changedAt: z.string(),
+  /** The user's reason for the change, shown next to the indicator. */
+  note: z.string().optional(),
+});
+
+/** The override's declared fields alone, without the persisted passthrough. */
+export type AutomationRunOutcomeOverrideFields = z.infer<
+  typeof AutomationRunOutcomeOverrideFieldsSchema
+>;
 
 /** Accepted `triggerConfig.maxRunsPerHour` values on create and update. */
 export const WebhookMaxRunsPerHourInputSchema = z

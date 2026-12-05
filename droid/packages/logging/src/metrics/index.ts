@@ -1,12 +1,14 @@
 import { METRICS_PREFIX } from '../constants';
 import { ExecutionEnvironment } from '../enums';
 import { logInfo } from '../log';
-import { AggregatedMetricKind } from './enums';
-import { AggregatedMetricsSink, MetricLabels } from './types';
 import { LogOptions } from '../metadata/types';
 import { getRequestStore } from '../requestLocal';
 import { TelemetryClient } from '../telemetryClient';
 import { getExecutionEnvironment, getOtelCorrelationTags } from '../utils';
+import { AggregatedMetricKind } from './enums';
+import { AggregatedMetricsSink, MetricLabels } from './types';
+
+export { METRICS_PREFIX } from '../constants';
 
 /**
  * Metrics manager that records metrics and exports them to Axiom.

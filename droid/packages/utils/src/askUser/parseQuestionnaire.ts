@@ -12,11 +12,41 @@ const QUESTION_RE =
 const IMPLICIT_QUESTION_RE = /^(\d+)[.)]\s+(.+?)\s*(\(multi\))?\s*$/i;
 const TOPIC_RE = /^(?:(?:\d+[.)]|[-*•])\s*)?\[topic\]\s*(.+?)\s*$/i;
 const OPTION_RE = /^(?:(?:\d+[.)]|[-*•])\s*)?\[option\]\s*(.+?)\s*$/i;
+// `[\s\S]` keeps a U+2028 or U+2029 inside a context, so the executor's
+// line-break check refuses it instead of the context being dropped.
+const CONTEXT_RE = /^(?:(?:\d+[.)]|[-*•])\s*)?\[context\]\s*([\s\S]+?)\s*$/i;
 const CODE_FENCE_RE = /```(?:\w+)?\s*([\s\S]*?)```/m;
 const STANDALONE_TAG_RE =
-  /^((?:(?:\d+[.)]|[-*•])\s*)?)\[(question|topic|option)\]\s*(\(multi\))?\s*$/i;
+  /^((?:(?:\d+[.)]|[-*•])\s*)?)\[(question|topic|option|context)\]\s*(\(multi\))?\s*$/i;
 const TAG_LINE_RE =
-  /^(?:(?:\d+[.)]|[-*•])\s*)?\[(question|topic|option)\](?:\s|$)/i;
+  /^(?:(?:\d+[.)]|[-*•])\s*)?\[(question|topic|option|context)\]/i;
+
+/**
+ * A numbered line followed by a tagged line starts a question without
+ * [question]. Before standalone tags are joined to their values, a field tag
+ * on a line of its own counts too.
+ */
+function startsImplicitQuestion(
+  lines: string[],
+  index: number,
+  { standaloneFields = false }: { standaloneFields?: boolean } = {}
+): boolean {
+  if (!IMPLICIT_QUESTION_RE.test(lines[index]?.trim() ?? '')) return false;
+  let nextLineIndex = index + 1;
+  while (nextLineIndex < lines.length && !lines[nextLineIndex]?.trim()) {
+    nextLineIndex++;
+  }
+  const nextLine = lines[nextLineIndex]?.trim() || '';
+  const standaloneTag = standaloneFields
+    ? nextLine.match(STANDALONE_TAG_RE)?.[2]?.toLowerCase()
+    : undefined;
+  return (
+    TOPIC_RE.test(nextLine) ||
+    OPTION_RE.test(nextLine) ||
+    CONTEXT_RE.test(nextLine) ||
+    (standaloneTag !== undefined && standaloneTag !== 'question')
+  );
+}
 
 function normalizeTopic(topic: string): string {
   return topic.trim().replace(/\s+/g, '-');
@@ -24,6 +54,9 @@ function normalizeTopic(topic: string): string {
 
 function joinStandaloneTagValues(lines: string[]): string[] {
   const normalized = [...lines];
+  // Lines folded into a tag are dropped rather than blanked, so they do not
+  // read as a paragraph break inside a [context].
+  const consumed = new Set<number>();
 
   for (let index = 0; index < normalized.length; index += 1) {
     const tagMatch = normalized[index]?.trim().match(STANDALONE_TAG_RE);
@@ -48,6 +81,14 @@ function joinStandaloneTagValues(lines: string[]): string[] {
     const tag = tagMatch[2]?.toLowerCase();
     const multi = tag === 'question' ? tagMatch[3] : undefined;
     if (!tag) continue;
+    // An empty [context] is optional; the numbered question after it is not
+    // its value.
+    if (
+      tag === 'context' &&
+      startsImplicitQuestion(normalized, valueIndex, { standaloneFields: true })
+    ) {
+      continue;
+    }
 
     normalized[index] =
       `${prefix}[${tag}] ${value}${multi ? ` ${multi}` : ''}`.trim();
@@ -56,11 +97,11 @@ function joinStandaloneTagValues(lines: string[]): string[] {
       consumedIndex <= valueIndex;
       consumedIndex += 1
     ) {
-      normalized[consumedIndex] = '';
+      consumed.add(consumedIndex);
     }
   }
 
-  return normalized;
+  return normalized.filter((_, index) => !consumed.has(index));
 }
 
 function normalizeQuestionnaire(rawQuestionnaire: string): string {
@@ -72,14 +113,16 @@ function normalizeQuestionnaire(rawQuestionnaire: string): string {
     .split('\n')
     .map((line) => {
       const isQuestionLine = /^(?:\d+[.)]|[-*•])?\s*\[question\]/i.test(line);
-      const hasInlineTags = /\[question\].*\[(topic|option)\]/i.test(line);
+      const hasInlineTags = /\[question\].*\[(topic|option|context)\]/i.test(
+        line
+      );
 
       if (!isQuestionLine || !hasInlineTags) {
         return line;
       }
 
       let result = line.replace(/([.?!)])\s+\[(topic)\]/gi, '$1\n[$2]');
-      result = result.replace(/([\w)])\s+\[(option)\]/g, '$1\n[$2]');
+      result = result.replace(/(\S)\s+\[(context|option)\]/gi, '$1\n[$2]');
 
       return result;
     })
@@ -120,7 +163,15 @@ export function parseAskUserQuestionnaire(
     options: string[];
     startLine: number;
     multiSelect: boolean;
+    context?: string;
   } | null = null;
+  // A [context] line can wrap onto untagged lines, which continue it until
+  // the next tag or numbered question.
+  let continuesContext = false;
+  // Untagged text after a blank line inside a context is a second paragraph.
+  // It is kept with the break so the executor refuses a new call, while a
+  // saved transcript still reads; dropping it would hide it silently.
+  let contextBrokenByBlankLine = false;
 
   const finalizeCurrent = () => {
     if (!current) {
@@ -158,6 +209,7 @@ export function parseAskUserQuestionnaire(
       question: current.question,
       options: current.options,
       ...(current.multiSelect ? { multiSelect: true } : {}),
+      ...(current.context ? { context: current.context } : {}),
     });
 
     current = null;
@@ -168,8 +220,41 @@ export function parseAskUserQuestionnaire(
     const trimmed = raw.trim();
 
     if (!trimmed) {
+      if (continuesContext) contextBrokenByBlankLine = true;
       continue;
     }
+
+    const contextMatch = trimmed.match(CONTEXT_RE);
+    if (contextMatch) {
+      if (!current) {
+        throw new MetaError('Invalid AskUser questionnaire format', {
+          line: String(lineNo),
+          message: '[context] must come after a [question]',
+        });
+      }
+      const contextText = (contextMatch[1] || '').trim();
+      // A repeated [context] line continues the question's one paragraph.
+      current.context = current.context
+        ? `${current.context} ${contextText}`
+        : contextText;
+      continuesContext = true;
+      contextBrokenByBlankLine = false;
+      continue;
+    }
+
+    if (
+      current &&
+      continuesContext &&
+      !TAG_LINE_RE.test(trimmed) &&
+      !startsImplicitQuestion(lines, i)
+    ) {
+      const separator = contextBrokenByBlankLine ? '\n\n' : ' ';
+      current.context = `${current.context ?? ''}${separator}${trimmed}`.trim();
+      contextBrokenByBlankLine = false;
+      continue;
+    }
+    continuesContext = false;
+    contextBrokenByBlankLine = false;
 
     const qMatch = trimmed.match(QUESTION_RE);
     if (qMatch) {
@@ -253,6 +338,7 @@ export function parseAskUserQuestionnaire(
       current &&
       current.kind === 'explicit' &&
       !current.topic &&
+      !current.context &&
       current.options.length === 0
     ) {
       const continuationMultiMatch = trimmed.match(/^(.*?)\s*\(multi\)\s*$/i);
@@ -269,15 +355,7 @@ export function parseAskUserQuestionnaire(
 
     const implicitMatch = trimmed.match(IMPLICIT_QUESTION_RE);
     if (implicitMatch) {
-      let nextLineIndex = i + 1;
-      while (nextLineIndex < lines.length && !lines[nextLineIndex]?.trim()) {
-        nextLineIndex++;
-      }
-      const nextLine = lines[nextLineIndex]?.trim() || '';
-      const isFollowedByTaggedLine =
-        TOPIC_RE.test(nextLine) || OPTION_RE.test(nextLine);
-
-      if (isFollowedByTaggedLine) {
+      if (startsImplicitQuestion(lines, i)) {
         finalizeCurrent();
 
         if (questions.length >= MAX_QUESTIONS) {

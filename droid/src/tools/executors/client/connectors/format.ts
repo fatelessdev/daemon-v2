@@ -1,9 +1,14 @@
+import { ConnectorRateLimitScope } from '@factory/utils/connectors';
+
 import {
   connectorOf,
   parseConnectorToolName,
 } from '@/tools/executors/client/connectors/connector-name';
 import {
   AUTHENTICATE_TOOL_PREFIX,
+  CONNECT_APP_STATUS_UNKNOWN_NOTICE,
+  CONNECT_APP_STATUS_UNKNOWN_REMINDER,
+  CONNECTABLE_APPS_HEADER,
   CONNECTOR_CONNECTIVITY_SENTINEL,
 } from '@/tools/executors/client/connectors/constants';
 import { isReminderWithSentinel } from '@/utils/systemReminderUtils';
@@ -12,6 +17,42 @@ import type {
   ConnectorAuthenticationRequired,
   ConnectorTool,
 } from '@factory/common/api/connectors';
+
+const CONNECTOR_RATE_LIMIT_REASONS: Record<ConnectorRateLimitScope, string> = {
+  [ConnectorRateLimitScope.User]:
+    'you have reached your personal connector request limit',
+  [ConnectorRateLimitScope.Organization]:
+    'your organization has reached its shared connector request limit',
+  [ConnectorRateLimitScope.Upstream]:
+    'the upstream connector service is rate limiting requests',
+  [ConnectorRateLimitScope.Unknown]:
+    'connector requests are being rate limited',
+};
+
+/**
+ * Model-facing text for a rate-limited connector call. It names whose limit
+ * was hit and an upper bound on the wait, and tells the model not to re-send:
+ * an agent that retries a 429 in a loop only spends the window it is waiting
+ * out.
+ */
+export function formatConnectorRateLimited({
+  scope,
+  retryAfterSeconds,
+  sent,
+}: {
+  scope: ConnectorRateLimitScope;
+  retryAfterSeconds: number;
+  /** False when the client refused the call locally inside an open window. */
+  sent: boolean;
+}): string {
+  const unit = retryAfterSeconds === 1 ? 'second' : 'seconds';
+  return [
+    `Connector rate limited: ${CONNECTOR_RATE_LIMIT_REASONS[scope]}.`,
+    ...(sent ? [] : ['This call was not sent.']),
+    `Connector tools can be used again in up to ${retryAfterSeconds} ${unit}.`,
+    'Do not retry this call immediately or in a loop. Continue with work that does not need connectors, or tell the user the connector is rate limited and when it can be used again.',
+  ].join(' ');
+}
 
 function dedupeTools(tools: ConnectorTool[]): ConnectorTool[] {
   const seen = new Set<string>();
@@ -72,36 +113,40 @@ function capabilityConnectors(tools: ConnectorTool[]): string[] {
  * rather than as connected, which is what previously led the model to call an
  * app's tools and collect auth failures before routing back through ConnectApp.
  * Pass `null` when the authenticated listing could not be fetched: connectivity
- * is then unknown and the unfiltered listing is the best available signal.
+ * is then unknown, and the listing claims no connector as connected or
+ * disconnected ({@link CONNECT_APP_STATUS_UNKNOWN_NOTICE}), with what to do
+ * next for the model alone in `llmReminders`.
  */
 export function formatConnectableAppsList(
   allTools: ConnectorTool[],
   authenticatedTools: ConnectorTool[] | null
-): string {
+): { value: string; llmReminders?: string[] } {
   const connectableSlugs = dedupeTools(allTools)
     .filter(isAuthenticateTool)
     .map((tool) => tool.name.slice(AUTHENTICATE_TOOL_PREFIX.length))
     .sort((a, b) => a.localeCompare(b));
 
+  const lines: string[] =
+    connectableSlugs.length > 0
+      ? [CONNECTABLE_APPS_HEADER, connectableSlugs.join(', ')]
+      : ['There are no additional connectors available to connect right now.'];
+
+  lines.push('');
+  if (authenticatedTools === null) {
+    lines.push(CONNECT_APP_STATUS_UNKNOWN_NOTICE);
+    return {
+      value: lines.join('\n'),
+      llmReminders: [CONNECT_APP_STATUS_UNKNOWN_REMINDER],
+    };
+  }
+
   const advertisedConnectors = capabilityConnectors(allTools);
-  const connectedConnectors =
-    authenticatedTools === null
-      ? advertisedConnectors
-      : capabilityConnectors(authenticatedTools);
+  const connectedConnectors = capabilityConnectors(authenticatedTools);
   const connectedSet = new Set(connectedConnectors);
   const needsReconnection = advertisedConnectors.filter(
     (connector) => !connectedSet.has(connector)
   );
 
-  const lines: string[] =
-    connectableSlugs.length > 0
-      ? [
-          'Third-party connectors you can connect (call ConnectApp with app="<slug>" to get a connector link for the user):',
-          connectableSlugs.join(', '),
-        ]
-      : ['There are no additional connectors available to connect right now.'];
-
-  lines.push('');
   lines.push(
     connectedConnectors.length > 0
       ? `Already connected connectors: ${connectedConnectors.join(', ')}. Their connector tools are in the unified tool list — load them with ToolSearch.`
@@ -115,7 +160,7 @@ export function formatConnectableAppsList(
     );
   }
 
-  return lines.join('\n');
+  return { value: lines.join('\n') };
 }
 
 /**

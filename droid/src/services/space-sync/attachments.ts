@@ -8,6 +8,7 @@ import { getErrorCode } from '@factory/utils/errors/errorCode';
 import {
   ensurePrivateDirectory,
   readJsonFile,
+  readJsonFileSync,
 } from '@/services/space-sync/files';
 import {
   assertContextId,
@@ -38,6 +39,17 @@ export async function readAttachment(
   root?: string
 ): Promise<SpaceAttachment | undefined> {
   return await readJsonFile(
+    attachmentPath(spaceId, sessionId, root),
+    AttachmentSchema
+  );
+}
+
+export function readAttachmentSync(
+  spaceId: string,
+  sessionId: string,
+  root?: string
+): SpaceAttachment | undefined {
+  return readJsonFileSync(
     attachmentPath(spaceId, sessionId, root),
     AttachmentSchema
   );

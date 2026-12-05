@@ -24,7 +24,7 @@ function createSseTransport({
   headers?: Record<string, string>;
   oauthDriver?: McpOAuthDriver;
 }): SSEClientTransport {
-  const oauthFetch = createMcpOAuthFetch({ oauthDriver });
+  const oauthFetch = createMcpOAuthFetch({ serverName, oauthDriver });
   const sandboxedFetch = createSandboxedMcpFetch({
     serverName,
     connectionUrl: url,

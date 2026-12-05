@@ -1,12 +1,19 @@
 import { ToolExecutionErrorType } from '@factory/common/session';
 import {
-  isJsonShapedTodos,
   TODO_MAX_ITEMS_LENGTH,
   TODO_ITEM_MAX_CHAR_LENGTH,
   TODO_WRITE_INPUT_FORMAT,
 } from '@factory/droid-core/tools/definitions/todo';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
+import {
+  isJsonShapedTodos,
+  isTodoStatus,
+  joinTodoLines,
+  normalizeTodoObject,
+  parseStringFormat,
+  readTodosJson,
+} from '@factory/utils/todo';
 
 import { getConversationStateManager } from '@/services/ConversationStateManager';
 import { maybeTriggerTodoCompletionSignal } from '@/services/local-signals/todoCompletionSignal';
@@ -27,124 +34,26 @@ import type {
 } from '@factory/droid-core/tools/types';
 
 const MALFORMED_JSON_TODOS_ERROR = `todos must be plain text, not JSON.\n\n${TODO_WRITE_INPUT_FORMAT}`;
-
-function parseStringFormat(str: string): TodoItem[] {
-  const lines = str
-    .trim()
-    .split(/\n|\\n(?=[ \t]*\d+[.)][ \t]*\[(?:pending|in_progress|completed)\])/)
-    .filter((line) => line.trim());
-
-  if (lines.length === 0) {
-    return [];
-  }
-
-  return lines.map((line, index) => {
-    const trimmed = line.trim();
-
-    // Standard format: "1. [status] content", "[status] content", "1) [status] content",
-    // or "- [status] content", "* [status] content" (bullet + bracket-status)
-    const standardMatch = trimmed.match(
-      /^(?:(?:\d+[.)]\s*)|(?:[-*]\s+))?\[(completed|in_progress|pending)\]\s*(.*)$/
-    );
-    if (standardMatch) {
-      return {
-        id: String(index + 1),
-        status: standardMatch[1] as 'completed' | 'in_progress' | 'pending',
-        content: standardMatch[2].trim() || '(no description)',
-        priority: 'high' as const,
-      };
-    }
-
-    // Markdown checkbox (checked): "- [x] content", "* [X] content", "1. [x] content", "1) [x] content"
-    const checkedMatch = trimmed.match(
-      /^(?:(?:\d+[.)]\s*)|(?:[-*]\s+))?\[[xX]\]\s*(.*)$/
-    );
-    if (checkedMatch) {
-      return {
-        id: String(index + 1),
-        status: 'completed' as const,
-        content: checkedMatch[1].trim() || '(no description)',
-        priority: 'high' as const,
-      };
-    }
-
-    // Markdown checkbox (unchecked): "- [ ] content", "* [ ] content", "1. [ ] content", "1) [ ] content"
-    const uncheckedMatch = trimmed.match(
-      /^(?:(?:\d+[.)]\s*)|(?:[-*]\s+))?\[\s*\]\s*(.*)$/
-    );
-    if (uncheckedMatch) {
-      return {
-        id: String(index + 1),
-        status: 'pending' as const,
-        content: uncheckedMatch[1].trim() || '(no description)',
-        priority: 'high' as const,
-      };
-    }
-
-    // Numbered without status: "1. content" or "1) content"
-    const numberedMatch = trimmed.match(/^\d+[.)]\s+(.+)$/);
-    if (numberedMatch) {
-      return {
-        id: String(index + 1),
-        status: 'pending' as const,
-        content: numberedMatch[1].trim(),
-        priority: 'high' as const,
-      };
-    }
-
-    // Bullet without status: "- content" or "* content"
-    const bulletMatch = trimmed.match(/^[-*]\s+(.+)$/);
-    if (bulletMatch) {
-      return {
-        id: String(index + 1),
-        status: 'pending' as const,
-        content: bulletMatch[1].trim(),
-        priority: 'high' as const,
-      };
-    }
-
-    // Plain text fallback: treat as pending
-    return {
-      id: String(index + 1),
-      status: 'pending' as const,
-      content: trimmed,
-      priority: 'high' as const,
-    };
-  });
-}
+const NO_TASK_ENTRIES_ERROR = `todos lists no task entries.\n\n${TODO_WRITE_INPUT_FORMAT}`;
 
 export function parseTodos(input: string | unknown[]): TodoItem[] {
   if (Array.isArray(input)) {
     // Check if it's an array of strings (malformed LLM output) vs array of TodoItems
     if (input.length > 0 && typeof input[0] === 'string') {
-      // Array of strings - join and parse as string format
-      return parseStringFormat(input.join('\n'));
+      // Array of strings - join and parse as string format. Only an
+      // explicitly empty list clears the plan, so blank lines do not.
+      const todos = parseStringFormat(joinTodoLines(input));
+      if (todos.length === 0) throw new MetaError(NO_TASK_ENTRIES_ERROR);
+      return todos;
     }
-    return input as TodoItem[];
+    return input.map(normalizeTodoObject) as TodoItem[];
   }
 
   const str = String(input).trim();
-  const looksLikeJson = isJsonShapedTodos(str);
-
-  // Try JSON array first
-  if (looksLikeJson || str.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(str);
-      if (Array.isArray(parsed)) {
-        // Check if it's array of strings (malformed) vs array of objects (old format)
-        if (parsed.length > 0 && typeof parsed[0] === 'string') {
-          // Array of strings - join and parse as string format
-          return parseStringFormat(parsed.join('\n'));
-        }
-        // Array of TodoItem objects (old format)
-        return parsed as TodoItem[];
-      }
-    } catch {
-      // Not valid JSON, fall through to string format
-    }
-    if (looksLikeJson) {
-      throw new MetaError(MALFORMED_JSON_TODOS_ERROR);
-    }
+  const payload = readTodosJson(str);
+  if (payload !== undefined) return parseTodos(payload);
+  if (isJsonShapedTodos(str)) {
+    throw new MetaError(MALFORMED_JSON_TODOS_ERROR);
   }
 
   return parseStringFormat(str);
@@ -179,11 +88,26 @@ export class TodoWriteCliExecutor implements ClientToolExecutor<
     }
 
     // Filter out non-object entries (e.g. null, numbers, booleans) to avoid runtime crashes
+    const parsedCount = todos.length;
     todos = todos.filter(
       (item): item is TodoItem => !!item && typeof item === 'object'
     );
+    // Only an explicitly empty list clears the plan.
+    if (parsedCount > 0 && todos.length === 0) {
+      yield this.error(NO_TASK_ENTRIES_ERROR);
+      return;
+    }
 
     for (const [i, todo] of todos.entries()) {
+      // Normalization gives every object with text a status, so one without
+      // has neither (such as a schema placeholder).
+      if (todo.status === undefined || todo.status === null) {
+        yield this.error(
+          `Todo item ${i + 1}: missing content and status\n\n${TODO_WRITE_INPUT_FORMAT}`
+        );
+        return;
+      }
+
       // Auto-fill empty or non-string content instead of erroring
       if (
         !todo.content ||
@@ -200,7 +124,7 @@ export class TodoWriteCliExecutor implements ClientToolExecutor<
         return;
       }
 
-      if (!['pending', 'in_progress', 'completed'].includes(todo.status)) {
+      if (!isTodoStatus(todo.status)) {
         yield this.error(
           `Todo item ${i + 1}: status must be pending, in_progress, or completed\n\n${TODO_WRITE_INPUT_FORMAT}`
         );
@@ -236,14 +160,12 @@ export class TodoWriteCliExecutor implements ClientToolExecutor<
     dependencies: CliClientToolDependencies,
     todos: TodoItem[]
   ): void {
-    const sessionId = dependencies.sessionId;
-    if (!sessionId) return;
+    const sessionService = getSessionService();
+    if (sessionService.getCurrentSessionId() !== dependencies.sessionId) return;
 
-    if (getSessionService().getCurrentSessionId() !== sessionId) return;
-
-    getConversationStateManager().updateTodoState(
+    sessionService.appendTodoState(
       { todos },
-      dependencies.toolCallId
+      getConversationStateManager().getVisibleUserMessageCount()
     );
   }
 

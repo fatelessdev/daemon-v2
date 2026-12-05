@@ -1,10 +1,15 @@
 import { Box, Text } from 'ink';
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { McpSettingsManager } from '@factory/runtime/settings';
 
-import { getRegistryServers } from '@/commands/mcp/registry/servers';
+import { markRegistryServersByPolicy } from '@/commands/mcp/registry/catalog';
+import {
+  getRegistryServers,
+  isRegistryServedByPrem,
+  subscribeRegistryServers,
+} from '@/commands/mcp/registry/servers';
 import { McpMenuList } from '@/commands/mcp/views/McpMenuList';
 import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
@@ -25,30 +30,46 @@ export function RegistryListView({
   paneHeight,
 }: RegistryListViewProps) {
   const { t } = useTranslation('common');
-  const registryServers = getRegistryServers();
+  const registryServers = useSyncExternalStore(
+    subscribeRegistryServers,
+    getRegistryServers
+  );
+  const servedByPrem = useSyncExternalStore(
+    subscribeRegistryServers,
+    isRegistryServedByPrem
+  );
   const [searchQuery, setSearchQuery] = useState('');
 
   const policyEnabled = mcpPolicy?.enabled === true;
 
-  const allowedServers = useMemo(() => {
-    if (!policyEnabled) return registryServers;
+  // A Prem catalog shows the servers the policy blocks as disabled; the
+  // bundled list (gate off) hides them.
+  const shownServers = useMemo(() => {
+    if (servedByPrem) {
+      return markRegistryServersByPolicy(registryServers, mcpPolicy);
+    }
+    if (!policyEnabled) return [...registryServers];
     return registryServers.filter((server) =>
       McpSettingsManager.isServerAllowedByPolicy(server, mcpPolicy)
     );
-  }, [registryServers, policyEnabled, mcpPolicy]);
+  }, [registryServers, servedByPrem, policyEnabled, mcpPolicy]);
+  const hasAllowedServer = shownServers.some(
+    (server) => !server.blockedByPolicy
+  );
+  const showPolicyEmpty = policyEnabled && !hasAllowedServer;
 
   const filteredServers = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     if (!query) {
-      return allowedServers;
+      return shownServers;
     }
 
-    return allowedServers.filter(
+    return shownServers.filter(
       (server) =>
         server.name.toLowerCase().includes(query) ||
         server.displayName.toLowerCase().includes(query)
     );
-  }, [allowedServers, searchQuery]);
+  }, [shownServers, searchQuery]);
 
   // Canonical menu-list selection over the filtered servers. Identity-keyed
   // selection survives query edits: while the selected server still matches
@@ -68,8 +89,9 @@ export function RegistryListView({
     key: `registry-${server.name}`,
     label: server.displayName,
     value: server.name,
-    suffix: ` - ${server.description}`,
+    suffix: ` - ${server.blockedByPolicy ? t('mcpViews.registryList.disabledByOrgAdmin') : server.description}`,
     suffixColor: COLORS.text.muted,
+    dimmed: server.blockedByPolicy === true,
   }));
 
   const showNoResults = searchQuery.trim().length > 0 && items.length === 0;
@@ -93,22 +115,17 @@ export function RegistryListView({
           placeholder={t('mcpViews.registryList.searchPlaceholder')}
         />
       </Box>
-      {policyEnabled ? (
+      {policyEnabled && !servedByPrem ? (
         <Text color={COLORS.text.muted}>
           {t('mcpViews.registryList.policyNote')}
         </Text>
       ) : null}
-      {showNoResults && !policyEnabled && (
-        <Text color={COLORS.text.muted}>
-          {t('mcpViews.registryList.noMatch', { query: searchQuery })}
-        </Text>
-      )}
-      {policyEnabled && allowedServers.length === 0 ? (
+      {showPolicyEmpty ? (
         <Text color={COLORS.warning}>
           {t('mcpViews.registryList.policyEmpty')}
         </Text>
       ) : null}
-      {showNoResults && policyEnabled && allowedServers.length > 0 ? (
+      {showNoResults && !showPolicyEmpty ? (
         <Text color={COLORS.text.muted}>
           {t('mcpViews.registryList.noMatch', { query: searchQuery })}
         </Text>

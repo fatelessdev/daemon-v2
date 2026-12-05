@@ -1,20 +1,36 @@
+import { ToolExecutionRenderStatus } from '@factory/droid-sdk-core/protocol/droid';
 import { TOOL_LLM_ID_TODO_WRITE } from '@factory/droid-sdk-core/protocol/tools';
 import { isScriptLifecycleWrapper } from '@factory/utils/messages';
+import {
+  getToolCallState,
+  ToolCallReader,
+} from '@factory/utils/toolCallGrouping';
 
 import { MessageType, ToolCallStatus } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
 import type { ToolExecution } from '@/types/types';
 
+import type { ToolCallState } from '@factory/utils/toolCallGrouping';
+
+export function isToolExecution(
+  item: HistoryMessage | ToolExecution
+): item is ToolExecution {
+  return 'toolName' in item && 'status' in item;
+}
+
 export function isHiddenScriptLifecycleWrapperItem(
   item: HistoryMessage | ToolExecution
 ): boolean {
-  if ('toolName' in item && 'status' in item) {
-    return isScriptLifecycleWrapper(item.toolName, item.isScriptOwned);
+  if (isToolExecution(item)) {
+    return isScriptLifecycleWrapper(
+      item.toolName,
+      item.scriptExecution !== undefined
+    );
   }
   return (
     item.messageType === MessageType.ToolCall &&
     item.toolName !== undefined &&
-    isScriptLifecycleWrapper(item.toolName, item.isScriptOwned)
+    isScriptLifecycleWrapper(item.toolName, item.scriptExecution !== undefined)
   );
 }
 
@@ -79,6 +95,43 @@ export function isLiveHistoryMessageForTranscript(
   );
 }
 
+const RENDER_STATUS: Record<ToolCallStatus, ToolExecutionRenderStatus> = {
+  [ToolCallStatus.Pending]: ToolExecutionRenderStatus.Pending,
+  [ToolCallStatus.Executing]: ToolExecutionRenderStatus.Executing,
+  [ToolCallStatus.Completed]: ToolExecutionRenderStatus.Completed,
+  [ToolCallStatus.Error]: ToolExecutionRenderStatus.Error,
+};
+
+/**
+ * The facts a transcript row holds of a call. A row that does not know its
+ * tool passes no name, which is read only for a patch's failed files.
+ */
+type CallFacts = Pick<
+  ToolExecution,
+  'result' | 'isError' | 'status' | 'executionPhase'
+> &
+  Partial<Pick<ToolExecution, 'toolName'>>;
+
+/**
+ * How a call stands, as `reader` reads it: by default as a row, a group and
+ * a header read it.
+ */
+export function getCallState(
+  call: CallFacts,
+  reader: ToolCallReader = ToolCallReader.Terminal
+): ToolCallState {
+  return getToolCallState(
+    {
+      name: call.toolName,
+      result: call.result,
+      isError: call.isError,
+      status: RENDER_STATUS[call.status],
+      executionPhase: call.executionPhase,
+    },
+    reader
+  );
+}
+
 export function isLiveToolExecutionForTranscript(
   tool: ToolExecution,
   options?: { staticToolIds?: ReadonlySet<string> }
@@ -91,4 +144,12 @@ export function isLiveToolExecutionForTranscript(
     tool.status === ToolCallStatus.Pending ||
     tool.status === ToolCallStatus.Executing
   );
+}
+
+export function isLiveTranscriptItem(
+  item: HistoryMessage | ToolExecution
+): boolean {
+  return isToolExecution(item)
+    ? isLiveToolExecutionForTranscript(item)
+    : isLiveHistoryMessageForTranscript(item);
 }

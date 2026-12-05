@@ -1,8 +1,6 @@
 /**
- * Per-question option and level minimums. They match what TypeSafe accepts
- * (not the documented best practice of 2+) so SDK callers are not rejected
- * here for requests TypeSafe would serve. Maximums vary per model and live in
- * the decision-model registry.
+ * Preserve the Factory decision contract's per-question option and level
+ * minimums. Maximums live in the decision-model registry.
  */
 export const MIN_CHOICE_OPTIONS = 1;
 export const MIN_SCORE_LEVELS = 1;

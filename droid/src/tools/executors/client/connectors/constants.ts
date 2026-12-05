@@ -1,10 +1,5 @@
 export const JSON_HEADERS = { 'Content-Type': 'application/json' } as const;
 
-/** Separates the server and tool in an MCP tool name ("server___tool"). */
-export const MCP_TOOL_NAME_SEPARATOR = '___';
-/** Separates the app and capability in a connector tool name ("app__tool"). */
-export const CONNECTOR_TOOL_NAME_SEPARATOR = '__';
-
 /** On-disk connector catalog snapshot format version. */
 export const CONNECTOR_CATALOG_SNAPSHOT_VERSION = 1;
 /** Canonical directory for persisted connector catalog snapshots. */
@@ -12,6 +7,28 @@ export const CONNECTOR_CATALOG_CACHE_DIRECTORY =
   'cache/connector-tool-catalogs';
 /** Maximum accepted connector catalog snapshot size on disk. */
 export const CONNECTOR_CATALOG_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
+/** On-disk connector catalog request hold format version. */
+export const CONNECTOR_CATALOG_REQUEST_HOLD_VERSION = 1;
+/** Maximum accepted connector catalog request hold size on disk. */
+export const CONNECTOR_CATALOG_REQUEST_HOLD_MAX_BYTES = 1024;
+
+/**
+ * Suffix of the local-path argument added beside each base64 file argument of
+ * a connector tool (`content` gains `content_file_path`). The client reads
+ * the file and sends its bytes, so the model never writes them out.
+ */
+export const CONNECTOR_FILE_PATH_ARGUMENT_SUFFIX = '_file_path';
+/**
+ * Most file bytes one connector call may send through its path arguments.
+ * The call travels as JSON to the backend, whose request body limit is
+ * 4.5 MB; base64 grows the bytes by a third, so 3 MiB encodes to 4 MiB and
+ * leaves room for the rest of the request.
+ */
+export const CONNECTOR_FILE_ARGUMENT_MAX_BYTES = 3 * 1024 * 1024;
+/** Path segment that steps into every element of an array argument. */
+export const CONNECTOR_ARRAY_ITEMS: unique symbol = Symbol(
+  'connector-array-items'
+);
 
 /**
  * Name prefix of a connector's connect-action tool (`authenticate_<slug>`).
@@ -63,6 +80,18 @@ export const CONNECTOR_CATALOG_VISIBLE_ATTRIBUTES = {
 } as const;
 
 /**
+ * Logged once per session prewarm when the live catalog it started or joined
+ * has settled, rediscovery of a moved revision included, carrying the settled
+ * cache status as `outcome` and the session as `sessionId`. A turn served
+ * `disk_ahead` ran ahead of that resolution and never sees its result, and
+ * the owner's request metrics cannot tell a held revision from a moved one
+ * still listing, so this record is the session-side settlement evidence the
+ * worker first-inference harness waits on.
+ */
+export const CONNECTOR_CATALOG_PREWARM_SETTLED_MESSAGE =
+  '[Agent] Connector catalog prewarm settled';
+
+/**
  * Stable first line carried by every legacy connectivity reminder regardless
  * of the connected/disconnected wording. No longer emitted; kept so persisted
  * copies in older transcripts can still be recognized and dropped.
@@ -85,3 +114,55 @@ export const UNIFIED_TOOLS_REMINDER_SENTINEL = 'Unified tool catalog:';
  */
 export const UNIFIED_TOOLS_DELTA_REMINDER_SENTINEL =
   'Unified tool catalog update:';
+
+/**
+ * First lines of the catalog reminders Script mode writes: the unified
+ * baseline, its updates, and the listing used when the unified catalog is
+ * off. Script mode lists a tool by the text a program calls it with, so its
+ * reminders are a ledger of their own. None is a prefix of another or of a
+ * Direct first line, so a block that opens with one is a Script block.
+ */
+export const SCRIPT_UNIFIED_TOOLS_REMINDER_SENTINEL =
+  'Unified tool catalog (Script):';
+export const SCRIPT_UNIFIED_TOOLS_DELTA_REMINDER_SENTINEL =
+  'Unified tool catalog update (Script):';
+export const SCRIPT_DEFERRED_TOOLS_REMINDER_SENTINEL =
+  'Deferred tool catalog (Script):';
+
+/**
+ * The unified reminder's rule that an app missing from the listing is not an
+ * unavailable app: the listing carries connected connectors only.
+ */
+export const CONNECT_APP_UNLISTED_APP_RULE =
+  'This list carries only the connectors the user has already connected, and the organization may offer more that are simply not connected yet. An app missing from this list therefore never means no connector exists for it: do not tell the user the app is unavailable before you have checked what the organization offers.';
+
+/** The line above ConnectApp's list of connectable app slugs. */
+export const CONNECTABLE_APPS_HEADER =
+  'Third-party connectors you can connect (call ConnectApp with app="<slug>" to get a connector link for the user):';
+
+/**
+ * ConnectApp's listing line when the authenticated listing could not be
+ * fetched. The unfiltered listing advertises every catalog connector's tools,
+ * so it says nothing about which are connected.
+ */
+export const CONNECT_APP_STATUS_UNKNOWN_NOTICE =
+  'Connection status could not be checked right now, so it is unknown which connectors are already connected.';
+
+/**
+ * The model-only reminder beside that listing. It bars claiming a connection
+ * only until a later ConnectApp result (a listing that could check, or a
+ * per-app confirmation) confirms one, so that result can be reported. Tools
+ * already in the model's list stay usable: a Slack-delegated session's
+ * bot-backed post works without the user's own connection, while its per-app
+ * check can be refused.
+ */
+export const CONNECT_APP_STATUS_UNKNOWN_REMINDER =
+  'This listing could not check connection status, so do not tell the user that a connector is connected until a later ConnectApp result confirms it. A connector tool already in your tool list can still be called. For a connector with no tools there, or whose tool fails, call ConnectApp with app="<slug>": it returns a connector link if the connector is not connected yet, or confirms that it is already connected.';
+
+/**
+ * The unified reminder's rule that ConnectApp's check precedes any route Droid
+ * picks on its own. A connect card that gated a route the user chose would
+ * override their instruction.
+ */
+export const CONNECT_APP_FALLBACK_RULE =
+  'Fall back to a browser, scraping, a shell command, or a generic skill only after ConnectApp shows the app is not offered. A connect card is an offer, not a gate: when the user names or sets up another method, use it.';

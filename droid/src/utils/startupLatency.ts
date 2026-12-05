@@ -34,7 +34,6 @@ import { getErrorCode, getErrorKind } from '@factory/utils/errors';
 
 import { getCliVersion } from '@/environment';
 import { getCliProfilerService } from '@/profiling/CliProfilerService';
-import type { StartupPhaseInput } from '@/profiling/types';
 import { POST_FIRST_PAINT_BACKGROUND_FALLBACK_MS } from '@/utils/constants';
 import { getStartupRunId } from '@/utils/startupProcess';
 import {
@@ -79,9 +78,7 @@ type StartupPhaseResultOptions<T> = {
    * phase as cancelled rather than errored.
    */
   signal?: AbortSignal;
-};
-type BackgroundStartupPhaseOptions<T> = StartupPhaseResultOptions<T> & {
-  /** Non-fatal background work can return a skipped or failed result. */
+  /** A completed operation can still report that it skipped its work. */
   outcome?: (result: T) => StartupOperationOutcome;
 };
 type BlockingStartupPhaseOptions<T> = StartupPhaseResultOptions<T> & {
@@ -144,9 +141,6 @@ const STARTUP_METRIC_LABEL_KEYS = [
   'classification',
   'outcome',
   'status',
-  // Errno codes (EBUSY, EPERM, ...) are a closed set; everything else is
-  // reported as `unknown`.
-  'errorCode',
   'source',
   // Bounded render-mode segmentation for the render-call metric: a boolean
   // string plus a small fixed reason set.
@@ -168,7 +162,6 @@ const PHASE_METRIC_PROJECTIONS: Readonly<Record<string, string>> = {
   [StartupPhase.UpdateStage]: Metric.CLI_STARTUP_UPDATE_PHASE_LATENCY,
   [StartupPhase.UpdatePreserve]: Metric.CLI_STARTUP_UPDATE_PHASE_LATENCY,
   [StartupPhase.UpdateSwap]: Metric.CLI_STARTUP_UPDATE_PHASE_LATENCY,
-  [StartupPhase.UpdateWarm]: Metric.CLI_STARTUP_UPDATE_PHASE_LATENCY,
 };
 
 const SETTINGS_INIT_AGGREGATE_PHASES = new Set<StartupPhase>([
@@ -225,21 +218,6 @@ export function getCliRuntimeMetricLabels(): MetricLabels {
     binaryKind: getBinaryKind(),
     ...(shell ? { shell } : {}),
   };
-}
-
-/** Labels for `cli_startup_pending_update_apply_latency`, shared by every entrypoint that applies a pending update. */
-export function getPendingWindowsUpdateLabels(result: {
-  applied: boolean;
-  error?: Error;
-}): MetricLabels {
-  if (result.applied) return { status: 'applied' };
-  if (result.error) {
-    return {
-      status: 'error',
-      errorCode: getErrorCode(result.error) ?? 'unknown',
-    };
-  }
-  return { status: 'skipped' };
 }
 
 /**
@@ -369,17 +347,6 @@ function emitStartupPhaseMetric(
   });
 }
 
-const PROFILER_OUTCOME: Record<
-  StartupOperationOutcome,
-  StartupPhaseInput['outcome']
-> = {
-  [StartupOperationOutcome.Success]: 'success',
-  [StartupOperationOutcome.Skipped]: 'skipped',
-  [StartupOperationOutcome.Error]: 'error',
-  [StartupOperationOutcome.Timeout]: 'timeout',
-  [StartupOperationOutcome.Cancelled]: 'cancelled',
-};
-
 function projectOperationRecord(
   record: Readonly<StartupOperationRecord>
 ): void {
@@ -392,7 +359,7 @@ function projectOperationRecord(
     phase: record.phase,
     taskType:
       record.join === StartupOperationJoin.Detached ? 'background' : 'blocking',
-    outcome: PROFILER_OUTCOME[record.outcome ?? StartupOperationOutcome.Error],
+    outcome: record.outcome ?? StartupOperationOutcome.Error,
     durationMs,
     startMonoMs: record.startMonoMs,
     endMonoMs: record.endMonoMs,
@@ -403,6 +370,7 @@ function projectOperationRecord(
   });
   if (
     record.outcome === StartupOperationOutcome.Success ||
+    record.outcome === StartupOperationOutcome.Blocked ||
     record.outcome === StartupOperationOutcome.Skipped
   ) {
     logInfo('[tui-startup] Startup phase completed', {
@@ -477,7 +445,7 @@ function projectRootEvent(event: Readonly<StartupRootEvent>): void {
   getCliProfilerService().recordStartupPhase({
     phase: event.name,
     taskType: 'boundary',
-    outcome: PROFILER_OUTCOME[outcome],
+    outcome,
     elapsedMs: event.monoMs,
     startupRunId: getStartupRunId(),
     ...(rootContext
@@ -596,8 +564,6 @@ function endOperationWithMetric(
 
 const STARTUP_PHASE_BY_METRIC: Readonly<Partial<Record<Metric, StartupPhase>>> =
   {
-    [Metric.CLI_STARTUP_PENDING_UPDATE_APPLY_LATENCY]:
-      StartupPhase.PendingUpdateApply,
     [Metric.CLI_STARTUP_CERTIFICATES_LATENCY]: StartupPhase.Certificates,
     [Metric.CLI_STARTUP_AUTH_TOKEN_LATENCY]: StartupPhase.AuthToken,
     [Metric.CLI_STARTUP_FEATURE_FLAGS_WARM_LATENCY]:
@@ -649,11 +615,13 @@ export async function withStartupLatency<T>(
     const stateDigest = options.stateDigest
       ? await resolveStateDigest(options.stateDigest, result)
       : undefined;
+    const outcome =
+      options.outcome?.(result) ?? StartupOperationOutcome.Success;
     endOperationWithMetric(
       operationId,
       metric,
-      { ...successLabels, outcome: 'success' },
-      StartupOperationOutcome.Success,
+      { ...successLabels, outcome },
+      outcome,
       fallbackStartMonoMs,
       stateDigest === undefined
         ? undefined
@@ -693,7 +661,7 @@ export function runBlockingStartupPhase<T>(
 export function startBackgroundStartupOperation<T>(
   phase: StartupPhase,
   operation: () => Promise<T>,
-  options: BackgroundStartupPhaseOptions<T> = {}
+  options: StartupPhaseResultOptions<T> = {}
 ): Promise<T> {
   const recorder = getStartupTraceRecorder();
   const operationId = recorder.beginOperation({
@@ -736,7 +704,7 @@ export function startBackgroundStartupOperation<T>(
 export function startBackgroundStartupTask<T>(
   phase: StartupPhase,
   operation: () => Promise<T>,
-  options: BackgroundStartupPhaseOptions<T> = {}
+  options: StartupPhaseResultOptions<T> = {}
 ): void {
   void startBackgroundStartupOperation(phase, operation, options).catch(
     (error) => {
@@ -1067,11 +1035,18 @@ export function markStartupFailed(error: unknown): void {
  * failure call (early-return commands, unexpected exits). Runs right
  * before the shutdown trace flush so no process can leak an unclosed
  * startup root. No-op when the root already closed.
+ *
+ * The close is synchronous, and a failed one throws. The returned promise
+ * never rejects, so a caller may drop it; it settles once the cohort marker
+ * has been read and, on a cold start, written for the next run, after the
+ * startup metrics already queued on the cohort have been emitted.
  */
-export function ensureStartupRootClosedForShutdown(): void {
-  if (getStartupTraceRecorder().isRootClosed()) return;
-  recordStartupMilestone('exit_before_ready');
-  closeStartupRoot();
+export function ensureStartupRootClosedForShutdown(): Promise<void> {
+  if (!getStartupTraceRecorder().isRootClosed()) {
+    recordStartupMilestone('exit_before_ready');
+    closeStartupRoot();
+  }
+  return Promise.resolve(labelContext?.cohortPromise).then(() => undefined);
 }
 
 /**

@@ -15,51 +15,105 @@ import {
   type DiagnosticResult,
 } from '@factory/runtime/diagnostics';
 import {
+  formatHookSettingsIssue,
+  formatJsoncParseError,
   getRuntimeSettingsDiagnosticFailure,
+  parseJsoncText,
+  parseManagedSettingsBytes,
   SETTINGS_FILE_NAME,
   SETTINGS_LOCAL_FILE_NAME,
   type SettingsHierarchyLevel,
 } from '@factory/runtime/settings';
 
-import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
+import { findCollidingServerNames } from '@/mcp/utils';
+import {
+  getAgentMcpSettingsManager,
+  getAgentSettingsManager,
+} from '@/runtime/agent/AgentRuntimeSettings';
 import { ConfigurationDiagnosticId } from '@/services/diagnostics/enums';
 import {
   createRuntimeSettingsDiagnosticResult,
   getRuntimeSettingsStartupFailure,
 } from '@/services/diagnostics/RuntimeSettingsFailureStore';
-import { formatJsoncParseError } from '@/services/mcp/mcpConfigDiagnostics';
 import { getEffectiveSkillsResolution } from '@/skills/builtin';
 import { SkillStatus } from '@/skills/enums';
 
+type ConfigurationIssueType = Exclude<
+  ConfigurationDiagnosticId,
+  ConfigurationDiagnosticId.Valid | ConfigurationDiagnosticId.RuntimeSettings
+>;
+
 interface ConfigurationIssue {
-  type: ConfigurationDiagnosticId;
-  scope: string;
-  path: string;
+  type: ConfigurationIssueType;
   message: string;
+  data:
+    | { scope: string; path: string }
+    | { servers: Array<{ name: string; level: SettingsLevel }> };
 }
 
 const CONFIGURATION_CATEGORY = 'configuration';
 const CONFIGURATION_TIMEOUT_MS = 10_000;
 
+const CONFIGURATION_RESULTS = {
+  [ConfigurationDiagnosticId.SettingsParse]: {
+    status: DiagnosticStatus.Fail,
+    remediation: 'Fix the configuration file and rerun diagnostics.',
+  },
+  [ConfigurationDiagnosticId.McpParse]: {
+    status: DiagnosticStatus.Fail,
+    remediation: 'Fix the configuration file and rerun diagnostics.',
+  },
+  [ConfigurationDiagnosticId.McpServerScriptPathCollision]: {
+    // Servers still run; their Script paths change.
+    status: DiagnosticStatus.Warn,
+    remediation:
+      'Rename these servers so that each has a distinct plain Script path.',
+  },
+  [ConfigurationDiagnosticId.McpServerCaseCollision]: {
+    // Servers still run; tool selection can become ambiguous or broader.
+    status: DiagnosticStatus.Warn,
+    remediation:
+      'Rename these servers so that no two names differ only in case.',
+  },
+  [ConfigurationDiagnosticId.OrgOverride]: {
+    status: DiagnosticStatus.Fail,
+    remediation: 'Fix the configuration file and rerun diagnostics.',
+  },
+  [ConfigurationDiagnosticId.SkillCollision]: {
+    // Discovery continues with the winning definition.
+    status: DiagnosticStatus.Warn,
+    remediation: 'Resolve or remove the conflicting skill definition.',
+  },
+  [ConfigurationDiagnosticId.SkillInvalid]: {
+    // Discovery continues without the invalid skill.
+    status: DiagnosticStatus.Warn,
+    remediation: 'Resolve or remove the conflicting skill definition.',
+  },
+  [ConfigurationDiagnosticId.OutputStyleInvalid]: {
+    status: DiagnosticStatus.Fail,
+    remediation: 'Fix the configuration file and rerun diagnostics.',
+  },
+  [ConfigurationDiagnosticId.HookInvalid]: {
+    // Loading continues after ignoring or defaulting the invalid entry.
+    status: DiagnosticStatus.Warn,
+    remediation: 'Fix the configuration file and rerun diagnostics.',
+  },
+} satisfies Record<
+  ConfigurationIssueType,
+  Pick<DiagnosticResult, 'status' | 'remediation'>
+>;
+
 function toDiagnosticResult(issue: ConfigurationIssue): DiagnosticResult {
-  // Skill discovery can continue after ignoring an invalid or shadowed skill,
-  // so these remain warnings and do not make Doctor exit unsuccessfully.
-  const isSkillIssue =
-    issue.type === ConfigurationDiagnosticId.SkillCollision ||
-    issue.type === ConfigurationDiagnosticId.SkillInvalid;
   return {
     id: issue.type,
     category: CONFIGURATION_CATEGORY,
-    label: issue.path,
-    status: isSkillIssue ? DiagnosticStatus.Warn : DiagnosticStatus.Fail,
+    label:
+      'servers' in issue.data
+        ? issue.data.servers.map(({ name }) => name).join(', ')
+        : issue.data.path,
+    ...CONFIGURATION_RESULTS[issue.type],
     detail: issue.message,
-    remediation: isSkillIssue
-      ? 'Resolve or remove the conflicting skill definition.'
-      : 'Fix the configuration file and rerun diagnostics.',
-    data: {
-      scope: issue.scope,
-      path: issue.path,
-    },
+    data: issue.data,
   };
 }
 
@@ -82,16 +136,14 @@ async function checkSettingsFile(
   if (!(await fileExists(filePath))) return [];
 
   const content = await fs.promises.readFile(filePath, 'utf-8');
-  const errors: ParseError[] = [];
-  const parsed = parseJsonc(content, errors);
+  const { value: parsed, error } = parseJsoncText(content);
 
-  if (errors.length > 0) {
+  if (error) {
     return [
       {
         type: ConfigurationDiagnosticId.SettingsParse,
-        scope,
-        path: filePath,
-        message: formatJsoncParseError(content, errors),
+        data: { scope, path: filePath },
+        message: error,
       },
     ];
   }
@@ -100,8 +152,7 @@ async function checkSettingsFile(
   if (!result.success) {
     return result.error.issues.map((issue) => ({
       type: ConfigurationDiagnosticId.SettingsParse,
-      scope,
-      path: filePath,
+      data: { scope, path: filePath },
       message:
         issue.path.length > 0
           ? `${issue.path.join('.')}: ${issue.message}`
@@ -163,8 +214,7 @@ async function checkMcpConfigFile(
     return [
       {
         type: ConfigurationDiagnosticId.McpParse,
-        scope,
-        path: filePath,
+        data: { scope, path: filePath },
         message: formatJsoncParseError(content, errors),
       },
     ];
@@ -174,8 +224,7 @@ async function checkMcpConfigFile(
   if (!result.success) {
     return result.error.issues.map((issue) => ({
       type: ConfigurationDiagnosticId.McpParse,
-      scope,
-      path: filePath,
+      data: { scope, path: filePath },
       message:
         issue.path.length > 0
           ? `${issue.path.join('.')}: ${issue.message}`
@@ -206,6 +255,40 @@ async function collectMcpParseFailures(): Promise<ConfigurationIssue[]> {
   return results.flat();
 }
 
+async function collectMcpNameCollisions(): Promise<ConfigurationIssue[]> {
+  const sources = await getAgentMcpSettingsManager().getMcpConfigSources();
+  const { scriptPath, caseFold } = findCollidingServerNames(
+    Object.keys(sources)
+  );
+  const issue = (
+    type: ConfigurationIssueType,
+    names: string[],
+    consequence: string
+  ): ConfigurationIssue => ({
+    type,
+    data: { servers: names.map((name) => ({ name, level: sources[name] })) },
+    message: `MCP servers ${names
+      .map((name) => `"${name}" (${sources[name]})`)
+      .join(', ')} ${consequence}`,
+  });
+  return [
+    ...scriptPath.map(({ segment, names, keeper }) =>
+      issue(
+        ConfigurationDiagnosticId.McpServerScriptPathCollision,
+        names,
+        `map to the Script path tools.mcp.${segment}: while two or more of them have listed their tools, ${keeper ? `every one but "${keeper}"` : 'each'} gets a suffixed path instead, which can change as servers connect and disconnect.`
+      )
+    ),
+    ...caseFold.map((names) =>
+      issue(
+        ConfigurationDiagnosticId.McpServerCaseCollision,
+        names,
+        'differ only in case. For a tool they share, a plain id (mcp_<server>_<tool> or <server>___<tool>) names all of them. A grant by that id is skipped as ambiguous; a denial covers all of them without a warning. Use mcp:<server>/<tool> with the exact server name to grant one. An mcp: denial, and an mcp: selector that spells none of them exactly, name all of these servers (a tool name in the selector still matches exactly). A custom droid that allows a tool on one of them but not the same tool on another loses that tool in its subagents.'
+      )
+    ),
+  ];
+}
+
 async function collectOrgOverrideFailures(): Promise<ConfigurationIssue[]> {
   const failures: ConfigurationIssue[] = [];
   const localPath = process.env.FACTORY_ORG_MANAGED_SETTINGS_LOCAL_PATH;
@@ -215,23 +298,21 @@ async function collectOrgOverrideFailures(): Promise<ConfigurationIssue[]> {
   if (!(await fileExists(localPath))) {
     failures.push({
       type: ConfigurationDiagnosticId.OrgOverride,
-      scope: 'org',
-      path: localPath,
+      data: { scope: 'org', path: localPath },
       message: 'File not found',
     });
     return failures;
   }
 
-  const content = await fs.promises.readFile(localPath, 'utf-8');
-  const parseErrors: ParseError[] = [];
-  const parsed = parseJsonc(content, parseErrors);
+  const { value: parsed, error } = parseManagedSettingsBytes(
+    await fs.promises.readFile(localPath)
+  );
 
-  if (parseErrors.length > 0) {
+  if (error) {
     failures.push({
       type: ConfigurationDiagnosticId.OrgOverride,
-      scope: 'org',
-      path: localPath,
-      message: formatJsoncParseError(content, parseErrors),
+      data: { scope: 'org', path: localPath },
+      message: error,
     });
     return failures;
   }
@@ -241,8 +322,7 @@ async function collectOrgOverrideFailures(): Promise<ConfigurationIssue[]> {
     for (const issue of validated.error.issues) {
       failures.push({
         type: ConfigurationDiagnosticId.OrgOverride,
-        scope: 'org',
-        path: localPath,
+        data: { scope: 'org', path: localPath },
         message:
           issue.path.length > 0
             ? `${issue.path.join('.')}: ${issue.message}`
@@ -286,8 +366,10 @@ async function collectSkillFailures(): Promise<ConfigurationIssue[]> {
   const collisionFailures = resolution.collisions.map(
     (collision): ConfigurationIssue => ({
       type: ConfigurationDiagnosticId.SkillCollision,
-      scope: collision.duplicate.sourceLabel,
-      path: collision.duplicate.filePath,
+      data: {
+        scope: collision.duplicate.sourceLabel,
+        path: collision.duplicate.filePath,
+      },
       message: `Skill name "${collision.name}" is defined more than once at the same level; the copy from ${collision.winner.sourceLabel} (${collision.winner.filePath}) wins and this one is ignored.`,
     })
   );
@@ -296,8 +378,7 @@ async function collectSkillFailures(): Promise<ConfigurationIssue[]> {
     .filter((record) => record.status === SkillStatus.Invalid)
     .map((record): ConfigurationIssue => ({
       type: ConfigurationDiagnosticId.SkillInvalid,
-      scope: record.sourceLabel,
-      path: record.skill.filePath,
+      data: { scope: record.sourceLabel, path: record.skill.filePath },
       message:
         record.skill.validationResult.errors.join('; ') || 'Invalid SKILL.md',
     }));
@@ -313,12 +394,26 @@ function collectOutputStyleFailures(
     return (entry.settings.outputStyles?.issues ?? []).map(
       (issue): ConfigurationIssue => ({
         type: ConfigurationDiagnosticId.OutputStyleInvalid,
-        scope: sourceLabel,
-        path: issue.filePath,
+        data: { scope: sourceLabel, path: issue.filePath },
         message: `${sourceLabel}: ${issue.message}`,
       })
     );
   });
+}
+
+function collectHookFailures(
+  hierarchy: readonly SettingsHierarchyLevel[]
+): ConfigurationIssue[] {
+  return hierarchy.flatMap((entry) =>
+    (entry.settings.hookIssues ?? []).map((issue): ConfigurationIssue => ({
+      type: ConfigurationDiagnosticId.HookInvalid,
+      data: {
+        scope: entry.label ?? entry.origin ?? entry.level,
+        path: issue.source,
+      },
+      message: formatHookSettingsIssue(issue),
+    }))
+  );
 }
 
 export async function collectDiagnostics(): Promise<DiagnosticResult[]> {
@@ -370,6 +465,20 @@ export async function collectDiagnostics(): Promise<DiagnosticResult[]> {
           collectOutputStyleFailures(await hierarchyPromise).map(
             toDiagnosticResult
           ),
+      },
+      {
+        id: ConfigurationDiagnosticId.HookInvalid,
+        category: CONFIGURATION_CATEGORY,
+        label: 'Hooks',
+        run: async () =>
+          collectHookFailures(await hierarchyPromise).map(toDiagnosticResult),
+      },
+      {
+        id: ConfigurationDiagnosticId.McpServerScriptPathCollision,
+        category: CONFIGURATION_CATEGORY,
+        label: 'MCP server names',
+        run: async () =>
+          (await collectMcpNameCollisions()).map(toDiagnosticResult),
       },
     ],
   });

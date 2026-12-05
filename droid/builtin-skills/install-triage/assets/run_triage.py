@@ -12,6 +12,18 @@ where to post the summary, and which ticketing system to file into) and
 `memory/secrets.json` (never committed). Nothing about any specific company is
 hardcoded.
 
+State that only this script reads (the SQLite database) lives in `data/`,
+outside `memory/`: `memory/` is mirrored to the cloud and merged by the
+memory tools, neither of which suits a binary database. A database left in
+`memory/triage.db` by an older version is moved on first use. The one memory
+file this script changes, `memory/notes.md`, is appended through
+`droid automation memory append` (the droid that started the run is
+`$FACTORY_DROID_BINARY`), so the write merges with a user's concurrent edits
+and is recorded as the run's. Only when no droid serves the command (none is
+known, or it predates the command) does the script append to the file
+directly; an answer from the command, a refusal included, is final and is
+reported in the run's warnings instead.
+
 memory/config.json:
   {
     "name": "Triage",
@@ -63,7 +75,9 @@ Subcommands:
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import errno
 import html
 import json
 import mimetypes
@@ -71,6 +85,7 @@ import os
 import re as _re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import traceback
@@ -80,15 +95,33 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None
+
 ROOT = Path(__file__).resolve().parent
 MEM = ROOT / "memory"
+DATA = ROOT / "data"
 REPORTS = ROOT / "reports"
-DB_PATH = MEM / "triage.db"
+DB_PATH = DATA / "triage.db"
+LEGACY_DB_PATH = MEM / "triage.db"
+# How long the legacy database's move waits for another copy of this script
+# to let go of it (SQLite's busy timeout, in seconds).
+LEGACY_DB_BUSY_TIMEOUT = 30
 NOTES_PATH = MEM / "notes.md"
 SECRETS_PATH = MEM / "secrets.json"
 CONFIG_PATH = MEM / "config.json"
 STATE_PATH = MEM / "state.json"
 VISUAL_PATH = ROOT / "VISUAL.html"
+# The most this script reads of the notes file: the memory store's read
+# bound (MAX_AUTOMATION_MEMORY_FILE_READ_BYTES in @factory/common/automations,
+# 4 MiB), past which the memory command refuses the file itself.
+NOTES_READ_LIMIT = 4 * 1024 * 1024
 
 SLACK = "https://slack.com/api"
 LINEAR = "https://api.linear.app/graphql"
@@ -232,73 +265,83 @@ def _automation_link() -> str | None:
 
 # ----- Software Factory metric reporting (best-effort) -----
 
-def _factory_api_base_url() -> str | None:
-    base = os.environ.get("FACTORY_API_BASE_URL")
-    if base:
-        return base.rstrip("/")
-    derived = _automation_base_url()
-    suffix = "/automations"
-    return derived[: -len(suffix)] if derived.endswith(suffix) else derived
-
-
 def report_messages_consumed(run_id: str, consumed: int,
                              warns: list[str]) -> None:
     """Report raw messages consumed to the Factory backend (best-effort).
 
-    Powers the Software Factory SIGNAL metric. Prefers the hidden
-    `droid record-triage-input` subcommand, which uses the CLI's built-in
-    service-account auth and so works for any setup with an authenticated
-    `droid` binary. Falls back to a direct API call when an explicit
-    FACTORY_API_KEY is present. The backend restricts this route to service
-    principals, so neither path is invokable by a human."""
+    Powers the Software Factory SIGNAL metric. The hidden
+    `droid record-triage-input` subcommand is the one sender: it reports
+    with the credential that droid is signed in with, for the session it
+    runs in. `run_id` is passed for the droids that require the option;
+    they send it as the run's id, and later ones ignore it. A report the
+    command does not deliver goes to `warns`."""
     automation_id = _automation_id()
     if not automation_id:
         return
-    occurred_at = int(utcnow().timestamp() * 1000)
-    if _report_via_droid_cli(run_id, consumed, automation_id, occurred_at):
-        return
-    _report_via_api(run_id, consumed, automation_id, occurred_at, warns)
-
-
-def _report_via_droid_cli(run_id: str, consumed: int, automation_id: str,
-                          occurred_at: int) -> bool:
-    """Report via `droid record-triage-input`. Returns True on success."""
-    droid = shutil.which("droid")
+    droid = _droid_bin()
     if not droid:
-        return False
+        warns.append("report messages_consumed: not sent, no droid to run "
+                     "`droid record-triage-input` was found")
+        return
     try:
         result = subprocess.run(  # noqa: S603
             [droid, "record-triage-input",
              "--automation-id", automation_id,
              "--run-id", run_id,
              "--messages-consumed", str(int(consumed)),
-             "--occurred-at", str(occurred_at)],
-            capture_output=True, timeout=60, check=False)
-    except Exception:  # noqa: BLE001
-        return False
-    return result.returncode == 0
-
-
-def _report_via_api(run_id: str, consumed: int, automation_id: str,
-                    occurred_at: int, warns: list[str]) -> None:
-    api_key = os.environ.get("FACTORY_API_KEY")
-    base = _factory_api_base_url()
-    if not api_key or not base:
+             "--occurred-at", str(int(utcnow().timestamp() * 1000))],
+            # Decoded with replacement: a byte of the command's error that
+            # is not UTF-8 must not cost the run its report.
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        warns.append("report messages_consumed: `droid record-triage-input` "
+                     "timed out; the report may or may not have been taken")
         return
-    payload = json.dumps({
-        "automationId": automation_id,
-        "runId": run_id,
-        "messagesConsumed": int(consumed),
-        "occurredAt": occurred_at,
-    }).encode()
-    headers = {"Authorization": f"Bearer {api_key}",
-               "Content-Type": "application/json"}
-    url = f"{base}/api/v1/software-factory/triage-inputs"
-    try:
-        _http(urllib.request.Request(url, data=payload, headers=headers,
-                                     method="POST"))
     except Exception as e:  # noqa: BLE001
-        warns.append(f"report messages_consumed: {e}")
+        warns.append("report messages_consumed: `droid record-triage-input` "
+                     f"could not run ({e}); the report was not sent")
+        return
+    if result.returncode != 0:
+        detail = (result.stderr.strip()[:300]
+                  or f"`droid record-triage-input` exited {result.returncode}")
+        warns.append(f"report messages_consumed: {detail}")
+
+
+def _droid_bin() -> str | None:
+    """The droid to invoke: the executable `FACTORY_DROID_BINARY` names when
+    it is a file on disk (Execute exports the droid that started the run
+    there; the updater and the dev wrappers set it too), or the wrapper a
+    bare name in the variable finds on PATH (the dev wrappers export their
+    own name, which Execute preserves). Inside a run
+    (`FACTORY_AUTOMATION_RUN_SESSION_ID` is set) nothing else will do: a
+    `droid` found on PATH may be another build whose automations directory
+    differs, and the run context in the environment would attribute the
+    write to that build's same-slug automation. Outside a run `droid` itself
+    is looked up on PATH as well."""
+    configured = os.environ.get("FACTORY_DROID_BINARY")
+    if configured and os.path.isabs(configured) and os.path.isfile(configured):
+        return configured
+    in_run = bool(os.environ.get("FACTORY_AUTOMATION_RUN_SESSION_ID"))
+    if configured and not os.path.isabs(configured):
+        # A relative path depends on the working directory, which a run's
+        # script does not control; only a bare name is explicit enough.
+        bare = os.path.basename(configured) == configured
+        if bare or not in_run:
+            found = _absolute(shutil.which(configured))
+            if found:
+                return found
+    if in_run:
+        return None
+    return _absolute(shutil.which("droid"))
+
+
+def _absolute(found: str | None) -> str | None:
+    """`shutil.which` answers a relative query, or a bare name found through
+    a relative PATH entry, with a relative path. The child is started with
+    `cwd=ROOT`, where that path names another file, so it is fixed to the
+    caller's working directory here."""
+    return os.path.abspath(found) if found else None
 
 
 def _footer_label(cfg: dict) -> str:
@@ -340,10 +383,337 @@ def _footer_adf_nodes(cfg: dict) -> list[dict]:
     ]
 
 
+# ----- memory writes -----
+
+def _memory_command_error(stderr: str) -> dict | None:
+    """The `{"kind": "error", ...}` document `droid automation memory --json`
+    writes on stderr whenever it ran and refused, or None when stderr is
+    something else (an older droid's unknown-command error)."""
+    for line in reversed((stderr or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            doc = json.loads(line)
+        except ValueError:
+            return None
+        return doc if isinstance(doc, dict) and doc.get("kind") == "error" else None
+    return None
+
+
+def _notes_label() -> str:
+    """How the warnings name the notes file: `memory/notes.md`."""
+    return f"memory/{NOTES_PATH.relative_to(MEM).as_posix()}"
+
+
+def _read_notes_text() -> tuple[str, None] | tuple[None, str]:
+    """The notes file as text ("" when there is none), or None with the
+    reason this script must not read it. The open never follows a link at
+    the path nor waits on a FIFO (`O_NOFOLLOW`, `O_NONBLOCK`), and only a
+    regular file under `NOTES_READ_LIMIT` is read, so a pipe or a link to a
+    device planted at the path cannot stall the run before its report is
+    saved; the memory command reads the file the same way."""
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(NOTES_PATH, flags)
+    except FileNotFoundError:
+        return "", None
+    except OSError as e:
+        return None, f"could not be read ({e})"
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None, "is not a regular file"
+        if info.st_size > NOTES_READ_LIMIT:
+            return None, (f"is {info.st_size} bytes, over the "
+                          f"{NOTES_READ_LIMIT}-byte read limit")
+        with os.fdopen(fd, "rb") as handle:
+            fd = None
+            data = handle.read(NOTES_READ_LIMIT + 1)
+    except OSError as e:
+        return None, f"could not be read ({e})"
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(data) > NOTES_READ_LIMIT:
+        return None, "grew past the read limit while being read"
+    try:
+        return data.decode("utf-8"), None
+    except UnicodeDecodeError as e:
+        return None, f"could not be read ({e})"
+
+
+def _append_notes_directly(text: str, how: str, warns: list[str], *,
+                           expected: bool) -> None:
+    """Append `text` to the notes file without the memory command. A line
+    that could not be written at all goes to `warns` whatever the case: the
+    report is still to be saved, so a notes file that cannot be written, or
+    read back as text, must not end the run. That the line took this path at
+    all (`how` says why) is recorded only when it was not `expected`: inside
+    a run, whose environment promised the command; outside one, or under a
+    droid that predates the command, the direct write is the normal path and
+    a warning on every report would say nothing."""
+    file = _notes_label()
+    current, problem = _read_notes_text()
+    if current is None:
+        warns.append(f"{file}: could not be appended directly ({problem}); "
+                     f"the run-log line was not written ({how})")
+        return
+    try:
+        MEM.mkdir(parents=True, exist_ok=True)
+        separator = "" if not current or current.endswith("\n") else "\n"
+        NOTES_PATH.write_text(current + separator + text, encoding="utf-8")
+    except OSError as e:
+        warns.append(f"{file}: could not be appended directly ({e}); "
+                     f"the run-log line was not written ({how})")
+        return
+    if not expected:
+        warns.append(f"{file}: appended directly; {how}")
+
+
+def _memory_command_target() -> list[str]:
+    """The automation argument for `droid automation memory`: nothing inside
+    a run, where the command reads the run's automation from the environment
+    Execute exports; outside one (a manual `finalize`) the id recorded in
+    memory/state.json, falling back to this directory's name, so the command
+    is not left to answer `automation_unknown`."""
+    if os.environ.get("FACTORY_AUTOMATION_RUN_SESSION_ID"):
+        return []
+    return [_automation_id() or ROOT.name]
+
+
+def append_notes(text: str, warns: list[str]) -> None:
+    """Append `text` to memory/notes.md through `droid automation memory`,
+    which merges with a user's concurrent edits and records the write as this
+    run's. Exit 0 is applied; the sync-limit warnings its JSON answer carries
+    go to `warns`. Every other answer from a droid that serves the command is
+    final and goes to `warns` too: a refused edit (exit 2), an error it
+    reports as JSON (exit 1), and a timeout or a failure to run it, after
+    which the line may or may not have landed. Only when no droid serves the
+    command (none is known, or exit 1 without the command's JSON: a droid
+    that predates it) is the file appended directly. Inside a run the
+    environment Execute exports (`FACTORY_AUTOMATION_RUN_SESSION_ID`,
+    `FACTORY_DROID_BINARY`) promised the command, so `warns` records that
+    fallback; outside a run, or while the run's droid predates the command,
+    the direct write is the expected path and is not reported."""
+    name = NOTES_PATH.relative_to(MEM).as_posix()
+    file = _notes_label()
+    in_run = bool(os.environ.get("FACTORY_AUTOMATION_RUN_SESSION_ID"))
+    droid = _droid_bin()
+    if not droid:
+        _append_notes_directly(
+            text, "no droid to run `droid automation memory` was found", warns,
+            expected=not in_run)
+        return
+    try:
+        result = subprocess.run(  # noqa: S603
+            [droid, "automation", "memory", "append", name,
+             *_memory_command_target(), "--stdin", "--json"],
+            input=text, capture_output=True, text=True, timeout=120,
+            # The command reads and writes UTF-8 whatever the locale says;
+            # `text=True` alone would decode its JSON as the locale does.
+            encoding="utf-8",
+            # The command finds a project automation from its cwd; the
+            # script may be run by absolute path from anywhere.
+            cwd=ROOT, check=False)
+    except subprocess.TimeoutExpired:
+        warns.append(f"{file}: `droid automation memory append` timed out; "
+                     "the run-log line may or may not have been appended")
+        return
+    except Exception as e:  # noqa: BLE001
+        warns.append(f"{file}: `droid automation memory append` could not "
+                     f"run ({e}); the run-log line was not appended")
+        return
+    if result.returncode == 0:
+        try:
+            applied = json.loads(result.stdout or "{}")
+        except ValueError:
+            applied = {}
+        # One plain sentence per sync limit the memory is over after the edit.
+        warnings = applied.get("warnings") if isinstance(applied, dict) else None
+        for warning in warnings or []:
+            if isinstance(warning, str) and warning:
+                warns.append(f"{file}: {warning}")
+        return
+    if result.returncode == 2:
+        warns.append(f"{file}: append not applied: "
+                     f"{(result.stdout or result.stderr).strip()[:300]}")
+        return
+    error = _memory_command_error(result.stderr)
+    if error is not None:
+        warns.append(f"{file}: append refused ({error.get('reason')}): "
+                     f"{str(error.get('message', '')).strip()[:300]}")
+        return
+    _append_notes_directly(
+        text, f"the droid at {droid} has no `automation memory` command", warns,
+        expected=not in_run)
+
+
 # ----- DB -----
 
+@contextlib.contextmanager
+def _migration_lock():
+    """Hold the exclusive migration lock (`data/migrate.lock`) for the block:
+    flock on POSIX, a one-byte `msvcrt.locking` region on Windows, where that
+    is the only kernel-arbitrated file lock the standard library offers. Both
+    wait for the holder; `LK_LOCK` gives up after about ten seconds, so it is
+    retried until the region is ours. The file is left behind: unlinking it
+    would let the next opener lock a file nobody else can see."""
+    with open(DATA / "migrate.lock", "a") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        elif msvcrt is not None:
+            handle.seek(0)
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+                except OSError as error:
+                    # EDEADLOCK is LK_LOCK giving up after its ten tries and
+                    # EACCES a region another process holds; anything else
+                    # (a bad descriptor, say) will not clear by waiting.
+                    if error.errno not in (errno.EACCES, errno.EDEADLOCK):
+                        raise
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            elif msvcrt is not None:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+class LegacyWalNotFolded(RuntimeError):
+    """The legacy database could not leave WAL mode, so it must not move: a
+    WAL moved beside it can be parted from it by a move killed between them,
+    and filled or replayed against the wrong copy of the database."""
+
+
+def _fold_legacy_wal(conn: sqlite3.Connection) -> None:
+    """Take a WAL-mode legacy database out of WAL mode before it moves.
+
+    Nothing in this script sets WAL mode, but a database something else put
+    in it is whole only with its -wal beside it, and two files cannot move
+    as one: a move killed between them parts the WAL from the database, and
+    the retry's restore of that WAL (`_restore_relocated_recovery_files`)
+    would replay it over whatever an older copy of this script committed to
+    the database in between, since SQLite removes a WAL it checkpointed on
+    close and leaves no trace of the writes. Leaving WAL mode checkpoints
+    the WAL into the database and removes the -wal and -shm, so the database
+    moves as one file. SQLite refuses the mode change while another
+    connection holds the database open (an older copy, mid-run), answering
+    the mode still in force rather than an error, and the move is then
+    refused too (`LegacyWalNotFolded`) for a later invocation to make: a WAL
+    folded in place instead would move empty, but the older copy's open
+    descriptors follow the moved file, so a move killed before the database
+    itself moved would leave that copy writing frames into the relocated
+    WAL and checkpointing them into the legacy database, and the retry's
+    restore of the WAL it left behind would replay them over whatever a
+    later copy committed since."""
+    try:
+        row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+    except sqlite3.OperationalError as error:
+        raise LegacyWalNotFolded(f"could not leave WAL mode: {error}") from error
+    if row is None or str(row[0]).lower() != "delete":
+        raise LegacyWalNotFolded(
+            "another connection holds the database open in WAL mode")
+
+
+@contextlib.contextmanager
+def _legacy_db_quiesced():
+    """Hold SQLite's own exclusive lock on the legacy database for the block,
+    out of WAL mode first (`_fold_legacy_wal`).
+
+    An older copy of this script, still running from before the skill was
+    updated, knows nothing of the migration lock; the lock it does take is
+    SQLite's. Taking the database exclusively waits out a transaction it has
+    in flight, so no rollback journal of its is live while the files move: a
+    journal parted from the pages it protects would be recovered against the
+    moved database, undoing a transaction that had committed. Out of WAL
+    mode the lock keeps readers and writers alike out, and there is no WAL
+    for one to write to between the fold and the lock. Windows cannot rename
+    a file a handle holds open, so there the lock is released just before
+    the moves; an open legacy handle refuses them outright."""
+    conn = sqlite3.connect(
+        LEGACY_DB_PATH, timeout=LEGACY_DB_BUSY_TIMEOUT, isolation_level=None)
+    try:
+        _fold_legacy_wal(conn)
+        conn.execute("BEGIN EXCLUSIVE")
+        if fcntl is None:
+            conn.close()
+        yield
+    finally:
+        conn.close()
+
+
+def _restore_relocated_recovery_files() -> None:
+    """Move back beside the legacy database the recovery files a move killed
+    before the database itself moved had already carried to data/, so the
+    database is opened whole. Opened parted from its WAL, a WAL-mode
+    database starts a new, empty one, and the move would then carry that
+    over the relocated WAL, which alone holds what was committed since the
+    last checkpoint. A recovery file the legacy side has of its own stays:
+    the database beside it has been opened since the move was interrupted,
+    and the relocated copy, from before that, cannot be merged into it. The
+    move takes the database out of WAL mode first (`_fold_legacy_wal`), so a
+    relocated WAL is from a version of this script that did not."""
+    for suffix in ("-journal", "-wal", "-shm"):
+        moved = DB_PATH.with_name(DB_PATH.name + suffix)
+        home = LEGACY_DB_PATH.with_name(LEGACY_DB_PATH.name + suffix)
+        if moved.exists() and not home.exists():
+            os.replace(moved, home)
+
+
+def _migrate_legacy_db() -> None:
+    """Move a database an older version kept under memory/ into data/.
+
+    Two subcommands can start together (a manual run beside the scheduled
+    one), and SQLite coordinates them only once both open the same file, so
+    the existence checks and the moves happen under one exclusive lock, and
+    the database itself is held through SQLite's lock while it moves
+    (`_legacy_db_quiesced`), which must open it whole: a move killed midway
+    has already carried its recovery files to data/, and they come back
+    first (`_restore_relocated_recovery_files`)."""
+    with _migration_lock():
+        if DB_PATH.exists() or not LEGACY_DB_PATH.exists():
+            return
+        _restore_relocated_recovery_files()
+        try:
+            with _legacy_db_quiesced():
+                # The database moves last: its arrival is what marks the move
+                # done, so a move interrupted midway leaves the recovery files
+                # already in place and the next invocation finishes it, rather
+                # than opening a database parted from its journal or WAL.
+                for suffix in ("-journal", "-wal", "-shm", ""):
+                    source = LEGACY_DB_PATH.with_name(LEGACY_DB_PATH.name + suffix)
+                    if source.exists():
+                        os.replace(source, DB_PATH.with_name(DB_PATH.name + suffix))
+        except LegacyWalNotFolded as error:
+            # Opening the database under data/ now would start an empty one
+            # there, and the move would then never happen (`DB_PATH.exists()`
+            # above), so this invocation stops instead; the next one retries.
+            die(f"{LEGACY_DB_PATH} could not be moved to {DB_PATH}: {error}. "
+                "Retry once no other copy of this script holds it open.")
+        sys.stderr.write(f"moved {LEGACY_DB_PATH} to {DB_PATH}\n")
+
+
+def _ignore_data_dir() -> None:
+    """Write `data/.gitignore` (`*`) once, so the directory ignores itself:
+    the database and the lock file hold permalinks and triage decisions, and
+    a committed automation directory whose root `.gitignore` predates the
+    move (it ignored `memory/*.db`) would otherwise pick them up on the next
+    `git add -A`."""
+    ignore = DATA / ".gitignore"
+    if not ignore.exists():
+        ignore.write_text("*\n", encoding="utf-8")
+
+
 def init_db() -> sqlite3.Connection:
-    MEM.mkdir(parents=True, exist_ok=True)
+    DATA.mkdir(parents=True, exist_ok=True)
+    _ignore_data_dir()
+    _migrate_legacy_db()
     conn = sqlite3.connect(DB_PATH)
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS processed_messages (
@@ -1417,6 +1787,18 @@ def cmd_finalize(_args: list[str]) -> None:
                  "SELECT run_id FROM run_metrics ORDER BY started_at DESC LIMIT 30)")
     conn.commit()
 
+    # Before the report, so a run-log line that did not land is in it. A
+    # notes file that cannot be read, is not text, or is not a regular file
+    # must not end or stall the run before the report is saved.
+    notes, problem = _read_notes_text()
+    if problem is not None:
+        warns.append(f"{_notes_label()}: {problem}")
+    run_log = "" if "## Run log" in (notes or "") else "\n## Run log\n"
+    run_log += (f"- {run_ts}: scanned={scanned} consumed={consumed} "
+                f"evaluated={evaluated} created={created} dup={dup} "
+                f"not_actionable={na} errors={len(errors)}\n")
+    append_notes(run_log, warns)
+
     REPORTS.mkdir(parents=True, exist_ok=True)
     report_path = REPORTS / f"{now.strftime('%Y-%m-%d-%H-%M')}.md"
     lines = [f"# {name} Run - {run_ts}", "", "## Run summary",
@@ -1454,14 +1836,6 @@ def cmd_finalize(_args: list[str]) -> None:
         lines.append("## Warnings")
         lines += [f"- {w}" for w in warns]
     report_path.write_text("\n".join(lines) + "\n")
-
-    notes = NOTES_PATH.read_text() if NOTES_PATH.exists() else ""
-    if "## Run log" not in notes:
-        notes += "\n## Run log\n"
-    notes += (f"- {run_ts}: scanned={scanned} consumed={consumed} "
-              f"evaluated={evaluated} created={created} dup={dup} "
-              f"not_actionable={na} errors={len(errors)}\n")
-    NOTES_PATH.write_text(notes)
 
     last_runs = conn.execute(
         "SELECT started_at, channels_scanned, messages_evaluated, "

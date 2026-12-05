@@ -9,6 +9,7 @@ import {
   AttentionRequestKind,
   AttentionResolutionOutcome,
   ATTENTION_DISPLAY_DETAIL_MAX_LENGTH,
+  INBOX_ACTOR_NAME_MAX_LENGTH,
   INBOX_ORIGIN_LABEL_MAX_LENGTH,
   INBOX_TITLE_MAX_LENGTH,
   MissionAttentionState,
@@ -18,6 +19,7 @@ import {
 import { MissionV2SessionKind } from '@factory/common/session';
 import { DaemonDroidEvent } from '@factory/droid-sdk-core/protocol/daemon';
 import {
+  ACTIVE_ORGANIZATION_HEADER,
   AgentTurnCompletionReason,
   DecompSessionType,
   DroidWorkingState,
@@ -26,8 +28,8 @@ import {
   ProgressLogEntryType,
   SessionNotificationType,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { logInfo, logWarn } from '@factory/logging';
-import { getActiveOrganizationId, getAuthedUser } from '@factory/runtime/auth';
+import { logInfo, logWarn, Metric, Metrics } from '@factory/logging';
+import { getAuthedUser } from '@factory/runtime/auth';
 import { getFactoryDirName } from '@factory/utils/environment';
 import {
   buildAttentionSnapshotPath,
@@ -44,14 +46,26 @@ import {
   isMissionSessionTag,
 } from '@factory/utils/session';
 
+import { ActiveListenerLifecycleEventType } from '../droid/enums';
+import {
+  CloudSessionSyncIneligibility,
+  PendingDaemonRequestRejectReason,
+  PendingDaemonRequestTransitionKind,
+} from '../server/handlers/enums';
+import { isApiRequestPreconditionFailure } from '../services/ApiClient';
 import { AttentionOutbox } from './AttentionOutbox';
 import { AttentionPublisher } from './AttentionPublisher';
+import { AttentionRouteResolver } from './AttentionRouteResolver';
 import {
   ATTENTION_INGEST_ARRAY_BUDGET_BYTES,
   ATTENTION_OUTBOX_DIR_NAME,
   ATTENTION_OUTBOX_FILE_NAME,
   ATTENTION_PUBLISH_AUTH_PAUSE_MS,
+  ATTENTION_SNAPSHOT_RETRY_DELAY_MS,
+  ATTENTION_RECIPIENT_DISABLED_PAUSE_MAX_MS,
   ATTENTION_RECIPIENT_DISABLED_PAUSE_MS,
+  ATTENTION_REQUEST_BURST_LIMIT,
+  ATTENTION_REQUEST_BURST_WINDOW_MS,
   ATTENTION_FINAL_MESSAGE_CAPTURE_CHARS,
   ATTENTION_SNAPSHOT_DEBOUNCE_MS,
   MISSION_AWAITING_INPUT_DETAIL,
@@ -69,21 +83,21 @@ import {
   formatSessionCompletionDetail,
   formatSessionCompletionSummary,
 } from './detail';
-import { AttentionPublishPauseReason } from './enums';
+import { AttentionEventDropReason, AttentionPublishPauseReason } from './enums';
 import { AttentionSnapshotResponseClientSchema } from './schemas';
 import {
   getHttpStatus,
   isRetryableStatus,
-  resolveAttentionBackendTarget,
+  resolveActiveOrganizationId,
   takeWithinByteBudget,
 } from './utils';
-import { ActiveListenerLifecycleEventType } from '../droid/enums';
-import {
-  PendingDaemonRequestRejectReason,
-  PendingDaemonRequestTransitionKind,
-} from '../server/handlers/enums';
-import { isApiRequestPreconditionFailure } from '../services/ApiClient';
 
+import type { DaemonSessionState } from '../droid/types';
+import type { PendingDaemonRequestStore } from '../server/handlers/pending-daemon-request-store';
+import type {
+  PendingDaemonRequestSummary,
+  PendingDaemonRequestTransition,
+} from '../server/handlers/types';
 import type {
   AttentionBackendTargetResolver,
   AttentionEventDraft,
@@ -95,12 +109,6 @@ import type {
   SessionAssistantTextTrack,
   SessionErrorContext,
 } from './types';
-import type { DaemonSessionState } from '../droid/types';
-import type { PendingDaemonRequestStore } from '../server/handlers/pending-daemon-request-store';
-import type {
-  PendingDaemonRequestSummary,
-  PendingDaemonRequestTransition,
-} from '../server/handlers/types';
 import type {
   AttentionDisplay,
   AttentionEvent,
@@ -108,16 +116,17 @@ import type {
   AttentionPendingRequest,
   AttentionSnapshotRequest,
   AttentionSnapshotResponse,
+  InboxActor,
 } from '@factory/common/api/inbox';
 import type {
   ProgressLogEntry,
   SessionNotification,
 } from '@factory/droid-sdk-core/protocol/droid';
+import type { MessageAuthor } from '@factory/droid-sdk-core/protocol/sessionV2';
 import type { RuntimeAuthConfig } from '@factory/runtime/auth';
 
 /** Bound on `callingSessionId` hops when looking for a Mission root. */
 const MAX_PARENT_CHAIN_DEPTH = 8;
-const SNAPSHOT_RETRY_DELAY_MS = 1_000;
 
 async function resolvePrincipalFromAuth(
   runtimeAuthConfig: RuntimeAuthConfig
@@ -126,12 +135,25 @@ async function resolvePrincipalFromAuth(
   if (!user) {
     return undefined;
   }
-  const organizationId =
-    (await getActiveOrganizationId(runtimeAuthConfig)) ?? user.orgId;
+  const organizationId = await resolveActiveOrganizationId(runtimeAuthConfig);
   if (!organizationId) {
     return undefined;
   }
-  return { organizationId, userId: user.userId };
+  return {
+    organizationId,
+    userId: user.userId,
+    isHuman: user.principalKind === 'human',
+  };
+}
+
+/**
+ * The inbox's view of who answered: the id, and the display name clamped to
+ * the inbox contract. The relay source is not carried; the inbox names the
+ * person, not the surface they wrote from.
+ */
+function toAttentionActor(author: MessageAuthor): InboxActor {
+  const name = author.name?.trim().slice(0, INBOX_ACTOR_NAME_MAX_LENGTH);
+  return { userId: author.userId, ...(name ? { name } : {}) };
 }
 
 /**
@@ -167,6 +189,37 @@ function requestKindForMethod(
   return isUserQuestionMethod(method)
     ? AttentionRequestKind.AskUser
     : AttentionRequestKind.Permission;
+}
+
+function requestToolCallId(
+  summary: PendingDaemonRequestSummary
+): string | undefined {
+  return summary.toolCallId ?? summary.toolUseIds?.[0];
+}
+
+/**
+ * The newest filing of each question or approval, in store order. The
+ * backend files every filing of one tool call as one item that follows the
+ * newest, so older filings would only crowd the snapshot's cap.
+ */
+function newestFilingPerToolCall(
+  summaries: readonly PendingDaemonRequestSummary[]
+): PendingDaemonRequestSummary[] {
+  const newestByKey = new Map<string, PendingDaemonRequestSummary>();
+  for (const summary of summaries) {
+    const key = buildInboxDedupeKey({
+      sessionId: summary.sessionId,
+      requestKind: requestKindForMethod(summary.method),
+      requestId: summary.requestId,
+      toolCallId: requestToolCallId(summary),
+    });
+    const newest = newestByKey.get(key);
+    if (!newest || summary.createdAt >= newest.createdAt) {
+      newestByKey.set(key, summary);
+    }
+  }
+  const kept = new Set(newestByKey.values());
+  return summaries.filter((summary) => kept.has(summary));
 }
 
 /** Summary and detail for a pending request; shared by live events and snapshots. */
@@ -325,6 +378,18 @@ export class AttentionProducer {
     | ((sessionId: string) => Promise<AttentionSessionIndexEntry | undefined>)
     | undefined;
 
+  private readonly resolveSessionOrganizationId:
+    | ((sessionId: string) => Promise<string | undefined>)
+    | undefined;
+
+  /**
+   * The organization each session was found to belong to. A session never
+   * changes organization, so one lookup serves its whole life here; a
+   * session whose organization no source knew yet is not recorded, so the
+   * next event looks again.
+   */
+  private readonly sessionOrganizations = new Map<string, string>();
+
   private readonly createOutbox: (storePath: string) => AttentionOutbox;
 
   private readonly resolvePrincipal: () => Promise<
@@ -333,11 +398,49 @@ export class AttentionProducer {
 
   private readonly isPublishingDisabled: () => Promise<boolean>;
 
+  /**
+   * Why a session's attention stays on this machine, or `undefined` when it
+   * may be published: the rule the transcript sync applies to the session's
+   * contents, so the inbox never shows a question or a command's risk reason
+   * from a session whose transcript stays local (Cloud Sync off for the user
+   * or the organization, a `local-only` session, a btw fork). Asked per
+   * event, per snapshot, and again by the publisher for each queued batch as
+   * it is sent (the tag check is per call; the setting read answers for a
+   * short window, see `resolveCloudSessionSyncIneligibility`), so a setting
+   * switched off mid-session takes effect within that window: what the
+   * backend has already acknowledged stays, as an uploaded message
+   * stays in the synced transcript, and everything not yet acknowledged is
+   * dropped, as the transcript sync drops a queued write once consent is
+   * revoked. The inbox items the acknowledged events opened stay as they
+   * were, no later resolution or archive reaching them (the archive mirror
+   * is under the same rule), until the user archives them from the inbox.
+   */
+  private readonly resolveSessionCloudSyncIneligibility: (
+    sessionId: string
+  ) => Promise<CloudSessionSyncIneligibility | undefined>;
+
   private readonly resolveTarget: AttentionBackendTargetResolver;
+
+  private readonly forgetTarget: (organizationId?: string) => void;
+
+  /** Organizations whose unrouted snapshot skip has been logged this episode. */
+  private readonly loggedUnroutedSnapshot = new Set<string>();
 
   private readonly now: () => Date;
 
   private readonly outboxes = new Map<string, AttentionOutbox>();
+
+  /** Requests each session raised in its current burst window; see `tripsRequestBurst`. */
+  private readonly requestBursts = new Map<
+    string,
+    {
+      windowStartMs: number;
+      count: number;
+      trippedUntilMs: number;
+      /** Snapshots what the session still has pending once the trip ends. */
+      recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+    }
+  >();
 
   private readonly sessionTitles = new Map<string, string>();
 
@@ -375,16 +478,43 @@ export class AttentionProducer {
   /** Orchestrators whose legacy "input needed" item this process has closed. */
   private readonly settledLegacyMissionV2 = new Set<string>();
 
+  /**
+   * Sessions whose attention was last kept on this machine (skipped here or
+   * dropped by the publisher), with the reason logged for them: a sync-off
+   * user raises prompts all day, so the skip is logged once per session and
+   * reason, and again only after the session was eligible in between.
+   */
+  private readonly keptOnMachineLogged = new Map<
+    string,
+    CloudSessionSyncIneligibility
+  >();
+
+  /**
+   * Sessions that skipped or dropped attention while they could not sync and
+   * have not had a snapshot reconcile the inbox since. Each gets a catch-up
+   * snapshot with its next eligible event, and stays here until one is
+   * delivered: a snapshot that returns early (paused, unrouted, failed) has
+   * not caught up.
+   */
+  private readonly catchUpPending = new Set<string>();
+
   private readonly snapshotTimers = new Map<
     string,
     ReturnType<typeof setTimeout>
   >();
 
-  /** Epoch ms until which the backend has told us this recipient is disabled. */
-  private recipientDisabledUntil = 0;
+  /**
+   * Epoch ms until which the backend has told us the recipient is disabled,
+   * per organization: one organization turning its inbox off must not
+   * silence the sessions filed under another.
+   */
+  private readonly recipientDisabledUntil = new Map<string, number>();
 
-  /** Re-arms snapshots when the recipient-disabled pause ends. */
-  private recipientDisabledTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Re-arms an organization's snapshots when its recipient-disabled pause ends. */
+  private readonly recipientDisabledTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
 
   /**
    * Epoch ms until which snapshot posts stay paused after the backend
@@ -405,6 +535,9 @@ export class AttentionProducer {
 
   private loggedMissingPrincipal = false;
 
+  /** The principal the current outbox belongs to, as last resolved. */
+  private principal: AttentionPrincipal | undefined;
+
   constructor(deps: AttentionProducerDeps) {
     this.pendingRequests = deps.pendingRequests;
     this.registry = deps.registry;
@@ -413,15 +546,17 @@ export class AttentionProducer {
     this.hostId = deps.hostId;
     this.machineName = deps.machineName;
     this.resolveSessionIndexEntry = deps.resolveSessionIndexEntry;
+    this.resolveSessionOrganizationId = deps.resolveSessionOrganizationId;
     this.createOutbox =
       deps.createOutbox ?? ((storePath) => new AttentionOutbox(storePath));
     this.resolvePrincipal =
       deps.resolvePrincipal ??
       (() => resolvePrincipalFromAuth(deps.runtimeAuthConfig));
     /**
-     * Publishing targets hosted or Prem (see `resolveAttentionBackendTarget`);
-     * an airgapped daemon reaches neither backend, so it never publishes, and
-     * neither does one configured out of attention publishing
+     * Publishing targets hosted or Prem, per organization (see
+     * `AttentionRouteResolver`); an airgapped daemon reaches neither
+     * backend, so it never publishes, and neither does one configured out
+     * of attention publishing
      * (FACTORY_DISABLE_ATTENTION_PUBLISHING), which test harnesses set so
      * unauthenticated daemons never hammer the ingest routes.
      */
@@ -432,17 +567,40 @@ export class AttentionProducer {
           deps.runtimeAuthConfig.airgapEnabled === true ||
             deps.runtimeAuthConfig.attentionPublishingDisabled === true
         ));
+    const routes = new AttentionRouteResolver({
+      runtimeAuthConfig: deps.runtimeAuthConfig,
+    });
+    // A test harness's daemon (E2E_MOCK_LLM) keeps every session's attention
+    // on the machine before any tag or setting is consulted: its prompts are
+    // nobody's to answer, and it is torn down before anyone could. The
+    // publisher is handed the same rule so the two never disagree.
+    this.resolveSessionCloudSyncIneligibility =
+      deps.runtimeAuthConfig.attentionTestHarness === true
+        ? () => Promise.resolve(CloudSessionSyncIneligibility.TestHarness)
+        : deps.resolveSessionCloudSyncIneligibility;
     this.resolveTarget =
       deps.resolveTarget ??
-      (() => resolveAttentionBackendTarget(deps.runtimeAuthConfig));
+      ((organizationId) => routes.resolve(organizationId));
+    this.forgetTarget =
+      deps.forgetTarget ?? ((organizationId) => routes.forget(organizationId));
     this.now = deps.now ?? (() => new Date());
     this.publisher =
       deps.publisher ??
       new AttentionPublisher({
         apiClient: deps.apiClient,
         resolveTarget: this.resolveTarget,
+        forgetTarget: this.forgetTarget,
         onRecovered: () => this.snapshotSessionsWithPendingRequests(),
-        onRecipientDisabled: () => this.pauseForDisabledRecipient(),
+        onRecipientDisabled: (_sessionId, organizationId, retryAfterMs) =>
+          this.pauseForDisabledRecipient(organizationId, retryAfterMs),
+        resolveSessionCloudSyncIneligibility:
+          this.resolveSessionCloudSyncIneligibility,
+        // A drop in the publisher is a skip too: the session's next eligible
+        // event must bring the catch-up snapshot the dropped request needs.
+        onDroppedForSync: (sessionId, reason) => {
+          this.keptOnMachineLogged.set(sessionId, reason);
+          this.catchUpPending.add(sessionId);
+        },
       });
 
     this.unsubscribeStore = deps.pendingRequests.subscribeToTransitions(
@@ -476,10 +634,13 @@ export class AttentionProducer {
    */
   private forgetSession(sessionId: string): void {
     this.sessionTitles.delete(sessionId);
+    this.clearRequestBurst(sessionId);
     this.sessionErrors.delete(sessionId);
     this.sessionAssistantText.delete(sessionId);
     this.sessionWorkingStates.delete(sessionId);
     this.settledLegacyMissionV2.delete(sessionId);
+    this.keptOnMachineLogged.delete(sessionId);
+    this.catchUpPending.delete(sessionId);
     for (const [missionId, track] of this.missionV1Tracks) {
       if (track.orchestratorSessionId === sessionId) {
         this.missionV1Tracks.delete(missionId);
@@ -490,6 +651,29 @@ export class AttentionProducer {
       clearTimeout(timer);
       this.snapshotTimers.delete(sessionId);
     }
+  }
+
+  /**
+   * Whether the session's attention stays on this machine right now (see
+   * `resolveSessionCloudSyncIneligibility`), logging the first skip per
+   * session and reason.
+   */
+  private async keepsAttentionOnMachine(sessionId: string): Promise<boolean> {
+    const ineligibility =
+      await this.resolveSessionCloudSyncIneligibility(sessionId);
+    if (ineligibility === undefined) {
+      this.keptOnMachineLogged.delete(sessionId);
+      return false;
+    }
+    this.catchUpPending.add(sessionId);
+    if (this.keptOnMachineLogged.get(sessionId) !== ineligibility) {
+      this.keptOnMachineLogged.set(sessionId, ineligibility);
+      logInfo('[Daemon] Keeping attention on this machine', {
+        sessionId,
+        reason: ineligibility,
+      });
+    }
+    return true;
   }
 
   /** Feed every validated session notification the daemon forwards. */
@@ -754,9 +938,12 @@ export class AttentionProducer {
       clearTimeout(timer);
     }
     this.snapshotTimers.clear();
-    if (this.recipientDisabledTimer) {
-      clearTimeout(this.recipientDisabledTimer);
-      this.recipientDisabledTimer = undefined;
+    for (const timer of this.recipientDisabledTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.recipientDisabledTimers.clear();
+    for (const sessionId of [...this.requestBursts.keys()]) {
+      this.clearRequestBurst(sessionId);
     }
     this.publisher.stop();
   }
@@ -789,17 +976,30 @@ export class AttentionProducer {
         });
         return;
       case PendingDaemonRequestTransitionKind.Resolved:
-        this.emit({
-          ...base,
-          kind: AttentionEventKind.AttentionResolved,
-          outcome: AttentionResolutionOutcome.Answered,
-        });
+        this.emit(
+          {
+            ...base,
+            kind: AttentionEventKind.AttentionResolved,
+            outcome: AttentionResolutionOutcome.Answered,
+            ...(transition.resolvedBy
+              ? { actor: toAttentionActor(transition.resolvedBy) }
+              : {}),
+          },
+          { answeredByAgent: transition.deliveredByAgent === true }
+        );
         return;
       case PendingDaemonRequestTransitionKind.Rejected:
         this.emit({
           ...base,
           kind: AttentionEventKind.AttentionResolved,
           outcome: outcomeForRejectReason(transition.rejectReason),
+        });
+        return;
+      case PendingDaemonRequestTransitionKind.Withdrawn:
+        this.emit({
+          ...base,
+          kind: AttentionEventKind.AttentionResolved,
+          outcome: AttentionResolutionOutcome.Cancelled,
         });
         return;
       case PendingDaemonRequestTransitionKind.Dropped:
@@ -824,7 +1024,7 @@ export class AttentionProducer {
     summary: PendingDaemonRequestSummary,
     mission: AttentionMissionRef | undefined
   ): Pick<AttentionEvent, 'toolCallId' | 'parentSessionId' | 'mission'> {
-    const toolCallId = summary.toolCallId ?? summary.toolUseIds?.[0];
+    const toolCallId = requestToolCallId(summary);
     return {
       ...(toolCallId !== undefined ? { toolCallId } : {}),
       ...(summary.listenerSessionId !== summary.sessionId
@@ -1203,8 +1403,22 @@ export class AttentionProducer {
    * archived therefore stays out of the inbox; it is still pending locally
    * and `noteSessionUnarchived` raises it once the session is restored.
    * Resolutions and terminations always go through.
+   *
+   * An answer no member or operator connection delivered came from the
+   * account the session runs as and is named when that is a person, unless
+   * `answeredByAgent` says a session's agent decided it, which names nobody.
+   *
+   * Every event files under the organization its session belongs to (see
+   * `resolveOutbox`), never under whichever organization the app has active.
+   *
+   * A session whose transcript the cloud sync keeps on this machine keeps
+   * its attention here too, every kind of event alike (see
+   * `resolveSessionCloudSyncIneligibility`).
    */
-  private emit(draft: AttentionEventDraft): void {
+  private emit(
+    draft: AttentionEventDraft,
+    { answeredByAgent = false }: { answeredByAgent?: boolean } = {}
+  ): void {
     if (this.disposed) {
       return;
     }
@@ -1214,19 +1428,46 @@ export class AttentionProducer {
     ) {
       return;
     }
+    if (
+      draft.kind === AttentionEventKind.AttentionRequested &&
+      this.tripsRequestBurst(draft.sessionId)
+    ) {
+      Metrics.addToCounter(Metric.DAEMON_ATTENTION_EVENT_DROPPED_COUNT, 1, {
+        reason: AttentionEventDropReason.Burst,
+        type: draft.requestKind,
+      });
+      return;
+    }
     const occurredAt = this.now().toISOString();
     this.enqueue(async () => {
       if (await this.isPublishingDisabled()) {
         return;
       }
-      const outbox = await this.resolveOutbox();
-      if (!outbox) {
+      if (await this.keepsAttentionOnMachine(draft.sessionId)) {
         return;
       }
+      if (this.catchUpPending.has(draft.sessionId)) {
+        // Prompts raised while the session could not sync never reached the
+        // inbox; now that it can, a snapshot carries the ones still pending.
+        this.scheduleSnapshot(draft.sessionId);
+      }
+      const resolved = await this.resolveOutbox(draft.sessionId);
+      if (!resolved) {
+        return;
+      }
+      const { outbox, organizationId } = resolved;
       const mission = await this.resolveDraftMission(draft);
       if (mission === null) {
         return;
       }
+      const actor =
+        draft.actor ??
+        (draft.kind === AttentionEventKind.AttentionResolved &&
+        draft.outcome === AttentionResolutionOutcome.Answered &&
+        !answeredByAgent &&
+        this.principal?.isHuman
+          ? { userId: this.principal.userId }
+          : undefined);
       const display =
         draft.kind === AttentionEventKind.AttentionRequested
           ? await this.withSessionDisplay(
@@ -1244,6 +1485,7 @@ export class AttentionProducer {
         ...draft,
         ...(mission !== undefined ? { mission } : {}),
         ...(display !== undefined ? { display } : {}),
+        ...(actor !== undefined ? { actor } : {}),
         schemaVersion: ATTENTION_EVENT_SCHEMA_VERSION,
         eventId: randomUUID(),
         hostId: this.hostId,
@@ -1269,9 +1511,72 @@ export class AttentionProducer {
       }
       // Persistence is chained inside the outbox and never rejects.
       void outbox.append(event);
-      this.publisher.attach(outbox);
+      this.publisher.attach(outbox, organizationId);
       this.publisher.wake();
     });
+  }
+
+  /**
+   * Whether `sessionId` has raised more than `ATTENTION_REQUEST_BURST_LIMIT`
+   * requests within `ATTENTION_REQUEST_BURST_WINDOW_MS`. Once it has, its
+   * further requests are dropped until a full window has passed since the
+   * breaker tripped; the trip is logged once. A session asking in a loop
+   * otherwise fills its outbox and evicts other sessions' events.
+   *
+   * A dropped request may be the one the session then waits on, and
+   * nothing re-raises it when the pause ends, so the trip arms a snapshot
+   * of whatever the session still has pending at that point.
+   */
+  private tripsRequestBurst(sessionId: string): boolean {
+    const now = this.now().getTime();
+    let burst = this.requestBursts.get(sessionId);
+    if (burst && burst.trippedUntilMs > now) {
+      return true;
+    }
+    if (
+      !burst ||
+      now - burst.windowStartMs >= ATTENTION_REQUEST_BURST_WINDOW_MS
+    ) {
+      burst = {
+        windowStartMs: now,
+        count: 0,
+        trippedUntilMs: 0,
+        recoveryTimer: undefined,
+      };
+      this.requestBursts.set(sessionId, burst);
+    }
+    burst.count += 1;
+    if (burst.count <= ATTENTION_REQUEST_BURST_LIMIT) {
+      return false;
+    }
+    burst.trippedUntilMs = now + ATTENTION_REQUEST_BURST_WINDOW_MS;
+    const tripped = burst;
+    const recoveryTimer = setTimeout(() => {
+      tripped.recoveryTimer = undefined;
+      if (this.pendingRequests.getRequestIdsForSession(sessionId).length > 0) {
+        this.scheduleSnapshot(sessionId);
+      }
+    }, ATTENTION_REQUEST_BURST_WINDOW_MS);
+    recoveryTimer.unref?.();
+    burst.recoveryTimer = recoveryTimer;
+    logWarn(
+      '[Daemon] Attention requests paused for a session raising too many',
+      {
+        sessionId,
+        count: burst.count,
+        threshold: ATTENTION_REQUEST_BURST_LIMIT,
+        durationMs: ATTENTION_REQUEST_BURST_WINDOW_MS,
+      }
+    );
+    return true;
+  }
+
+  private clearRequestBurst(sessionId: string): void {
+    const burst = this.requestBursts.get(sessionId);
+    if (burst?.recoveryTimer) {
+      clearTimeout(burst.recoveryTimer);
+    }
+    this.requestBursts.delete(sessionId);
   }
 
   /**
@@ -1340,7 +1645,20 @@ export class AttentionProducer {
     });
   }
 
-  private async resolveOutbox(): Promise<AttentionOutbox | undefined> {
+  /**
+   * The outbox a session's events queue in, one per organization and user,
+   * and the organization they publish under: the session's own. The
+   * daemon's credentials select the organization the app has active, but a
+   * session from another organization keeps running after a switch, and
+   * filing its events under the active one would put them in that
+   * organization's inbox. The session's organization comes from
+   * `resolveSessionOrganization`; a session no source knows yet files under
+   * the active one, which the backend then checks against the session it
+   * knows.
+   */
+  private async resolveOutbox(
+    sessionId: string
+  ): Promise<{ outbox: AttentionOutbox; organizationId: string } | undefined> {
     const principal = await this.resolvePrincipal();
     if (!principal) {
       if (!this.loggedMissingPrincipal) {
@@ -1350,7 +1668,19 @@ export class AttentionProducer {
       return undefined;
     }
     this.loggedMissingPrincipal = false;
-    const partition = `${principal.organizationId}/${principal.userId}`;
+    if (this.principal && this.principal.userId !== principal.userId) {
+      // Another user's queued events must not go out under this user's
+      // credentials; their files wait for them. Which hosts admitted the
+      // previous credential says nothing about this one.
+      this.outboxes.clear();
+      this.publisher.detachAll();
+      this.forgetTarget();
+    }
+    this.principal = principal;
+    const organizationId =
+      (await this.resolveSessionOrganization(sessionId)) ??
+      principal.organizationId;
+    const partition = `${organizationId}/${principal.userId}`;
     let outbox = this.outboxes.get(partition);
     if (!outbox) {
       outbox = this.createOutbox(
@@ -1358,7 +1688,7 @@ export class AttentionProducer {
           this.homeDir,
           getFactoryDirName(),
           ATTENTION_OUTBOX_DIR_NAME,
-          toPathSegment(principal.organizationId),
+          toPathSegment(organizationId),
           toPathSegment(principal.userId),
           ATTENTION_OUTBOX_FILE_NAME
         )
@@ -1366,10 +1696,10 @@ export class AttentionProducer {
       this.outboxes.set(partition, outbox);
       // The file may hold events a previous run never delivered; start
       // draining them now rather than waiting for the next emission.
-      this.publisher.attach(outbox);
+      this.publisher.attach(outbox, organizationId);
       this.publisher.wake();
     }
-    return outbox;
+    return { outbox, organizationId };
   }
 
   /**
@@ -1469,6 +1799,37 @@ export class AttentionProducer {
     );
   }
 
+  /**
+   * The organization a session was created under, from the session's own
+   * record first (the transcript claim, which exists from the session's
+   * first write, before the index lists it), then its index entry.
+   */
+  private async resolveSessionOrganization(
+    sessionId: string
+  ): Promise<string | undefined> {
+    const known = this.sessionOrganizations.get(sessionId);
+    if (known !== undefined) {
+      return known;
+    }
+    let organizationId: string | undefined;
+    if (this.resolveSessionOrganizationId) {
+      try {
+        organizationId = await this.resolveSessionOrganizationId(sessionId);
+      } catch (error) {
+        logWarn('[Daemon] Attention session organization lookup failed', {
+          sessionId,
+          cause: error,
+        });
+      }
+    }
+    organizationId ??= (await this.lookupSessionIndex(sessionId))
+      ?.organizationId;
+    if (organizationId !== undefined) {
+      this.sessionOrganizations.set(sessionId, organizationId);
+    }
+    return organizationId;
+  }
+
   private async lookupSessionIndex(
     sessionId: string
   ): Promise<AttentionSessionIndexEntry | undefined> {
@@ -1491,7 +1852,7 @@ export class AttentionProducer {
   // ---------------------------------------------------------------------------
 
   private scheduleSnapshot(sessionId: string): void {
-    if (this.disposed || this.isRecipientDisabled()) {
+    if (this.disposed || this.isRecipientDisabledFor(sessionId)) {
       return;
     }
     const existing = this.snapshotTimers.get(sessionId);
@@ -1506,41 +1867,74 @@ export class AttentionProducer {
     this.snapshotTimers.set(sessionId, timer);
   }
 
-  private snapshotSessionsWithPendingRequests(): void {
+  /**
+   * Snapshots every session with pending requests, or, given an
+   * organization, those filed under it along with any whose organization is
+   * not known yet (`sendSnapshot` finds out and skips the ones still paused).
+   */
+  private snapshotSessionsWithPendingRequests(organizationId?: string): void {
     for (const sessionId of this.pendingRequests.getSessionIdsWithPendingRequests()) {
-      this.scheduleSnapshot(sessionId);
+      const sessionOrganization = this.sessionOrganizations.get(sessionId);
+      if (
+        organizationId === undefined ||
+        sessionOrganization === undefined ||
+        sessionOrganization === organizationId
+      ) {
+        this.scheduleSnapshot(sessionId);
+      }
     }
   }
 
-  private isRecipientDisabled(): boolean {
-    return this.recipientDisabledUntil > Date.now();
+  private isRecipientDisabled(organizationId: string): boolean {
+    return (this.recipientDisabledUntil.get(organizationId) ?? 0) > Date.now();
+  }
+
+  /** Only sure for a session whose organization has been resolved; `sendSnapshot` re-checks. */
+  private isRecipientDisabledFor(sessionId: string): boolean {
+    const organizationId = this.sessionOrganizations.get(sessionId);
+    return (
+      organizationId !== undefined && this.isRecipientDisabled(organizationId)
+    );
   }
 
   private isSnapshotAuthPaused(): boolean {
     return this.snapshotAuthPausedUntil > Date.now();
   }
 
-  private pauseForDisabledRecipient(): void {
-    this.recipientDisabledUntil =
-      Date.now() + ATTENTION_RECIPIENT_DISABLED_PAUSE_MS;
-    for (const timer of this.snapshotTimers.values()) {
-      clearTimeout(timer);
+  /**
+   * Pauses for the backend's `retryAfterMs` when it sent one (bounded by
+   * `ATTENTION_RECIPIENT_DISABLED_PAUSE_MAX_MS`), else for the built-in
+   * window. The backend knows how long its rollout flag tends to stay off;
+   * this daemon only knows it was refused.
+   */
+  private pauseForDisabledRecipient(
+    organizationId: string,
+    retryAfterMs: number | undefined
+  ): void {
+    const pauseMs =
+      retryAfterMs !== undefined && retryAfterMs > 0
+        ? Math.min(retryAfterMs, ATTENTION_RECIPIENT_DISABLED_PAUSE_MAX_MS)
+        : ATTENTION_RECIPIENT_DISABLED_PAUSE_MS;
+    this.recipientDisabledUntil.set(organizationId, Date.now() + pauseMs);
+    for (const [sessionId, timer] of this.snapshotTimers) {
+      if (this.sessionOrganizations.get(sessionId) === organizationId) {
+        clearTimeout(timer);
+        this.snapshotTimers.delete(sessionId);
+      }
     }
-    this.snapshotTimers.clear();
-    this.publisher.pause(
-      AttentionPublishPauseReason.RecipientDisabled,
-      ATTENTION_RECIPIENT_DISABLED_PAUSE_MS
-    );
+    this.publisher.pauseOrganization(organizationId, pauseMs);
     // Without this, a recipient enabled mid-pause stays silent past the
     // window until some later transition happens to trigger a snapshot.
-    if (this.recipientDisabledTimer) {
-      clearTimeout(this.recipientDisabledTimer);
+    const existing = this.recipientDisabledTimers.get(organizationId);
+    if (existing) {
+      clearTimeout(existing);
     }
-    this.recipientDisabledTimer = setTimeout(() => {
-      this.recipientDisabledTimer = undefined;
-      this.snapshotSessionsWithPendingRequests();
-    }, ATTENTION_RECIPIENT_DISABLED_PAUSE_MS);
-    this.recipientDisabledTimer.unref?.();
+    const timer = setTimeout(() => {
+      this.recipientDisabledTimers.delete(organizationId);
+      this.snapshotSessionsWithPendingRequests(organizationId);
+    }, pauseMs);
+    timer.unref?.();
+    this.recipientDisabledTimers.set(organizationId, timer);
   }
 
   private pauseSnapshots(
@@ -1565,6 +1959,9 @@ export class AttentionProducer {
     ) {
       return;
     }
+    if (await this.keepsAttentionOnMachine(sessionId)) {
+      return;
+    }
     // A session this daemon does not own must never get a `complete` snapshot:
     // it would resolve requests another host is still holding open. An
     // archived one had its requests terminated on archive and must not get
@@ -1586,13 +1983,18 @@ export class AttentionProducer {
       });
       return;
     }
-    const outbox = await this.resolveOutbox();
-    if (!outbox) {
+    const resolved = await this.resolveOutbox(sessionId);
+    if (!resolved) {
+      return;
+    }
+    const { outbox, organizationId } = resolved;
+    if (this.isRecipientDisabled(organizationId)) {
       return;
     }
 
-    const summaries =
-      this.pendingRequests.getPendingRequestSummariesForSession(sessionId);
+    const summaries = newestFilingPerToolCall(
+      this.pendingRequests.getPendingRequestSummariesForSession(sessionId)
+    );
     const entries: AttentionPendingRequest[] = [];
     for (const summary of summaries.slice(0, ATTENTION_SNAPSHOT_MAX_PENDING)) {
       const requestKind = requestKindForMethod(summary.method);
@@ -1638,26 +2040,63 @@ export class AttentionProducer {
       pending,
     };
 
-    const response = await this.postSnapshot(sessionId, request);
+    const response = await this.postSnapshot(
+      sessionId,
+      organizationId,
+      request
+    );
     if (response?.skipped) {
-      this.pauseForDisabledRecipient();
+      this.pauseForDisabledRecipient(organizationId, response.retryAfterMs);
+    } else if (response !== undefined && complete) {
+      // A capped snapshot left prompts out; the next eligible event must
+      // bring another until one carries them all.
+      this.catchUpPending.delete(sessionId);
     }
   }
 
-  /** Best-effort: one retry on a transient failure, then give up quietly. */
+  /**
+   * Best-effort: one retry on a transient failure, then give up quietly.
+   * Consent is asked again right before each attempt's POST: routing can
+   * wait on a whoami call, the retry waits out a delay, and the session may
+   * have stopped syncing in either.
+   */
   private async postSnapshot(
     sessionId: string,
+    organizationId: string,
     request: AttentionSnapshotRequest
   ): Promise<AttentionSnapshotResponse | undefined> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
+        const route = await this.resolveTarget(organizationId);
+        if (!route) {
+          // No host takes this organization right now; the events lane
+          // holds its outbox for the same reason, and the next trigger
+          // asks again.
+          if (!this.loggedUnroutedSnapshot.has(organizationId)) {
+            this.loggedUnroutedSnapshot.add(organizationId);
+            logInfo(
+              '[Daemon] Skipping attention snapshot for an unrouted organization',
+              {
+                sessionId,
+                orgId: organizationId,
+              }
+            );
+          }
+          return undefined;
+        }
+        this.loggedUnroutedSnapshot.delete(organizationId);
+        if (await this.keepsAttentionOnMachine(sessionId)) {
+          return undefined;
+        }
         const raw = await this.apiClient.request<
           AttentionSnapshotResponse,
           AttentionSnapshotRequest
         >(buildAttentionSnapshotPath(sessionId), {
           method: 'POST',
+          headers: { [ACTIVE_ORGANIZATION_HEADER]: organizationId },
           body: request,
-          target: await this.resolveTarget(),
+          target: route.target,
+          ...(route.baseUrl !== undefined && { baseUrl: route.baseUrl }),
         });
         const parsed = AttentionSnapshotResponseClientSchema.safeParse(
           raw.data
@@ -1692,11 +2131,17 @@ export class AttentionProducer {
           });
           return undefined;
         }
+        if (status === 451) {
+          // The host no longer takes this organization; the next trigger
+          // asks whoami again rather than reusing the stale route.
+          this.forgetTarget(organizationId);
+          return undefined;
+        }
         if (!willRetry) {
           return undefined;
         }
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, SNAPSHOT_RETRY_DELAY_MS);
+          const timer = setTimeout(resolve, ATTENTION_SNAPSHOT_RETRY_DELAY_MS);
           timer.unref?.();
         });
       }

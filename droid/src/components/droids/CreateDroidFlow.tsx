@@ -9,15 +9,21 @@ import { logException } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
 import { ChatInput } from '@/components/chat/ChatInput';
+import { NO_CHAT_INPUT_NAVIGATION } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
+import { getWindowedListSlice } from '@/components/common/getWindowedListSlice';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { plainChar } from '@/keyboard/keyEventMatcher';
 import { useAvailableModels } from '@/models/availability';
 import { getTuiModelConfig } from '@/models/config';
-import { useAllModelIds } from '@/models/modelRegistry';
+import { listCustomModelIds, useAllModelIds } from '@/models/modelRegistry';
 //
+import { useMeasuredPaneContent } from '@/panes/PaneContentReportContext';
 import { DroidStorageService } from '@/services/droids/DroidStorageService';
-import { DroidValidator } from '@/services/droids/DroidValidator';
+import {
+  DroidValidator,
+  droidToolName,
+} from '@/services/droids/DroidValidator';
 import { McpServiceEventType } from '@/services/mcp/enums';
 import { getMcpService } from '@/services/mcp/McpService';
 import { getTUIToolRegistry } from '@/tools/registry';
@@ -64,6 +70,14 @@ type CreationStep =
   | 'review';
 
 type CreationMethod = 'generate' | 'manual';
+
+/** A rendered line of the model step: a section header, a spacer, or a model. */
+type ModelStepRow =
+  | { kind: 'header'; label: string }
+  | { kind: 'spacer' }
+  | { kind: 'model'; model: DroidModel; index: number };
+
+const MODEL_STEP_VISIBLE_ROWS = 10;
 
 interface CreateDroidFlowProps {
   onComplete: () => void;
@@ -146,7 +160,6 @@ export function CreateDroidFlow({
   const { t } = useTranslation('common');
   // Get built-ins + customs in one place
   const MODEL_OPTIONS = useAllModelIds() as DroidModel[];
-  // Built-ins only for validation
   const builtinModels = useAvailableModels();
   const firstCustomIndex = useMemo(
     () =>
@@ -245,7 +258,7 @@ export function CreateDroidFlow({
 
     // Add built-in tools
     for (const tool of allTools) {
-      const id = tool.llmId || tool.id;
+      const id = droidToolName(tool);
       if (USER_SELECTABLE_TOOL_SET.has(id) && !tool.isMcpTool) {
         result.push({
           id,
@@ -256,10 +269,10 @@ export function CreateDroidFlow({
       }
     }
 
-    // Add MCP tools
+    // Add MCP server tools
     for (const tool of allTools) {
-      if (tool.isMcpTool) {
-        const id = tool.llmId || tool.id;
+      if (tool.mcpIdentity) {
+        const id = droidToolName(tool);
         // MCP display names are like "[MCP] serverName:toolName"
         // Extract a cleaner name for display
         const displayName = tool.displayName || id;
@@ -410,7 +423,7 @@ export function CreateDroidFlow({
             return;
           }
 
-          toolsToPersist = normalization.resolved;
+          toolsToPersist = normalization.persisted;
         }
       }
 
@@ -421,11 +434,12 @@ export function CreateDroidFlow({
         tools: useAllTools ? undefined : toolsToPersist,
       };
 
-      // For validation, pass built-in list only; Validator handles customs internally
-      const validation = DroidValidator.validateMetadata(
-        metadata,
-        builtinModels
-      );
+      // The saved custom models are read now, not when the picker loaded: one
+      // removed from settings since then is no longer a model to save.
+      const validation = DroidValidator.validateMetadata(metadata, [
+        ...builtinModels,
+        ...listCustomModelIds(),
+      ]);
 
       if (!validation.valid) {
         setError(validation.errors.join(', '));
@@ -757,6 +771,7 @@ export function CreateDroidFlow({
         isFocused={isInputting}
         disableSlashCommands
         disableFileSuggestions
+        navigation={NO_CHAT_INPUT_NAVIGATION}
         onSubmit={(text) => {
           const trimmed = text.trim();
           setIsInputting(false);
@@ -811,6 +826,7 @@ export function CreateDroidFlow({
           isFocused={isInputting}
           disableSlashCommands
           disableFileSuggestions
+          navigation={NO_CHAT_INPUT_NAVIGATION}
           onSubmit={(text) => {
             setIdentifier(text.trim());
             setIsInputting(false);
@@ -845,6 +861,7 @@ export function CreateDroidFlow({
         isFocused={isInputting}
         disableSlashCommands
         disableFileSuggestions
+        navigation={NO_CHAT_INPUT_NAVIGATION}
         onSubmit={(text) => {
           setSystemPrompt(text);
           setIsInputting(false);
@@ -881,6 +898,7 @@ export function CreateDroidFlow({
         isFocused={isInputting}
         disableSlashCommands
         disableFileSuggestions
+        navigation={NO_CHAT_INPUT_NAVIGATION}
         onSubmit={(text) => {
           setDescription(text.trim());
           setIsInputting(false);
@@ -901,55 +919,83 @@ export function CreateDroidFlow({
     </Box>
   );
 
-  const renderModelStep = () => (
-    <Box flexDirection="column">
-      <Text bold>{t('createDroid.title')}</Text>
-      <Text color={COLORS.text.muted}>{t('createDroid.selectModel')}</Text>
-      <Box marginTop={1} />
+  const renderModelStep = () => {
+    // The section headers and spacer share the window with the models so the
+    // list never renders taller than its fixed slot, however many models exist.
+    const rows: ModelStepRow[] = [];
+    MODEL_OPTIONS.forEach((model, index) => {
+      if (index === 0) {
+        rows.push({ kind: 'header', label: t('createDroid.builtInModels') });
+      }
+      if (index === firstCustomIndex && firstCustomIndex > 0) {
+        rows.push({ kind: 'spacer' });
+        rows.push({ kind: 'header', label: t('createDroid.customModels') });
+      }
+      rows.push({ kind: 'model', model, index });
+    });
+    const selectedRowIndex = rows.findIndex(
+      (row) => row.kind === 'model' && row.index === selectedIndex
+    );
+    const { windowStart, visibleItems, padCount } = getWindowedListSlice({
+      items: rows,
+      selectedIndex: Math.max(0, selectedRowIndex),
+      visibleCount: MODEL_STEP_VISIBLE_ROWS,
+      anchorRow: Math.floor(MODEL_STEP_VISIBLE_ROWS / 2),
+    });
+    const highlightedModel = MODEL_OPTIONS[selectedIndex];
+    const descriptionText = highlightedModel
+      ? getModelDescription(highlightedModel, t)
+      : '';
 
+    return (
       <Box flexDirection="column">
-        {MODEL_OPTIONS.map((model, index) => {
-          const isCurrent = index === selectedIndex;
-          const isChosen = model === selectedModel;
-          const label = getModelDisplayName(model, t);
-          const descriptionText = getModelDescription(model, t);
+        <Text bold>{t('createDroid.title')}</Text>
+        <Text color={COLORS.text.muted}>{t('createDroid.selectModel')}</Text>
+        <Box marginTop={1} />
 
-          return (
-            <Box key={model} flexDirection="column">
-              {index === 0 ? (
-                <Text color={COLORS.text.muted}>
-                  {t('createDroid.builtInModels')}
+        <Box flexDirection="column" height={MODEL_STEP_VISIBLE_ROWS}>
+          {visibleItems.map((row, visibleIdx) => {
+            const rowKey = `row-${windowStart + visibleIdx}`;
+            if (row.kind === 'spacer') {
+              return <Text key={rowKey}> </Text>;
+            }
+            if (row.kind === 'header') {
+              return (
+                <Text key={rowKey} color={COLORS.text.muted}>
+                  {row.label}
                 </Text>
-              ) : null}
-              {index === firstCustomIndex && firstCustomIndex > 0 ? (
-                <>
-                  <Box marginTop={1} />
-                  <Text color={COLORS.text.muted}>
-                    {t('createDroid.customModels')}
-                  </Text>
-                </>
-              ) : null}
-              <Text color={isCurrent ? COLORS.primary : COLORS.text.primary}>
-                {isCurrent ? '> ' : '  '}[{isChosen ? '✓' : ' '}] {label}
+              );
+            }
+            const isCurrent = row.index === selectedIndex;
+            const isChosen = row.model === selectedModel;
+            return (
+              <Text
+                key={rowKey}
+                color={isCurrent ? COLORS.primary : COLORS.text.primary}
+              >
+                {isCurrent ? '> ' : '  '}[{isChosen ? '✓' : ' '}]{' '}
+                {getModelDisplayName(row.model, t)}
               </Text>
-              {descriptionText ? (
-                <Text color={COLORS.text.muted}>
-                  {'    '}
-                  {descriptionText}
-                </Text>
-              ) : null}
-            </Box>
-          );
-        })}
-      </Box>
-
-      <Box marginTop={1}>
+            );
+          })}
+          {Array.from({ length: padCount }).map((_, i) => (
+            <Text key={`pad-${i}`}> </Text>
+          ))}
+        </Box>
+        {/* Always one row, so moving onto or off a described model keeps the
+            pane height steady. */}
         <Text color={COLORS.text.muted}>
-          {t('createDroid.navigationSelectBack')}
+          {descriptionText ? `    ${descriptionText}` : ' '}
         </Text>
+
+        <Box marginTop={1}>
+          <Text color={COLORS.text.muted}>
+            {t('createDroid.navigationSelectBack')}
+          </Text>
+        </Box>
       </Box>
-    </Box>
-  );
+    );
+  };
 
   const renderToolsStep = () => {
     const toolCategories = [
@@ -1205,8 +1251,12 @@ export function CreateDroidFlow({
     </Box>
   );
 
+  const contentRef = useMeasuredPaneContent();
+
   return (
     <Box
+      ref={contentRef}
+      flexShrink={0}
       borderStyle="round"
       borderColor={COLORS.border}
       paddingX={2}

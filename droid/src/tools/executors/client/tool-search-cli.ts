@@ -3,15 +3,18 @@ import {
   formatToolSearchKeywordLoadedMessage,
   formatToolSearchLoadedEntry,
   formatToolSearchLoadedMessage,
+  formatToolSearchScriptLoadedMessage,
+  toolSearchEcho,
   ToolSearchParams,
 } from '@factory/droid-core/tools/definitions';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import {
   ClientToolExecutor,
   DraftToolFeedback,
-  LLMToolDescriptor,
 } from '@factory/droid-core/tools/types';
 
+import { catalogSpellingFor } from '@/agent/deferredTools';
+import type { CatalogSpelling, CatalogToolDescriptor } from '@/agent/types';
 import { getToolExecutionSurfacePolicy } from '@/repl/settings';
 import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
@@ -19,17 +22,19 @@ import {
   getDeferredToolsService,
   sessionKeyOf,
 } from '@/services/deferredTools/DeferredToolsService';
+import { getSessionService } from '@/services/SessionService';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
 } from '@/tools/types';
 import { isToolNameAvailableOnExecutionSurface } from '@/utils/toolAvailability';
 import { ToolExecutionSurface } from '@/utils/toolAvailability/enums';
+import type { ToolExecutionSurfacePolicy } from '@/utils/toolAvailability/types';
 
 const MAX_TOOL_SUGGESTIONS = 3;
 const MAX_KEYWORD_RESULTS = 5;
 interface ToolSearchRegistryState {
-  toolsBySessionId: Map<string, LLMToolDescriptor[]>;
+  toolsBySessionId: Map<string, CatalogToolDescriptor[]>;
 }
 const sharedToolSearchRegistryState: ToolSearchRegistryState = {
   toolsBySessionId: new Map(),
@@ -168,12 +173,6 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   'tool-search': 'ToolSearch',
   tool_search_cli: 'ToolSearch',
   'tool-search-cli': 'ToolSearch',
-  croncreate: 'Loop',
-  'cron-create-cli': 'Loop',
-  cronlist: 'Loop',
-  'cron-list-cli': 'Loop',
-  crondelete: 'Loop',
-  'cron-delete-cli': 'Loop',
   skill_cli: 'Skill',
   'skill-cli': 'Skill',
   propose_mission: 'ProposeMission',
@@ -184,12 +183,6 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   'end-feature-run': 'EndFeatureRun',
   dismiss_handoff_items: 'DismissHandoffItems',
   'dismiss-handoff-items': 'DismissHandoffItems',
-  store_agent_readiness_report_remote: 'store_agent_readiness_report',
-  'store-agent-readiness-report': 'store_agent_readiness_report',
-  get_agent_effectiveness_usage_remote: 'get_agent_effectiveness_usage',
-  'get-agent-effectiveness-usage': 'get_agent_effectiveness_usage',
-  render_agent_effectiveness_report_remote: 'render_agent_effectiveness_report',
-  'render-agent-effectiveness-report': 'render_agent_effectiveness_report',
   slack_post_message: 'SlackPostMessage',
   slack_post_file: 'SlackPostFile',
   slack_list_channels: 'SlackListChannels',
@@ -231,9 +224,7 @@ const SELECT_QUERY = /^select:(.+)$/i;
 
 /**
  * Parse a ToolSearch `select:<name>[,<name>...]` query into its requested tool
- * names, or `null` when the query does not match the select grammar. Owns the
- * grammar for both the live executor and the transcript-based loaded-set
- * reconstruction so the two cannot drift.
+ * names, or `null` when the query does not match the select grammar.
  */
 export function parseToolSearchSelectNames(query: string): string[] | null {
   const match = query.match(SELECT_QUERY);
@@ -275,9 +266,10 @@ function expandToolToken(token: string): string[] {
 }
 
 /**
- * Lower-cased words of a tool name, MCP server or connector prefix included;
- * camelCase and snake/kebab boundaries both split, so `WebSearch` and
- * `web_search` yield the same words.
+ * Lower-cased words of a tool name or of the searched part of a listed
+ * entry, MCP server or connector included; camelCase and snake/kebab
+ * boundaries both split, so `WebSearch` and `web_search` yield the same
+ * words.
  */
 function splitNameWords(name: string): string[] {
   return [
@@ -291,13 +283,7 @@ function splitNameWords(name: string): string[] {
   ];
 }
 
-/**
- * The one query shape behind keyword search and not-found suggestions. Each
- * whitespace-separated term is normalized exactly like a tool name, so a
- * query only ever matches words that occur in a name (`web search` asks for
- * the same tokens as `WebSearch`). A leading "+" marks a term whose every
- * word must appear in a matched name.
- */
+/** The one query shape behind keyword search and not-found suggestions. */
 interface ToolNameQuery {
   words: readonly string[];
   tokens: ReadonlySet<string>;
@@ -305,15 +291,27 @@ interface ToolNameQuery {
   required: ReadonlyArray<readonly string[]>;
 }
 
-function parseToolNameQuery(query: string): ToolNameQuery {
+/**
+ * Each whitespace-separated term goes through `searchText`, the cut every
+ * entry is scored after, then splits into words like a tool name, so a query
+ * only asks for words a name can hold: `web search` asks for the same words
+ * as `WebSearch`, and a term spelled as a whole entry for that entry's words.
+ * A term the cut leaves wordless (`tools.`, `tools.mcp.*`) keeps its own
+ * words, so a required term never asks for nothing. A leading "+" marks a
+ * term whose every word must appear in a matched name.
+ */
+function parseToolNameQuery(
+  query: string,
+  searchText: CatalogSpelling['searchText']
+): ToolNameQuery {
   const words = new Set<string>();
   const tokens = new Set<string>();
   const required: string[][] = [];
   for (const rawTerm of query.split(/\s+/)) {
     const isRequired = rawTerm.startsWith('+');
-    for (const word of splitNameWords(
-      isRequired ? rawTerm.slice(1) : rawTerm
-    )) {
+    const term = isRequired ? rawTerm.slice(1) : rawTerm;
+    const cut = splitNameWords(searchText(term));
+    for (const word of cut.length > 0 ? cut : splitNameWords(term)) {
       words.add(word);
       const expansions = expandToolToken(word);
       for (const token of expansions) {
@@ -366,47 +364,62 @@ function scoreToolNameMatch(
   };
 }
 
+interface ToolSearchMatch {
+  descriptor: CatalogToolDescriptor;
+  /** The tool as reported to the model: its entry, with any other spelling it was requested under. */
+  entry: string;
+}
+
 /**
- * Candidates sharing a word with the query, best match first: by score, then
- * by literal overlap, then by name.
+ * Listed tools sharing a word with the query, best match first: by score,
+ * then by literal overlap, then by entry. A tool is scored on the part of
+ * its entry the spelling searches, so a namespace root every entry carries
+ * is never a matching word.
  */
 function rankByNameTokens(
-  candidates: readonly LLMToolDescriptor[],
-  query: ToolNameQuery
-): Array<{ tool: LLMToolDescriptor } & ToolNameMatch> {
-  return candidates
-    .map((tool) => ({ tool, ...scoreToolNameMatch(query, tool.spec.name) }))
-    .filter((entry) => entry.score > 0)
+  listed: ReadonlyMap<CatalogToolDescriptor, string>,
+  spelling: CatalogSpelling,
+  rawQuery: string
+): Array<ToolSearchMatch & ToolNameMatch> {
+  const query = parseToolNameQuery(rawQuery, spelling.searchText);
+  return [...listed]
+    .map(([descriptor, entry]) => ({
+      descriptor,
+      entry,
+      ...scoreToolNameMatch(query, spelling.searchText(entry)),
+    }))
+    .filter((match) => match.score > 0)
     .sort(
       (a, b) =>
         b.score - a.score ||
         b.literal - a.literal ||
-        a.tool.spec.name.localeCompare(b.tool.spec.name)
+        a.entry.localeCompare(b.entry)
     );
 }
 
 /**
- * The tools a keyword query loads: every candidate tied at the best match
+ * The tools a keyword query loads: every listed tool tied at the best match
  * tier, capped at `maxResults`. A precise query therefore loads the tool it
  * names and nothing that merely shares a word with it; a one-word query
- * still ties across every name built around that word.
+ * still ties across every entry built around that word.
  */
 function bestNameMatches(
-  candidates: readonly LLMToolDescriptor[],
-  query: ToolNameQuery,
+  listed: ReadonlyMap<CatalogToolDescriptor, string>,
+  spelling: CatalogSpelling,
+  query: string,
   maxResults: number
-): LLMToolDescriptor[] {
-  const ranked = rankByNameTokens(candidates, query);
+): ToolSearchMatch[] {
+  const ranked = rankByNameTokens(listed, spelling, query);
   const best = ranked[0];
   if (!best) {
     return [];
   }
   return ranked
     .filter(
-      (entry) => entry.score === best.score && entry.literal === best.literal
+      (match) => match.score === best.score && match.literal === best.literal
     )
     .slice(0, maxResults)
-    .map((entry) => entry.tool);
+    .map(({ descriptor, entry }) => ({ descriptor, entry }));
 }
 
 const NOT_FOUND_GUIDANCE =
@@ -422,48 +435,59 @@ function formatNotFoundMessage(
     : base;
 }
 
+/**
+ * The answer for names no listed tool spells, with the closest of the
+ * entries `spelling` lists as `listed`.
+ */
 export function formatToolNotFoundMessage(
   names: string[],
-  registry: LLMToolDescriptor[] = []
+  listed: ReadonlyMap<CatalogToolDescriptor, string>,
+  spelling: CatalogSpelling
 ): string {
-  const suggestionLines = names.flatMap((name) => {
-    const suggestions = rankByNameTokens(registry, parseToolNameQuery(name))
+  const echoes = names.map(toolSearchEcho);
+  const suggestionLines = echoes.flatMap((name) => {
+    const suggestions = rankByNameTokens(listed, spelling, name)
       .slice(0, MAX_TOOL_SUGGESTIONS)
-      .map((entry) => entry.tool.spec.name);
+      .map((match) => match.entry);
     if (suggestions.length === 0) {
       return [];
     }
     return [
-      names.length === 1
-        ? `Available exact tool names include: ${suggestions.join(', ')}.`
-        : `Available exact tool names for ${name} include: ${suggestions.join(', ')}.`,
+      echoes.length === 1
+        ? `Available exact tool ${spelling.wording.many} include: ${suggestions.join(', ')}.`
+        : `Available exact tool ${spelling.wording.many} for ${name} include: ${suggestions.join(', ')}.`,
     ];
   });
-  return formatNotFoundMessage(names.join(', '), suggestionLines);
+  return formatNotFoundMessage(echoes.join(', '), suggestionLines);
 }
 
-function findDescriptor(
-  registry: LLMToolDescriptor[],
-  requestedName: string
-): LLMToolDescriptor | undefined {
-  const normalizedName = requestedName.trim().toLowerCase();
-  const exactMatch = registry.find(
-    (tool) => tool.spec.name.trim().toLowerCase() === normalizedName
-  );
-
-  if (exactMatch) {
-    return exactMatch;
+/**
+ * The listed tool a `select:` entry names: the one whose entry it spells
+ * exactly, else the one whose entry it spells case-folded when exactly one
+ * does, else the one whose entry its alias spells that way. Two MCP servers
+ * can differ only by case, so a folded spelling two entries share resolves
+ * to neither rather than to whichever registered first.
+ */
+export function resolveToolSearchSelection<Tool>(
+  listed: ReadonlyMap<Tool, string>,
+  requested: string
+): Tool | undefined {
+  const fold = (text: string) => text.trim().toLowerCase();
+  const tools = [...listed];
+  const exact = tools.find(([, entry]) => entry === requested);
+  if (exact) {
+    return exact[0];
   }
-
-  if (!Object.hasOwn(TOOL_NAME_ALIASES, normalizedName)) {
-    return undefined;
-  }
-  const canonicalAlias = TOOL_NAME_ALIASES[normalizedName];
-
-  return registry.find(
-    (tool) =>
-      tool.spec.name.trim().toLowerCase() ===
-      canonicalAlias.trim().toLowerCase()
+  const onlyFolded = (spelling: string) => {
+    const matches = tools.filter(([, entry]) => fold(entry) === fold(spelling));
+    return matches.length === 1 ? matches[0][0] : undefined;
+  };
+  const folded = fold(requested);
+  return (
+    onlyFolded(folded) ??
+    (Object.hasOwn(TOOL_NAME_ALIASES, folded)
+      ? onlyFolded(TOOL_NAME_ALIASES[folded])
+      : undefined)
   );
 }
 
@@ -472,7 +496,7 @@ function findDescriptor(
  */
 export function setDeferredToolsForSearch(
   sessionId: string | null | undefined,
-  tools: LLMToolDescriptor[]
+  tools: CatalogToolDescriptor[]
 ): void {
   getToolSearchRegistryState().toolsBySessionId.set(
     sessionKeyOf(sessionId),
@@ -489,7 +513,7 @@ export function setDeferredToolsForSearch(
  */
 export function getDeferredToolsForSearch(
   sessionId: string | null | undefined
-): LLMToolDescriptor[] {
+): CatalogToolDescriptor[] {
   return (
     getToolSearchRegistryState().toolsBySessionId.get(
       sessionKeyOf(sessionId)
@@ -497,50 +521,11 @@ export function getDeferredToolsForSearch(
   );
 }
 
-/**
- * Mark deferred tools as loaded from a set of candidate names (e.g. names
- * referenced earlier in the conversation transcript). Candidates are resolved
- * against `registry` using the same exact/alias matching as ToolSearch, and
- * only genuinely deferred tools are marked — core-tool or unknown names are
- * ignored. Returns the canonical names newly marked loaded.
- *
- * This lets the loaded set be rebuilt from the durable transcript so tools
- * loaded in a prior process survive session resume and sessionId drift, where
- * the in-memory loaded set would otherwise be empty.
- */
-export function markDeferredToolsLoadedFromNames(
-  sessionId: string | null | undefined,
-  registry: LLMToolDescriptor[],
-  requestedNames: readonly string[]
-): string[] {
-  const service = getDeferredToolsService();
-  const newlyLoaded: string[] = [];
-  for (const name of requestedNames) {
-    const descriptor = findDescriptor(registry, name);
-    if (!descriptor?.deferred) {
-      continue;
-    }
-    const canonicalName = descriptor.spec.name;
-    if (service.isLoaded(sessionId, canonicalName)) {
-      continue;
-    }
-    service.markLoaded(sessionId, canonicalName);
-    newlyLoaded.push(canonicalName);
-  }
-  return newlyLoaded;
-}
-
 export function resetDeferredToolsForSearch(): void {
   getToolSearchRegistryState().toolsBySessionId.clear();
 }
 
 type ToolSearchSessionId = CliClientToolDependencies['sessionId'];
-
-interface ToolSearchMatch {
-  descriptor: LLMToolDescriptor;
-  /** The name as reported to the model (canonical, with any requested alias). */
-  entry: string;
-}
 
 interface ResolvedToolSearchEntries {
   loaded: string[];
@@ -552,51 +537,69 @@ interface ResolvedToolSearchEntries {
 /**
  * Sort matched tools by what the model should do next: a deferred tool not
  * yet loaded is loaded here; everything else is already callable, directly or
- * inside Script depending on the execution mode.
+ * inside Script depending on the execution mode. The loads are made before
+ * anything is returned, in match order: a record append that throws fails
+ * the search, so no answer says "Loaded" for a tool this runtime does not
+ * hold.
  */
 function resolveToolSearchEntries(
   sessionId: ToolSearchSessionId,
-  matches: readonly ToolSearchMatch[]
+  matches: readonly ToolSearchMatch[],
+  policy: ToolExecutionSurfacePolicy
 ): ResolvedToolSearchEntries {
   const service = getDeferredToolsService();
-  const policy = getToolExecutionSurfacePolicy();
   const resolved: ResolvedToolSearchEntries = {
     loaded: [],
     loadedInScript: [],
     available: [],
     scriptBound: [],
   };
+  const toLoad = new Set<string>();
   for (const { descriptor, entry } of matches) {
-    const canonicalName = descriptor.spec.name;
     const directlyCallable = isToolNameAvailableOnExecutionSurface({
-      toolName: canonicalName,
+      toolName: descriptor.spec.name,
       surface: ToolExecutionSurface.Direct,
       policy,
     });
-    if (!descriptor.deferred || service.isLoaded(sessionId, canonicalName)) {
+    if (
+      !descriptor.deferred ||
+      service.isLoaded(sessionId, descriptor.selector) ||
+      toLoad.has(descriptor.selector)
+    ) {
       (directlyCallable ? resolved.available : resolved.scriptBound).push(
         entry
       );
       continue;
     }
-    service.markLoaded(sessionId, canonicalName);
+    toLoad.add(descriptor.selector);
     (directlyCallable ? resolved.loaded : resolved.loadedInScript).push(entry);
   }
+  getSessionService().loadDeferredTools(sessionId, [...toLoad]);
   return resolved;
 }
 
+/**
+ * The lines of an answer, for a `select:` or, with `query`, a keyword
+ * search. A tool called by name is reported in the loaded line the provider
+ * request shapers read; a tool a Script calls at its path has a sentence of
+ * its own, which they do not.
+ */
 function formatResolvedEntries(
   resolved: ResolvedToolSearchEntries,
-  formatLoaded: (entries: string[], options: { scriptOnly: boolean }) => string
+  query?: string
 ): string[] {
   const parts: string[] = [];
   if (resolved.loaded.length > 0) {
-    // Shared formatter: Anthropic converts this transcript record into a
-    // tool_reference block, so it must not drift from the parser.
-    parts.push(formatLoaded(resolved.loaded, { scriptOnly: false }));
+    parts.push(
+      query === undefined
+        ? formatToolSearchLoadedMessage(resolved.loaded)
+        : formatToolSearchKeywordLoadedMessage(query, resolved.loaded)
+    );
   }
   if (resolved.loadedInScript.length > 0) {
-    parts.push(formatLoaded(resolved.loadedInScript, { scriptOnly: true }));
+    parts.push(
+      formatToolSearchScriptLoadedMessage(resolved.loadedInScript, query)
+    );
   }
   if (resolved.available.length > 0) {
     parts.push(
@@ -605,7 +608,7 @@ function formatResolvedEntries(
   }
   if (resolved.scriptBound.length > 0) {
     parts.push(
-      `Available inside Script ${resolved.scriptBound.length} tool(s): ${resolved.scriptBound.join(', ')}. Direct calls are unavailable in the current tool execution mode; call them inside Script at the \`tools.<path>\` shown in their declarations. A path can differ from the listed name; for example, \`server__tool\` becomes \`tools.server.tool\`.`
+      `Available inside Script ${resolved.scriptBound.length} tool(s): ${resolved.scriptBound.join(', ')}. Call them at these paths inside Script; ToolSearch only loads tools that are not loaded yet.`
     );
   }
   return parts;
@@ -632,28 +635,41 @@ export class ToolSearchCliExecutor implements ClientToolExecutor<
     parameters: ToolSearchParams
   ): AsyncGenerator<DraftToolFeedback<string>> {
     const { query } = parameters;
+    const policy = getToolExecutionSurfacePolicy();
+    const spelling = catalogSpellingFor(policy);
+    const { one, many } = spelling.wording;
 
     if (!query) {
       yield {
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError: 'query is required. Use format: "select:<name>[,<name>...]"',
+        llmError: `query is required. Use format: "select:<${one}>[,<${one}>...]"`,
         userError: 'Invalid ToolSearch query',
       };
       return;
     }
 
     const sessionId = dependencies.sessionId;
-    const toolRegistry = getDeferredToolsForSearch(sessionId);
+    const listed = spelling.entries(getDeferredToolsForSearch(sessionId));
     const requestedNames = parseToolSearchSelectNames(query);
     if (requestedNames === null) {
-      yield this.searchByNameTokens(
-        sessionId,
-        toolRegistry,
+      const matches = bestNameMatches(
+        listed,
+        spelling,
         query,
         parameters.max_results ?? MAX_KEYWORD_RESULTS
       );
+      yield matches.length === 0
+        ? notFoundResult(formatNotFoundMessage(`"${toolSearchEcho(query)}"`))
+        : {
+            type: DraftToolFeedbackType.Result,
+            isError: false,
+            value: formatResolvedEntries(
+              resolveToolSearchEntries(sessionId, matches, policy),
+              query
+            ).join('\n\n'),
+          };
       return;
     }
 
@@ -662,7 +678,7 @@ export class ToolSearchCliExecutor implements ClientToolExecutor<
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError: 'No tool names provided after "select:"',
+        llmError: `No tool ${many} provided after "select:"`,
         userError: 'No tool names in query',
       };
       return;
@@ -671,11 +687,12 @@ export class ToolSearchCliExecutor implements ClientToolExecutor<
     const matches: ToolSearchMatch[] = [];
     const notFound: string[] = [];
     for (const name of requestedNames) {
-      const descriptor = findDescriptor(toolRegistry, name);
-      if (descriptor) {
+      const descriptor = resolveToolSearchSelection(listed, name);
+      const entry = descriptor && listed.get(descriptor);
+      if (descriptor && entry !== undefined) {
         matches.push({
           descriptor,
-          entry: formatToolSearchLoadedEntry(name, descriptor.spec.name),
+          entry: formatToolSearchLoadedEntry(name, entry),
         });
       } else {
         notFound.push(name);
@@ -683,42 +700,14 @@ export class ToolSearchCliExecutor implements ClientToolExecutor<
     }
 
     const parts = formatResolvedEntries(
-      resolveToolSearchEntries(sessionId, matches),
-      formatToolSearchLoadedMessage
+      resolveToolSearchEntries(sessionId, matches, policy)
     );
     if (notFound.length > 0) {
-      parts.push(formatToolNotFoundMessage(notFound, toolRegistry));
+      parts.push(formatToolNotFoundMessage(notFound, listed, spelling));
     }
     const value = parts.join('\n\n');
     yield matches.length === 0
       ? notFoundResult(value)
       : { type: DraftToolFeedbackType.Result, isError: false, value };
-  }
-
-  private searchByNameTokens(
-    sessionId: ToolSearchSessionId,
-    toolRegistry: readonly LLMToolDescriptor[],
-    query: string,
-    maxResults: number
-  ): DraftToolFeedback<string> {
-    const matches = bestNameMatches(
-      toolRegistry,
-      parseToolNameQuery(query),
-      maxResults
-    ).map((descriptor) => ({ descriptor, entry: descriptor.spec.name }));
-    if (matches.length === 0) {
-      return notFoundResult(formatNotFoundMessage(`"${query}"`));
-    }
-
-    const parts = formatResolvedEntries(
-      resolveToolSearchEntries(sessionId, matches),
-      (names, options) =>
-        formatToolSearchKeywordLoadedMessage(query, names, options)
-    );
-    return {
-      type: DraftToolFeedbackType.Result,
-      isError: false,
-      value: parts.join('\n\n'),
-    };
   }
 }

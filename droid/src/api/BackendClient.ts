@@ -1,11 +1,21 @@
 import { BackendRoute } from '@factory/common/api/backend';
 import { LlmProxyPath } from '@factory/common/api/llm-proxy';
-import { PR_AUTOFIX_SUBSCRIPTIONS_ENDPOINT } from '@factory/common/api/pr-autofix';
-import { PREM_CLOUD_SYNC_SESSION_BATCH_PATH } from '@factory/common/api/prem/constants';
+import { McpCatalogPath } from '@factory/common/api/mcp-catalog';
+import { McpOAuthVaultPath } from '@factory/common/api/mcp-oauth-vault';
+import {
+  PR_AUTOFIX_BRANCH_PULL_REQUESTS_ENDPOINT,
+  PR_AUTOFIX_MISSIONS_ENDPOINT,
+  PR_AUTOFIX_SUBSCRIPTIONS_ENDPOINT,
+  PR_AUTOFIX_WRITE_SUBSCRIPTIONS_ENDPOINT,
+} from '@factory/common/api/pr-autofix';
+import {
+  PREM_CLOUD_SYNC_SESSION_BATCH_PATH,
+  PREM_COMPUTER_DELETE_SUPPORT_HEADER,
+} from '@factory/common/api/prem/constants';
 import { SESSION_BATCH_PATH } from '@factory/common/api/sessions';
 import { fetch } from '@factory/droid-core/api/fetch';
 import { logWarnOnce } from '@factory/logging';
-import { MetaError } from '@factory/logging/errors';
+import { isFetchError, MetaError } from '@factory/logging/errors';
 import {
   getActiveOrganizationId,
   getAuthedUser,
@@ -16,14 +26,24 @@ import {
   getCustomerPremOrigin,
   TokenSourceType,
 } from '@factory/runtime/auth';
+import {
+  buildAgentMentionsPath,
+  buildInboxMessagesPath,
+} from '@factory/utils/inbox';
+import { buildWorkstreamInstructionsPath } from '@factory/utils/session';
 
-import { getAuthHeadersOrThrow, getFactoryApiConfig } from '@/api/config';
+import {
+  getAuthHeadersOrThrow,
+  getFactoryApiConfig,
+  omitClientAttributionHeaders,
+} from '@/api/config';
 import type {
   BackendRouteDefinition,
   BackendRouteRequest,
   RequestIdentity,
   ResolveBackendUrlParams,
 } from '@/api/types';
+import { SESSION_WATCHES_UNAVAILABLE } from '@/constants/constants';
 import { getRuntimeAuthConfig } from '@/environment';
 import { OrganizationSwitchedError } from '@/utils/errors';
 
@@ -93,6 +113,7 @@ const HOSTED_SESSIONS = '/api/sessions';
 const PREM_SESSIONS = '/api/apps/cloud-sync/sessions';
 const AUTOMATIONS = '/api/v0/automations';
 const COMPUTERS = '/api/v0/computers';
+const READINESS_REPORTS = '/api/organization/agent-readiness-reports';
 
 function requireComputerId(params: BackendRouteParams): string {
   if (params.computerId === undefined) {
@@ -124,11 +145,20 @@ function requireSandboxEnvironmentId(params: BackendRouteParams): string {
   return encodeURIComponent(params.sandboxEnvironmentId);
 }
 
-function requireSessionId(params: BackendRouteParams): string {
+/** The raw session ID, for a path builder that encodes it itself. */
+function requireUnencodedSessionId(params: BackendRouteParams): string {
   if (!params.sessionId) {
     throw new MetaError('Backend route requires a session ID');
   }
-  return encodeURIComponent(params.sessionId);
+  return params.sessionId;
+}
+
+function requireSessionId(params: BackendRouteParams): string {
+  return encodeURIComponent(requireUnencodedSessionId(params));
+}
+
+function localSignalsPath(params: BackendRouteParams): string {
+  return `${HOSTED_SESSIONS}/${requireSessionId(params)}/local-signals`;
 }
 
 function requireModelProvider(params: BackendRouteParams): string {
@@ -145,16 +175,55 @@ function requireAutomationId(params: BackendRouteParams): string {
   return encodeURIComponent(params.automationId);
 }
 
+function requireRunId(params: BackendRouteParams): string {
+  if (!params.runId) {
+    throw new MetaError('Backend route requires a run ID');
+  }
+  return encodeURIComponent(params.runId);
+}
+
 /**
- * The automation definition routes a customer deployment serves itself, on
- * the same paths as the hosted backend. A Factory-hosted Prem keeps them
- * hosted (`customerPremOnly`): there the hosted backend owns the records.
+ * Routes a customer deployment serves itself, on the same paths as the
+ * hosted backend. Factory-managed deployments retain the compatible hosted
+ * ingress (`customerPremOnly`), independently of managed Prem placement.
  */
-function automationRoute(
+function customerOwnedRoute(
   method: BackendRouteDefinition['method'],
   path: (params: BackendRouteParams) => string
 ): BackendRouteDefinition {
   return { method, hosted: path, prem: path, customerPremOnly: true };
+}
+
+/**
+ * The hosted path of a route that becomes an inbox item. Inbox items live on
+ * Prem alone and the hosted backend has no handler, so a client that has not
+ * resolved its Prem host fails before sending instead of posting to a page
+ * that is not there.
+ */
+function requirePremInbox(): never {
+  throw new MetaError(
+    'Inbox items need the Prem host, which this client has not resolved'
+  );
+}
+
+/**
+ * The hosted path of a route only Prem serves. A client that has not resolved
+ * its Prem host fails before sending.
+ */
+function requirePremCatalog(): never {
+  throw new MetaError(
+    'The MCP catalog needs the Prem host, which this client has not resolved'
+  );
+}
+
+/**
+ * The hosted path of the vault token route. Only Prem serves the vault, so a
+ * client that has not resolved its Prem host fails before sending.
+ */
+function requirePremVault(): never {
+  throw new MetaError(
+    'The MCP OAuth vault needs the Prem host, which this client has not resolved'
+  );
 }
 
 const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
@@ -162,6 +231,7 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     method: 'POST',
     hosted: () => LlmProxyPath.HostedEmbeddings,
     prem: null,
+    headerPurpose: 'usage',
   },
   [BackendRoute.AnthropicMessages]: {
     method: 'POST',
@@ -169,6 +239,7 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     prem: () => LlmProxyPath.AnthropicMessages,
     sdkSuffix: '/v1/messages',
     managedTransport: 'http',
+    headerPurpose: 'usage',
   },
   [BackendRoute.OpenAIResponses]: {
     method: 'POST',
@@ -176,12 +247,14 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     prem: () => LlmProxyPath.OpenAIResponses,
     sdkSuffix: '/responses',
     managedTransport: 'http',
+    headerPurpose: 'usage',
   },
   [BackendRoute.OpenAIResponsesWebSocket]: {
     method: 'GET',
     hosted: () => LlmProxyPath.OpenAIResponsesWebSocket,
     prem: () => LlmProxyPath.OpenAIResponsesWebSocket,
     managedTransport: 'websocket',
+    headerPurpose: 'usage',
   },
   [BackendRoute.OpenAIChatCompletions]: {
     method: 'POST',
@@ -189,34 +262,40 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     prem: () => LlmProxyPath.OpenAIChatCompletions,
     sdkSuffix: '/chat/completions',
     managedTransport: 'http',
+    headerPurpose: 'usage',
   },
   [BackendRoute.OpenAIImageGenerations]: {
     method: 'POST',
     hosted: () => LlmProxyPath.OpenAIImageGenerations,
     prem: () => LlmProxyPath.OpenAIImageGenerations,
     managedTransport: 'http',
+    headerPurpose: 'usage',
   },
   [BackendRoute.OpenAIImageEdits]: {
     method: 'POST',
     hosted: () => LlmProxyPath.OpenAIImageEdits,
     prem: () => LlmProxyPath.OpenAIImageEdits,
     managedTransport: 'http',
+    headerPurpose: 'usage',
   },
   [BackendRoute.GeminiGenerate]: {
     method: 'POST',
     hosted: () => LlmProxyPath.GeminiGenerate,
     prem: () => LlmProxyPath.GeminiGenerate,
     managedTransport: 'http',
+    headerPurpose: 'usage',
   },
   [BackendRoute.CustomModelUsage]: {
     method: 'POST',
     hosted: () => LlmProxyPath.CustomModelUsage,
     prem: () => LlmProxyPath.CustomModelUsage,
+    headerPurpose: 'usage',
   },
   [BackendRoute.CheckCustomModelUsage]: {
     method: 'GET',
     hosted: () => LlmProxyPath.CustomModelUsage,
     prem: () => LlmProxyPath.CustomModelUsage,
+    headerPurpose: 'usage',
   },
   [BackendRoute.ModelProviderCredential]: {
     method: 'GET',
@@ -229,6 +308,18 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     method: 'GET',
     hosted: () => '/api/integrations/model-providers',
     prem: null,
+  },
+  [BackendRoute.McpCatalog]: {
+    method: 'GET',
+    hosted: requirePremCatalog,
+    prem: () => McpCatalogPath.Catalog,
+  },
+  [BackendRoute.McpOAuthVaultToken]: {
+    method: 'POST',
+    hosted: requirePremVault,
+    prem: () => McpOAuthVaultPath.Token,
+    // Customer-hosted Prem keeps the vault off until it is supported there.
+    managedPremOnly: true,
   },
   [BackendRoute.CreateSession]: {
     method: 'POST',
@@ -264,8 +355,19 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
   },
   [BackendRoute.ListSessionMessages]: {
     method: 'GET',
-    hosted: (params) => `/api/v0/sessions/${requireSessionId(params)}/messages`,
+    hosted: (params) =>
+      `${HOSTED_SESSIONS}/${requireSessionId(params)}/messages`,
     // Prem has no endpoint for synced messages.
+    prem: null,
+  },
+  [BackendRoute.ListComputerSessionMessages]: {
+    method: 'GET',
+    hosted: (params) => `/api/v0/sessions/${requireSessionId(params)}/messages`,
+    prem: null,
+  },
+  [BackendRoute.ListComputerSessions]: {
+    method: 'GET',
+    hosted: () => '/api/v0/sessions',
     prem: null,
   },
   [BackendRoute.UpdateDroidStatus]: {
@@ -301,6 +403,13 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     hosted: (params) =>
       `${HOSTED_SESSIONS}/${requireSessionId(params)}/artifacts`,
     prem: (params) => `${PREM_SESSIONS}/${requireSessionId(params)}/artifacts`,
+  },
+  [BackendRoute.UpdatePullRequestLinks]: {
+    method: 'POST',
+    hosted: (params) =>
+      `${HOSTED_SESSIONS}/${requireSessionId(params)}/pull-request-links`,
+    prem: (params) =>
+      `${PREM_SESSIONS}/${requireSessionId(params)}/pull-request-links`,
   },
   [BackendRoute.UpdatePrivacy]: {
     method: 'POST',
@@ -341,20 +450,67 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     hosted: (params) => `${HOSTED_SESSIONS}/${requireSessionId(params)}/pin`,
     prem: (params) => `${PREM_SESSIONS}/${requireSessionId(params)}/pin`,
   },
-  // POST persists live results; GET reads the session's coverage.
+  // POST persists live results; GET reads the session's coverage. Prem
+  // serves both on the hosted path and decides per organization whether it
+  // answers or returns the request to the hosted backend.
   [BackendRoute.LocalSignals]: {
     method: 'POST',
-    hosted: (params) =>
-      `${HOSTED_SESSIONS}/${requireSessionId(params)}/local-signals`,
-    // Use hosted until Prem supports Local Signals.
-    prem: null,
+    hosted: localSignalsPath,
+    prem: localSignalsPath,
+    managedPremOnly: true,
   },
+  [BackendRoute.ListReadinessReports]: customerOwnedRoute(
+    'GET',
+    () => READINESS_REPORTS
+  ),
+  [BackendRoute.UploadReadinessReport]: customerOwnedRoute(
+    'POST',
+    () => READINESS_REPORTS
+  ),
+  [BackendRoute.ListReadinessCriteria]: customerOwnedRoute(
+    'GET',
+    () => `${READINESS_REPORTS}/custom-criteria`
+  ),
   [BackendRoute.GetLocalSignals]: {
     method: 'GET',
-    hosted: (params) =>
-      `${HOSTED_SESSIONS}/${requireSessionId(params)}/local-signals`,
-    // Use hosted until Prem supports Local Signals.
-    prem: null,
+    hosted: localSignalsPath,
+    prem: localSignalsPath,
+    managedPremOnly: true,
+  },
+  // Inbox items live on Prem alone; the hosted backend has no handler, so a
+  // client that has not resolved its Prem host fails before sending instead
+  // of posting the message to a page that is not there.
+  [BackendRoute.SendInboxMessage]: {
+    method: 'POST',
+    hosted: requirePremInbox,
+    prem: (params) => buildInboxMessagesPath(requireUnencodedSessionId(params)),
+  },
+  [BackendRoute.NotifyAgentMentions]: {
+    method: 'POST',
+    hosted: requirePremInbox,
+    prem: (params) => buildAgentMentionsPath(requireUnencodedSessionId(params)),
+  },
+  // Watch lists live on Prem alone, so a client without a Prem host fails
+  // before sending, with what the model tells the user.
+  [BackendRoute.SetSessionWatch]: {
+    method: 'POST',
+    hosted: () => {
+      throw new MetaError(SESSION_WATCHES_UNAVAILABLE);
+    },
+    prem: () => '/api/v0/sessions/work/watches',
+  },
+  // Agent profiles live on Prem alone. The hosted backend would answer 404,
+  // which reads as a workstream with no instructions, so a client without a
+  // Prem host fails before sending instead.
+  [BackendRoute.ReadWorkstreamInstructions]: {
+    method: 'GET',
+    hosted: () => {
+      throw new MetaError(
+        'Workstream instructions need the Prem host, which this client has not resolved'
+      );
+    },
+    prem: (params) =>
+      buildWorkstreamInstructionsPath(requireUnencodedSessionId(params)),
   },
   [BackendRoute.RemoteDelegationEvent]: {
     method: 'POST',
@@ -373,6 +529,26 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     hosted: () => PR_AUTOFIX_SUBSCRIPTIONS_ENDPOINT,
     prem: null,
   },
+  [BackendRoute.GetPrAutofixMission]: {
+    method: 'GET',
+    hosted: () => PR_AUTOFIX_MISSIONS_ENDPOINT,
+    prem: null,
+  },
+  [BackendRoute.UpdatePrAutofixMission]: {
+    method: 'PUT',
+    hosted: () => PR_AUTOFIX_MISSIONS_ENDPOINT,
+    prem: null,
+  },
+  [BackendRoute.GetPrAutofixBranchPullRequests]: {
+    method: 'GET',
+    hosted: () => PR_AUTOFIX_BRANCH_PULL_REQUESTS_ENDPOINT,
+    prem: null,
+  },
+  [BackendRoute.PrAutofixWriteSubscriptions]: {
+    method: 'POST',
+    hosted: () => PR_AUTOFIX_WRITE_SUBSCRIPTIONS_ENDPOINT,
+    prem: null,
+  },
   // Keep Factory Environment reads on the hosted backend. Prem cutover is separate.
   [BackendRoute.ListSandboxEnvironments]: {
     method: 'GET',
@@ -385,17 +561,20 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
       `${SANDBOX_ENVIRONMENTS}/${requireSandboxEnvironmentId(params)}`,
     prem: null,
   },
-  [BackendRoute.ListAutomations]: automationRoute('GET', () => AUTOMATIONS),
-  [BackendRoute.CreateAutomation]: automationRoute('POST', () => AUTOMATIONS),
-  [BackendRoute.GetAutomation]: automationRoute(
+  [BackendRoute.ListAutomations]: customerOwnedRoute('GET', () => AUTOMATIONS),
+  [BackendRoute.CreateAutomation]: customerOwnedRoute(
+    'POST',
+    () => AUTOMATIONS
+  ),
+  [BackendRoute.GetAutomation]: customerOwnedRoute(
     'GET',
     (params) => `${AUTOMATIONS}/${requireAutomationId(params)}`
   ),
-  [BackendRoute.UpdateAutomation]: automationRoute(
+  [BackendRoute.UpdateAutomation]: customerOwnedRoute(
     'PATCH',
     (params) => `${AUTOMATIONS}/${requireAutomationId(params)}`
   ),
-  [BackendRoute.DeleteAutomation]: automationRoute(
+  [BackendRoute.DeleteAutomation]: customerOwnedRoute(
     'DELETE',
     (params) => `${AUTOMATIONS}/${requireAutomationId(params)}`
   ),
@@ -418,6 +597,63 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
       `${AUTOMATIONS}/${requireAutomationId(params)}/webhook/deliveries`,
     prem: null,
   },
+  [BackendRoute.ListAutomationRuns]: customerOwnedRoute(
+    'GET',
+    (params) => `${AUTOMATIONS}/${requireAutomationId(params)}/runs`
+  ),
+  // The run records are the hosted backend's; a customer deployment has
+  // none to change.
+  [BackendRoute.UpdateAutomationRunOutcome]: {
+    method: 'PATCH',
+    hosted: (params) =>
+      `${AUTOMATIONS}/${requireAutomationId(params)}/runs/${requireRunId(params)}`,
+    prem: null,
+  },
+  // The organization-shared list a read-scoped member falls back to is the
+  // hosted backend's.
+  [BackendRoute.ListSharedAutomations]: {
+    method: 'GET',
+    hosted: () => '/api/automations',
+    prem: null,
+  },
+  // The cloud copy of an automation's memory is served by the hosted
+  // backend, which also reaches the hosting computer's daemon for it; a
+  // customer deployment serves neither.
+  [BackendRoute.ListAutomationMemory]: {
+    method: 'GET',
+    hosted: (params) => `${AUTOMATIONS}/${requireAutomationId(params)}/memory`,
+    prem: null,
+  },
+  [BackendRoute.GetAutomationMemoryFile]: {
+    method: 'GET',
+    hosted: (params) =>
+      `${AUTOMATIONS}/${requireAutomationId(params)}/memory/file`,
+    prem: null,
+  },
+  [BackendRoute.EditAutomationMemory]: {
+    method: 'POST',
+    hosted: (params) =>
+      `${AUTOMATIONS}/${requireAutomationId(params)}/memory/edit`,
+    prem: null,
+  },
+  // The cloud copy of an automation's skills, served like its memory.
+  [BackendRoute.ListAutomationSkills]: {
+    method: 'GET',
+    hosted: (params) => `${AUTOMATIONS}/${requireAutomationId(params)}/skills`,
+    prem: null,
+  },
+  [BackendRoute.GetAutomationSkillFile]: {
+    method: 'GET',
+    hosted: (params) =>
+      `${AUTOMATIONS}/${requireAutomationId(params)}/skills/file`,
+    prem: null,
+  },
+  [BackendRoute.EditAutomationSkill]: {
+    method: 'POST',
+    hosted: (params) =>
+      `${AUTOMATIONS}/${requireAutomationId(params)}/skills/edit`,
+    prem: null,
+  },
   // Keep computer operations on their existing backend. Prem cutover is separate.
   [BackendRoute.ListComputers]: {
     method: 'GET',
@@ -429,25 +665,30 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     hosted: () => COMPUTERS,
     prem: null,
   },
+  // A customer computer daemon reads its own record before Relay starts.
   [BackendRoute.GetComputer]: {
     method: 'GET',
     hosted: (params) => `${COMPUTERS}/${requireComputerId(params)}`,
-    prem: null,
+    prem: (params) => `${COMPUTERS}/${requireComputerId(params)}`,
+    customerPremOnly: true,
   },
   [BackendRoute.GetComputerByName]: {
     method: 'GET',
     hosted: (params) => `${COMPUTERS}/name/${requireComputerName(params)}`,
     prem: null,
   },
+  // A customer computer daemon publishes its identity key before Relay starts.
   [BackendRoute.UpdateComputer]: {
     method: 'PATCH',
     hosted: (params) => `${COMPUTERS}/${requireComputerId(params)}`,
-    prem: null,
+    prem: (params) => `${COMPUTERS}/${requireComputerId(params)}`,
+    customerPremOnly: true,
   },
   [BackendRoute.DeleteComputer]: {
     method: 'DELETE',
     hosted: (params) => `${COMPUTERS}/${requireComputerId(params)}`,
-    prem: null,
+    prem: (params) => `${COMPUTERS}/${requireComputerId(params)}`,
+    customerPremOnly: true,
   },
   [BackendRoute.ListComputerProviders]: {
     method: 'GET',
@@ -457,7 +698,8 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
   [BackendRoute.RestartComputer]: {
     method: 'POST',
     hosted: (params) => `${COMPUTERS}/${requireComputerId(params)}/restart`,
-    prem: null,
+    prem: (params) => `${COMPUTERS}/${requireComputerId(params)}/restart`,
+    customerPremOnly: true,
   },
   [BackendRoute.ListServiceAccountComputers]: {
     method: 'GET',
@@ -465,10 +707,29 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
       `/api/service-accounts/${requireServiceAccountId(params)}/computers`,
     prem: null,
   },
+  // A customer deployment answers for its own accounts. A Factory-hosted
+  // Prem reads a copy that can lag, so its members keep asking the hosted
+  // backend.
+  [BackendRoute.ListRunAsServiceAccounts]: {
+    method: 'GET',
+    hosted: () => '/api/service-accounts/run-as',
+    prem: () => '/api/service-accounts/run-as',
+    customerPremOnly: true,
+  },
   [BackendRoute.RefreshComputer]: {
     method: 'POST',
     hosted: (params) => `${COMPUTERS}/${requireComputerId(params)}/refresh`,
-    prem: null,
+    prem: (params) => `${COMPUTERS}/${requireComputerId(params)}/refresh`,
+    customerPremOnly: true,
+  },
+  // A computer's daemon reports activity to the deployment that owns the
+  // computer, as does a TUI for the computer of the session open in it and
+  // that session's mission lead's.
+  [BackendRoute.RecordComputerActivity]: {
+    method: 'POST',
+    hosted: (params) => `${COMPUTERS}/${requireComputerId(params)}/activity`,
+    prem: (params) => `${COMPUTERS}/${requireComputerId(params)}/activity`,
+    customerPremOnly: true,
   },
   [BackendRoute.DaemonHeartbeat]: {
     method: 'POST',
@@ -480,6 +741,17 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
 function withQuery(path: string, query?: URLSearchParams): string {
   const serialized = query?.toString();
   return serialized ? `${path}?${serialized}` : path;
+}
+
+/** The Prem path this placement serves for a route, if it serves one at all. */
+function premPathFor(
+  definition: BackendRouteDefinition,
+  customerPrem: boolean
+): BackendRouteDefinition['prem'] {
+  const excluded = customerPrem
+    ? definition.managedPremOnly
+    : definition.customerPremOnly;
+  return excluded ? null : definition.prem;
 }
 
 function resolveRouteTarget({
@@ -499,13 +771,10 @@ function resolveRouteTarget({
   method: BackendOperationTarget['method'];
 } {
   const definition = BACKEND_ROUTES[route];
-  if (
-    premBaseHost &&
-    definition.prem &&
-    (customerPrem || !definition.customerPremOnly)
-  ) {
+  const prem = premPathFor(definition, customerPrem);
+  if (premBaseHost && prem) {
     return {
-      path: definition.prem(params),
+      path: prem(params),
       method: definition.premMethod ?? definition.method,
       premBaseHost,
     };
@@ -528,6 +797,18 @@ export class BackendClient {
     return { ...target, url: withQuery(target.url, request.query) };
   }
 
+  /**
+   * Whether this deployment serves `route`: a customer deployment serves only
+   * the routes its Prem implements, and every other request is refused before
+   * it is sent.
+   */
+  public isRouteAvailable(route: BackendRoute): boolean {
+    return (
+      !getCustomerPremOrigin(this.runtimeAuthConfig) ||
+      !!premPathFor(BACKEND_ROUTES[route], true)
+    );
+  }
+
   /** Only this operation owner can authorize a customer application path. */
   public getRequestConfig(
     route: BackendRoute,
@@ -535,13 +816,16 @@ export class BackendClient {
   ): FactoryApiConfig {
     const origin = getCustomerPremOrigin(this.runtimeAuthConfig);
     const definition = BACKEND_ROUTES[route];
-    if (origin && !definition.prem) {
+    if (!this.isRouteAvailable(route)) {
       throw new MetaError(
         'This operation is unavailable on customer deployments.'
       );
     }
     return getFactoryApiConfig({
-      customerRequestPath: origin ? definition.prem?.(params) : undefined,
+      customerRequestPath: origin
+        ? premPathFor(definition, true)?.(params)
+        : undefined,
+      headerPurpose: definition.headerPurpose,
     });
   }
 
@@ -565,7 +849,14 @@ export class BackendClient {
         ).pathname === url.pathname
     );
     if (!route) throw new MetaError('Unsupported managed model request.');
-    return this.getRequestConfig(route);
+    const config = this.getRequestConfig(route);
+    const premBaseHost = this.cachedPremBaseHost;
+    return !getCustomerPremOrigin(this.runtimeAuthConfig) && premBaseHost
+      ? {
+          ...this.getPremApiConfig(premBaseHost),
+          getHeaders: config.getHeaders,
+        }
+      : config;
   }
 
   /**
@@ -631,10 +922,7 @@ export class BackendClient {
     hostedBaseUrl,
     params = {},
   }: ResolveBackendUrlParams): BackendOperationTarget {
-    if (
-      getCustomerPremOrigin(this.runtimeAuthConfig) &&
-      !BACKEND_ROUTES[route].prem
-    ) {
+    if (!this.isRouteAvailable(route)) {
       throw new MetaError(
         'This operation is unavailable on customer deployments.'
       );
@@ -668,6 +956,8 @@ export class BackendClient {
     premBaseHost: string | undefined
   ): Promise<Response> {
     const { init, params = {}, query } = request;
+    // First, so a route a customer deployment refuses never builds a path.
+    let config = this.getRequestConfig(request.route, params);
     const target = resolveRouteTarget({
       route: request.route,
       params,
@@ -675,13 +965,12 @@ export class BackendClient {
       customerPrem: !!getCustomerPremOrigin(this.runtimeAuthConfig),
     });
     const path = withQuery(target.path, query);
-    let config: FactoryApiConfig;
-    if (getCustomerPremOrigin(this.runtimeAuthConfig)) {
-      config = this.getRequestConfig(request.route, params);
-    } else if (target.premBaseHost) {
-      config = this.getPremApiConfig(target.premBaseHost);
-    } else {
-      config = getFactoryApiConfig();
+    if (!getCustomerPremOrigin(this.runtimeAuthConfig) && target.premBaseHost) {
+      config = {
+        ...this.getPremApiConfig(target.premBaseHost),
+        // The cached base URL is shared, not the operation's header role.
+        getHeaders: config.getHeaders,
+      };
     }
     if (request.identity) {
       config = this.bindIdentity(config, request.identity);
@@ -690,7 +979,32 @@ export class BackendClient {
       // Only a precondition: the config's own headers carry the credentials.
       await getAuthHeadersOrThrow();
     }
-    return await fetch(path, { ...init, method: target.method }, config);
+    try {
+      const options = { ...init, method: target.method };
+      // Hosted fetch lets caller headers outrank the config's, so a usage
+      // route sends only the attribution its config projects.
+      if (
+        BACKEND_ROUTES[request.route].headerPurpose === 'usage' &&
+        init?.headers
+      ) {
+        options.headers = omitClientAttributionHeaders(init.headers);
+      }
+      return await fetch(path, options, config);
+    } catch (error) {
+      if (
+        getCustomerPremOrigin(this.runtimeAuthConfig) &&
+        request.route === BackendRoute.DeleteComputer &&
+        isFetchError(error) &&
+        (error.response.status === 404 || error.response.status === 410) &&
+        error.response.headers.get(PREM_COMPUTER_DELETE_SUPPORT_HEADER) !== '1'
+      ) {
+        // An unknown route is not evidence that the server registration is gone.
+        throw new MetaError(
+          'This Prem does not confirm computer deletion support. The local registration was kept.'
+        );
+      }
+      throw error;
+    }
   }
 
   /**
@@ -734,7 +1048,7 @@ export class BackendClient {
     }
     // Every other placement sends a route without a Prem endpoint to hosted,
     // so it must not wait on Prem discovery.
-    if (!BACKEND_ROUTES[request.route].prem) {
+    if (!premPathFor(BACKEND_ROUTES[request.route], false)) {
       return this.requestForTarget(request, undefined);
     }
     const cachedPremBaseHost = getCachedPremBaseHost();

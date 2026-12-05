@@ -12,6 +12,10 @@
  */
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import {
+  CONNECTOR_SCRIPT_PATH_ROOT,
+  MCP_SCRIPT_PATH_ROOT,
+} from '@factory/droid-core/tools/utils/constants';
 import { logException, logWarn } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
 
@@ -23,7 +27,10 @@ import {
   execSelectionMayIncludeConnectorTools,
   generateToolsFromRegistry,
 } from '@/agent/tools';
-import type { CatalogSnapshotCompleteness } from '@/agent/types';
+import type {
+  CatalogSnapshotCompleteness,
+  CatalogToolDescriptor,
+} from '@/agent/types';
 import { LATE_TOOL_CATALOG_SOURCES } from '@/core/constants';
 import type {
   LateToolCatalogSource,
@@ -31,9 +38,12 @@ import type {
 } from '@/core/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { applyToolExecutionMode, getNestedToolNames } from '@/repl/bridge';
-import { getEffectiveToolExecutionMode } from '@/repl/settings';
+import {
+  getEffectiveToolExecutionMode,
+  getToolExecutionSurfacePolicy,
+} from '@/repl/settings';
 import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsService';
-import { extractReferencedToolNames } from '@/services/deferredTools/reconstructLoadedTools';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { createCliSendMessageClient } from '@/services/llmStreamingPlatform';
 import {
   getMcpService,
@@ -47,21 +57,23 @@ import {
   isConnectorConnectivityUnknown,
   isUnifiedToolGatewayActive,
 } from '@/tools/executors/client/connectors/connector-gateway';
-import { prepareConnectorToolsForTurn } from '@/tools/executors/client/connectors/reminder';
-import {
-  markDeferredToolsLoadedFromNames,
-  setDeferredToolsForSearch,
-} from '@/tools/executors/client/tool-search-cli';
+import { prepareConnectorToolsForTurn } from '@/tools/executors/client/connectors/connector-tools-selection';
+import { setDeferredToolsForSearch } from '@/tools/executors/client/tool-search-cli';
 import { getTUIToolRegistry } from '@/tools/registry';
 
 import type {
   ResolvedTurnTools,
+  ResolveTurnToolsRequest,
+  ResolveTurnToolsResult,
   SendMessageClient,
   SendMessageHostDeps,
   SendMessagePlatform,
 } from '@factory/droid-core/llms/client/types';
-import type { LLMToolDescriptor } from '@factory/droid-core/tools/types';
-import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
+import type {
+  LLMToolDescriptor,
+  ScriptPath,
+} from '@factory/droid-core/tools/types';
+import type { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 
 /**
  * True exactly when {@link prepareDeferredToolsForTurn} takes the unified
@@ -79,34 +91,38 @@ const COMPLETE_CATALOG_SNAPSHOT: CatalogSnapshotCompleteness = {
   connectors: true,
 };
 
-/** The connector and MCP names among `names`, by the registry's own source for each. */
+/**
+ * The connector and MCP names among `tools`, each told by the root of its
+ * Script path: an MCP server's tool binds under `mcp`, a connected app's
+ * under `app`, and nothing else does.
+ */
 function toolNamesBySource(
-  names: Iterable<string>
+  tools: Iterable<{ name: string; scriptPath: ScriptPath | undefined }>
 ): Record<LateToolCatalogSource, Set<string>> {
-  const registry = getTUIToolRegistry();
   const bySource: Record<LateToolCatalogSource, Set<string>> = {
     connector: new Set(),
     mcp: new Set(),
   };
-  for (const name of names) {
-    const source = registry.getToolByLlmId(name)?.source;
-    if (source !== undefined && source !== 'native') {
-      bySource[source].add(name);
-    }
+  for (const { name, scriptPath } of tools) {
+    const root = scriptPath?.[0];
+    if (root === MCP_SCRIPT_PATH_ROOT) bySource.mcp.add(name);
+    else if (root === CONNECTOR_SCRIPT_PATH_ROOT) bySource.connector.add(name);
   }
   return bySource;
 }
 
 /**
- * The connector and MCP tool names a built catalog offers, classified by the
- * registry's own source for each descriptor; connectors are null while their
- * connectivity is unknown.
+ * The connector and MCP tool names a built catalog offers, each classified
+ * from its own descriptor; connectors are null while their connectivity is
+ * unknown.
  */
 function offeredToolNamesOf(
   tools: readonly LLMToolDescriptor[],
   sessionId: string | null | undefined
 ): LateToolCatalogToolNames {
-  const offered = toolNamesBySource(tools.map(({ spec }) => spec.name));
+  const offered = toolNamesBySource(
+    tools.map(({ spec, scriptPath }) => ({ name: spec.name, scriptPath }))
+  );
   return {
     connector: isConnectorConnectivityUnknown(sessionId)
       ? null
@@ -156,7 +172,13 @@ export function offeredToolNamesOfRequest(
   advertised: LateToolCatalogToolNames,
   request: Pick<ResolvedTurnTools, 'tools'>
 ): LateToolCatalogToolNames {
-  const exposed = toolNamesBySource(request.tools.map((tool) => tool.name));
+  const registry = getTUIToolRegistry();
+  const exposed = toolNamesBySource(
+    request.tools.map(({ name }) => ({
+      name,
+      scriptPath: registry.getToolByLlmId(name)?.scriptPath,
+    }))
+  );
   const offered: Record<LateToolCatalogSource, ReadonlySet<string> | null> = {
     connector: null,
     mcp: null,
@@ -170,34 +192,31 @@ export function offeredToolNamesOfRequest(
 }
 
 /**
- * Per-turn deferred-tools preparation: builds the unified tool catalog once,
- * rebuilds the session's loaded-deferred-tools set from the durable transcript,
- * and returns the deferred-tools reminder for the turn, how complete the
- * catalog snapshot behind it is, and which connector and MCP tools that
- * snapshot offered (connectors null while their connectivity is unknown).
- * The names come from the descriptors just built, classified by the
- * registry's own source for each, not from a later read of a source that may
- * already have moved on.
+ * Per-turn deferred-tools preparation: builds the unified tool catalog once
+ * and returns the deferred-tools reminder for the turn, the tool execution
+ * mode it lists the tools for, how complete the catalog snapshot behind it
+ * is, and which connector and MCP tools that snapshot offered (connectors
+ * null while their connectivity is unknown). The reminder is only ever
+ * planned against, and sent in, the mode it was built for.
+ * The names come from the descriptors just built, each classified from its
+ * own Script path, not from a later read of a source that may already have
+ * moved on.
  *
  * A source is incomplete while its MCP servers are still connecting or while
  * connector connectivity is unknown — states where a tool's absence means
  * "not visible yet", not "gone" — so the catalog planner suppresses that
  * source's removals rather than announce a transient dip as a real removal.
  *
- * Reconstruction runs first because the loaded set is in-memory and
- * process-scoped: on session resume / MCP reload / sessionId drift it starts
- * empty even though history shows tools as already loaded — stranding the model
- * (it can no longer call a tool it "loaded" and grasps for the wrong gateway).
- * Rebuilding from history each turn keeps already-loaded tools exposed and is
- * idempotent (only marks tools not yet loaded). It is guarded internally so a
- * reconstruction failure never drops the reminder.
+ * Which deferred tools are loaded is not decided here: the session's loaded
+ * set is what `SessionService.loadDeferredTools` recorded, restored from the
+ * session file when the session was opened.
  */
 export async function prepareDeferredToolsForTurn(
-  history: readonly FactoryDroidMessage[],
   sessionId?: string | null,
   turnId?: string
 ): Promise<{
   reminder: string;
+  toolExecutionMode: ToolExecutionMode;
   catalogCompleteness: CatalogSnapshotCompleteness;
   offeredToolNames: LateToolCatalogToolNames;
 }> {
@@ -223,25 +242,22 @@ export async function prepareDeferredToolsForTurn(
       ...resolution,
     });
   }
+  if (turnId) {
+    // Discovery may announce the result next turn; admission independently
+    // awaits the current catalog, joining this refresh if it is still running.
+    void getMcpService()
+      .refreshExpiredToolsForTurn(turnId)
+      .catch((error) => {
+        logException(error, '[Agent] Failed to refresh expired MCP catalogs');
+      });
+  }
   const deferredSessionId =
     sessionId ?? getSessionService().getCurrentSessionId();
-  const toolExecutionMode = getEffectiveToolExecutionMode();
+  const surfacePolicy = getToolExecutionSurfacePolicy();
+  const toolExecutionMode = surfacePolicy.mode;
   const tools = await generateToolsFromRegistry({ sessionId });
   setDeferredToolsForSearch(deferredSessionId, tools);
   const offeredToolNames = offeredToolNamesOf(tools, sessionId);
-
-  try {
-    const referencedNames = extractReferencedToolNames(history);
-    if (referencedNames.length > 0) {
-      markDeferredToolsLoadedFromNames(
-        deferredSessionId,
-        tools,
-        referencedNames
-      );
-    }
-  } catch (error) {
-    logException(error, '[Agent] Failed to reconstruct loaded deferred tools');
-  }
 
   // Outside airgap, connector tools are merged into the deferred catalog (with
   // connector priority) by generateToolsFromRegistry, so this one reminder
@@ -265,7 +281,8 @@ export async function prepareDeferredToolsForTurn(
       );
     }
     return {
-      reminder: buildUnifiedToolsReminder(tools, toolExecutionMode),
+      reminder: buildUnifiedToolsReminder(tools, surfacePolicy),
+      toolExecutionMode,
       catalogCompleteness: {
         mcp: mcpService !== null && mcpService.isStartupSettled(),
         connectors: offeredToolNames.connector !== null,
@@ -277,10 +294,86 @@ export async function prepareDeferredToolsForTurn(
     reminder: resolveEffectiveToolContext({
       allTools: tools,
       loaded: getDeferredToolsService().getLoaded(deferredSessionId),
-      toolExecutionMode,
+      surfacePolicy,
     }).deferredToolsReminder,
+    toolExecutionMode,
     catalogCompleteness: COMPLETE_CATALOG_SNAPSHOT,
     offeredToolNames,
+  };
+}
+
+/**
+ * The tools a turn offers from the full catalog: the deferred split, the
+ * execution mode's narrowing, and the Script-nested names, as sendMessage
+ * applies them before each request.
+ */
+export function resolveTurnTools({
+  tools,
+  sessionId,
+}: Omit<ResolveTurnToolsRequest, 'tools'> & {
+  /** The catalog this platform's `generateToolsFromRegistry` built. */
+  tools: CatalogToolDescriptor[];
+}): ResolveTurnToolsResult {
+  const deferredSessionId =
+    sessionId ?? getSessionService().getCurrentSessionId();
+  setDeferredToolsForSearch(deferredSessionId, tools);
+  const loaded = getDeferredToolsService().getLoaded(deferredSessionId);
+  const {
+    tools: toolsWithCacheControl,
+    toolSearchMetrics,
+    midConversationToolChanges,
+  } = resolveEffectiveToolContext({
+    allTools: tools,
+    loaded,
+    surfacePolicy: getToolExecutionSurfacePolicy(),
+    midConversationToolChangesEnabled: getFlag(
+      FactoryFeatureFlags.MidConversationToolChanges
+    ),
+  });
+  const effectiveMidConversationToolChanges = midConversationToolChanges
+    ? {
+        ...midConversationToolChanges,
+        tools: applyToolExecutionMode({
+          allDescriptors: tools,
+          resolvedTools: midConversationToolChanges.tools,
+        }),
+      }
+    : undefined;
+  const effectiveCatalogToolNames = new Set(
+    effectiveMidConversationToolChanges?.tools.map((tool) => tool.name)
+  );
+  const effectiveDeferredToolNames =
+    effectiveMidConversationToolChanges?.deferredToolNames.filter((name) =>
+      effectiveCatalogToolNames.has(name)
+    ) ?? [];
+  const nestedToolNames = getNestedToolNames({
+    allDescriptors: tools,
+    resolvedTools: toolsWithCacheControl,
+  });
+  return {
+    tools: applyToolExecutionMode({
+      allDescriptors: tools,
+      resolvedTools: toolsWithCacheControl,
+    }),
+    nestedToolNames,
+    toolSearchMetrics,
+    // The catalog is offered only when something is left to defer, the
+    // same rule resolveEffectiveToolContext applies before the execution
+    // mode narrows the surface; a native search over an empty deferred
+    // set would only ever return `tools: []`.
+    ...(effectiveMidConversationToolChanges &&
+    effectiveDeferredToolNames.length > 0
+      ? {
+          midConversationToolChanges: {
+            ...effectiveMidConversationToolChanges,
+            deferredToolNames: effectiveDeferredToolNames,
+            loadedToolNames:
+              effectiveMidConversationToolChanges.loadedToolNames.filter(
+                (name) => effectiveCatalogToolNames.has(name)
+              ),
+          },
+        }
+      : {}),
   };
 }
 
@@ -298,81 +391,27 @@ export function createLLMStreamingCore(
     platformOverrides?: Partial<SendMessagePlatform>;
   }
 ) {
-  const resolveTurnTools: NonNullable<
-    SendMessagePlatform['resolveTurnTools']
-  > = ({ tools, sessionId }) => {
-    const deferredSessionId =
-      sessionId ?? getSessionService().getCurrentSessionId();
-    setDeferredToolsForSearch(deferredSessionId, tools);
-    const loaded = getDeferredToolsService().getLoaded(deferredSessionId);
-    const {
-      tools: toolsWithCacheControl,
-      toolSearchMetrics,
-      midConversationToolChanges,
-    } = resolveEffectiveToolContext({
-      allTools: tools,
-      loaded,
-      toolExecutionMode: getEffectiveToolExecutionMode(),
-      midConversationToolChangesEnabled: getFlag(
-        FactoryFeatureFlags.MidConversationToolChanges
-      ),
-    });
-    const effectiveMidConversationToolChanges = midConversationToolChanges
-      ? {
-          ...midConversationToolChanges,
-          tools: applyToolExecutionMode({
-            allDescriptors: tools,
-            resolvedTools: midConversationToolChanges.tools,
-          }),
-        }
-      : undefined;
-    const effectiveCatalogToolNames = new Set(
-      effectiveMidConversationToolChanges?.tools.map((tool) => tool.name)
-    );
-    const effectiveDeferredToolNames =
-      effectiveMidConversationToolChanges?.deferredToolNames.filter((name) =>
-        effectiveCatalogToolNames.has(name)
-      ) ?? [];
-    const nestedToolNames = getNestedToolNames({
-      allDescriptors: tools,
-      resolvedTools: toolsWithCacheControl,
-    });
-    return {
-      tools: applyToolExecutionMode({
-        allDescriptors: tools,
-        resolvedTools: toolsWithCacheControl,
-      }),
-      nestedToolNames,
-      toolSearchMetrics,
-      // The catalog is offered only when something is left to defer, the
-      // same rule resolveEffectiveToolContext applies before the execution
-      // mode narrows the surface; a native search over an empty deferred
-      // set would only ever return `tools: []`.
-      ...(effectiveMidConversationToolChanges &&
-      effectiveDeferredToolNames.length > 0
-        ? {
-            midConversationToolChanges: {
-              ...effectiveMidConversationToolChanges,
-              deferredToolNames: effectiveDeferredToolNames,
-              loadedToolNames:
-                effectiveMidConversationToolChanges.loadedToolNames.filter(
-                  (name) => effectiveCatalogToolNames.has(name)
-                ),
-            },
-          }
-        : {}),
-    };
-  };
-
-  return createCliSendMessageClient(deps, {
-    emitLlmRetryStatus: options?.emitLlmRetryStatus,
-    platformOverrides: {
-      generateToolsFromRegistry,
-      resolveTurnTools,
-      sendsMainAgentTurns: true,
-      ...options?.platformOverrides,
+  return createCliSendMessageClient(
+    {
+      ...deps,
+      getRequestPrefixPin: (modelId) =>
+        isSideChatSession()
+          ? getSessionService().getRequestPrefixPin(
+              modelId,
+              getEffectiveToolExecutionMode()
+            )
+          : undefined,
     },
-  });
+    {
+      emitLlmRetryStatus: options?.emitLlmRetryStatus,
+      platformOverrides: {
+        generateToolsFromRegistry,
+        resolveTurnTools,
+        sendsMainAgentTurns: true,
+        ...options?.platformOverrides,
+      },
+    }
+  );
 }
 
 /**

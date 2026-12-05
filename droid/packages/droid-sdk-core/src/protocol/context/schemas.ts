@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { filterInvalidArrayEntries, isPostgresText } from '../shared/schemas';
 import {
   CONTEXT_FILE_CONTENT_TYPES,
   CONTEXT_FILE_EXTENSIONS,
@@ -11,11 +12,13 @@ import {
   CONTEXT_PAGE_DEFAULT_LIMIT,
   CONTEXT_PAGE_MAX_LIMIT,
   CONTEXT_PATH_MAX_BYTES,
+  CONTEXT_PATH_SEGMENT_MAX_BYTES,
   CONTEXT_SESSION_BATCH_MAX_BYTES,
   CONTEXT_SESSION_BATCH_MAX_RECORDS,
   CONTEXT_SESSION_RECORD_MAX_BYTES,
+  DOC_COMMENTS_PREFIX,
 } from './constants';
-import { filterInvalidArrayEntries, isPostgresText } from '../shared/schemas';
+import { ContextPathPortabilityProblem } from './enums';
 
 const ContextPrincipalKindSchema = z.enum(['human', 'service']);
 
@@ -50,6 +53,50 @@ export const ContextPathSchema = z
         'Path must be a relative, forward-slash-separated document name.',
     }
   );
+
+// Windows ignores spaces after a device name, so `CON .md` is `CON` too.
+const WINDOWS_RESERVED_NAME =
+  /^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(\..*)?$/i;
+const WINDOWS_INVALID_CHARACTER = /[<>:"|?*]/;
+
+/**
+ * Why a path that {@link ContextPathSchema} accepts can't be stored as a
+ * file everywhere a shared folder is copied, or `undefined` when it can.
+ * Existing documents may have such paths. Every name is checked for what
+ * Windows can't store before any is checked for length, so a path reported
+ * as {@link ContextPathPortabilityProblem.NameTooLong} has no other problem.
+ */
+export function findContextPathPortabilityProblem(
+  path: string
+): ContextPathPortabilityProblem | undefined {
+  const segments = path.split('/');
+  for (const segment of segments) {
+    if (WINDOWS_RESERVED_NAME.test(segment)) {
+      return ContextPathPortabilityProblem.ReservedName;
+    }
+    if (WINDOWS_INVALID_CHARACTER.test(segment)) {
+      return ContextPathPortabilityProblem.InvalidCharacter;
+    }
+    if (segment.endsWith('.') || segment.endsWith(' ')) {
+      return ContextPathPortabilityProblem.TrailingDotOrSpace;
+    }
+  }
+  return segments.some(
+    (segment) =>
+      encoder.encode(segment).byteLength > CONTEXT_PATH_SEGMENT_MAX_BYTES
+  )
+    ? ContextPathPortabilityProblem.NameTooLong
+    : undefined;
+}
+
+/**
+ * Whether a path sits in the comment events folder, which Prem reserves for
+ * comment events and leaves out of document lists by default.
+ */
+export function isDocCommentPath(path: string): boolean {
+  return path.startsWith(DOC_COMMENTS_PREFIX);
+}
+
 export const ContextBodySchema = z
   .string()
   .max(CONTEXT_BODY_MAX_BYTES)
@@ -187,6 +234,7 @@ const paginationShape = {
 export const ListContextSpacesQuerySchema = z
   .object({ ...paginationShape, cursor: ContextIdSchema.optional() })
   .strict();
+
 export const ListContextDocumentsQuerySchema = z.object({
   ...paginationShape,
   cursor: ContextPathSchema.optional(),
@@ -198,7 +246,34 @@ export const ListContextDocumentsQuerySchema = z.object({
     .describe(
       'Comma-separated document kinds to list: text, binary, or both. Defaults to text, so clients that predate binary documents never list one.'
     ),
+  pathPrefix: z
+    .string()
+    .max(CONTEXT_PATH_MAX_BYTES)
+    .refine(
+      (value) =>
+        value.endsWith('/') &&
+        ContextPathSchema.safeParse(value.slice(0, -1)).success,
+      { message: 'A path prefix must be a folder path ending with "/".' }
+    )
+    .optional()
+    .describe(
+      'List only documents under this folder. Without a prefix under .comments/, comment event files are left out.'
+    ),
+  include: z
+    .enum(['body'])
+    .optional()
+    .describe(
+      'Include text bodies. A page then also stops before its bodies exceed 1 MiB, and always holds at least one document.'
+    ),
+  since: z
+    .string()
+    .datetime()
+    .optional()
+    .describe(
+      'List only documents created at or after this time, compared with createdAt. A document created at the same moment as one already read is listed again, so callers dedupe by path.'
+    ),
 });
+
 export const ListContextDocumentRevisionsQuerySchema = z
   .object({ ...paginationShape, cursor: ContextVersionSchema.optional() })
   .strict();
@@ -231,6 +306,15 @@ export function detectContextFileContentType(
     return 'image/webp';
   if (startsWith(head, [0x25, 0x50, 0x44, 0x46, 0x2d]))
     return 'application/pdf';
+  // "PK" then a local file header (03 04), the end of an empty archive
+  // (05 06), or the marker that starts a spanned archive (07 08).
+  if (
+    startsWith(head, [0x50, 0x4b]) &&
+    ((head[2] === 0x03 && head[3] === 0x04) ||
+      (head[2] === 0x05 && head[3] === 0x06) ||
+      (head[2] === 0x07 && head[3] === 0x08))
+  )
+    return 'application/zip';
   return undefined;
 }
 
@@ -334,10 +418,18 @@ export const ListContextSpacesResponseSchema = z.object({
   items: filterInvalidArrayEntries(ContextSpaceSchema),
   nextCursor: ContextIdSchema.optional(),
 });
+
 export const ListContextDocumentsResponseSchema = z.object({
-  items: filterInvalidArrayEntries(ContextDocumentMetadataSchema),
+  items: filterInvalidArrayEntries(
+    z.intersection(
+      ContextDocumentMetadataSchema,
+      /** Present only with include=body. */
+      z.object({ body: z.string().optional() })
+    )
+  ),
   nextCursor: ContextPathSchema.optional(),
 });
+
 export const ContextErrorResponseSchema = z.object({
   detail: z.string(),
   status: z.number().int(),

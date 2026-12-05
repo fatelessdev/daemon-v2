@@ -100,12 +100,9 @@ export async function buildTaggedPathReminderBlocks(
         blocks.push(reminderBlock(`User tagged file: ${file.absolutePath}`));
 
         // Include file contents (truncated to MAX_LINES_TO_VIEW)
-        const relativeToCwd = path
-          .relative(cwd, file.absolutePath)
-          .replace(/\\/g, '/');
         const result = await fetchFileContent({
           repoPath: cwd,
-          filePath: relativeToCwd,
+          filePath: path.relative(cwd, file.absolutePath),
         });
 
         if (result.success && typeof result.content === 'string') {

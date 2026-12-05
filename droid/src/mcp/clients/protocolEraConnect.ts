@@ -297,6 +297,22 @@ function nextPlanAfterFailure(
 }
 
 /**
+ * Whether a refused 2025 handshake under `plan` has another plan to try. A
+ * session the server loses at `notifications/initialized` reads as such a
+ * refusal, so that plan's connect opens one session and leaves the rest of
+ * the budget to the fallback instead of to retries.
+ */
+export function hasRefusalFallback(plan: McpEraPlan): boolean {
+  return (
+    nextPlanAfterFailure(
+      plan,
+      McpEraEvidence.HandshakeRejected,
+      new Set([plan.source])
+    ) !== undefined
+  );
+}
+
+/**
  * Connects under the server's era plan and teaches the store what the
  * connection proved (see {@link nextPlanAfterFailure} for retries). Every
  * attempt claims its time from `budget`, and no further plan starts once it

@@ -109,8 +109,9 @@ export function isReleaseBuild(
 
 /**
  * Whether this build was compiled with auto-update off
- * (`__FACTORY_AUTO_UPDATE_ENABLED__` is false), as npm and desktop-bundled
- * builds are. The environment can still re-enable it at runtime.
+ * (`__FACTORY_AUTO_UPDATE_ENABLED__` is false), as every SEA built without
+ * `build-sea --auto-update` is. The environment can still re-enable it at
+ * runtime.
  */
 export function isAutoUpdateCompiledOut(
   buildDefines: Partial<typeof BUILD_DEFINES> = BUILD_DEFINES
@@ -268,6 +269,15 @@ export function resolveCliEnvironment({
           }) ?? ''
         ).toLowerCase()
       ),
+      attentionTestHarness:
+        source[EnvironmentVariable.E2E_MOCK_LLM] === 'true' &&
+        !isEnvFlagEnabled(
+          (
+            source[
+              EnvironmentVariable.FACTORY_E2E_ALLOW_ATTENTION_PUBLISHING
+            ] ?? ''
+          ).toLowerCase()
+        ),
     },
   };
 }

@@ -28,12 +28,20 @@ function getWorkerCompletedEntriesWithHandoffs(
   );
 }
 
-export async function collectAndMarkNewWorkerHandoffs(params: {
+/**
+ * Collects the handoffs not yet reviewed. Nothing is marked here: once they
+ * have been delivered, pass `reviewedHandoffCount` to
+ * {@link markWorkerHandoffsReviewed}, so a delivery that fails leaves them
+ * unreviewed for the next one.
+ */
+export async function collectNewWorkerHandoffs(params: {
   missionFileService: MissionFileService;
   includeLatestWorkerHandoff?: boolean;
 }): Promise<{
   workerHandoffs: WorkerHandoff[];
   latestWorkerHandoff?: StartMissionRunResult['latestWorkerHandoff'];
+  /** Set only when there are new handoffs to mark. */
+  reviewedHandoffCount?: number;
 }> {
   const { missionFileService, includeLatestWorkerHandoff = false } = params;
 
@@ -119,9 +127,18 @@ export async function collectAndMarkNewWorkerHandoffs(params: {
     }
   }
 
-  await missionFileService.updateState({
-    lastReviewedHandoffCount: workerCompletedEntries.length,
-  });
+  return {
+    workerHandoffs,
+    latestWorkerHandoff,
+    reviewedHandoffCount: workerCompletedEntries.length,
+  };
+}
 
-  return { workerHandoffs, latestWorkerHandoff };
+export async function markWorkerHandoffsReviewed(
+  missionFileService: MissionFileService,
+  reviewedHandoffCount: number
+): Promise<void> {
+  await missionFileService.updateState({
+    lastReviewedHandoffCount: reviewedHandoffCount,
+  });
 }

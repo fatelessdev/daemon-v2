@@ -39,10 +39,7 @@ import {
 import { initI18nFromLocalSettings } from '@/i18n/localeDetection';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import { getEmbeddedKeytar } from '@/utils/keytarEmbedded';
-import {
-  getPendingWindowsUpdateLabels,
-  withStartupLatency,
-} from '@/utils/startupLatency';
+import { withStartupLatency } from '@/utils/startupLatency';
 import { loadSystemCertificates } from '@/utils/systemCertificates';
 
 import type { MetricLabels } from '@factory/logging/metrics/types';
@@ -102,7 +99,6 @@ const loadFeatureFlagsModule = () => import('@factory/runtime/feature-flags');
 export const BootstrapHostLive = Layer.succeed(
   BootstrapHost,
   BootstrapHost.of({
-    platform: process.platform,
     measure: measureStartup,
     logInfo: (message, metadata) =>
       Effect.sync(() => logInfo(message, metadata)),
@@ -115,15 +111,7 @@ export const BootstrapHostLive = Layer.succeed(
     authConfig: Effect.sync(() => getRuntimeAuthConfig()),
     // Until the telemetry client owns the sink, the default pino sink writes
     // JSON records to stdout.
-    initializeTelemetry: Effect.sync(() => {
-      try {
-        CliTelemetryClient.initializeSync();
-        return CliTelemetryClient.getInstance();
-      } catch {
-        // Non-fatal: telemetry is optional for lightweight commands.
-        return undefined;
-      }
-    }),
+    initializeTelemetry: Effect.sync(() => CliTelemetryClient.initializeSync()),
     configureFactoryApi: Effect.sync(() => {
       const apiConfig = getFactoryApiConfig();
       configureFactoryApi(apiConfig);
@@ -148,7 +136,7 @@ export const BootstrapHostLive = Layer.succeed(
     registerOrgIdentityProviders: Effect.promise(async () => {
       const { registerOrgIdentityProviders } =
         await import('@/entrypoints/bootstrap/auth');
-      registerOrgIdentityProviders();
+      registerOrgIdentityProviders(getRuntimeAuthConfig);
     }),
     loadFeatureFlags: Effect.asVoid(Effect.promise(loadFeatureFlagsModule)),
     fetchFeatureFlags: Effect.tryPromise({
@@ -168,10 +156,6 @@ export const BootstrapHostLive = Layer.succeed(
         const { getFlag } = await loadFeatureFlagsModule();
         return getFlag(flag, options);
       }),
-    applyPendingWindowsUpdate: Effect.promise(async () => {
-      const { Updater } = await import('@factory/updater');
-      return Updater.applyPendingWindowsUpdate();
-    }),
     cleanupStalePreservedBinaries: Effect.tryPromise({
       try: async () => {
         const { cleanupStalePreservedBinaries } =
@@ -241,38 +225,18 @@ export const PlatformCleanupLive = Layer.effectDiscard(
   Effect.gen(function* () {
     const host = yield* BootstrapHost;
     yield* Logging;
-    if (host.platform === 'win32') {
-      const pendingResult = yield* host.measure(
-        Metric.CLI_STARTUP_PENDING_UPDATE_APPLY_LATENCY,
-        host.applyPendingWindowsUpdate,
-        getPendingWindowsUpdateLabels
-      );
-      if (pendingResult.applied) {
-        yield* host.logInfo('[bootstrap] Applied pending Windows update', {
-          version: pendingResult.version,
-        });
-      } else if (pendingResult.error) {
-        yield* host.logWarn(
-          '[bootstrap] Failed to apply pending Windows update',
-          {
-            cause: pendingResult.error,
-          }
-        );
-      }
-    } else {
-      // Detached like the eager flag fetch: startup does not wait for the
-      // cleanup, and closing the graph's scope does not interrupt it.
-      yield* Effect.forkDetach(
-        host.cleanupStalePreservedBinaries.pipe(
-          Effect.catchTag('StartupTaskError', ({ cause }) =>
-            host.logException(
-              cause,
-              '[bootstrap] cleanupStalePreservedBinaries failed'
-            )
+    // Detached like the eager flag fetch: startup does not wait for the
+    // cleanup, and closing the graph's scope does not interrupt it.
+    yield* Effect.forkDetach(
+      host.cleanupStalePreservedBinaries.pipe(
+        Effect.catchTag('StartupTaskError', ({ cause }) =>
+          host.logException(
+            cause,
+            '[bootstrap] cleanupStalePreservedBinaries failed'
           )
         )
-      );
-    }
+      )
+    );
   })
 );
 
@@ -314,7 +278,7 @@ export const AuthLive = Layer.effect(
 
     const client = yield* logging.client;
     yield* Effect.sync(() =>
-      client?.setAuthTokenGetter(() => Effect.runPromise(auth.token))
+      client.setAuthTokenGetter(() => Effect.runPromise(auth.token))
     );
 
     const token = yield* readToken((config) =>

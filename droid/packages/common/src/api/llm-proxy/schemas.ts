@@ -1,8 +1,21 @@
 import { z } from 'zod';
 
+import {
+  ClientType,
+  ExecInputFormatSchema,
+  ExecOutputFormatSchema,
+  RequestSurfaceSchema,
+  SdkClientMetadataSchema,
+  wireRole,
+} from '@factory/droid-sdk-core/protocol/shared';
+
+import { TurnTrigger } from '../../llm/enums';
 import { MESSAGE_ID_MAX_LENGTH } from '../../session/constants';
 import { EmbeddingModelId } from '../embedding-models';
-import { FACTORY_WS_EXTENSION_KEY } from './constants';
+import {
+  FACTORY_WS_EXTENSION_KEY,
+  PROXY_REASONING_EFFORT_POLICY_CODE,
+} from './constants';
 
 /**
  * Zod schemas for the OpenAI Responses WebSocket proxy route.
@@ -50,8 +63,53 @@ export const OpenAIImageEditProxyRequestSchema = z
     n: z.number().int().positive(),
     instructions: z.string().min(1),
     input_images: z.array(OpenAIImageEditInputImageSchema).min(1).max(16),
+    // Provider-owned: forwarded as given, so a new value needs no proxy change.
+    complexity: z.string().min(1).optional(),
+    output_format: z.string().min(1).optional(),
+    frame_count: z.number().optional(),
+    frame_duration_ms: z.number().optional(),
   })
-  .strict();
+  // Keeps provider controls this version does not know, so the proxy can
+  // forward them instead of rejecting or dropping them.
+  .passthrough();
+
+/**
+ * A turn id as usage records accept it: a message id of bounded length made
+ * only of id characters, so it can never carry message text.
+ */
+export const UsageTurnIdSchema = z
+  .string()
+  .min(1)
+  .max(MESSAGE_ID_MAX_LENGTH)
+  .regex(/^[A-Za-z0-9._:-]+$/);
+
+/**
+ * Write-time allowlist for the caller facts a client may attribute usage to,
+ * and the turn facts it reports with them. An invalid field is dropped on its
+ * own instead of rejecting the request. The turn facts are unverified
+ * analytics hints: nothing may price, admit or route a request by them.
+ * The credential ID is never a caller fact; servers add it from authentication.
+ */
+export const UsageClientAttributionWriteSchema = wireRole(
+  z.object({
+    turn_id: UsageTurnIdSchema.optional().catch(undefined),
+    turn_trigger: z.nativeEnum(TurnTrigger).optional().catch(undefined),
+    root_turn_id: UsageTurnIdSchema.optional().catch(undefined),
+    request_surface: RequestSurfaceSchema.optional().catch(undefined),
+    exec_output_format: ExecOutputFormatSchema.optional().catch(undefined),
+    exec_input_format: ExecInputFormatSchema.optional().catch(undefined),
+    client_type: z.nativeEnum(ClientType).optional().catch(undefined),
+    client_version: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(/^[A-Za-z0-9.+-]+$/)
+      .optional()
+      .catch(undefined),
+    sdk: SdkClientMetadataSchema.optional().catch(undefined),
+  }),
+  'write'
+);
 
 export const OpenAIResponsesWsFactoryExtensionSchema = z.object({
   assistantMessageId: z.string().max(MESSAGE_ID_MAX_LENGTH).optional(),
@@ -61,6 +119,10 @@ export const OpenAIResponsesWsFactoryExtensionSchema = z.object({
       tracestate: z.string().max(512).optional(),
     })
     .optional(),
+  // A complete snapshot: a field missing from a present object is unknown, not
+  // inherited from the handshake. A malformed object clears every field rather
+  // than failing the turn.
+  usageAttribution: UsageClientAttributionWriteSchema.optional().catch({}),
 });
 
 /**
@@ -160,3 +222,19 @@ export const OpenAIResponsesWsServerEventSchema = z
       });
     }
   });
+
+/**
+ * Body of the proxies' 403 for a reasoning level the organization disabled.
+ * Both proxies build it from the same rejection and clients parse it with
+ * this schema; unknown fields pass through so either side can add one.
+ */
+export const ProxyReasoningEffortPolicyRejectionBodySchema = wireRole(
+  z
+    .object({
+      detail: z.string(),
+      code: z.literal(PROXY_REASONING_EFFORT_POLICY_CODE),
+      displayToUser: z.boolean().optional(),
+    })
+    .passthrough(),
+  'read'
+);

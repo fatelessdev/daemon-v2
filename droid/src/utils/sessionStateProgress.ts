@@ -1,8 +1,4 @@
 import { convertMessageEventToFactoryDroidMessage } from '@factory/common/session';
-import {
-  AgentTurnCompletionReason,
-  type ToolStreamingUpdate,
-} from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 import { readTurnMessageRecordsFromTail } from '@factory/runtime/session-paths';
 import {
@@ -13,19 +9,24 @@ import {
 import {
   buildSessionToolProgressUpdates,
   getLatestSessionAssistantText,
-  getSessionTurnFinalText,
   getSubagentCallingMetadata,
   isSessionTurnUserMessage,
   summarizeSessionToolUsage,
 } from '@factory/utils/session';
 
+import type { TurnCompletion } from '@/exec/types';
 import { getSessionService } from '@/services/SessionService';
 import {
+  endTaskInvocation,
   getTaskInvocationForChildTurn,
-  updateTaskInvocationResultById,
 } from '@/services/task-invocations/taskInvocationStore';
+import { isSameStoppedScriptCalls } from '@/utils/agentTurnCompletion';
 
-import type { MultiSessionStateManager } from '@factory/daemon-sdk/session';
+import type {
+  MultiSessionStateManager,
+  SessionStateManager,
+} from '@factory/daemon-sdk/session';
+import type { ToolStreamingUpdate } from '@factory/droid-sdk-core/protocol/droid';
 import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 const MAX_PROGRESS_UPDATES = 12;
@@ -49,6 +50,23 @@ function getMessagesFromState({
     );
   } catch (error) {
     logWarn('[sessionStateProgress] Failed to read session messages', {
+      sessionId,
+      cause: error,
+    });
+    return null;
+  }
+}
+
+function getStoreFromState({
+  sessionId,
+  sessionStateManager,
+}: SessionStateParams): ReturnType<SessionStateManager['getStore']> | null {
+  try {
+    return (
+      sessionStateManager?.getSessionManager(sessionId)?.getStore() ?? null
+    );
+  } catch (error) {
+    logWarn('[sessionStateProgress] Failed to read session store', {
       sessionId,
       cause: error,
     });
@@ -107,19 +125,6 @@ function readSessionFinalTextFromMessages(
 }
 
 /**
- * Read final assistant text for one exact user-message turn.
- *
- * Unlike the "after anchor" helper, this stops at the next user message so a
- * later resume of the same child cannot replace the recovered turn's result.
- */
-export function readSessionTurnFinalTextFromMessages(
-  messages: FactoryDroidMessage[],
-  turnMessageId: string
-): string {
-  return getSessionTurnFinalText(messages, turnMessageId);
-}
-
-/**
  * Read the latest final assistant text from a persisted session.
  *
  * When `afterMessageId` is provided, only messages appended after that stable
@@ -142,15 +147,39 @@ export function readSessionProgressFromState({
   sessionId,
   sessionStateManager,
 }: SessionStateParams): ToolStreamingUpdate[] | null {
-  const messages = getMessagesFromState({ sessionId, sessionStateManager });
-  if (!messages) return null;
-  if (messages.length === 0) return null;
+  const store = getStoreFromState({ sessionId, sessionStateManager });
+  if (!store) return null;
+  if (store.iterateMessagesNewestFirst().next().done) return null;
 
-  return buildSessionToolProgressUpdates(messages, {
-    maxUpdates: MAX_PROGRESS_UPDATES,
-    includeResultParameters: true,
-    includeResultFullOutput: true,
-  });
+  return buildSessionToolProgressUpdates(
+    () => store.iterateMessagesNewestFirst(),
+    {
+      maxUpdates: MAX_PROGRESS_UPDATES,
+      includeResultParameters: true,
+      includeResultFullOutput: true,
+    }
+  );
+}
+
+type SessionToolUsage = ReturnType<typeof summarizeSessionToolUsage>;
+
+/**
+ * A session's cumulative tool-use stats, summarized from its whole
+ * transcript the first time they are asked for and kept for every later
+ * call. A read that fails is not kept: the next call reads again.
+ */
+export function sessionToolUsageReader(
+  sessionId: string
+): () => Promise<SessionToolUsage> {
+  let toolUsage: SessionToolUsage | undefined;
+  return async () => {
+    toolUsage ??= summarizeSessionToolUsage(
+      (await getSessionService().getAllMessageEvents(sessionId)).map(
+        convertMessageEventToFactoryDroidMessage
+      )
+    );
+    return toolUsage;
+  };
 }
 
 /**
@@ -163,21 +192,37 @@ export function readSessionProgressFromState({
  * AgentTurnCompleted notification is emitted), so the durable record always
  * exists regardless of whether the parent client is still connected. The
  * parent's in-memory SSM summary (for the live render) is seeded separately by
- * `DaemonSessionController` on the AgentTurnCompleted notification.
+ * `DaemonSessionController` on the AgentTurnCompleted notification, and a
+ * client that attaches to the child only after that notification was broadcast
+ * settles it from this record, which rides on the child's own loadSession
+ * result.
  *
- * Returns true for non-subagent sessions or after confirming the applicable
- * invocation record was durably updated. Failures are reported as false so a
- * caller does not write stronger completion evidence afterward.
+ * `turnId` is the prompt whose row ends: the one that opened the turn, or
+ * one the turn absorbed or refused, which opens no turn of its own to end its
+ * row. The row is the generation that owns the prompt when the write runs,
+ * since its parent can resume it again before then.
+ *
+ * `readToolUsage` is read only when a row is written. A turn that ends
+ * several rows passes them one {@link sessionToolUsageReader}.
+ *
+ * Returns true for non-subagent sessions, for a turn with no row in this
+ * computer's ledger, or after confirming the applicable invocation record was
+ * durably updated. The ledger holds only the generations published on this
+ * computer, so a turn published elsewhere can have no row here to end.
+ * Failures, including a ledger file that exists but cannot be read, are
+ * reported as false so a caller does not write stronger completion evidence
+ * afterward.
  */
 export async function persistSubagentTurnCompletion(params: {
   sessionId: string;
   turnId: string;
-  completionReason: AgentTurnCompletionReason;
+  completion: TurnCompletion;
+  readToolUsage: () => Promise<SessionToolUsage>;
 }): Promise<boolean> {
-  const { sessionId, turnId, completionReason } = params;
+  const { sessionId, turnId, completion, readToolUsage } = params;
   try {
     const { callingSessionId, callingToolUseId } = getSubagentCallingMetadata(
-      getSessionService().getCurrentSessionTags()
+      getSessionService().getSessionTags(sessionId)
     );
     if (!callingSessionId || !callingToolUseId) {
       return true;
@@ -186,29 +231,31 @@ export async function persistSubagentTurnCompletion(params: {
       childSessionId: sessionId,
       promptMessageId: turnId,
     });
-    if (!invocation) {
-      logWarn('[sessionStateProgress] Missing subagent invocation record', {
-        sessionId,
-      });
-      return false;
-    }
+    if (!invocation) return true;
     if (
-      invocation.completionReason === completionReason &&
+      invocation.completionReason === completion.reason &&
+      (completion.stopReason === undefined ||
+        invocation.stopReason === completion.stopReason) &&
+      (completion.stoppedScriptCalls === undefined ||
+        isSameStoppedScriptCalls(
+          invocation.stoppedScriptCalls,
+          completion.stoppedScriptCalls
+        )) &&
       invocation.toolUseCount !== undefined
     ) {
       return true;
     }
 
-    const events = await getSessionService().getAllMessageEvents(sessionId);
-    const messages = events.map(convertMessageEventToFactoryDroidMessage);
-    const summary = summarizeSessionToolUsage(messages);
+    const summary = await readToolUsage();
 
-    const persisted = await updateTaskInvocationResultById({
-      taskInvocationId: invocation.taskInvocationId,
-      completionReason,
-      toolUseCount: summary.toolUseCount,
-      durationMs: summary.durationMs,
-    });
+    const persisted =
+      (await endTaskInvocation({
+        childSessionId: sessionId,
+        promptMessageId: turnId,
+        completion,
+        toolUseCount: summary.toolUseCount,
+        durationMs: summary.durationMs,
+      })) !== undefined;
     if (!persisted) {
       logWarn(
         '[sessionStateProgress] Subagent invocation disappeared before result persistence',

@@ -1,9 +1,10 @@
-import * as fsSync from 'fs';
-import * as fs from 'fs/promises';
+import * as fs from 'fs';
 
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
 
 import { logWarn } from '@factory/logging';
+
+import { readRegularFileTextSync } from '../../json-store/src';
 
 import type {
   McpOAuthReconnectionBannerOptions,
@@ -24,9 +25,9 @@ function isOAuthStyleHttpMcpConfig(config: unknown): boolean {
   );
 }
 
-async function fileExists(filePath: string): Promise<boolean> {
+function fileExists(filePath: string): boolean {
   try {
-    await fs.access(filePath);
+    fs.accessSync(filePath);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -36,48 +37,28 @@ async function fileExists(filePath: string): Promise<boolean> {
   }
 }
 
-function fileExistsSync(filePath: string): boolean {
-  try {
-    fsSync.accessSync(filePath);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return false;
-    }
-    throw error;
-  }
-}
-
-async function readOAuthStyleHttpServerNames(
-  filePath: string
-): Promise<string[]> {
+function readOAuthStyleHttpServerNames(filePath: string): string[] {
   let content: string;
   try {
-    content = await fs.readFile(filePath, 'utf-8');
+    content = readRegularFileTextSync(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       return [];
     }
-    logWarn(
-      '[McpOAuthReconnectionBanner] Failed to read MCP config file async',
-      {
-        path: filePath,
-        cause: error,
-      }
-    );
+    logWarn('[McpOAuthReconnectionBanner] Failed to read MCP config file', {
+      path: filePath,
+      cause: error,
+    });
     return [];
   }
 
   const parseErrors: ParseError[] = [];
   const parsed: unknown = parseJsonc(content, parseErrors);
   if (parseErrors.length > 0 || !isObjectRecord(parsed)) {
-    logWarn(
-      '[McpOAuthReconnectionBanner] Failed to parse MCP config file async',
-      {
-        path: filePath,
-        count: parseErrors.length,
-      }
-    );
+    logWarn('[McpOAuthReconnectionBanner] Failed to parse MCP config file', {
+      path: filePath,
+      count: parseErrors.length,
+    });
     return [];
   }
 
@@ -91,84 +72,22 @@ async function readOAuthStyleHttpServerNames(
     .map(([name]) => name);
 }
 
-function readOAuthStyleHttpServerNamesSync(filePath: string): string[] {
-  let content: string;
-  try {
-    content = fsSync.readFileSync(filePath, 'utf-8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return [];
-    }
-    logWarn(
-      '[McpOAuthReconnectionBanner] Failed to read MCP config file sync',
-      {
-        path: filePath,
-        cause: error,
-      }
-    );
-    return [];
-  }
-
-  const parseErrors: ParseError[] = [];
-  const parsed: unknown = parseJsonc(content, parseErrors);
-  if (parseErrors.length > 0 || !isObjectRecord(parsed)) {
-    logWarn(
-      '[McpOAuthReconnectionBanner] Failed to parse MCP config file sync',
-      {
-        path: filePath,
-        count: parseErrors.length,
-      }
-    );
-    return [];
-  }
-
-  const servers = parsed.mcpServers;
-  if (!isObjectRecord(servers)) {
-    return [];
-  }
-
-  return Object.entries(servers)
-    .filter(([, config]) => isOAuthStyleHttpMcpConfig(config))
-    .map(([name]) => name);
-}
-
-export async function getMcpOAuthReconnectionBannerStatus({
-  oauthDataFilePath,
-  mcpConfigFilePaths,
-}: McpOAuthReconnectionBannerOptions): Promise<McpOAuthReconnectionBannerStatus> {
-  if (await fileExists(oauthDataFilePath)) {
-    return { shouldShow: false, serverNames: [] };
-  }
-
-  const names = new Set<string>();
-  const uniqueConfigPaths = [...new Set(mcpConfigFilePaths)];
-  await Promise.all(
-    uniqueConfigPaths.map(async (filePath) => {
-      const serverNames = await readOAuthStyleHttpServerNames(filePath);
-      for (const serverName of serverNames) {
-        names.add(serverName);
-      }
-    })
-  );
-
-  const serverNames = [...names].sort((left, right) =>
-    left.localeCompare(right)
-  );
-  return { shouldShow: serverNames.length > 0, serverNames };
-}
-
-export function getMcpOAuthReconnectionBannerStatusSync({
+/**
+ * Synchronous on purpose: mcp.json commits by rename, and on Windows a rename
+ * cannot replace a file another handle holds open across an event-loop turn.
+ */
+export function getMcpOAuthReconnectionBannerStatus({
   oauthDataFilePath,
   mcpConfigFilePaths,
 }: McpOAuthReconnectionBannerOptions): McpOAuthReconnectionBannerStatus {
-  if (fileExistsSync(oauthDataFilePath)) {
+  if (fileExists(oauthDataFilePath)) {
     return { shouldShow: false, serverNames: [] };
   }
 
   const names = new Set<string>();
   const uniqueConfigPaths = [...new Set(mcpConfigFilePaths)];
   for (const filePath of uniqueConfigPaths) {
-    const serverNames = readOAuthStyleHttpServerNamesSync(filePath);
+    const serverNames = readOAuthStyleHttpServerNames(filePath);
     for (const serverName of serverNames) {
       names.add(serverName);
     }

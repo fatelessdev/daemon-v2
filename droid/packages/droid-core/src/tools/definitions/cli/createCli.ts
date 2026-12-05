@@ -8,9 +8,9 @@ import {
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logWarn } from '@factory/logging';
 
-import { createCliSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { createCliSchema } from './schema';
 
 export const createCliTool = createTool({
   id: 'create-cli',
@@ -31,33 +31,28 @@ export const createCliTool = createTool({
     },
   },
   outputTransform: (output: unknown) => {
-    let filePath: string | undefined;
-    let systemReminder: string | undefined;
-
+    let json = output;
     if (typeof output === 'string') {
       try {
-        const parsed = JSON.parse(output) as {
-          file_path?: string;
-          systemReminder?: string;
-        };
-        filePath = parsed.file_path;
-        systemReminder = parsed.systemReminder;
+        json = JSON.parse(output);
       } catch (error) {
         logWarn('Failed to parse create CLI output as JSON', { cause: error });
         return output;
       }
-    } else if (typeof output === 'object' && output !== null) {
-      const obj = output as { file_path?: string; systemReminder?: string };
-      filePath = obj.file_path;
-      systemReminder = obj.systemReminder;
-    } else {
+    }
+    const parsed = CreateToolResultSchema.safeParse(json);
+    if (!parsed.success) {
       return typeof output === 'string' ? output : JSON.stringify(output);
     }
 
-    const message = filePath
-      ? `The file ${filePath} has been created successfully.`
-      : 'The file has been created successfully.';
-    return systemReminder ? `${message}\n\n${systemReminder}` : message;
+    const result = parsed.data;
+    const message =
+      'linesAdded' in result
+        ? `The file ${result.file_path} has been updated successfully (+${result.linesAdded} -${result.linesRemoved} lines).`
+        : `The file ${result.file_path} has been created successfully.`;
+    return result.systemReminder
+      ? `${message}\n\n${result.systemReminder}`
+      : message;
   },
   isVisibleToUser: false,
   isTopLevelTool: true,

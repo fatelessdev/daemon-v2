@@ -14,7 +14,7 @@ import {
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import type { ToolKind } from '@agentclientprotocol/sdk';
+import type { ToolKind } from '@agentclientprotocol/sdk/unstable';
 
 const BUILT_IN_TOOL_KINDS = new Map<string, ToolKind>([
   [TOOL_LLM_ID_READ, 'read'],

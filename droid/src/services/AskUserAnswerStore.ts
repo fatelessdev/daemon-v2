@@ -1,14 +1,19 @@
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
+import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
+import { PromptCancelledError } from '@/services/askUser/errors';
 import type {
   AskUserCollectedAnswer,
   PendingPickerRequest,
   PendingQuestionnaireRequest,
   PendingUserInputRequest,
+  QueuedAskUserPrompt,
+  QueuedAskUserSet,
 } from '@/services/askUser/types';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
-import { schedulePromptCachePromotion } from '@/services/promptCachePromotion';
+import { holdIdlePromptCachePrefix } from '@/services/promptCacheLifetime';
 import { playAwaitingInputSound } from '@/services/soundCallbacks';
 import { withAgentWait } from '@/telemetry/agent/AgentTelemetry';
 import {
@@ -25,6 +30,7 @@ import type {
   PickOptionsResult,
 } from '@factory/droid-sdk-core/protocol/droid';
 import type { MessageAuthor } from '@factory/droid-sdk-core/protocol/sessionV2';
+import type { QueuedAskUserSet as TranscriptQueuedAskUserSet } from '@factory/utils/askUser';
 
 // Pending user-input requests (questionnaires and pickers) - the AskUser
 // executor and the automation tools' Slack channel choice wait on these.
@@ -35,6 +41,12 @@ const pendingRequests = new Map<string, PendingUserInputRequest>();
 // including after the foreground session changed, until it reports them
 // resolved.
 const notifiedDaemonRequestIds = new Set<string>();
+
+// Answers to queued question sets the user gave but has not submitted, keyed
+// by request id. They outlive the pending entry while the session is in the
+// background: the daemon replays the same request ids when it is subscribed
+// again.
+const queuedAskUserAnswers = new Map<string, AskUserCollectedAnswer[]>();
 
 /**
  * Records that a daemon request is now shown and reports whether it had
@@ -50,6 +62,7 @@ function markDaemonRequestNotified(requestId: string | undefined): boolean {
 // Subscribers that want to be notified when requests change (add/remove)
 type AskUserChangeSubscriber = () => void;
 const changeSubscribers = new Set<AskUserChangeSubscriber>();
+let changeVersion = 0;
 
 async function withAskUserWait<T>(
   sessionId: string | undefined,
@@ -64,6 +77,7 @@ async function withAskUserWait<T>(
 }
 
 function notifyChangeSubscribers(): void {
+  changeVersion++;
   changeSubscribers.forEach((subscriber) => subscriber());
 }
 
@@ -147,9 +161,12 @@ export function requestAskUserAnswers(
         '[AskUserAnswerStore] sessionId is required in JSON-RPC mode for proper routing'
       );
     }
+    if (abortSignal?.aborted) {
+      return Promise.reject(new ToolAbortError());
+    }
 
     const requestId = generateUUID();
-    schedulePromptCachePromotion(sessionId);
+    holdIdlePromptCachePrefix(sessionId);
 
     return withAskUserWait(
       sessionId,
@@ -188,16 +205,17 @@ export function requestAskUserAnswers(
               return;
             }
 
-            if (payload.result.cancelled === true) {
-              // Treat a genuine user cancellation as an interrupt so the agent
-              // loop stops instead of receiving a recoverable error result.
-              reject(new ToolAbortError());
-              return;
-            }
-
             if (payload.result.respondedBy) {
               onRespondedBy?.(payload.result.respondedBy);
             }
+
+            if (payload.result.cancelled === true) {
+              // Treat a genuine user cancellation as an interrupt so the agent
+              // loop stops instead of receiving a recoverable error result.
+              reject(new PromptCancelledError());
+              return;
+            }
+
             resolve(payload.result.answers);
           };
 
@@ -243,6 +261,126 @@ export function requestAskUserAnswers(
   );
 }
 
+// The queued sets this agent asked and no record resolves yet, by tool call
+// id: a cache of what its loaded transcript says is pending. Agents hosted in
+// one process keep their own.
+const queuedAskUserSetsDescriptor = createAgentServiceDescriptor({
+  name: 'QueuedAskUserSets',
+  lifecycle: 'agent',
+  create: () => new Map<string, QueuedAskUserSet>(),
+});
+
+let processQueuedAskUserSets: Map<string, QueuedAskUserSet> | undefined;
+
+function getQueuedAskUserSets(): Map<string, QueuedAskUserSet> {
+  const scoped = getAgentScopedService(queuedAskUserSetsDescriptor);
+  if (scoped) return scoped;
+  processQueuedAskUserSets ??= new Map();
+  return processQueuedAskUserSets;
+}
+
+/**
+ * Ask a queued (non-blocking) question set over JSON-RPC without waiting for
+ * the answers, under a new request id: when the executor queues it, when a
+ * loaded transcript shows it pending, and when its record could not be
+ * written.
+ */
+export function emitQueuedAskUserRequest(
+  sessionId: string,
+  set: TranscriptQueuedAskUserSet
+): void {
+  const requestId = generateUUID();
+  // Built field by field: a set asked again arrives as the store's entry,
+  // whose submitted mark must not carry over to the new request.
+  getQueuedAskUserSets().set(set.toolCallId, {
+    toolCallId: set.toolCallId,
+    questions: set.questions,
+    askedAt: set.askedAt ?? Date.now(),
+    sessionId,
+    requestId,
+  });
+  agentEventBus.emit(AgentEvent.AskUserRequest, {
+    sessionId,
+    requestId,
+    toolCallId: set.toolCallId,
+    questions: set.questions,
+    blocking: false,
+  });
+}
+
+export function getPendingQueuedAskUserSet(
+  toolCallId: string
+): QueuedAskUserSet | undefined {
+  return getQueuedAskUserSets().get(toolCallId);
+}
+
+/** The session's queued sets no record resolves yet, oldest first. */
+export function getPendingQueuedAskUserSets(
+  sessionId: string
+): QueuedAskUserSet[] {
+  return [...getQueuedAskUserSets().values()].filter(
+    (set) => set.sessionId === sessionId
+  );
+}
+
+/**
+ * The session's pending sets the user has not submitted, oldest first: the
+ * ones the agent is told still wait for the user.
+ */
+export function getQueuedAskUserSetsAwaitingUser(
+  sessionId: string
+): QueuedAskUserSet[] {
+  return getPendingQueuedAskUserSets(sessionId).filter(
+    ({ submitted }) => !submitted
+  );
+}
+
+/**
+ * Marks a set the user answered or dismissed. It stays pending until its
+ * record resolves it; asking it again under a new request clears the mark.
+ */
+export function markQueuedAskUserSetSubmitted(toolCallId: string): void {
+  const sets = getQueuedAskUserSets();
+  const set = sets.get(toolCallId);
+  if (set) sets.set(toolCallId, { ...set, submitted: true });
+}
+
+/**
+ * Forgets the request a set was asked under once the daemon failed it: no
+ * client can answer the set until the session's next load asks it again.
+ */
+export function releaseQueuedAskUserRequest(
+  toolCallId: string,
+  requestId: string
+): void {
+  const sets = getQueuedAskUserSets();
+  const set = sets.get(toolCallId);
+  if (set?.requestId !== requestId) return;
+  const { requestId: _released, ...released } = set;
+  sets.set(toolCallId, released);
+}
+
+/** Drops a set its record resolved; returns it when it was pending. */
+export function closeQueuedAskUserSet(
+  toolCallId: string
+): QueuedAskUserSet | undefined {
+  const sets = getQueuedAskUserSets();
+  const set = sets.get(toolCallId);
+  sets.delete(toolCallId);
+  return set;
+}
+
+/**
+ * Forgets other sessions' sets: an agent serves one session at a time, and
+ * loading that session again re-asks them from its transcript.
+ */
+export function retainQueuedAskUserSession(sessionId: string): void {
+  const sets = getQueuedAskUserSets();
+  for (const [toolCallId, set] of sets) {
+    if (set.sessionId !== sessionId) sets.delete(toolCallId);
+  }
+}
+
 /**
  * Request a selection from the user. Called by the automation tools' Slack
  * channel choice; resolves when the user confirms, cancels, or asks for a
@@ -270,7 +408,7 @@ export function requestPickerSelection(
     }
 
     const requestId = generateUUID();
-    schedulePromptCachePromotion(sessionId);
+    holdIdlePromptCachePrefix(sessionId);
 
     return withAskUserWait(
       sessionId,
@@ -306,7 +444,7 @@ export function requestPickerSelection(
             }
 
             if (payload.result.cancelled === true) {
-              reject(new ToolAbortError());
+              reject(new PromptCancelledError());
               return;
             }
 
@@ -360,24 +498,117 @@ export function getPendingAskUserRequests(): PendingUserInputRequest[] {
 }
 
 /**
- * First pending request the given session may show. Requests without a
- * session (local executor) are visible everywhere; daemon requests only in
- * the session that asked, so a background droid's question does not open
- * over another conversation.
+ * Requests without a session (local executor) are visible everywhere; daemon
+ * requests only in the session that asked, so a background droid's question
+ * does not open over another conversation.
+ */
+function isVisibleInSession(
+  request: PendingUserInputRequest,
+  sessionId: string | undefined
+): boolean {
+  return (
+    sessionId === undefined ||
+    request.sessionId === undefined ||
+    request.sessionId === sessionId
+  );
+}
+
+function isQueuedRequest(
+  request: PendingUserInputRequest
+): request is PendingQuestionnaireRequest & {
+  requestId: string;
+  sessionId: string;
+} {
+  return (
+    request.kind === 'questionnaire' &&
+    request.blocking === false &&
+    request.requestId !== undefined &&
+    request.sessionId !== undefined
+  );
+}
+
+/**
+ * First pending request the agent waits on that the given session may show.
+ * Queued question sets are excluded: the queued form shows them, see
+ * `getQueuedAskUserPromptsForSession`.
  */
 export function getPendingAskUserRequestForSession(
   sessionId: string | undefined
 ): PendingUserInputRequest | undefined {
   for (const request of pendingRequests.values()) {
-    if (
-      sessionId === undefined ||
-      request.sessionId === undefined ||
-      request.sessionId === sessionId
-    ) {
+    if (!isQueuedRequest(request) && isVisibleInSession(request, sessionId)) {
       return request;
     }
   }
   return undefined;
+}
+
+/**
+ * Queued question sets the given session may show, in arrival order, with
+ * any answers the user recorded but has not submitted.
+ */
+export function getQueuedAskUserPromptsForSession(
+  sessionId: string | undefined
+): QueuedAskUserPrompt[] {
+  const prompts: QueuedAskUserPrompt[] = [];
+  for (const request of pendingRequests.values()) {
+    if (!isQueuedRequest(request) || !isVisibleInSession(request, sessionId)) {
+      continue;
+    }
+    const answers = queuedAskUserAnswers.get(request.requestId);
+    prompts.push({
+      requestId: request.requestId,
+      toolCallId: request.toolCallId,
+      sessionId: request.sessionId,
+      questions: request.questions,
+      ...(answers ? { answers } : {}),
+    });
+  }
+  return prompts;
+}
+
+/**
+ * Record the user's answers to a non-blocking (async) AskUser set without
+ * submitting them; none record that the user skipped it.
+ */
+export function recordQueuedAskUserAnswers(
+  requestId: string,
+  answers: AskUserCollectedAnswer[]
+): void {
+  queuedAskUserAnswers.set(requestId, answers);
+  notifyChangeSubscribers();
+}
+
+/**
+ * Forget the answers recorded for a queued set, which shows it unanswered
+ * again: they could not be sent.
+ */
+export function forgetQueuedAskUserAnswers(requestId: string): void {
+  if (queuedAskUserAnswers.delete(requestId)) notifyChangeSubscribers();
+}
+
+/**
+ * Request ids whose queued answers are still recorded, across every session.
+ * A failure can land while another session is on screen, so the send guard
+ * reads this rather than the session's own rounds: a set it already sent is
+ * only forgettable once its answers are gone from here.
+ */
+export function getRecordedQueuedAskUserAnswerIds(): ReadonlySet<string> {
+  return new Set(queuedAskUserAnswers.keys());
+}
+
+/** The session's answered but unsubmitted queued sets, oldest set first. */
+export function getAnsweredQueuedAskUserPrompts(
+  sessionId: string
+): QueuedAskUserPrompt[] {
+  return getQueuedAskUserPromptsForSession(sessionId).filter(
+    ({ answers }) => answers !== undefined
+  );
+}
+
+/** Increments on every change; a snapshot key for `useSyncExternalStore`. */
+export function getAskUserChangeVersion(): number {
+  return changeVersion;
 }
 
 /**
@@ -418,10 +649,13 @@ export function rejectAskUserAnswers(toolCallId: string, error?: Error): void {
   const pending = pendingRequests.get(toolCallId);
   if (pending) {
     pendingRequests.delete(toolCallId);
-    // Default to ToolAbortError so a user cancellation interrupts the agent
-    // loop. Callers that pass an explicit error (e.g. daemon disconnect)
-    // keep their own semantics.
-    pending.reject(error || new ToolAbortError());
+    if (pending.requestId !== undefined) {
+      queuedAskUserAnswers.delete(pending.requestId);
+    }
+    // Default to PromptCancelledError so a user cancellation interrupts the
+    // agent loop. Callers that pass an explicit error (e.g. daemon
+    // disconnect) keep their own semantics.
+    pending.reject(error || new PromptCancelledError());
     notifyChangeSubscribers();
   }
 }
@@ -431,6 +665,7 @@ function clearByRequestId(
   requestId: string
 ): boolean {
   notifiedDaemonRequestIds.delete(requestId);
+  queuedAskUserAnswers.delete(requestId);
   for (const [toolCallId, pending] of pendingRequests.entries()) {
     if (pending.kind === kind && pending.requestId === requestId) {
       pendingRequests.delete(toolCallId);
@@ -441,7 +676,10 @@ function clearByRequestId(
   return false;
 }
 
-/** Drop an auto-replayed daemon AskUser request without resolving it locally. */
+/**
+ * Drop a daemon AskUser request without resolving it locally: one the daemon
+ * auto-replayed an answer to, or a queued set that was submitted.
+ */
 export function clearAskUserAnswersByRequestId(requestId: string): boolean {
   return clearByRequestId('questionnaire', requestId);
 }
@@ -480,22 +718,30 @@ export function registerDaemonAskUserRequest(
   onResolve: (answers: AskUserCollectedAnswer[]) => void,
   onReject: () => void,
   requestId?: string,
-  options?: { suppressSound?: boolean; sessionId?: string }
+  options?: {
+    suppressSound?: boolean;
+    sessionId?: string;
+    /** False for a queued question set. */
+    blocking?: false;
+  }
 ): void {
   const isReplay = markDaemonRequestNotified(requestId);
+  const isQueued = options?.blocking === false;
   const request: PendingQuestionnaireRequest = {
     kind: 'questionnaire',
     toolCallId,
     ...(requestId ? { requestId } : {}),
     ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
+    ...(isQueued ? { blocking: false as const } : {}),
     questions,
     resolve: onResolve,
     reject: () => onReject(),
   };
   pendingRequests.set(toolCallId, request);
 
-  // Avoid duplicate sounds for auto-resumed prompts.
-  if (!options?.suppressSound && !isReplay) {
+  // Avoid duplicate sounds for auto-resumed prompts. A queued set does not
+  // wait on the user, so it never plays the awaiting-input sound.
+  if (!options?.suppressSound && !isReplay && !isQueued) {
     try {
       playAwaitingInputSound();
     } catch {

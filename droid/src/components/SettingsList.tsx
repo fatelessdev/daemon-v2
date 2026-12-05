@@ -6,14 +6,15 @@ import {
   DiffMode,
   LogoAnimationMode,
   OutputStyle,
-  ToolResultDisplay,
+  ToolOutputDisplay,
+  TuiDisplay,
 } from '@factory/common/cli';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { type UserModelSelection } from '@factory/common/llm';
-import { convertMessageEventToFactoryDroidMessage } from '@factory/common/session';
 import {
   CURRENT_COMPACTION_MODEL,
   DEFAULT_GENERAL_SETTINGS,
+  type HookSettings,
   type Settings,
 } from '@factory/common/settings';
 import {
@@ -25,6 +26,7 @@ import {
 import { ComplexityTier } from '@factory/droid-core/tools/enums';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
+  AnthropicConversationCacheMode,
   AutonomyLevel,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
@@ -34,11 +36,8 @@ import {
   getAllowedAutonomyLevels,
   resolveInteractionSettingsWithLegacyFallback,
 } from '@factory/utils';
-import {
-  isRouterModel,
-  parseUserModelSelection,
-  predictSelectionSwitchEffects,
-} from '@factory/utils/llm';
+import { isRouterModel, parseUserModelSelection } from '@factory/utils/llm';
+import { resolveAnthropicConversationCacheMode } from '@factory/utils/settings';
 
 import {
   getMissionDefaultsAccess,
@@ -69,6 +68,7 @@ import { getMissionDefaultsSummary } from '@/components/mission-defaults/utils';
 import { ModelSelector } from '@/components/ModelSelector';
 import { OutputStyleSelector } from '@/components/OutputStyleSelector';
 import { ReasoningEffortSelector } from '@/components/ReasoningEffortSelector';
+import { SUBAGENT_ORG_DEFAULT_OPTION_ID } from '@/components/remote-settings/constants';
 import { SoundFocusModeSelector } from '@/components/SoundFocusModeSelector';
 import { SoundSelector } from '@/components/SoundSelector';
 import { SoundVolumeSelector } from '@/components/SoundVolumeSelector';
@@ -78,11 +78,11 @@ import { ThemeSelector } from '@/components/ThemeSelector';
 import type {
   SettingsEditorStatus,
   SettingsListInitialRow,
+  TuiDisplayControl,
 } from '@/components/types';
 import { KeypressLayer } from '@/contexts/enums';
 import { useFeatureFlagValue } from '@/feature-flags/hooks';
 import { areMissionsHidden } from '@/feature-flags/service';
-import { serializeAndPersistForProviderSwitch } from '@/hooks/compaction/providerSwitchUtils';
 import {
   getOutputStyleOptions,
   getOutputStyleSelection,
@@ -115,10 +115,19 @@ import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type { DefaultSettingsUpdateParams } from '@/services/daemon/types';
 import { getEditorService } from '@/services/EditorService';
+import {
+  describeHooksSaveError,
+  getHooksManagerService,
+} from '@/services/HooksManagerService';
+import { isMissionsV2TuiEnabled } from '@/services/mission/missionV2Access';
 import { getSandboxService } from '@/services/SandboxService';
 import { getSessionService } from '@/services/SessionService';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  legacyToolResultDisplay,
+} from '@/services/SettingsService';
 import type { SettingManagementInfo } from '@/services/types';
+import { TuiDisplaySource } from '@/telemetry/enums';
 import { applyThemeSelection } from '@/theme/applyThemeChange';
 import { getThemeEngine } from '@/theme/ThemeEngine';
 import {
@@ -145,8 +154,10 @@ interface SettingsListProps {
   settings: Settings;
   onClose: () => void;
   onActiveOrganizationChanged?: () => Promise<void> | void;
-  /** A setting changed how committed transcript rows render; redraw them. */
-  onTranscriptRenderChanged?: () => void;
+  /** A theme or terminal-color change restyled the transcript; redraw it. */
+  onThemeChanged?: () => void;
+  /** The chat's display; without it, its row is hidden. */
+  tuiDisplay?: TuiDisplayControl;
   editorStatus?: SettingsEditorStatus | null;
   onEditSettingsFile?: () => void;
   /** Effective pane height budget from PaneHost; sizes the visible-row count. */
@@ -193,13 +204,66 @@ export function formatDiffMode(mode: DiffMode, t: TFunction): string {
     : t('common:settings.diffUnified');
 }
 
-export function formatToolResultDisplay(
-  display: ToolResultDisplay,
+export function formatTuiDisplay(display: TuiDisplay, t: TFunction): string {
+  return display === TuiDisplay.Fullscreen
+    ? t('common:settings.tuiFullscreen')
+    : t('common:settings.tuiScrollback');
+}
+
+const TOOL_OUTPUT_DISPLAY_LABEL_KEYS: Record<ToolOutputDisplay, string> = {
+  [ToolOutputDisplay.Compact]: 'common:settings.toolResultCompact',
+  [ToolOutputDisplay.Concise]: 'common:settings.toolResultConcise',
+  [ToolOutputDisplay.Minimal]: 'common:settings.toolResultMinimal',
+  [ToolOutputDisplay.Expanded]: 'common:settings.toolResultExpanded',
+};
+
+export function formatToolOutputDisplay(
+  display: ToolOutputDisplay,
   t: TFunction
 ): string {
-  return display === ToolResultDisplay.Expanded
-    ? t('common:settings.toolResultExpanded')
-    : t('common:settings.toolResultCompact');
+  return t(TOOL_OUTPUT_DISPLAY_LABEL_KEYS[display]);
+}
+
+/** With the release gate off, only the two modes older CLIs know. */
+function nextToolOutputDisplay(
+  current: ToolOutputDisplay,
+  conciseEnabled: boolean
+): ToolOutputDisplay {
+  const cycle = conciseEnabled
+    ? [
+        ToolOutputDisplay.Expanded,
+        ToolOutputDisplay.Concise,
+        ToolOutputDisplay.Minimal,
+      ]
+    : [ToolOutputDisplay.Expanded, ToolOutputDisplay.Compact];
+  const index = cycle.indexOf(current);
+  return cycle[(index + 1) % cycle.length];
+}
+
+const ANTHROPIC_CONVERSATION_CACHE_MODE_LABEL_KEYS: Record<
+  AnthropicConversationCacheMode,
+  string
+> = {
+  [AnthropicConversationCacheMode.FiveMinutes]:
+    'common:settings.anthropicCacheFiveMinutes',
+  [AnthropicConversationCacheMode.OneHour]:
+    'common:settings.anthropicCacheOneHour',
+  [AnthropicConversationCacheMode.FiveMinutesWithOneHourKeepalive]:
+    'common:settings.anthropicCacheFiveMinutesWithKeepalive',
+};
+
+export function formatAnthropicConversationCacheMode(
+  mode: AnthropicConversationCacheMode,
+  t: TFunction
+): string {
+  return t(ANTHROPIC_CONVERSATION_CACHE_MODE_LABEL_KEYS[mode]);
+}
+
+export function nextAnthropicConversationCacheMode(
+  current: AnthropicConversationCacheMode
+): AnthropicConversationCacheMode {
+  const cycle = Object.values(AnthropicConversationCacheMode);
+  return cycle[(cycle.indexOf(current) + 1) % cycle.length];
 }
 
 export function formatLogoAnimation(
@@ -269,13 +333,16 @@ function commitDefaultSettings(
       logException(error, failureContext);
     });
   const settingsService = getSettingsService();
-  // Same resolution the rows themselves read through, and the one the adapter
-  // hands to setInteractionSettings when a field is unset.
-  const interaction = resolveInteractionSettingsWithLegacyFallback({
-    interactionMode: settingsService.getInteractionMode(),
-    autonomyLevel: settingsService.getAutonomyLevel(),
-    autonomyMode: settingsService.getAutonomyMode(),
-  });
+  // The adapter's uncapped resolution: the caller copies this into the
+  // settings the rows read, and the rows cap it to the org maximum.
+  const interaction = resolveInteractionSettingsWithLegacyFallback(
+    {
+      interactionMode: settingsService.getInteractionMode(),
+      autonomyLevel: settingsService.getAutonomyLevel(),
+      autonomyMode: settingsService.getAutonomyMode(),
+    },
+    undefined
+  );
   return {
     model: settingsService.getModel(),
     reasoningEffort: settingsService.getReasoningEffort(),
@@ -331,8 +398,9 @@ export function SettingsList({
   settings,
   onClose,
   onActiveOrganizationChanged,
-  onTranscriptRenderChanged,
-  editorStatus,
+  onThemeChanged,
+  tuiDisplay,
+  editorStatus: hostEditorStatus,
   onEditSettingsFile,
   paneHeight,
   onRowCountChange,
@@ -340,10 +408,14 @@ export function SettingsList({
   missionDefaults,
 }: SettingsListProps) {
   const { t } = useTranslation();
-  const missionsV2Enabled = useFeatureFlagValue(
-    FactoryFeatureFlags.MissionsV2Tui
+  const inlineImagesEnabled = useFeatureFlagValue(
+    FactoryFeatureFlags.CliInlineImages
   );
-  const oneHourAnthropicCachingAvailable = useFeatureFlagValue(
+  const conciseToolOutputEnabled = useFeatureFlagValue(
+    FactoryFeatureFlags.TuiConciseToolOutput
+  );
+  const missionsV2Enabled = isMissionsV2TuiEnabled();
+  const anthropicCacheModeAvailable = useFeatureFlagValue(
     FactoryFeatureFlags.OneHourAnthropicCaching
   );
   const outputStyleEnabled = useFeatureFlagValue(
@@ -353,9 +425,10 @@ export function SettingsList({
     FactoryFeatureFlags.FactoryRouterPickVisibility
   );
   const missionsHidden = areMissionsHidden();
+  const missionsTabHidden = !missionsV2Enabled && missionsHidden;
   const { width: terminalWidth } = useTerminalDimensions();
   const [selectedTab, setSelectedTab] = useState<SettingsTab>(
-    initialRow?.tab === SettingsTab.Missions && missionsHidden
+    initialRow?.tab === SettingsTab.Missions && missionsTabHidden
       ? SettingsTab.Session
       : (initialRow?.tab ?? SettingsTab.Session)
   );
@@ -421,6 +494,42 @@ export function SettingsList({
   );
 
   const [currentSettings, setCurrentSettings] = useState(settings);
+  const [hookPreferenceError, setHookPreferenceError] = useState<{
+    status: SettingsEditorStatus;
+    hostStatus: typeof hostEditorStatus;
+  } | null>(null);
+  // A refused save shows until the host reports a newer status.
+  const editorStatus =
+    hookPreferenceError && hookPreferenceError.hostStatus === hostEditorStatus
+      ? hookPreferenceError.status
+      : hostEditorStatus;
+
+  // Shows the new value only after the save lands: the hooks file can refuse
+  // it. The save can land in settings.local.json while another level still
+  // decides, so the row shows the resolved value.
+  const saveHookPreference = async (
+    preference:
+      | Pick<HookSettings, 'hooksDisabled'>
+      | Pick<HookSettings, 'showHookOutput'>
+  ) => {
+    try {
+      await getHooksManagerService().setPreferences(preference);
+      setHookPreferenceError(null);
+      setCurrentSettings(getSettingsService().getSettings());
+    } catch (error) {
+      setHookPreferenceError({
+        status: {
+          type: 'error',
+          text: describeHooksSaveError(
+            error,
+            t,
+            'Failed to update hook preference'
+          ),
+        },
+        hostStatus: hostEditorStatus,
+      });
+    }
+  };
 
   // The parent owns the editor-open flow because a synchronous editor suspends
   // (and unmounts) this component; when it swaps in reloaded settings we must
@@ -488,9 +597,6 @@ export function SettingsList({
     ReasoningEffort.High;
   const getDiffMode = () =>
     (currentSettings.general?.diffMode ?? 'github') as DiffMode;
-  const getToolResultDisplay = () =>
-    (currentSettings.general?.toolResultDisplay as ToolResultDisplay) ??
-    ToolResultDisplay.Expanded;
   const getOutputStyle = () =>
     currentSettings.general?.outputStyle ?? OutputStyle.Default;
   const outputStyleSelection = outputStyleEnabled
@@ -521,16 +627,32 @@ export function SettingsList({
   const getCoAuthor = () =>
     currentSettings.general?.includeCoAuthoredByDroid ?? true;
   const getDroidShield = () =>
-    currentSettings.general?.enableDroidShield ?? true;
+    currentSettings.general?.enableDroidShield ?? false;
   const getHooksDisabled = () => currentSettings.hooks?.hooksDisabled ?? false;
   const getShowHookOutput = () => currentSettings.hooks?.showHookOutput ?? true;
-  const getShowThinking = () =>
-    currentSettings.general?.showThinkingInMainView ?? false;
-  const getStreamResponses = () =>
-    (currentSettings.general?.streamAssistantResponses ??
-      DEFAULT_GENERAL_SETTINGS.streamAssistantResponses) === true;
-  const getOneHourAnthropicCaching = () =>
-    currentSettings.general?.enableOneHourAnthropicCaching ?? false;
+  const getShowThinking = () => {
+    const value = currentSettings.general?.showThinkingInMainView;
+    // Only undefined is unset: a stored null reads Off.
+    return (
+      (value === undefined
+        ? DEFAULT_GENERAL_SETTINGS.showThinkingInMainView
+        : value) ?? false
+    );
+  };
+  const getInlineImages = () => currentSettings.general?.inlineImages !== false;
+  const getStreamResponses = () => {
+    const value = currentSettings.general?.streamAssistantResponses;
+    // Only undefined is unset: a stored null reads Off.
+    return (
+      (value === undefined
+        ? DEFAULT_GENERAL_SETTINGS.streamAssistantResponses
+        : value) === true
+    );
+  };
+  const getAnthropicConversationCacheMode = () =>
+    resolveAnthropicConversationCacheMode(
+      currentSettings.general?.anthropicConversationCacheMode
+    );
   const getTokenUsage = () =>
     currentSettings.general?.showTokenUsageIndicator ?? false;
   const getSpecEnabled = () => currentSettings.general?.specSaveEnabled ?? true;
@@ -542,22 +664,25 @@ export function SettingsList({
     currentSettings.general?.logoAnimation ?? LogoAnimationMode.Once;
   const getTheme = () =>
     currentSettings.general?.theme ?? getThemeEngine().getActiveThemeName();
+  const getMaxAutonomyLevel = () =>
+    currentSettings.general?.maxAutonomyLevel as AutonomyLevel | undefined;
   // The built-in default is the legacy autonomyMode field, so read through
   // the legacy fallback to show the level sessions actually start at.
   const getResolvedInteraction = () => {
     const sessionDefaults = currentSettings.general?.sessionDefaultSettings;
-    return resolveInteractionSettingsWithLegacyFallback({
-      interactionMode: sessionDefaults?.interactionMode,
-      autonomyLevel: sessionDefaults?.autonomyLevel,
-      autonomyMode: sessionDefaults?.autonomyMode,
-    });
+    return resolveInteractionSettingsWithLegacyFallback(
+      {
+        interactionMode: sessionDefaults?.interactionMode,
+        autonomyLevel: sessionDefaults?.autonomyLevel,
+        autonomyMode: sessionDefaults?.autonomyMode,
+      },
+      getMaxAutonomyLevel()
+    );
   };
   const getInteractionMode = () =>
     getResolvedInteraction().interactionMode ?? DroidInteractionMode.Auto;
   const getAutonomyLevelSetting = () =>
     getResolvedInteraction().autonomyLevel ?? AutonomyLevel.Off;
-  const getMaxAutonomyLevel = () =>
-    currentSettings.general?.maxAutonomyLevel as AutonomyLevel | undefined;
   const getSpecModeModel = () =>
     currentSettings.general?.sessionDefaultSettings?.specModeModel;
   const getMissionOrchestratorModel = () =>
@@ -786,7 +911,7 @@ export function SettingsList({
         id: SettingsTab.Session,
         label: t('common:settings.headerSessionDefaults'),
       },
-      ...(missionsHidden
+      ...(missionsTabHidden
         ? []
         : [
             {
@@ -806,7 +931,7 @@ export function SettingsList({
       { id: SettingsTab.Subagents, label: t('common:settings.tabSubagents') },
     ];
     return tabs;
-  }, [missionsHidden, missionsV2Enabled, t]);
+  }, [missionsTabHidden, missionsV2Enabled, t]);
 
   const unfilteredMenuItems = useMemo<ItemEntry[]>(
     () => [
@@ -879,9 +1004,8 @@ export function SettingsList({
             getInteractionMode() === DroidInteractionMode.Auto
               ? DroidInteractionMode.Spec
               : DroidInteractionMode.Auto;
-          const autonomyLevel = getAutonomyLevelSetting();
           const accepted = commitDefaultSettings(
-            { interactionMode: newMode, autonomyLevel },
+            { interactionMode: newMode },
             '[SettingsList] Failed to update default interaction mode'
           );
           updateSession({
@@ -1204,26 +1328,33 @@ export function SettingsList({
         type: 'item',
         tab: SettingsTab.Session,
       },
-      ...(oneHourAnthropicCachingAvailable
+      ...(anthropicCacheModeAvailable
         ? [
             {
-              id: SettingsRowId.OneHourAnthropicCaching,
-              label: t('common:settings.enableOneHourAnthropicCaching'),
-              value: getOneHourAnthropicCaching()
-                ? t('common:settings.on')
-                : t('common:settings.off'),
+              id: SettingsRowId.AnthropicConversationCacheMode,
+              // TUI sessions keep the five-minute cache; the mode applies
+              // to desktop and web sessions this machine's daemon runs.
+              label: t(
+                'common:settings.anthropicConversationCacheModeDesktopWeb'
+              ),
+              value: formatAnthropicConversationCacheMode(
+                getAnthropicConversationCacheMode(),
+                t
+              ),
               action: () => {
-                const nextValue = !getOneHourAnthropicCaching();
-                getSettingsService().setEnableOneHourAnthropicCaching(
-                  nextValue
+                const nextMode = nextAnthropicConversationCacheMode(
+                  getAnthropicConversationCacheMode()
+                );
+                getSettingsService().setAnthropicConversationCacheMode(
+                  nextMode
                 );
                 updateGeneral({
-                  enableOneHourAnthropicCaching: nextValue,
+                  anthropicConversationCacheMode: nextMode,
                 });
               },
               ...(() => {
                 const info = getSettingsService().getSettingManagementInfo(
-                  'enableOneHourAnthropicCaching'
+                  'anthropicConversationCacheMode'
                 );
                 return { disabled: info.disabled, overrideInfo: info };
               })(),
@@ -1273,16 +1404,29 @@ export function SettingsList({
       {
         id: SettingsRowId.ToolResultDisplay,
         label: t('common:settings.toolResultDisplay'),
-        value: formatToolResultDisplay(getToolResultDisplay(), t),
+        value: formatToolOutputDisplay(
+          getSettingsService().getToolOutputDisplay(),
+          t
+        ),
         action: () => {
-          const newMode =
-            getToolResultDisplay() === ToolResultDisplay.Expanded
-              ? ToolResultDisplay.Compact
-              : ToolResultDisplay.Expanded;
-          getSettingsService().setToolResultDisplay(newMode);
-          updateGeneral({ toolResultDisplay: newMode });
+          const settingsService = getSettingsService();
+          const newMode = nextToolOutputDisplay(
+            settingsService.getToolOutputDisplay(),
+            conciseToolOutputEnabled
+          );
+          settingsService.setToolOutputDisplay(newMode);
+          const toolResultDisplay = legacyToolResultDisplay(newMode);
+          updateGeneral(
+            conciseToolOutputEnabled
+              ? { toolOutputDisplay: newMode, toolResultDisplay }
+              : { toolResultDisplay }
+          );
         },
-        disabled: false,
+        ...(() => {
+          const info =
+            getSettingsService().getToolOutputDisplayManagementInfo();
+          return { disabled: info.disabled, overrideInfo: info };
+        })(),
         type: 'item',
         tab: SettingsTab.Preferences,
       },
@@ -1439,12 +1583,7 @@ export function SettingsList({
           ? t('common:settings.hooksDisabled')
           : t('common:settings.hooksEnabled'),
         action: () => {
-          const nextValue = !getHooksDisabled();
-          getSettingsService().setHooksDisabled(nextValue);
-          setCurrentSettings({
-            ...currentSettings,
-            hooks: { ...currentSettings.hooks, hooksDisabled: nextValue },
-          });
+          void saveHookPreference({ hooksDisabled: !getHooksDisabled() });
         },
         type: 'item',
         tab: SettingsTab.Preferences,
@@ -1456,13 +1595,7 @@ export function SettingsList({
           ? t('common:settings.on')
           : t('common:settings.off'),
         action: () => {
-          const nextValue = !getShowHookOutput();
-          getSettingsService().setShowHookOutput(nextValue);
-          setCurrentSettings({
-            ...currentSettings,
-            hooks: { ...currentSettings.hooks, showHookOutput: nextValue },
-          });
-          onTranscriptRenderChanged?.();
+          void saveHookPreference({ showHookOutput: !getShowHookOutput() });
         },
         type: 'item',
         tab: SettingsTab.Preferences,
@@ -1477,11 +1610,53 @@ export function SettingsList({
           const nextValue = !getShowThinking();
           getSettingsService().setShowThinkingInMainView(nextValue);
           updateGeneral({ showThinkingInMainView: nextValue });
-          onTranscriptRenderChanged?.();
         },
+        ...(conciseToolOutputEnabled &&
+          (() => {
+            const info = getSettingsService().getSettingManagementInfo(
+              'showThinkingInMainView'
+            );
+            return { disabled: info.disabled, overrideInfo: info };
+          })()),
         type: 'item',
         tab: SettingsTab.Preferences,
       },
+      ...(inlineImagesEnabled
+        ? [
+            {
+              id: SettingsRowId.InlineImages,
+              label: t('common:settings.inlineImages'),
+              value: getInlineImages()
+                ? t('common:settings.on')
+                : t('common:settings.off'),
+              action: () => {
+                const nextValue = !getInlineImages();
+                getSettingsService().setInlineImages(nextValue);
+                updateGeneral({ inlineImages: nextValue });
+              },
+              type: 'item' as const,
+              tab: SettingsTab.Preferences,
+            },
+          ]
+        : []),
+      ...(tuiDisplay
+        ? [
+            {
+              id: SettingsRowId.TuiDisplay,
+              label: t('common:settings.tuiDisplay'),
+              value: formatTuiDisplay(tuiDisplay.current, t),
+              action: () => {
+                const next =
+                  tuiDisplay.current === TuiDisplay.Fullscreen
+                    ? TuiDisplay.Scrollback
+                    : TuiDisplay.Fullscreen;
+                tuiDisplay.set(next, TuiDisplaySource.Settings);
+              },
+              type: 'item' as const,
+              tab: SettingsTab.Preferences,
+            },
+          ]
+        : []),
       {
         id: SettingsRowId.StreamAssistantResponses,
         label: t('common:settings.streamResponses'),
@@ -1724,7 +1899,9 @@ export function SettingsList({
     ],
     [
       activeOrganizationDisplay,
+      conciseToolOutputEnabled,
       currentSettings,
+      inlineImagesEnabled,
       missionDefaultsAccess,
       missionV2DefaultsEntry,
       missionV2Defaults.settings,
@@ -1734,6 +1911,7 @@ export function SettingsList({
       routedModelVisibilityAvailable,
       showActiveOrganizationSetting,
       t,
+      tuiDisplay,
     ]
   );
 
@@ -1742,7 +1920,9 @@ export function SettingsList({
     () =>
       missionsHidden
         ? unfilteredMenuItems.filter(
-            (item) => item.tab !== SettingsTab.Missions
+            (item) =>
+              item.tab !== SettingsTab.Missions ||
+              item.id === SettingsRowId.MissionV2Defaults
           )
         : unfilteredMenuItems,
     [missionsHidden, unfilteredMenuItems]
@@ -1846,52 +2026,10 @@ export function SettingsList({
     return max;
   }, [menuItems]);
 
-  const finalizeModelSwitch = async (
+  const finalizeDefaultModel = (
     model: UserModelSelection,
     effort?: ReasoningEffort
   ) => {
-    const currentModel = getSelectedModel();
-    const { requiresCompaction: needsProviderSwitch, losingImageSupport } =
-      predictSelectionSwitchEffects(currentModel, model);
-
-    const sessionService = getSessionService();
-    const nextProvider = getTuiModelConfig(model).modelProvider;
-
-    // If provider is changing or we are losing image support, serialize the conversation
-    // so the new model has compatibility-safe context.
-    if (needsProviderSwitch || losingImageSupport) {
-      let sessionId = sessionService.getCurrentSessionId();
-      if (!sessionId) {
-        sessionId = await sessionService.createNewSession();
-      }
-
-      const events = await sessionService.getAllMessageEvents();
-
-      // If there's conversation history, serialize it for the new provider
-      if (events.length > 0) {
-        // Serialize conversation instantly (no LLM call needed)
-        try {
-          await serializeAndPersistForProviderSwitch(sessionService, {
-            sessionId,
-            messages: events.map(convertMessageEventToFactoryDroidMessage),
-            destinationModelId: model,
-          });
-        } catch (error) {
-          logException(
-            error,
-            '[SettingsList] Failed to serialize conversation for provider switch'
-          );
-          // Continue with model switch -- prepareMessagesWithCaching will
-          // filter incompatible thinking blocks as a safety net
-        }
-      }
-
-      // Update provider lock only if provider is changing
-      if (needsProviderSwitch) {
-        sessionService.updateLockedModelProvider(nextProvider);
-      }
-    }
-
     // handleModelSelect skips the effort picker for models with at most one
     // supported effort, so `effort` is undefined there. Publishing that as-is
     // would blank the local reasoning effort and make getReasoningEffort() fall
@@ -1912,7 +2050,7 @@ export function SettingsList({
     setShowReasoningEffortSelector(false);
   };
 
-  const handleModelSelect = async (model: UserModelSelection) => {
+  const handleModelSelect = (model: UserModelSelection) => {
     const { supportedReasoningEfforts } = getTuiModelConfig(model);
     if (supportedReasoningEfforts.length > 1) {
       setPendingModelSelection(model);
@@ -1921,13 +2059,13 @@ export function SettingsList({
     } else {
       // Single or no reasoning effort — finalize immediately
       setShowModelSelector(false);
-      await finalizeModelSwitch(model);
+      finalizeDefaultModel(model);
     }
   };
 
-  const handleReasoningEffortSelect = async (effort: ReasoningEffort) => {
+  const handleReasoningEffortSelect = (effort: ReasoningEffort) => {
     if (pendingModelSelection) {
-      await finalizeModelSwitch(pendingModelSelection, effort);
+      finalizeDefaultModel(pendingModelSelection, effort);
     } else {
       const modelId = getSelectedModel();
       const accepted = commitDefaultSettings(
@@ -2022,6 +2160,9 @@ export function SettingsList({
         : pendingMissionDefaultModelSelection.target === MissionRole.Worker
           ? t('common:missionModels.workerModel')
           : t('common:missionModels.validatorModel');
+    const pendingMissionModelConfig = getTuiModelConfig(
+      pendingMissionDefaultModelSelection.model
+    );
 
     return (
       <ReasoningEffortSelector
@@ -2031,9 +2172,9 @@ export function SettingsList({
           pendingMissionDefaultModelSelection.model
         )}
         supportedEfforts={
-          getTuiModelConfig(pendingMissionDefaultModelSelection.model)
-            .supportedReasoningEfforts || []
+          pendingMissionModelConfig.supportedReasoningEfforts || []
         }
+        disabledEfforts={pendingMissionModelConfig.disabledReasoningEfforts}
         onSelect={(effort: ReasoningEffort) => {
           applyMissionDefaultSettings(
             pendingMissionDefaultModelSelection.target,
@@ -2065,13 +2206,15 @@ export function SettingsList({
   if (showReasoningEffortSelector) {
     // Use the selected model's supported reasoning efforts when switching models
     const modelForEfforts = pendingModelSelection ?? getSelectedModel();
+    const modelConfigForEfforts = getTuiModelConfig(modelForEfforts);
     const currentModelReasoningEfforts =
-      getTuiModelConfig(modelForEfforts).supportedReasoningEfforts || [];
+      modelConfigForEfforts.supportedReasoningEfforts || [];
 
     return (
       <ReasoningEffortSelector
         currentEffort={getReasoningEffort()}
         supportedEfforts={currentModelReasoningEfforts}
+        disabledEfforts={modelConfigForEfforts.disabledReasoningEfforts}
         onSelect={handleReasoningEffortSelect}
         onCancel={handleReasoningEffortCancel}
       />
@@ -2088,6 +2231,10 @@ export function SettingsList({
   }
 
   if (subagentComplexityToConfigure) {
+    const orgSubagentModel =
+      getSettingsService().getOrgSubagentModelForComplexity(
+        subagentComplexityToConfigure
+      );
     const titleKey =
       subagentComplexityToConfigure === 'light'
         ? 'common:settings.lightTaskModel'
@@ -2101,7 +2248,11 @@ export function SettingsList({
         currentModel={
           isSubagentModelInherited(subagentComplexityToConfigure)
             ? SUBAGENT_INHERIT_OPTION_ID
-            : getSubagentModel(subagentComplexityToConfigure)
+            : orgSubagentModel !== undefined &&
+                getSubagentModelManagementInfo(subagentComplexityToConfigure)
+                  .reason === 'org'
+              ? SUBAGENT_ORG_DEFAULT_OPTION_ID
+              : getSubagentModel(subagentComplexityToConfigure)
         }
         currentReasoningEffort={getInitialSubagentReasoningEffort(
           subagentComplexityToConfigure,
@@ -2113,12 +2264,29 @@ export function SettingsList({
             id: SUBAGENT_INHERIT_OPTION_ID,
             label: t('common:settings.subagentTaskInheritOption'),
           },
+          ...(orgSubagentModel === undefined
+            ? []
+            : [
+                {
+                  id: SUBAGENT_ORG_DEFAULT_OPTION_ID,
+                  label: t('common:settings.subagentTaskOrgDefaultOption', {
+                    name: getTuiModelConfig(orgSubagentModel).displayName,
+                  }),
+                },
+              ]),
         ]}
         onOptionSelect={(optionId: string) => {
-          if (optionId !== SUBAGENT_INHERIT_OPTION_ID) return;
-          getSettingsService().clearSubagentModelForComplexity(
-            subagentComplexityToConfigure
-          );
+          if (optionId === SUBAGENT_INHERIT_OPTION_ID) {
+            getSettingsService().inheritSubagentModelForComplexity(
+              subagentComplexityToConfigure
+            );
+          } else if (optionId === SUBAGENT_ORG_DEFAULT_OPTION_ID) {
+            getSettingsService().clearSubagentModelForComplexity(
+              subagentComplexityToConfigure
+            );
+          } else {
+            return;
+          }
           setCurrentSettings(getSettingsService().getSettings());
           setSubagentComplexityToConfigure(null);
         }}
@@ -2152,6 +2320,9 @@ export function SettingsList({
         : pendingSubagentModelSelection.complexity === 'medium'
           ? 'common:settings.mediumTaskReasoningLevel'
           : 'common:settings.heavyTaskReasoningLevel';
+    const pendingSubagentModelConfig = getTuiModelConfig(
+      pendingSubagentModelSelection.model
+    );
 
     return (
       <ReasoningEffortSelector
@@ -2161,9 +2332,9 @@ export function SettingsList({
           pendingSubagentModelSelection.model
         )}
         supportedEfforts={
-          getTuiModelConfig(pendingSubagentModelSelection.model)
-            .supportedReasoningEfforts || []
+          pendingSubagentModelConfig.supportedReasoningEfforts || []
         }
+        disabledEfforts={pendingSubagentModelConfig.disabledReasoningEfforts}
         onSelect={(effort: ReasoningEffort) => {
           applySubagentSettings(
             pendingSubagentModelSelection.complexity,
@@ -2398,7 +2569,7 @@ export function SettingsList({
           setShowThemeSelector(false);
           return true;
         }}
-        onThemeChanged={onTranscriptRenderChanged}
+        onThemeChanged={onThemeChanged}
         onCancel={() => {
           setCurrentSettings(getSettingsService().getSettings());
           setShowThemeSelector(false);

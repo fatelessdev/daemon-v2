@@ -6,6 +6,7 @@ import { validateStructuredOutput } from '@factory/droid-core/llms/client/struct
 import {
   AgentTurnCompletionReason,
   DroidWorkingState,
+  type AgentTurnStopReason,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo, logWarn } from '@factory/logging';
@@ -16,6 +17,7 @@ import {
   getFeatureFlagsRefreshState,
 } from '@factory/runtime/feature-flags';
 import { assertNever } from '@factory/utils/errors';
+import { hasMissionV2SessionTag } from '@factory/utils/session';
 
 import type {
   ApprovedSpecNewSessionPayload,
@@ -23,6 +25,7 @@ import type {
 } from '@/agent/types';
 import { getSessionController } from '@/controllers/SessionController';
 import { AgentLoop } from '@/core/AgentLoop';
+import type { SubmittedMessageRefusedError } from '@/core/errors';
 import { StructuredOutputObligation } from '@/core/StructuredOutputObligation';
 import type {
   AgentLoopParams,
@@ -32,7 +35,6 @@ import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { OwedCompletionDrainAbandonReason } from '@/exec/enums';
 import { convertBase64ImagesToStoredAttachments } from '@/exec/imageAttachments';
 import {
-  captureTurnEndFinality,
   createSingleTurnOwedExecuteContinuation,
   drainOwedWork,
   stopScriptRunsAtSessionClose,
@@ -41,12 +43,15 @@ import type {
   AgentRunCallbacks,
   ExecRunResult,
   OneShotOwedWorkWaitParams,
+  OpenedTurn,
   SharedAgentRunParams,
+  TurnCompletion,
 } from '@/exec/types';
 import { MessageRole, MessageType } from '@/hooks/enums';
 import { createSpecHandoffSession } from '@/hooks/spec-mode/createSpecImplementationSession';
 import type { HistoryMessage } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import { isFusionContextSession } from '@/models/fusionSidekick';
 import { getScriptRunsOutliveTurnReminderText } from '@/repl/ScriptRunPolicy';
 import { getScriptRunsIfStarted } from '@/repl/ScriptRuns';
 import { getConversationStateManager } from '@/services/ConversationStateManager';
@@ -58,26 +63,34 @@ import {
   isSingleTurnHostSession,
 } from '@/services/mission/sessionTags';
 import { reportMissionAgentTurnOutcome } from '@/services/mission-v2/messages';
-import { schedulePromptCachePromotion } from '@/services/promptCachePromotion';
+import { holdIdlePromptCachePrefix } from '@/services/promptCacheLifetime';
 import { getSessionService } from '@/services/SessionService';
+import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import { getBackgroundTaskCompletionInjector } from '@/services/task-invocations/BackgroundTaskCompletionInjector';
-import { ensureTurnStarted } from '@/telemetry/agent/AgentTelemetry';
+import { getActiveTaskDeadlineAt } from '@/services/task-invocations/timeLimit';
 import {
+  ensureTurnStarted,
+  recordPreTurnStep,
+} from '@/telemetry/agent/AgentTelemetry';
+import {
+  AgentPhaseOutcome,
   AgentTurnKind,
   PreTurnStep,
   PreTurnStepOutcome,
 } from '@/telemetry/agent/enums';
-import {
-  emitAgentTurnCompletedMetrics,
-  recordPreTurnStep,
-} from '@/telemetry/agentTurnMetrics';
+import type { AgentTurnExit } from '@/telemetry/agent/types';
+import { emitAgentTurnCompletedMetrics } from '@/telemetry/agentTurnMetrics';
 import type { ImageAttachment } from '@/types/types';
 import {
   classifyAgentTurnCompletionReason,
   isPermissionDenialTurnReason,
   isSuccessfulTurnCompletionReason,
 } from '@/utils/agentTurnCompletion';
-import { persistSubagentTurnCompletion } from '@/utils/sessionStateProgress';
+import {
+  persistSubagentTurnCompletion,
+  sessionToolUsageReader,
+} from '@/utils/sessionStateProgress';
+import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import { createStructuredOutputContinuationProvider } from '@/utils/structuredOutput';
 import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 import { generateUUID } from '@/utils/uuid';
@@ -113,22 +126,24 @@ function featureFlagsStepOutcome(
 }
 
 /**
- * Refresh feature flags before a turn as a recorded pre-turn step. The turn
- * runs on whatever flags are in force either way: a failed refresh resolves
- * with its fallback committed, and a fetch that rejects before reaching that
- * fallback (no principal) leaves the previous flags or defaults in force.
- * A resumed pending-tools turn passes no `turnId`: the origin turn's first
- * run already owns its keyed sample, and the resume is not a new turn.
+ * Refresh feature flags before a turn as a recorded pre-turn step: every turn
+ * owner's flags wait goes through here. The turn runs on whatever flags are
+ * in force either way: a failed refresh resolves with its fallback committed,
+ * and a fetch that rejects before reaching that fallback (no principal)
+ * leaves the previous flags or defaults in force. A resumed pending-tools
+ * turn passes no `turnId`: the origin turn's first run already owns its
+ * keyed sample, and the resume is not a new turn. Renderless exec passes none
+ * either: it refreshes before its turn id exists.
  * The sample names the session current when the fetch ends: a load_session
  * can land while an uncached fetch awaits, and createAgentLoop() then runs
  * the turn under the moved-to session.
  */
-async function fetchFeatureFlagsBeforeTurn(
+export async function fetchFeatureFlagsBeforeTurn(
   turnId: string | undefined
 ): Promise<void> {
-  await recordPreTurnStep(
-    PreTurnStep.FeatureFlags,
-    async () => {
+  await recordPreTurnStep({
+    step: PreTurnStep.FeatureFlags,
+    run: async () => {
       try {
         await fetchFeatureFlags();
       } catch {
@@ -136,12 +151,18 @@ async function fetchFeatureFlagsBeforeTurn(
       }
       return featureFlagsStepOutcome(getFeatureFlagsRefreshState());
     },
-    (outcome) => ({
+    labelsOf: (outcome) => ({
       sessionId: getSessionService().getCurrentSessionId() ?? undefined,
       turnId,
       outcome,
-    })
-  );
+    }),
+  });
+}
+
+interface TurnReason {
+  reason: AgentTurnCompletionReason;
+  /** Whether it is the one the loop classified at its catch site. */
+  fromCatchSite: boolean;
 }
 
 /**
@@ -156,18 +177,18 @@ async function fetchFeatureFlagsBeforeTurn(
 function resolveTerminalErrorReason(
   derived: AgentTurnCompletionReason,
   persisted: AgentTurnCompletionReason | undefined
-): AgentTurnCompletionReason {
+): TurnReason {
   return derived === AgentTurnCompletionReason.Error && persisted
-    ? persisted
-    : derived;
+    ? { reason: persisted, fromCatchSite: true }
+    : { reason: derived, fromCatchSite: false };
 }
 
 /**
  * The terminal reason of a turn `agentLoop` ran: a run that threw `error`
  * reports what threw, then a turn that ended on a denied or unapprovable
- * permission, then the loop's own error. The reason the loop classified at
- * its catch site outranks re-deriving one from `state.error`, a flattened
- * message string (see `resolveTerminalErrorReason`).
+ * permission, then a cancelled turn, then the loop's own error. The reason
+ * the loop classified at its catch site outranks re-deriving one from
+ * `state.error`, a flattened message string (see `resolveTerminalErrorReason`).
  */
 export function resolveAgentLoopTurnReason(
   agentLoop: Pick<
@@ -175,9 +196,10 @@ export function resolveAgentLoopTurnReason(
     | 'state'
     | 'didEndDueToPermissionRejection'
     | 'didEndEarlyForInsufficientPermission'
+    | 'didEndCancelled'
   >,
   error?: unknown
-): AgentTurnCompletionReason {
+): TurnReason {
   const catchSiteReason = agentLoop.state.errorCompletionReason;
   if (error !== undefined) {
     return resolveTerminalErrorReason(
@@ -189,15 +211,26 @@ export function resolveAgentLoopTurnReason(
     agentLoop.didEndDueToPermissionRejection() ||
     agentLoop.didEndEarlyForInsufficientPermission()
   ) {
-    return AgentTurnCompletionReason.PermissionRejected;
+    return {
+      reason: AgentTurnCompletionReason.PermissionRejected,
+      fromCatchSite: false,
+    };
+  }
+  if (agentLoop.didEndCancelled()) {
+    return {
+      reason: AgentTurnCompletionReason.Cancelled,
+      fromCatchSite: false,
+    };
   }
   if (agentLoop.state.error) {
-    return (
-      catchSiteReason ??
-      classifyAgentTurnCompletionReason(agentLoop.state.error)
-    );
+    return {
+      reason:
+        catchSiteReason ??
+        classifyAgentTurnCompletionReason(agentLoop.state.error),
+      fromCatchSite: catchSiteReason !== undefined,
+    };
   }
-  return AgentTurnCompletionReason.Completed;
+  return { reason: AgentTurnCompletionReason.Completed, fromCatchSite: false };
 }
 
 function resolveConfiguredTurnOutcome(params: {
@@ -283,11 +316,27 @@ function subtractTokenUsage(after: TokenUsage, before: TokenUsage): TokenUsage {
 interface EmitAgentTurnCompletedNotificationParams {
   sessionId: string;
   reason: AgentTurnCompletionReason;
+  /**
+   * Why the turn's own process stopped it, from the exit path that completes
+   * it. It annotates only a `ProcessExit` the host's override still decides,
+   * so a Stop the host already took ends the turn `Cancelled`.
+   */
+  stopReason?: AgentTurnStopReason;
   tokenUsageAtTurnStart?: TokenUsage;
   childTokenUsageAtTurnStart?: TokenUsage;
   /** Wall clock starts when the turn opens, so blocked time is included. */
   turnStartedAtMs?: number;
-  callbacks?: AgentRunCallbacks;
+  /** What a completion reads; one emitted outside a run has no resting state to commit. */
+  callbacks?: Pick<
+    AgentRunCallbacks,
+    'getTurnCompletion' | 'getMissingApproverSource' | 'getProcessStop'
+  > & {
+    /**
+     * Settles what this completion answers: its run's
+     * {@link OpenedTurn.settle}, or its emitter's own outside a run.
+     */
+    onTurnOutcome?: OpenedTurn['settle'];
+  };
   turnId: string;
   /**
    * Message IDs accepted while this physical agent run was in flight. Those
@@ -296,13 +345,29 @@ interface EmitAgentTurnCompletedNotificationParams {
    * one shared outcome.
    */
   coalescedMessageIds?: Iterable<string>;
-  /** Queued message IDs refused before reaching the turn; each completes as rejected. */
+  /** Queued tool-catalog wakes the turn superseded; each completes as rejected. */
   rejectedMessageIds?: Iterable<string>;
+  /** Outer Script calls the turn's close stopped before they completed. */
+  stoppedScriptCalls?: Iterable<string>;
+  /**
+   * Messages the turn refused. A refusal completes as rejected, unless a
+   * later submission under the same id may get past it: that id gets no
+   * durable outcome, which would answer the submission as already done.
+   */
+  refusals?: Iterable<SubmittedMessageRefusedError>;
   structuredOutputObligation?: StructuredOutputObligation;
+  turnExit?: AgentTurnExit;
+  /**
+   * Whether `reason` is the one the agent loop classified at its catch site,
+   * so the loop's failure facts describe it.
+   */
+  reasonFromCatchSite?: boolean;
   metricLabels?: {
     modelId?: string;
     reasoningEffort?: ReasoningEffort;
   };
+  /** The reason the agent loop reached, when the runner reports another `reason` in its place. */
+  loopReason?: AgentTurnCompletionReason;
 }
 
 function readTurnMetricLabels(): {
@@ -327,6 +392,7 @@ function readTurnMetricLabels(): {
 async function emitAgentTurnCompletedNotificationOnce({
   sessionId,
   reason,
+  stopReason,
   tokenUsageAtTurnStart,
   childTokenUsageAtTurnStart,
   turnStartedAtMs,
@@ -334,29 +400,25 @@ async function emitAgentTurnCompletedNotificationOnce({
   turnId,
   coalescedMessageIds,
   rejectedMessageIds,
+  stoppedScriptCalls,
+  refusals,
   structuredOutputObligation,
+  turnExit,
+  reasonFromCatchSite,
   metricLabels,
+  loopReason = reason,
 }: EmitAgentTurnCompletedNotificationParams): Promise<void> {
   // Durable outcomes span runner instances. A merely pending permission never
   // writes one; PermissionRejected is itself terminal for the exact turn.
-  // A failed lookup is treated as "unknown": the persist below retries and
-  // degrades the reason on failure, while throwing here would lose the
-  // completion notification entirely. The check blocks rather than yields:
-  // the append below scans the same transcript synchronously anyway, and an
-  // exit's event-loop lag can stall an async scan past the transcript freeze.
-  let outcomeAlreadyPersisted = false;
-  try {
-    outcomeAlreadyPersisted = getSessionService().hasAgentTurnOutcomeSync({
-      sessionId,
-      turnId,
-    });
-  } catch (error) {
-    logException(
-      error,
-      '[Daemon] Turn outcome lookup failed; proceeding with emission'
-    );
-  }
+  // A transcript that cannot be read records none, so the completion is
+  // still emitted: the persist below retries and degrades the reason on
+  // failure. The check blocks rather than yields: an exit's event-loop lag
+  // can stall an async scan past the transcript freeze.
+  const outcomeAlreadyPersisted = getSessionService()
+    .readAgentTurnOutcomeTurnIdsSync({ sessionId, turnIds: new Set([turnId]) })
+    .has(turnId);
   if (outcomeAlreadyPersisted) {
+    callbacks?.onTurnOutcome?.({ sessionId, storedTurnIds: new Set([turnId]) });
     // The bus notification is skipped too, so without this log a suppressed
     // completion (e.g. a second host stamped the outcome first) is invisible.
     logWarn(
@@ -366,13 +428,19 @@ async function emitAgentTurnCompletedNotificationOnce({
     return;
   }
 
-  const callbackReason = callbacks?.getTurnCompletionReason?.(reason) ?? reason;
+  const decided = callbacks?.getTurnCompletion?.(reason, turnExit) ?? {
+    reason,
+  };
+  const completion: TurnCompletion =
+    stopReason && decided.reason === AgentTurnCompletionReason.ProcessExit
+      ? { ...decided, stopReason }
+      : decided;
   let outcome: AgentTurnOutcomeEvent;
   try {
     outcome = resolveConfiguredTurnOutcome({
       turnId,
       structuredOutputObligation,
-      reason: callbackReason,
+      reason: completion.reason,
     });
   } catch (error) {
     outcome = {
@@ -384,46 +452,83 @@ async function emitAgentTurnCompletedNotificationOnce({
         : AgentTurnResultKind.Text,
     };
   }
+  const resolvedReason = outcome.reason;
+  // A stop reason explains only the reason it was written with: a
+  // structured-output verdict that replaced the reason leaves it off. The
+  // Script calls the close cut are a fact of the turn, so they stay beside
+  // any reason. The Task ledger row is the one durable home of both; the
+  // transcript receipt is the outcome alone.
+  const stoppedCalls = Array.from(stoppedScriptCalls ?? []);
+  const written: TurnCompletion = {
+    ...(outcome.reason === completion.reason
+      ? completion
+      : { reason: outcome.reason }),
+    ...(stoppedCalls.length > 0 && { stoppedScriptCalls: stoppedCalls }),
+  };
+  // Every Task row this turn ends takes the same stats, summarized from the
+  // child's whole transcript.
+  const readToolUsage = sessionToolUsageReader(sessionId);
   const completionMetadataPersisted = await persistSubagentTurnCompletion({
     sessionId,
     turnId,
-    completionReason: outcome.reason,
+    completion: written,
+    readToolUsage,
   });
+  // The other prompts this turn settles, each with the one ending its Task
+  // row and its receipt take. They are read once the turn's own row is
+  // written, since the turn can take or refuse a prompt meanwhile. A refused
+  // prompt was never taken, so its refusal replaces the turn's ending for it,
+  // and a refusal a resend may get past is no ending at all.
+  const refused = [...(refusals ?? [])];
+  const settled = new Map<string, TurnCompletion>();
+  for (const absorbedMessageId of coalescedMessageIds ?? []) {
+    settled.set(absorbedMessageId, written);
+  }
+  for (const rejectedMessageId of [
+    ...(rejectedMessageIds ?? []),
+    ...refused.map((refusal) => refusal.messageId),
+  ]) {
+    settled.set(rejectedMessageId, {
+      reason: AgentTurnCompletionReason.PromptRejected,
+    });
+  }
+  const resendable = new Set(
+    refused
+      .filter((refusal) => refusal.resendable)
+      .map((refusal) => refusal.messageId)
+  );
+  for (const resendableMessageId of resendable) {
+    settled.delete(resendableMessageId);
+  }
+  // A refused submission of the turn's own is already its outcome's reason.
+  settled.delete(turnId);
   if (!completionMetadataPersisted) {
     outcome = {
       ...outcome,
       reason: AgentTurnCompletionReason.CompletionPersistenceFailed,
     };
   }
+  let storedTurnIds: ReadonlySet<string> = new Set();
   if (completionMetadataPersisted) {
-    const outcomes: AgentTurnOutcomeEvent[] = [outcome];
-    for (const coalescedMessageId of new Set(coalescedMessageIds ?? [])) {
-      if (coalescedMessageId !== turnId) {
-        outcomes.push({
+    const storedOutcomes: AgentTurnOutcomeEvent[] = [
+      ...(resendable.has(turnId) ? [] : [outcome]),
+      ...[...settled].map(
+        ([promptMessageId, promptCompletion]): AgentTurnOutcomeEvent => ({
           type: 'agent_turn_outcome',
-          turnId: coalescedMessageId,
-          reason: outcome.reason,
+          turnId: promptMessageId,
+          reason: promptCompletion.reason,
           resultKind: AgentTurnResultKind.Null,
-        });
-      }
-    }
-    for (const rejectedMessageId of new Set(rejectedMessageIds ?? [])) {
-      outcomes.push({
-        type: 'agent_turn_outcome',
-        turnId: rejectedMessageId,
-        reason: AgentTurnCompletionReason.PromptRejected,
-        resultKind: AgentTurnResultKind.Null,
-      });
-    }
-    const persistTurnOutcomes = async (): Promise<void> => {
+        })
+      ),
+    ];
+    const persistTurnOutcomes = async (): Promise<boolean> => {
       let lastError: unknown;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
-          await getSessionService().appendAgentTurnOutcomes({
+          return await getSessionService().appendAgentTurnOutcomes({
             sessionId,
-            outcomes,
+            outcomes: storedOutcomes,
           });
-          return;
         } catch (error) {
           lastError = error;
           if (attempt < 3) {
@@ -436,7 +541,27 @@ async function emitAgentTurnCompletedNotificationOnce({
       throw lastError;
     };
     try {
-      await persistTurnOutcomes();
+      const receiptsStored =
+        storedOutcomes.length > 0 && (await persistTurnOutcomes());
+      // A Task row left Running would hold the child against another
+      // parent's resume until its process lease lapsed, so each prompt's row
+      // ends through the write the turn's own row ends through. It ends only
+      // once the receipts are stored, which a frozen transcript never does:
+      // they say which reply is the prompt's, and a parent that finds an
+      // ended row delivers the reply it reads then. A row that cannot be
+      // ended stays Running beside its receipt, and its parent's recovery
+      // ends it from that.
+      if (receiptsStored) {
+        storedTurnIds = new Set(storedOutcomes.map((stored) => stored.turnId));
+        for (const [promptMessageId, promptCompletion] of settled) {
+          await persistSubagentTurnCompletion({
+            sessionId,
+            turnId: promptMessageId,
+            completion: promptCompletion,
+            readToolUsage,
+          });
+        }
+      }
     } catch (error) {
       // The live error still lets an attached parent reconcile, while exact
       // durable delivery remains fail-closed if transcript persistence fails.
@@ -447,6 +572,8 @@ async function emitAgentTurnCompletedNotificationOnce({
       };
     }
   }
+  // Ahead of the usage flush too, which already reaches clients.
+  callbacks?.onTurnOutcome?.({ sessionId, storedTurnIds });
   // Totals are inclusive of child sessions: a turn that delegates to
   // subagents spends real tokens in those children, and reporting only the
   // session's own usage under-counts the turn and every cost rollup built on
@@ -459,12 +586,23 @@ async function emitAgentTurnCompletedNotificationOnce({
   // finish a turn on this completion, such as an ACP prompt response, must
   // receive that usage first.
   sessionService.flushSessionTokenUsage();
-  const cumulativeTokenUsage = sessionService.getInclusiveTokenUsage();
-  const cumulativeChildTokenUsage = sessionService.getChildTokenUsage();
+  // A completion can settle after load_session moved this process to another
+  // session, so the totals are read for the session the turn belongs to.
+  const { inclusive: cumulativeTokenUsage, child: cumulativeChildTokenUsage } =
+    await sessionService.getSessionUsageTotals(sessionId);
   const durationMs = Math.max(0, Date.now() - (turnStartedAtMs ?? Date.now()));
   agentEventBus.emit(AgentEvent.AgentTurnCompleted, {
     sessionId,
     reason: outcome.reason,
+    ...(outcome.reason === written.reason &&
+      written.stopReason && { stopReason: written.stopReason }),
+    ...(written.stoppedScriptCalls && {
+      stoppedScriptCalls: written.stoppedScriptCalls,
+    }),
+    // The host's stop latch, a structured-output verdict, and a failed
+    // completion write each replace Completed after the loop's exit was read.
+    ...(outcome.reason === AgentTurnCompletionReason.Completed &&
+      turnExit?.naturalStop && { naturalStop: true as const }),
     turnId,
     tokenUsage: subtractTokenUsage(
       cumulativeTokenUsage,
@@ -479,15 +617,60 @@ async function emitAgentTurnCompletedNotificationOnce({
     durationMs,
   });
   sessionService.reportRemoteDelegationTurnOutcome(sessionId, outcome.reason);
-  void reportMissionAgentTurnOutcome({ sessionId, reason: outcome.reason });
+  void reportMissionAgentTurnOutcome({
+    sessionId,
+    reason: outcome.reason,
+    // The loop's sentence belongs to the reason it classified, unreplaced.
+    modelRefusal:
+      reasonFromCatchSite && outcome.reason === reason
+        ? turnExit?.modelRefusal
+        : undefined,
+  });
   const resolvedMetricLabels = metricLabels ?? readTurnMetricLabels();
+  // Each step above can replace the reason the one before it reported, so
+  // one earlier reason alone can hide the rest of the chain.
+  // An in-flight cancellation can leave the runner's reason at Completed.
+  // That is its fallback, not an observed completion.
+  const loopEndedCancelled =
+    turnExit?.phaseOutcome === AgentPhaseOutcome.Cancelled;
+  const originalOutcome = [
+    ...new Set([loopReason, reason, completion.reason, resolvedReason]),
+  ]
+    .filter(
+      (earlier) =>
+        earlier !== outcome.reason &&
+        !(loopEndedCancelled && earlier === AgentTurnCompletionReason.Completed)
+    )
+    .join(',');
   emitAgentTurnCompletedMetrics({
     sessionId,
     turnId,
     reason: outcome.reason,
     turnStartedAtMs,
+    turnExit,
+    // The facts describe the request the loop classified its reason from,
+    // so they go only with that reason, unreplaced.
+    failureFacts:
+      reasonFromCatchSite && outcome.reason === reason
+        ? turnExit?.failureFacts
+        : undefined,
+    // The one-shot runner's latch never clears, so the source is recorded only
+    // while the reported outcome is the one that latch produces.
+    noApproverSource:
+      outcome.reason === AgentTurnCompletionReason.NoApproverAvailable
+        ? callbacks?.getMissingApproverSource?.()
+        : undefined,
+    // A run that names no stop of its own ends with its process's exit.
+    processStop:
+      outcome.reason === AgentTurnCompletionReason.ProcessExit
+        ? (callbacks?.getProcessStop?.() ?? {
+            cause: getShutdownCoordinator().exitCause,
+            timedOut: false,
+          })
+        : undefined,
     modelId: resolvedMetricLabels.modelId,
     reasoningEffort: resolvedMetricLabels.reasoningEffort,
+    ...(originalOutcome !== '' && { originalOutcome }),
   });
 }
 
@@ -518,6 +701,12 @@ export function emitAgentTurnCompletedNotification(
   return emission;
 }
 
+/** How the turn ended: what its loop recorded, or why its process stopped it. */
+type TurnEnding = Pick<
+  EmitAgentTurnCompletedNotificationParams,
+  'loopReason' | 'turnExit' | 'stopReason' | 'reasonFromCatchSite'
+>;
+
 function createAgentTurnCompletedEmitter({
   sessionId,
   tokenUsageAtTurnStart,
@@ -534,14 +723,20 @@ function createAgentTurnCompletedEmitter({
   getStructuredOutputObligation?: () => StructuredOutputObligation | undefined;
 }): {
   captureMetricLabels: () => void;
-  emit: (defaultReason: AgentTurnCompletionReason) => Promise<void>;
-  hasEmitted: () => boolean;
+  emit: (
+    defaultReason: AgentTurnCompletionReason,
+    readEnding?: () => TurnEnding
+  ) => Promise<void>;
   recordCoalescedMessageId: (messageId: string) => void;
   recordRejectedMessageId: (messageId: string) => void;
+  recordRefusedMessage: (refusal: SubmittedMessageRefusedError) => void;
+  recordStoppedScriptCalls: (toolUseIds: readonly string[]) => void;
 } {
-  let hasEmitted = false;
+  let emission: Promise<void> | undefined;
   const coalescedMessageIds = new Set<string>();
   const rejectedMessageIds = new Set<string>();
+  const stoppedScriptCalls = new Set<string>();
+  const refusals: SubmittedMessageRefusedError[] = [];
   // The emitter is constructed as the turn opens, which is also the instant
   // the token baselines above are sampled, so one clock covers both.
   const turnStartedAtMs = Date.now();
@@ -550,40 +745,73 @@ function createAgentTurnCompletedEmitter({
     metricLabels ??= readTurnMetricLabels();
   };
 
+  // Assigned once `emit` exists. A host can force the completion from inside
+  // `onTurnOpened`, before it has returned the turn, so the readers below
+  // look it up when they run.
+  let openedOnHost: OpenedTurn | undefined;
+  const complete = async (
+    defaultReason: AgentTurnCompletionReason,
+    ending?: TurnEnding
+  ): Promise<void> => {
+    captureMetricLabels();
+    await emitAgentTurnCompletedNotification({
+      sessionId,
+      reason: defaultReason,
+      tokenUsageAtTurnStart,
+      childTokenUsageAtTurnStart,
+      turnStartedAtMs,
+      callbacks: {
+        ...callbacks,
+        onTurnOutcome: (outcome) => openedOnHost?.settle(outcome),
+      },
+      turnId,
+      coalescedMessageIds,
+      rejectedMessageIds,
+      stoppedScriptCalls,
+      refusals,
+      structuredOutputObligation: getStructuredOutputObligation?.(),
+      metricLabels,
+      ...ending,
+    });
+    holdIdlePromptCachePrefix(sessionId, {
+      subagentsRunning: () =>
+        getBackgroundTaskCompletionInjector().hasRunningChildren(sessionId),
+    });
+  };
+  // A second caller, the host's exit or the turn's own end, joins the first
+  // emission, so an exit waits for a completion already being written.
+  // Only the call that starts the emission reads the loop's exit, which is
+  // consumed on read.
+  const emit = (
+    defaultReason: AgentTurnCompletionReason,
+    readEnding?: () => TurnEnding
+  ): Promise<void> => {
+    emission ??= complete(defaultReason, readEnding?.()).finally(() =>
+      openedOnHost?.close()
+    );
+    return emission;
+  };
+  openedOnHost = callbacks?.onTurnOpened?.(
+    (stopReason) =>
+      emit(AgentTurnCompletionReason.ProcessExit, () => ({ stopReason })),
+    sessionId
+  );
+
   return {
-    emit: async (defaultReason) => {
-      if (hasEmitted) {
-        return;
-      }
-      hasEmitted = true;
-      captureMetricLabels();
-      await emitAgentTurnCompletedNotification({
-        sessionId,
-        reason: defaultReason,
-        tokenUsageAtTurnStart,
-        childTokenUsageAtTurnStart,
-        turnStartedAtMs,
-        callbacks,
-        turnId,
-        coalescedMessageIds,
-        rejectedMessageIds,
-        structuredOutputObligation: getStructuredOutputObligation?.(),
-        metricLabels,
-      });
-      // A turn that ends with Task children still working leaves the parent
-      // waiting on their completions, which can outlast its cache entry.
-      schedulePromptCachePromotion(sessionId, {
-        subagentRunning:
-          getBackgroundTaskCompletionInjector().hasRunningChildren(sessionId),
-      });
-    },
+    emit,
     captureMetricLabels,
-    hasEmitted: () => hasEmitted,
     recordCoalescedMessageId: (messageId) => {
       coalescedMessageIds.add(messageId);
     },
     recordRejectedMessageId: (messageId) => {
       rejectedMessageIds.add(messageId);
+    },
+    recordRefusedMessage: (refusal) => {
+      refusals.push(refusal);
+      callbacks?.onSubmittedMessageRefused?.(refusal);
+    },
+    recordStoppedScriptCalls: (toolUseIds) => {
+      for (const toolUseId of toolUseIds) stoppedScriptCalls.add(toolUseId);
     },
   };
 }
@@ -635,9 +863,17 @@ type EndOfTurnContinuation = () => Promise<EndOfTurnContinuationResult>;
  * for or stop it. Ending the turn again with only reminded runs live is the
  * model's choice, so the turn ends and the runs are stopped here, with the
  * transcript notice, in every host that closes such a session.
+ *
+ * `cancellation` is the stop's strength: a `kill` also stops the Tasks the
+ * runs detached, for a session nothing reads after this turn, and an
+ * `interrupt` leaves them running. `recordStoppedScriptCalls` receives the
+ * outer Script calls the close stopped, for a host whose turn's completion
+ * carries them.
  */
 export function createScriptRunsOutliveTurnContinuation(
-  sessionId: string
+  sessionId: string,
+  cancellation: 'interrupt' | 'kill',
+  recordStoppedScriptCalls?: (toolUseIds: readonly string[]) => void
 ): EndOfTurnContinuation {
   return async () => {
     const toolUseIds =
@@ -647,7 +883,11 @@ export function createScriptRunsOutliveTurnContinuation(
         getScriptRunsOutliveTurnReminderText(toolUseIds)
       );
     }
-    await stopScriptRunsAtSessionClose(sessionId);
+    const stoppedScriptCalls = await stopScriptRunsAtSessionClose(
+      sessionId,
+      cancellation
+    );
+    recordStoppedScriptCalls?.(stoppedScriptCalls);
     return null;
   };
 }
@@ -679,6 +919,8 @@ function createAgentLoop(opts: {
   drainAllQueuedUserMessages?: AgentRunCallbacks['drainAllQueuedUserMessages'];
   onCoalescedUserMessagePersisted?: AgentLoopParams['onCoalescedUserMessagePersisted'];
   onQueuedUserMessageRejected?: AgentLoopParams['onQueuedUserMessageRejected'];
+  onSubmittedMessageRefused?: AgentLoopParams['onSubmittedMessageRefused'];
+  onScriptCallsStopped: (toolUseIds: readonly string[]) => void;
   drainEndOfLoopQueuedUserMessage?: AgentRunCallbacks['drainEndOfLoopQueuedUserMessage'];
   structuredOutputObligation?: StructuredOutputObligation;
 }): AgentLoop {
@@ -690,6 +932,7 @@ function createAgentLoop(opts: {
   // Aborted on the first cancellation request and never reset, so a hold that
   // starts after a stop was requested still sees it.
   const cancellation = new AbortController();
+  const singleTurnHost = isSingleTurnHostSession(sessionTags);
 
   // Promised background Execute completions go first in a session whose host
   // reads only one turn, so the turn's final answer, structured output
@@ -697,11 +940,17 @@ function createAgentLoop(opts: {
   // owns the turn end until the result is recorded, after which each live
   // Script run gets its one reminder.
   const getEndOfTurnContinuationMessage = composeEndOfTurnContinuations([
-    ...(sessionId && isSingleTurnHostSession(sessionTags)
+    ...(sessionId && singleTurnHost
       ? [
           createSingleTurnOwedExecuteContinuation({
             sessionId,
             cancelSignal: cancellation.signal,
+            getDeadlineAtMs: () =>
+              getActiveTaskDeadlineAt(
+                sessionService.getCurrentSessionTags(),
+                Date.now()
+              ),
+            isFusionContext: () => isFusionContextSession(sessionService),
           }),
         ]
       : []),
@@ -713,7 +962,17 @@ function createAgentLoop(opts: {
         ]
       : []),
     ...(sessionId && isSessionClosedAfterTurn(sessionTags)
-      ? [createScriptRunsOutliveTurnContinuation(sessionId)]
+      ? [
+          // The caller of a single-turn host reads that one turn, so its
+          // completion is the one that names the calls the close stopped.
+          singleTurnHost
+            ? createScriptRunsOutliveTurnContinuation(
+                sessionId,
+                'kill',
+                opts.onScriptCallsStopped
+              )
+            : createScriptRunsOutliveTurnContinuation(sessionId, 'interrupt'),
+        ]
       : []),
   ]);
 
@@ -738,17 +997,15 @@ function createAgentLoop(opts: {
       manager.addToolCall(id, name, input, thoughtSignature, namespace),
     updateToolCallInput: (id, partialInput) =>
       manager.updateToolCallInput(id, partialInput),
-    updateThinkingBlock: (thinkingContent, thinkingSignature?) =>
-      manager.updateThinkingBlock(thinkingContent, thinkingSignature),
-    appendThinkingDelta: (blockIndex, delta) =>
-      manager.appendThinkingDelta(blockIndex, delta),
+    appendThinkingDelta: (blockIndex, delta, progressUpdate) =>
+      manager.appendThinkingDelta(blockIndex, delta, progressUpdate),
     markThinkingComplete: (blockIndex, durationMs) =>
       manager.markThinkingComplete(blockIndex, durationMs),
     markTextComplete: (blockIndex) => manager.markTextComplete(blockIndex),
     finalizeAssistantMessage: (params) =>
       manager.finalizeAssistantMessage(params),
-    discardInFlightAssistantMessage: () =>
-      manager.discardInFlightAssistantMessage(),
+    discardInFlightAssistantMessage:
+      manager.createDiscardInFlightAssistantMessage(sessionId),
     finalizeContentBlocks: (contentBlocks) =>
       manager.finalizeContentBlocks(contentBlocks),
     addReasoningBlock: (encryptedContent?, openaiReasoningId?, summary?) =>
@@ -771,6 +1028,7 @@ function createAgentLoop(opts: {
     drainAllQueuedUserMessages: opts.drainAllQueuedUserMessages,
     onCoalescedUserMessagePersisted: opts.onCoalescedUserMessagePersisted,
     onQueuedUserMessageRejected: opts.onQueuedUserMessageRejected,
+    onSubmittedMessageRefused: opts.onSubmittedMessageRefused,
     drainEndOfLoopQueuedUserMessage: opts.drainEndOfLoopQueuedUserMessage,
     getEndOfTurnContinuationMessage,
     systemPromptOverride: opts.systemPromptOverride,
@@ -783,21 +1041,40 @@ function createAgentLoop(opts: {
  * Starts the implementation session for a spec approved with a new-session
  * outcome. A client that opted in starts it itself; otherwise this creates it
  * and `runInPlace` runs its opening prompt. Rejects when either way fails, so
- * the turn ends as failed rather than as a handoff.
+ * the turn ends as failed rather than as a handoff. Also rejects for a
+ * Workstreams planning session, whose spec is implemented in place.
  */
 async function startApprovedSpecHandoff({
   payload,
+  planningSessionId,
   callbacks,
   runInPlace,
 }: {
   payload: ApprovedSpecNewSessionPayload;
+  planningSessionId: string;
   callbacks?: AgentRunCallbacks;
   runInPlace: (prompt: string) => Promise<ExecRunResult>;
 }): Promise<{ handedOffToClient: boolean; inPlaceResult?: ExecRunResult }> {
-  if ((await callbacks?.handOffSpecToClient?.(payload)) ?? false) {
+  if (
+    hasMissionV2SessionTag(
+      getSessionService().getSessionTags(planningSessionId)
+    )
+  ) {
+    throw new MetaError(
+      getI18n().t('common:appMessages.workstreamSpecInPlace')
+    );
+  }
+  if (
+    (await callbacks?.handOffSpecToClient?.(payload, planningSessionId)) ??
+    false
+  ) {
     return { handedOffToClient: true };
   }
-  const { newSessionId, handoff } = await createSpecHandoffSession(payload);
+  const { newSessionId, handoff } = await createSpecHandoffSession(
+    payload,
+    getSessionService().getToolRestrictions(planningSessionId)
+  );
+  callbacks?.onSpecHandoffSessionLoaded?.();
 
   logInfo('[Daemon] Spec handoff: new session created', {
     newSessionId,
@@ -829,21 +1106,21 @@ async function startApprovedSpecHandoff({
  * ```typescript
  * const controller = getSessionController();
  * const wire = new StdioWire();
- * const adapter = new JsonRpcProtocolAdapter(controller, wire);
+ * const adapter = new JsonRpcProtocolAdapter(controller, wire, getTurnPhase);
  * const permissionHandler = new PermissionRequestHandler(async (batch) => {
  *   // Mode-specific permission UI
  *   return { outcome: 'proceed_once' };
  * });
  *
- * const result = await runAgentWithSession({
- *   prompt: "Hello",
- *   permissionHandler,
- * });
+ * const result = await runAgentWithSession(
+ *   { prompt: "Hello", permissionHandler },
+ *   { commitRestingWorkingState: () => adapter.commitRestingWorkingState() }
+ * );
  * ```
  */
 export async function runAgentWithSession(
   params: SharedAgentRunParams,
-  callbacks?: AgentRunCallbacks
+  callbacks: AgentRunCallbacks
 ): Promise<ExecRunResult> {
   const {
     prompt,
@@ -859,12 +1136,19 @@ export async function runAgentWithSession(
     userMessageSource,
     sender,
     author,
+    mentions,
+    docCommentThread,
+    replyTo,
     lateToolCatalogWake,
     getIdeClient,
     getIdeState,
     outputFormat,
     hookContext,
+    mcpStatusWarning,
     factoryTraceParentContext,
+    activeFile,
+    literalText,
+    boundSessionId,
   } = params;
 
   const sessionService = getSessionService();
@@ -873,7 +1157,6 @@ export async function runAgentWithSession(
   if (!sessionId) {
     throw new Error(getI18n().t('common:execRunner.noActiveSessionController'));
   }
-  const settleTurnEnd = captureTurnEndFinality(sessionId);
   const turnId = messageId;
   let structuredOutputObligation: StructuredOutputObligation | undefined;
   const turnCompletion = createAgentTurnCompletedEmitter({
@@ -885,10 +1168,14 @@ export async function runAgentWithSession(
     getStructuredOutputObligation: () => structuredOutputObligation,
   });
   const emitAgentTurnCompleted = turnCompletion.emit;
-  let fallbackCompletionReason = AgentTurnCompletionReason.Error;
-  // Kept for the outer catch below, which is otherwise scoped away from the
-  // loop and could not read the reason classified at the catch site.
+  let fallbackCompletionReason: TurnReason = {
+    reason: AgentTurnCompletionReason.Error,
+    fromCatchSite: false,
+  };
+  // Kept for the outer catch and finally below, which are otherwise scoped
+  // away from the loop and could not read what it recorded.
   let activeAgentLoop: AgentLoop | undefined;
+  const endSpaceTurn = getSpaceSyncService().beginTurn(sessionId);
 
   try {
     const configuredToolFormat =
@@ -966,6 +1253,8 @@ export async function runAgentWithSession(
       drainAllQueuedUserMessages: callbacks?.drainAllQueuedUserMessages,
       onCoalescedUserMessagePersisted: turnCompletion.recordCoalescedMessageId,
       onQueuedUserMessageRejected: turnCompletion.recordRejectedMessageId,
+      onSubmittedMessageRefused: turnCompletion.recordRefusedMessage,
+      onScriptCallsStopped: turnCompletion.recordStoppedScriptCalls,
       drainEndOfLoopQueuedUserMessage:
         callbacks?.drainEndOfLoopQueuedUserMessage,
       structuredOutputObligation,
@@ -977,6 +1266,9 @@ export async function runAgentWithSession(
     let specHandoffResult: ExecRunResult | undefined;
     let specHandedOffToClient = false;
     let disposed = false;
+    // A handoff that rejects lands in `runError`, which classifies the
+    // handoff failure and no longer says what the loop itself reached.
+    let reasonBeforeSpecHandoff: AgentTurnCompletionReason | undefined;
     try {
       const runPromise = agentLoop.runAgentWithUserMessage({
         message: prompt,
@@ -993,18 +1285,23 @@ export async function runAgentWithSession(
         userMessageSource,
         sender,
         author,
+        mentions,
+        docCommentThread,
+        replyTo,
         lateToolCatalogWake,
         outputFormat,
         hookContext,
+        mcpStatusWarning,
+        activeFile,
+        literalText,
+        boundSessionId,
       });
 
       if (callbacks?.onInterruptReady) {
         callbacks.onInterruptReady(agentLoop.stopAgent.bind(agentLoop));
       }
 
-      // The physical turn ends when its loop returns, however it returns: the
-      // spec handoff below can await an entire further session.
-      await runPromise.finally(settleTurnEnd);
+      await runPromise;
       // Capture the effective model before a spec handoff can switch the
       // SessionService to the newly created implementation session.
       turnCompletion.captureMetricLabels();
@@ -1014,8 +1311,10 @@ export async function runAgentWithSession(
       // and stores the handoff payload. We create a new session and continue there.
       const specPayload = agentLoop.consumePendingSpecHandoff();
       if (specPayload) {
+        reasonBeforeSpecHandoff = resolveAgentLoopTurnReason(agentLoop).reason;
         const handoffOutcome = await startApprovedSpecHandoff({
           payload: specPayload,
+          planningSessionId: sessionId,
           callbacks,
           runInPlace: async (handoffPrompt) => {
             // Dispose the old agent loop before running the new one. Set
@@ -1054,8 +1353,17 @@ export async function runAgentWithSession(
     }
 
     if (specHandoffResult) {
-      fallbackCompletionReason = AgentTurnCompletionReason.SpecHandoff;
-      await emitAgentTurnCompleted(AgentTurnCompletionReason.SpecHandoff);
+      fallbackCompletionReason = {
+        reason: AgentTurnCompletionReason.SpecHandoff,
+        fromCatchSite: false,
+      };
+      await emitAgentTurnCompleted(
+        AgentTurnCompletionReason.SpecHandoff,
+        () => ({
+          loopReason: reasonBeforeSpecHandoff,
+          turnExit: agentLoop.consumeTurnExit(),
+        })
+      );
       return specHandoffResult;
     }
 
@@ -1095,12 +1403,19 @@ export async function runAgentWithSession(
       !!runError ||
       agentLoop.didEndEarlyForInsufficientPermission() ||
       !!agentLoop.state.error;
-    const defaultCompletionReason =
+    const defaultCompletionReason: TurnReason =
       specHandedOffToClient && !runError
-        ? AgentTurnCompletionReason.SpecHandoff
+        ? {
+            reason: AgentTurnCompletionReason.SpecHandoff,
+            fromCatchSite: false,
+          }
         : resolveAgentLoopTurnReason(agentLoop, runError || undefined);
     fallbackCompletionReason = defaultCompletionReason;
-    await emitAgentTurnCompleted(defaultCompletionReason);
+    await emitAgentTurnCompleted(defaultCompletionReason.reason, () => ({
+      loopReason: reasonBeforeSpecHandoff,
+      reasonFromCatchSite: defaultCompletionReason.fromCatchSite,
+      turnExit: agentLoop.consumeTurnExit(),
+    }));
 
     logInfo('[Daemon] Agent run complete', {
       sessionId,
@@ -1108,7 +1423,13 @@ export async function runAgentWithSession(
       numTurns,
     });
 
-    return { finalText, numTurns, isError, sessionId };
+    return {
+      finalText,
+      numTurns,
+      isError,
+      completionReason: defaultCompletionReason.reason,
+      sessionId,
+    };
   } catch (error) {
     fallbackCompletionReason = resolveTerminalErrorReason(
       classifyAgentTurnCompletionReason(error),
@@ -1116,17 +1437,16 @@ export async function runAgentWithSession(
     );
     throw error;
   } finally {
-    // A no-op after the loop returned; this settles setup and error exits.
-    settleTurnEnd();
-    if (!turnCompletion.hasEmitted()) {
-      await emitAgentTurnCompleted(fallbackCompletionReason);
+    try {
+      await emitAgentTurnCompleted(fallbackCompletionReason.reason, () => ({
+        reasonFromCatchSite: fallbackCompletionReason.fromCatchSite,
+        turnExit: activeAgentLoop?.consumeTurnExit(),
+      })).finally(() => {
+        callbacks.commitRestingWorkingState();
+      });
+    } finally {
+      void endSpaceTurn();
     }
-    // Single terminal working-state commit for the turn: Idle is published
-    // only after the turn's durable completion above, and the caller's
-    // lifecycle finally (e.g. finishAgentLoop) runs in the same microtask
-    // cascade, so no I/O-scheduled reader can pair a published Idle with an
-    // in-flight turn lifecycle.
-    getSessionController().setWorkingState(DroidWorkingState.Idle);
   }
 }
 
@@ -1189,8 +1509,9 @@ export async function resumeAgentWithSession(
     | 'systemPromptOverride'
     | 'getIdeClient'
     | 'getIdeState'
+    | 'mcpStatusWarning'
   > & { turnId: string },
-  callbacks?: AgentRunCallbacks
+  callbacks: AgentRunCallbacks
 ): Promise<void> {
   const sessionService = getSessionService();
   const sessionId = sessionService.getCurrentSessionId();
@@ -1204,9 +1525,16 @@ export async function resumeAgentWithSession(
   if (pendingToolIds.length === 0) {
     return;
   }
-  const { turnId } = params;
-  const settleTurnEnd = captureTurnEndFinality(sessionId);
+  const {
+    turnId,
+    mcpStatusWarning,
+    permissionHandler,
+    systemPromptOverride,
+    getIdeClient,
+    getIdeState,
+  } = params;
   let structuredOutputObligation: StructuredOutputObligation | undefined;
+  let activeAgentLoop: AgentLoop | undefined;
   // A resumed turn's clock can only start here: the original run's elapsed
   // time died with the process that was interrupted.
   const turnCompletion = createAgentTurnCompletedEmitter({
@@ -1217,7 +1545,12 @@ export async function resumeAgentWithSession(
     turnId,
     getStructuredOutputObligation: () => structuredOutputObligation,
   });
-  let fallbackCompletionReason = AgentTurnCompletionReason.Completed;
+  let fallbackCompletionReason: TurnReason = {
+    reason: AgentTurnCompletionReason.Completed,
+    fromCatchSite: false,
+  };
+  const endSpaceTurn = getSpaceSyncService().beginTurn(sessionId);
+  let reasonBeforeSpecHandoff: AgentTurnCompletionReason | undefined;
 
   try {
     const configuredToolFormat =
@@ -1262,72 +1595,89 @@ export async function resumeAgentWithSession(
       drainAllQueuedUserMessages: callbacks?.drainAllQueuedUserMessages,
       onCoalescedUserMessagePersisted: turnCompletion.recordCoalescedMessageId,
       onQueuedUserMessageRejected: turnCompletion.recordRejectedMessageId,
+      onSubmittedMessageRefused: turnCompletion.recordRefusedMessage,
+      onScriptCallsStopped: turnCompletion.recordStoppedScriptCalls,
       drainEndOfLoopQueuedUserMessage:
         callbacks?.drainEndOfLoopQueuedUserMessage,
       structuredOutputObligation,
     });
+    activeAgentLoop = agentLoop;
 
     // A spec approval pending when the process restarted resumes here, so
     // its new-session handoff has to start here too.
     let specPayload: ApprovedSpecNewSessionPayload | null = null;
     try {
-      const runPromise = agentLoop.resumeLoop(turnId);
+      const runPromise = agentLoop.resumeLoop(turnId, mcpStatusWarning);
 
       if (callbacks?.onInterruptReady) {
         callbacks.onInterruptReady(agentLoop.stopAgent.bind(agentLoop));
       }
 
-      // As in runAgentWithSession: the turn is over before the handoff below.
-      await runPromise.finally(settleTurnEnd);
+      await runPromise;
       turnCompletion.captureMetricLabels();
       specPayload = agentLoop.consumePendingSpecHandoff();
-      if (agentLoop.didEndDueToPermissionRejection()) {
-        fallbackCompletionReason = AgentTurnCompletionReason.PermissionRejected;
-      } else if (agentLoop.state.error) {
-        // Catch-site classification first; the flattened message string is
-        // only a legacy fallback (see resolveTerminalErrorReason).
-        fallbackCompletionReason =
-          agentLoop.state.errorCompletionReason ??
-          classifyAgentTurnCompletionReason(agentLoop.state.error);
-      }
+      fallbackCompletionReason = resolveAgentLoopTurnReason(agentLoop);
     } catch (err) {
-      fallbackCompletionReason = resolveTerminalErrorReason(
-        classifyAgentTurnCompletionReason(err),
-        agentLoop.state.errorCompletionReason
-      );
+      fallbackCompletionReason = resolveAgentLoopTurnReason(agentLoop, err);
       logException(err, '[Daemon] resumeLoop failed');
     } finally {
       agentLoop.dispose();
     }
 
     if (specPayload) {
+      // Both outcomes of the handoff step replace the reason the resumed
+      // loop reached.
+      reasonBeforeSpecHandoff = fallbackCompletionReason.reason;
       try {
         await startApprovedSpecHandoff({
           payload: specPayload,
+          planningSessionId: sessionId,
           callbacks,
           runInPlace: async (handoffPrompt) =>
             await runAgentWithSession(
-              { ...params, prompt: handoffPrompt, messageId: generateUUID() },
+              {
+                prompt: handoffPrompt,
+                messageId: generateUUID(),
+                permissionHandler,
+                systemPromptOverride,
+                getIdeClient,
+                getIdeState,
+              },
               callbacks
             ),
         });
-        fallbackCompletionReason = AgentTurnCompletionReason.SpecHandoff;
+        fallbackCompletionReason = {
+          reason: AgentTurnCompletionReason.SpecHandoff,
+          fromCatchSite: false,
+        };
       } catch (err) {
-        fallbackCompletionReason = classifyAgentTurnCompletionReason(err);
+        fallbackCompletionReason = {
+          reason: classifyAgentTurnCompletionReason(err),
+          fromCatchSite: false,
+        };
         agentEventBus.emit(AgentEvent.AgentError, { error: err, sessionId });
       }
     }
   } catch (err) {
-    fallbackCompletionReason = classifyAgentTurnCompletionReason(err);
+    fallbackCompletionReason = {
+      reason: classifyAgentTurnCompletionReason(err),
+      fromCatchSite: false,
+    };
     logException(err, '[Daemon] Resume setup failed');
   } finally {
-    settleTurnEnd();
-    if (!turnCompletion.hasEmitted()) {
-      await turnCompletion.emit(fallbackCompletionReason);
+    try {
+      await turnCompletion
+        .emit(fallbackCompletionReason.reason, () => ({
+          loopReason: reasonBeforeSpecHandoff,
+          reasonFromCatchSite: fallbackCompletionReason.fromCatchSite,
+          turnExit: activeAgentLoop?.consumeTurnExit(),
+        }))
+        .finally(() => {
+          callbacks.commitRestingWorkingState();
+        });
+    } finally {
+      void endSpaceTurn();
     }
-    // Single terminal working-state commit for the resumed turn; see the
-    // matching finally in runAgentWithSession for the ordering invariant.
-    getSessionController().setWorkingState(DroidWorkingState.Idle);
   }
 }
 
@@ -1362,6 +1712,13 @@ async function drainUntilSettled(
         });
       },
       abortSignal: settlement.interruptSignal,
+      ...(isFusionContextSession(getSessionService()) && {
+        isParentBusy: () =>
+          host.isAgentLoopInProgress?.() === true ||
+          getBackgroundTaskCompletionInjector().hasWorkingAwaitedChild(
+            host.sessionId
+          ),
+      }),
     });
     return undefined;
   } catch (error) {

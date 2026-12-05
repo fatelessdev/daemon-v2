@@ -247,13 +247,12 @@ function chownIfCreatedByRoot(
 
 /**
  * Make `name` the working directory, provided it is the directory `expected`
- * describes. It is the OS process's working directory, so it is changed
- * through the owned process host rather than the current agent's. Nothing can
- * be awaited during `exit`: the host changes directory before it returns, and
- * if that were ever deferred, the check below would stop the walk.
+ * describes. This moves the OS process itself, not an agent: the walk runs
+ * at exit, inside the Factory directory, and puts the process back where it
+ * was, so no checkout is entered or left and nothing is held.
  */
 function enterDirectory(name: string, expected: Readonly<fs.Stats>): void {
-  void getOwnedProcessHost().chdir(name);
+  getOwnedProcessHost().moveProcess(name);
   if (!isSameEntry(fs.lstatSync('.'), expected)) {
     throw new WalkedTreeMovedError();
   }
@@ -322,7 +321,7 @@ function chownCreatedInFactoryDirectory(
     enterDirectory(factoryDir, stat);
     chownCreatedInWorkingDirectory(stat, owner, sinceMs);
   } finally {
-    void host.chdir(origin);
+    host.moveProcess(origin);
   }
   if (isCreatedByRootSince(stat, sinceMs)) {
     chownIfCreatedByRoot(factoryDir, stat, owner, sinceMs);
@@ -365,7 +364,10 @@ export function chownToSudoUserOnExit(
   const handBack = (): void => {
     try {
       const home = getFactoryHome();
-      if (fs.statSync(home).uid !== sudoUser.uid) return;
+      // A home that does not exist has nothing to hand back.
+      if (fs.statSync(home, { throwIfNoEntry: false })?.uid !== sudoUser.uid) {
+        return;
+      }
       chownCreatedInFactoryDirectory(
         join(home, getFactoryDirName()),
         sudoUser,

@@ -26,7 +26,7 @@ export const StaticMessageList = React.memo(
     permissionToolIds,
     pendingPermissionToolIds,
   }: StaticMessageListProps) => (
-    <Static key={staticKey} items={units}>
+    <Static key={staticKey} items={units} style={{ maxWidth: headerWidth }}>
       {(unit) =>
         renderTranscriptUnit(unit, {
           contentWidth,

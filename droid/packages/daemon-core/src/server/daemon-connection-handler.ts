@@ -14,22 +14,33 @@ import {
   DaemonConnectionStatusNotificationParams,
   DaemonLogoutRequestSchema,
   MachineType,
+  DAEMON_AUTHENTICATE_PIPELINE_METHODS,
+  DEFLATE_RAW_ENCODING,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   FACTORY_PROTOCOL_VERSION,
   LEGACY_FACTORY_API_VERSION,
   JSONRPC_VERSION,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
 import {
   ClientRequestAttributionSchema,
+  DIRECT_DAEMON_REQUEST_SURFACE,
   JsonRpcBaseResponseSuccess,
   JsonRpcBaseResponseFailure,
   JsonRpcErrorCode,
   JsonRpcProtocolVersionMismatchErrorData,
   BaseResponseSuccess,
   BaseResponseFailure,
+  type ClientRequestAttribution,
+  type JsonRpcMessage,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { logException, logInfo, logWarn } from '@factory/logging';
+import {
+  logException,
+  logInfo,
+  logWarn,
+  runWithAttribution,
+} from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { OtelTracing, SpanName, SpanAttribute } from '@factory/logging/tracing';
 import {
@@ -47,6 +58,7 @@ import {
 import { releaseTripleOf } from '@factory/utils/daemon';
 import { inspectJsonRpcEnvelope } from '@factory/utils/protocol';
 
+import { isRemoteDesktopSupported } from '../desktop/remote-desktop';
 import {
   DaemonAuthVerificationUnavailableError,
   DaemonIdentityMismatchError,
@@ -54,6 +66,7 @@ import {
 import {
   getSharedSessionScope,
   isBroadcastVisibleToConnection,
+  isSharedSessionViewer,
 } from './auth/shared-session';
 import {
   authenticateUser,
@@ -61,14 +74,15 @@ import {
   verifyActAsGrantOrUnavailable,
 } from './auth/utils';
 import { parseEnvelope } from './envelope-helpers';
-import { isRemoteDesktopSupported } from '../desktop/remote-desktop';
 
+import type { DroidRegistry } from '../droid/droid-registry';
 import type { AuthedDaemonConnection } from './authed-daemon-connection';
 import type { DroidRequestHandler } from './handlers/droid-request-handler';
 import type { RequestDispatcher } from './request-dispatcher';
 import type {
   AuthGateConnection,
   AuthGateError,
+  BroadcastRecipientFilter,
   ConnectionCleanupHook,
   CreateAuthedDaemonConnectionParams,
   DaemonActAsReverifyFn,
@@ -77,9 +91,6 @@ import type {
   IAuthedDaemonConnection,
   UnauthedDaemonConnection,
 } from './types';
-import type { DroidRegistry } from '../droid/droid-registry';
-import type { SfWorkerRunParams } from '../software-factory/types';
-import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
 import type { RuntimeAuthConfig } from '@factory/runtime/auth';
 
 const AuthenticateRequestContextSchema = z
@@ -131,6 +142,12 @@ async function refreshFallbackFeatureFlags(): Promise<void> {
   await waitForFeatureFlagsRefresh();
 }
 
+/** What daemon-initiated work the daemon's own identity is asked for. */
+type HeadlessDispatchSubject =
+  | { type: 'automation'; automationId: string }
+  | { type: 'cron'; sessionId: string }
+  | { type: 'disk_reclaim' };
+
 export class DaemonConnectionHandler {
   private readonly authenticatedConnections = new WeakMap<
     AuthGateConnection,
@@ -142,6 +159,8 @@ export class DaemonConnectionHandler {
     Promise<{
       response: JsonRpcMessage | null;
       authenticatedConnection: AuthedDaemonConnection | null;
+      compressPayloads?: boolean;
+      pipeline?: DaemonAuthenticateRequest['params']['pipeline'];
     }>
   >();
 
@@ -160,6 +179,8 @@ export class DaemonConnectionHandler {
   private readonly droidHandler: DroidRequestHandler;
 
   private readonly cliVersion: string;
+
+  private readonly droidCommand: string;
 
   private readonly homeDir: string;
 
@@ -186,11 +207,21 @@ export class DaemonConnectionHandler {
    */
   private readonly actAsReverifyTimers = new Map<
     UnauthedDaemonConnection,
-    ReturnType<typeof setInterval>
+    {
+      timer: ReturnType<typeof setInterval>;
+      /** Runs the check now, outside the timer. */
+      reverifyNow: () => void;
+    }
   >();
 
   /** Guards against overlapping re-verify ticks on a slow backend. */
   private readonly actAsReverifyInFlight = new Set<UnauthedDaemonConnection>();
+
+  /**
+   * How many times {@link reverifySharedSession} ran, so an authentication
+   * can tell that one ran while it was verifying.
+   */
+  private sharedSessionReverifyCount = 0;
 
   private static readonly DEFAULT_ACT_AS_REVERIFY_INTERVAL_MS = 60 * 1000; // 1 minute
 
@@ -204,6 +235,7 @@ export class DaemonConnectionHandler {
   constructor(config: DaemonConnectionHandlerConfig) {
     this.droidRegistry = config.droidRegistry;
     this.cliVersion = config.cliVersion;
+    this.droidCommand = config.droidCommand;
     this.homeDir = config.homeDir;
     this.machineType = config.machineType ?? MachineType.Local;
     this.runtimeAuthConfig = config.runtimeAuthConfig;
@@ -231,7 +263,7 @@ export class DaemonConnectionHandler {
   }
 
   shutdown(): Promise<void> {
-    for (const timer of this.actAsReverifyTimers.values()) {
+    for (const { timer } of this.actAsReverifyTimers.values()) {
       clearInterval(timer);
     }
     this.actAsReverifyTimers.clear();
@@ -251,7 +283,7 @@ export class DaemonConnectionHandler {
 
   /**
    * A live connection whose identity may start daemon-initiated work
-   * (automations, Software Factory workers). Shared-session member
+   * (automations, disk reclaim). Shared-session member
    * connections never qualify: their authority is one session, and work
    * started on their behalf would be attributed to them.
    */
@@ -281,14 +313,24 @@ export class DaemonConnectionHandler {
     return registeredConnection;
   }
 
-  broadcastToAuthenticatedConnections(message: DaemonBroadcastMessage): void {
+  broadcastToAuthenticatedConnections(
+    message: DaemonBroadcastMessage,
+    isRecipient?: BroadcastRecipientFilter
+  ): void {
     const authenticatedConnections = this.getAuthenticatedConnections();
     if (authenticatedConnections.size === 0) {
       return;
     }
 
     for (const connection of authenticatedConnections) {
-      if (!isBroadcastVisibleToConnection(connection.user, message)) {
+      if (
+        (isRecipient && !isRecipient(connection)) ||
+        !isBroadcastVisibleToConnection(
+          connection.user,
+          message,
+          (sessionId) => this.droidRegistry.getSessionState(sessionId)?.tags
+        )
+      ) {
         continue;
       }
       try {
@@ -305,7 +347,10 @@ export class DaemonConnectionHandler {
   ): Promise<{ sessionId: string } | null> {
     const context: IAuthedDaemonConnection | null =
       this.getDispatchConnection() ??
-      (await this.buildHeadlessDispatchContext({ automationId }));
+      (await this.buildHeadlessDispatchContext({
+        type: 'automation',
+        automationId,
+      }));
     if (!context) {
       logWarn(
         '[Daemon] No usable authenticated identity, cannot dispatch automation run',
@@ -316,42 +361,93 @@ export class DaemonConnectionHandler {
       return null;
     }
 
-    return this.droidHandler.dispatchAutomationRun({
-      automationId,
-      context,
-      basePath,
+    // This entrypoint is the daemon scheduler, even when it borrows a live
+    // connection's credentials. The connection's UI is not the run's caller.
+    return await runWithAttribution(
+      { client: ClientType.Daemon, requestSurface: SessionOrigin.Automation },
+      () =>
+        this.droidHandler.dispatchAutomationRun({
+          automationId,
+          context,
+          basePath,
+        })
+    );
+  }
+
+  /**
+   * Start removing one idle ephemeral worktree from the filesystem `device`
+   * names, under disk pressure, as a connected client's identity or else the
+   * daemon's own, so an unattended computer reclaims too. Starts nothing
+   * when neither is usable: the pass needs an organization to look up pinned
+   * sessions in. Resolves once the identity is settled; the removal runs on
+   * with nothing waiting for it.
+   */
+  async reclaimIdleWorktree(
+    device: number,
+    isPressured: () => boolean
+  ): Promise<void> {
+    const context: IAuthedDaemonConnection | null =
+      this.getDispatchConnection() ??
+      (await this.buildHeadlessDispatchContext({ type: 'disk_reclaim' }));
+    if (!context) {
+      logWarn('[Daemon] No usable identity to reclaim idle worktrees', {
+        reason: 'no_usable_identity',
+      });
+      return;
+    }
+    void this.droidHandler.reclaimIdleWorktree(context, device, isPressured);
+  }
+
+  getCronWakeInMs(): number | null | undefined {
+    return this.droidHandler.getCronWakeInMs();
+  }
+
+  startCheckInTimers(): void {
+    this.droidHandler.startCheckInTimers();
+  }
+
+  async openCronSession(sessionId: string): Promise<boolean> {
+    if (this.droidRegistry.isSessionHostedElsewhere(sessionId)) return false;
+    const context = await this.buildHeadlessDispatchContext({
+      type: 'cron',
+      sessionId,
     });
+    if (!context) {
+      logWarn('[Daemon] No usable identity to open cron session', {
+        sessionId,
+      });
+      return false;
+    }
+    await this.droidHandler.connectedTargetSessionClient(context, sessionId);
+    // An ordinary load may succeed after another process won loop ownership.
+    return !this.droidRegistry.isSessionHostedElsewhere(sessionId);
   }
 
   /**
    * Builds a dispatch context from the daemon's own stored identity so
-   * automations and Software Factory workers run on headless machines with no
-   * Factory app / relay client attached. Connecting clients are already
+   * automations, cron sessions and disk reclaim run on headless machines with
+   * no Factory app / relay client attached. Connecting clients are already
    * required to match the daemon identity (see {@link authenticateUser}), so
    * dispatching as the daemon's own user is the same principal a live
    * connection would have provided. Returns null when the machine has no
    * usable stored credentials, preserving the legacy skip behavior.
    */
   private async buildHeadlessDispatchContext(
-    subject:
-      | { automationId: string }
-      | { workstreamId: string; changeId?: string }
+    subject: HeadlessDispatchSubject
   ): Promise<IAuthedDaemonConnection | null> {
     const user = await this.resolveDaemonDispatchUser(subject);
     if (!user) {
       return null;
     }
 
-    logInfo('[Daemon] Headless dispatch using daemon identity', {
-      ...subject,
-      type: 'automationId' in subject ? 'automation' : 'sf-worker',
-    });
+    logInfo('[Daemon] Headless dispatch using daemon identity', subject);
 
     return {
       user,
       connectionId: `headless-scheduler-${randomUUID()}`,
       caller: ClientType.Daemon,
       interactive: false,
+      peerOnThisMachine: true,
       sendMessage: () => {},
       isOpen: () => false,
       close: () => {},
@@ -362,15 +458,10 @@ export class DaemonConnectionHandler {
    * The daemon's own stored identity behind every headless dispatch: a
    * resolved user with an organization plus a usable credential, all from
    * one credential snapshot so a sign-in landing mid-read cannot pair one
-   * login's user with another's token. Shared by the dispatch paths and the
-   * availability probe so both ask the same question
-   * (`hasUsableDispatchIdentity`). Quiet by design when no subject is given:
-   * the probe runs every worker-pool cycle, and its failures report through
-   * the pool's own outage metric and log rather than a per-cycle dispatch
-   * log.
+   * login's user with another's token.
    */
   private async resolveDaemonDispatchUser(
-    subject?: { automationId: string } | { workstreamId: string }
+    subject: HeadlessDispatchSubject
   ): Promise<DaemonUser | null> {
     try {
       const snapshot = await getFreshCredentialSnapshot(this.runtimeAuthConfig);
@@ -390,35 +481,12 @@ export class DaemonConnectionHandler {
           : { token: token.token }),
       };
     } catch (error) {
-      if (subject) {
-        logWarn(
-          '[Daemon] Headless dispatch failed to resolve daemon identity',
-          {
-            ...subject,
-            type: 'automationId' in subject ? 'automation' : 'sf-worker',
-            cause: error,
-          }
-        );
-      }
+      logWarn('[Daemon] Headless dispatch failed to resolve daemon identity', {
+        ...subject,
+        cause: error,
+      });
       return null;
     }
-  }
-
-  /**
-   * Whether a Software Factory worker dispatch could start right now: a
-   * live authenticated connection to borrow, or the daemon's own stored
-   * identity. The worker pool asks before claiming, so a claim is never made
-   * that dispatch would only release again. This deliberately mirrors
-   * `dispatchSoftwareFactoryWorkerRun`'s context resolution instead of
-   * approximating it: `getAuthedUser` still resolves a user from a stored
-   * token that can no longer be refreshed, and dispatch cannot start a
-   * worker from that.
-   */
-  async hasUsableDispatchIdentity(): Promise<boolean> {
-    if (this.getDispatchConnection()) {
-      return true;
-    }
-    return (await this.resolveDaemonDispatchUser()) !== null;
   }
 
   async recordAutomationDispatchFailure(
@@ -461,29 +529,6 @@ export class DaemonConnectionHandler {
       context,
       basePath
     );
-  }
-
-  async dispatchSoftwareFactoryWorkerRun(
-    params: SfWorkerRunParams
-  ): Promise<{ sessionId: string } | null> {
-    const context =
-      this.getDispatchConnection() ??
-      (await this.buildHeadlessDispatchContext({
-        workstreamId: params.workstreamId,
-        ...(params.kind === 'change' ? { changeId: params.changeId } : {}),
-      }));
-    if (!context) {
-      logWarn(
-        '[Daemon] No usable authenticated identity, cannot dispatch Software Factory worker run',
-        {
-          value:
-            params.kind === 'change' ? params.changeId : params.workstreamId,
-        }
-      );
-      return null;
-    }
-
-    return this.droidHandler.dispatchSoftwareFactoryWorkerRun(params, context);
   }
 
   async handleMessage(
@@ -538,6 +583,8 @@ export class DaemonConnectionHandler {
           throw new MetaError('Invalid JSON-RPC message format');
         }
         const { envelope } = inspectJsonRpcEnvelope(messageObj);
+        authenticatedConnection.peerFactoryProtocolVersion =
+          envelope?.factoryProtocolVersion;
         if (envelope?.method === DaemonConnectionMethod.AUTHENTICATE) {
           logInfo(
             '[Daemon] Re-authentication attempt on already authenticated connection'
@@ -626,13 +673,22 @@ export class DaemonConnectionHandler {
       this.pendingAuthentications.set(connection, authenticationPromise);
 
       let newAuthedConnection: AuthedDaemonConnection | null = null;
+      let pipeline: DaemonAuthenticateRequest['params']['pipeline'];
       try {
         const result = await authenticationPromise;
         newAuthedConnection = result.authenticatedConnection;
+        if (newAuthedConnection) {
+          newAuthedConnection.peerFactoryProtocolVersion =
+            envelope?.factoryProtocolVersion;
+        }
 
         if (result.response) {
           if (newAuthedConnection) {
             newAuthedConnection.sendMessage(result.response);
+            if (result.compressPayloads) {
+              newAuthedConnection.enablePayloadCompression();
+            }
+            pipeline = result.pipeline;
           } else {
             throw new MetaError(
               'Authenticate request returned response without authenticated connection'
@@ -648,7 +704,31 @@ export class DaemonConnectionHandler {
       }
 
       if (newAuthedConnection) {
+        // Sent before the pipeline so a pipelined load_session, which can
+        // take as long as a worker spawn, does not hold back connection status.
         void this.sendConnectionStatusNotification(newAuthedConnection);
+        const authedConnection = newAuthedConnection;
+        await Promise.all(
+          (pipeline ?? []).map(async (request) => {
+            if (!authedConnection.isOpen()) return;
+            if (DAEMON_AUTHENTICATE_PIPELINE_METHODS.has(request.method)) {
+              await this.handleProtocolMessage(connection, request);
+            } else {
+              authedConnection.sendMessage(
+                DaemonConnectionHandler.buildResponse({
+                  type: 'response',
+                  id: request.id,
+                  error: {
+                    code: JsonRpcErrorCode.INVALID_REQUEST,
+                    message:
+                      'Method is not allowed in the authentication pipeline',
+                  },
+                }),
+                request.method
+              );
+            }
+          })
+        );
       }
       return;
     }
@@ -720,6 +800,8 @@ export class DaemonConnectionHandler {
       result: {
         userId: authenticatedConnection.user.userId,
         orgId: authenticatedConnection.user.orgId,
+        // A client resets size support on each authenticate reply.
+        supportsWorkstreamMachineSizes: true,
       },
     });
     authenticatedConnection.sendMessage(response);
@@ -785,6 +867,8 @@ export class DaemonConnectionHandler {
   ): Promise<{
     response: JsonRpcMessage | null;
     authenticatedConnection: AuthedDaemonConnection | null;
+    compressPayloads?: boolean;
+    pipeline?: DaemonAuthenticateRequest['params']['pipeline'];
   }> {
     const requestContext = AuthenticateRequestContextSchema.parse(request);
     const traceContext = requestContext._meta?.traceparent
@@ -814,6 +898,8 @@ export class DaemonConnectionHandler {
               result,
             }),
             authenticatedConnection,
+            compressPayloads: result.encoding === DEFLATE_RAW_ENCODING,
+            pipeline: validatedRequest.params.pipeline,
           };
         },
         {
@@ -936,8 +1022,10 @@ export class DaemonConnectionHandler {
       connectionId: requestedConnectionId,
       caller,
       metadata,
+      stampsRequestAttribution,
     } = request.params;
     const connectionId = requestedConnectionId ?? randomUUID();
+    const reverifyCountBefore = this.sharedSessionReverifyCount;
 
     logInfo('[Daemon] Daemon authenticate method called', {
       caller: caller ?? 'unknown',
@@ -956,6 +1044,9 @@ export class DaemonConnectionHandler {
       activeOrganizationId,
     });
 
+    if (!connection.isOpen())
+      throw new MetaError('Authentication connection closed');
+
     logInfo('[Daemon] User authenticated successfully', {
       userId: user.userId,
       orgId: user.orgId,
@@ -971,13 +1062,26 @@ export class DaemonConnectionHandler {
         ? { client: caller, sdk: metadata?.sdk }
         : { client: caller }
     );
+    // A stamping client names the caller on each request; its connection has
+    // no caller of its own. The direct-daemon marker is minted by network/relay
+    // RPC gates, not by the caller: missing fine-grained metadata on a
+    // recognized legacy product is NOT evidence of an unclassified client.
+    const requestAttribution: ClientRequestAttribution | undefined =
+      stampsRequestAttribution
+        ? undefined
+        : parsedRequestAttribution.success
+          ? parsedRequestAttribution.data
+          : connection.isExternalClientConnection && caller !== ClientType.SDK
+            ? {
+                client: ClientType.Daemon,
+                requestSurface: DIRECT_DAEMON_REQUEST_SURFACE,
+              }
+            : undefined;
     const authenticatedConnection = connection.createAuthenticatedConnection({
       user,
       connectionId,
       tracingMetadata: metadata?.tracing,
-      ...(parsedRequestAttribution.success && {
-        requestAttribution: parsedRequestAttribution.data,
-      }),
+      ...(requestAttribution && { requestAttribution }),
       caller,
       interactive,
     });
@@ -998,6 +1102,14 @@ export class DaemonConnectionHandler {
     const grant = actAsGrant ?? sharedSessionGrant;
     if (registeredConnection.user.operator && grant) {
       this.startActAsReverify(connection, registeredConnection, grant);
+      // A change pushed while this member was verifying found no connection
+      // to check, and may be newer than the role the verification read.
+      if (
+        getSharedSessionScope(registeredConnection.user) &&
+        this.sharedSessionReverifyCount !== reverifyCountBefore
+      ) {
+        this.actAsReverifyTimers.get(connection)?.reverifyNow();
+      }
     }
 
     void refreshFallbackFeatureFlags().catch((cause: unknown) => {
@@ -1010,6 +1122,12 @@ export class DaemonConnectionHandler {
       result: {
         userId: user.userId,
         orgId: user.orgId,
+        ...(request.params.acceptEncodings?.includes(DEFLATE_RAW_ENCODING) &&
+        registeredConnection.supportsPayloadCompression()
+          ? { encoding: DEFLATE_RAW_ENCODING }
+          : {}),
+        ...(request.params.pipeline ? { pipelined: true } : {}),
+        supportsWorkstreamMachineSizes: true,
       },
       authenticatedConnection: registeredConnection,
     };
@@ -1036,11 +1154,30 @@ export class DaemonConnectionHandler {
 
     const sharedSession = getSharedSessionScope(authenticatedConnection.user);
     let consecutiveUnavailable = 0;
-    const timer = setInterval(() => {
+    let isInFlightRequested = false;
+    /** Whether the check to run after the one in flight was requested; undefined for none. */
+    let isFollowUpRequested: boolean | undefined;
+    // A logout leaves the transport open for another login, which registers
+    // anew: a check that ends after that must leave the later login alone.
+    // The timer names this registration and is assigned once it exists.
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const isRegistered = (): boolean =>
+      this.actAsReverifyTimers.get(connection)?.timer === timer;
+    const reverify = (isRequested: boolean): void => {
       if (this.actAsReverifyInFlight.has(connection)) {
+        if (isRequested) {
+          // The check in flight may have read the backend before the change
+          // this request follows, so the request gets a check of its own.
+          isFollowUpRequested ??= true;
+        } else if (isInFlightRequested) {
+          // A requested check counts for nothing when it cannot reach the
+          // backend, so the timer's own check runs after it, as the timer's.
+          isFollowUpRequested = false;
+        }
         return;
       }
       this.actAsReverifyInFlight.add(connection);
+      isInFlightRequested = isRequested;
 
       // A member grant re-checks session membership on every tick; the scope
       // it returns must still be the one the connection was opened with.
@@ -1051,6 +1188,7 @@ export class DaemonConnectionHandler {
         ...(sharedSession && { sharedSessionScope: true }),
       })
         .then((result) => {
+          if (!isRegistered()) return;
           const scope = resolveSharedSessionScope(
             result,
             sharedSession !== undefined
@@ -1058,11 +1196,35 @@ export class DaemonConnectionHandler {
           if (scope?.sessionId !== sharedSession?.sessionId) {
             throw new MetaError('Re-verified grant scope changed');
           }
+          // Ownership and role are decided at every verify; the connection's
+          // scope is shared by reference with its user, so update it in place.
+          if (sharedSession && scope) {
+            if (scope.isOwner === undefined) delete sharedSession.isOwner;
+            else sharedSession.isOwner = scope.isOwner;
+            if (scope.role === undefined) delete sharedSession.role;
+            else sharedSession.role = scope.role;
+            // A viewer may hold nothing a member opened to write with, such
+            // as a terminal. Released on every viewer verdict, not only the
+            // one that demotes, so a release that failed is tried again.
+            if (isSharedSessionViewer(sharedSession)) {
+              try {
+                this.connectionCleanup?.(authenticatedConnection);
+              } catch (error) {
+                logException(
+                  error,
+                  '[Daemon] Connection cleanup hook failed for a viewer'
+                );
+              }
+            }
+          }
           consecutiveUnavailable = 0;
         })
         .catch((error: unknown) => {
+          if (!isRegistered()) return;
           if (error instanceof DaemonAuthVerificationUnavailableError) {
-            consecutiveUnavailable += 1;
+            // Only the timer's checks count toward the outage a member
+            // connection survives: a requested one adds no time to it.
+            if (!isRequested) consecutiveUnavailable += 1;
             logWarn(
               '[Daemon] Act-as grant re-verification could not reach backend',
               {
@@ -1100,17 +1262,47 @@ export class DaemonConnectionHandler {
           }
         })
         .finally(() => {
+          // Not for a connection the check above just dropped.
+          if (!isRegistered()) return;
           this.actAsReverifyInFlight.delete(connection);
+          const isNextRequested = isFollowUpRequested;
+          isFollowUpRequested = undefined;
+          if (isNextRequested !== undefined) reverify(isNextRequested);
         });
-    }, this.actAsReverifyIntervalMs);
+    };
 
-    this.actAsReverifyTimers.set(connection, timer);
+    timer = setInterval(() => reverify(false), this.actAsReverifyIntervalMs);
+    this.actAsReverifyTimers.set(connection, {
+      timer,
+      reverifyNow: () => reverify(true),
+    });
+  }
+
+  /**
+   * Re-verifies every member connection of a shared session now, so a role
+   * change or removal the backend just committed applies without waiting for
+   * each connection's timer, which stays as the fallback. Returns how many
+   * connections it asked about; their verdicts apply as they arrive.
+   */
+  reverifySharedSession(sessionId: string): number {
+    this.sharedSessionReverifyCount += 1;
+    // The backend reads a session id in any letter case.
+    const requestedSessionId = sessionId.toLowerCase();
+    let connections = 0;
+    for (const [connection, { reverifyNow }] of this.actAsReverifyTimers) {
+      const user = this.authenticatedConnections.get(connection)?.user;
+      const scope = user && getSharedSessionScope(user);
+      if (scope?.sessionId.toLowerCase() !== requestedSessionId) continue;
+      reverifyNow();
+      connections += 1;
+    }
+    return connections;
   }
 
   private stopActAsReverify(connection: UnauthedDaemonConnection): void {
-    const timer = this.actAsReverifyTimers.get(connection);
-    if (timer) {
-      clearInterval(timer);
+    const entry = this.actAsReverifyTimers.get(connection);
+    if (entry) {
+      clearInterval(entry.timer);
       this.actAsReverifyTimers.delete(connection);
     }
     this.actAsReverifyInFlight.delete(connection);
@@ -1174,10 +1366,21 @@ export class DaemonConnectionHandler {
       ]);
       const params: DaemonConnectionStatusNotificationParams = {
         supportsRequestCwd: true,
+        supportsMissionMachineEdits: true,
         supportsPullRequestRecords: true,
         supportsRemoteDesktop,
+        // Droid hosts run from this daemon's own binary, which enforces
+        // read-only side chats.
+        supportsReadOnlySideChats: true,
+        supportsSharedSessionSideChats: true,
+        supportsSessionPresence: true,
+        supportsMessageReactions: true,
+        supportsSharedSessionRename: true,
+        supportsThreadReplies: true,
+        supportsListeningPorts: !authenticatedConnection.user.operator,
         isDroidCLIInPath: true,
         droidCLIVersion: releaseTripleOf(this.cliVersion),
+        droidCommand: this.droidCommand,
         homedir: this.homeDir,
         platform,
         ...hostId,
@@ -1193,6 +1396,9 @@ export class DaemonConnectionHandler {
       };
 
       authenticatedConnection.sendMessage(notification);
+      // After the status, so a reconnecting client knows the daemon before
+      // it learns how its session copies went.
+      this.droidHandler.replaySessionTransferProgress(authenticatedConnection);
 
       logInfo('[Daemon] Connection status notification sent');
     } catch (error) {

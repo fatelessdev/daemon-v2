@@ -1,4 +1,5 @@
 import { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
+import { GITHUB_COPILOT_INTEGRATION_ID } from '@factory/utils/llm';
 
 import { ConnectedAccountCredentialProvider } from './connected-accounts/provider';
 import { chatGptPlanCredentialProvider } from './openai/chatgpt-plan/provider';
@@ -13,6 +14,27 @@ const LEASED_CREDENTIAL_PROVIDERS_BY_SOURCE: Readonly<
   [CustomModelCredentialSource.OpenRouterAccount]:
     new ConnectedAccountCredentialProvider({
       credentialSource: CustomModelCredentialSource.OpenRouterAccount,
+    }),
+  [CustomModelCredentialSource.GitHubCopilotPlan]:
+    new ConnectedAccountCredentialProvider({
+      credentialSource: CustomModelCredentialSource.GitHubCopilotPlan,
+      // Copilot does not document the native `tool_search` tool, so Copilot
+      // models keep ToolSearch as an ordinary function tool.
+      supportsClientToolSearch: false,
+      extraHeaders: { 'Copilot-Integration-Id': GITHUB_COPILOT_INTEGRATION_ID },
+    }),
+  [CustomModelCredentialSource.VercelAiGatewayAccount]:
+    new ConnectedAccountCredentialProvider({
+      credentialSource: CustomModelCredentialSource.VercelAiGatewayAccount,
+      // App attribution: the AI Gateway credits these requests to Factory.
+      extraHeaders: {
+        'http-referer': 'https://factory.ai',
+        'x-title': 'Factory',
+      },
+      // Sign in with Vercel tokens span every team the person belongs to,
+      // and the AI Gateway answers 401 unless a request names the team.
+      leaseHeaders: ({ team }): Record<string, string> =>
+        team ? { 'x-vercel-ai-gateway-team': team } : {},
     }),
 };
 

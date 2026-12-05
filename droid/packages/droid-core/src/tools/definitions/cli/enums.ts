@@ -28,9 +28,38 @@ export enum ExecuteRiskAudience {
   Classifier = 'classifier',
 }
 
+/** Why `droid analytics readiness store` kept a report off Factory. */
+export enum ReadinessReportNotUploadedReason {
+  DisabledBySetting = 'disabled_by_setting',
+  Declined = 'declined',
+  ConsentUnavailable = 'consent_unavailable',
+  Airgap = 'airgap',
+  UploadFailed = 'upload_failed',
+}
+
 /** Session kinds accepted by the SearchSessions tool. */
 export enum SearchSessionsScope {
   Root = 'root',
   All = 'all',
   Subagent = 'subagent',
+}
+
+/** The admission outcome of a `droid session compress` request. */
+export enum SessionCompressStatus {
+  /** The request is pending; it can go unserved. */
+  Scheduled = 'scheduled',
+  /** Nothing was scheduled; `reason` says why. */
+  Rejected = 'rejected',
+}
+
+/** Why a `droid session compress` request was not scheduled. */
+export enum SessionCompressRejectionReason {
+  /** The recorded usage is under the guard floor of the limit. */
+  BelowFloor = 'below_floor',
+  /** The accrual guard refused the request. */
+  RecentlyCompressed = 'recently_compressed',
+  /** A compaction of this session is already running. */
+  Compressing = 'compressing',
+  /** No usage is recorded for this session. */
+  UsageUnknown = 'usage_unknown',
 }

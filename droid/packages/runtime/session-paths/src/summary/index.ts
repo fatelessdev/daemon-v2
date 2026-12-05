@@ -1,12 +1,25 @@
 import fs from 'fs';
+import path from 'path';
+
+import { writeFileSync as writeFileAtomicSync } from 'atomically';
 
 import { SessionSummaryEventSchema } from '@factory/common/session/summary';
 import { escapeJsonLineSeparators } from '@factory/droid-sdk-core/protocol/shared';
+import { isSharingViolationErrno } from '@factory/utils/errors/errorCode';
 import { hasLegacySessionTitle } from '@factory/utils/session';
+import { sleep } from '@factory/utils/time';
 
-import { SummaryTypeSchema } from './schemas';
-import { withFileLockSync, withFileLockSyncSection } from '../../../auth/src';
+import {
+  withFileLockSync,
+  withFileLockSyncSection,
+} from '../../../file-lock/src';
 import { SessionPathReadError } from '../errors';
+import {
+  mayContainJsonString,
+  parseTranscriptRecord,
+  visitTranscriptRecordBuffersFromHandle,
+} from '../transcript';
+import { SummaryTypeSchema } from './schemas';
 
 import type {
   SessionSummaryMutator,
@@ -14,11 +27,123 @@ import type {
   SessionSummaryRewriteResult,
 } from '../types';
 
+const SESSION_START_TOKEN = Buffer.from('"session_start"');
+/** A summary line fits in this, so most files cost one small read. */
+const SESSION_START_FIRST_READ_BYTES = 4096;
+/**
+ * Bounded async retry budget when a sharing violation (`EPERM`/`EBUSY`/`EACCES`)
+ * blocks atomic replacement (for example, an in-process or external Windows
+ * reader holding the transcript handle open). Exceeds `readTranscriptAdmission`'s
+ * 5s read deadline and matches `atomically`'s async default timeout.
+ */
+const ASYNC_REPLACE_RETRY_BUDGET_MS = 7_500;
+const ASYNC_REPLACE_RETRY_INITIAL_DELAY_MS = 15;
+const ASYNC_REPLACE_RETRY_MAX_DELAY_MS = 100;
+
+const RETRY_REPLACE = Symbol('retry-replace');
+
+const pendingSummaryRewrites = new Map<string, Promise<void>>();
+
+function normalizeSummaryRewriteKey(sessionPath: string): string {
+  const resolved = path.resolve(sessionPath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Serializes in-process async summary rewrites for the same transcript path in
+ * arrival order so a rewrite yielding on a sharing violation cannot be
+ * overtaken and overwritten by a later rewrite on the same file.
+ */
+function enqueueSummaryRewrite<T>(
+  sessionPath: string,
+  operation: () => Promise<T>
+): Promise<T> {
+  const key = normalizeSummaryRewriteKey(sessionPath);
+  const previous = pendingSummaryRewrites.get(key) ?? Promise.resolve();
+  const result = previous.then(operation);
+  const tail = result.then(
+    () => undefined,
+    () => undefined
+  );
+  pendingSummaryRewrites.set(key, tail);
+  void tail.then(() => {
+    if (pendingSummaryRewrites.get(key) === tail) {
+      pendingSummaryRewrites.delete(key);
+    }
+  });
+  return result;
+}
+
+type ReplaceRetry = {
+  retry: typeof RETRY_REPLACE;
+  error: unknown;
+};
+
+function isReplaceRetry(
+  value: SessionSummaryRewriteResult | ReplaceRetry | undefined
+): value is ReplaceRetry {
+  return (
+    value !== undefined && 'retry' in value && value.retry === RETRY_REPLACE
+  );
+}
+
+/**
+ * The line's record when it is a `session_start` one. Lines that cannot spell
+ * the type, which a unicode escape always can, are skipped unparsed, and the
+ * parsed type decides, so the text inside a message never passes for a
+ * summary. A line that does not parse is skipped without a log: the parse
+ * error can quote the line, and a summary line holds the session title.
+ */
+function parseSessionStartLine(line: Buffer): { record: unknown } | undefined {
+  if (!mayContainJsonString(line, SESSION_START_TOKEN)) return undefined;
+  const record = parseTranscriptRecord(line);
+  return SummaryTypeSchema.safeParse(record).success ? { record } : undefined;
+}
+
+/**
+ * The transcript's summary as stored: its first `session_start` record, past
+ * any blank, unparseable, or other-typed line ahead of it. Undefined when the
+ * file holds none, which is what makes a file not a loadable session. The
+ * record is returned unvalidated, and fs errors propagate.
+ */
+export async function readSessionStartRecord(
+  sessionPath: string
+): Promise<{ record: unknown } | undefined> {
+  const handle = await fs.promises.open(sessionPath, 'r');
+  try {
+    let found: { record: unknown } | undefined;
+    await visitTranscriptRecordBuffersFromHandle(
+      handle,
+      (line) => {
+        found = parseSessionStartLine(line);
+        return found === undefined;
+      },
+      { firstReadBytes: SESSION_START_FIRST_READ_BYTES }
+    );
+    return found;
+  } finally {
+    await handle.close();
+  }
+}
+
 function rewriteLocked(
   sessionPath: string,
   mutate: SessionSummaryMutator,
-  options: SessionSummaryRewriteOptions
-): SessionSummaryRewriteResult | undefined {
+  options: SessionSummaryRewriteOptions,
+  yieldOnSharingViolation: false
+): SessionSummaryRewriteResult | undefined;
+function rewriteLocked(
+  sessionPath: string,
+  mutate: SessionSummaryMutator,
+  options: SessionSummaryRewriteOptions,
+  yieldOnSharingViolation: true
+): SessionSummaryRewriteResult | ReplaceRetry | undefined;
+function rewriteLocked(
+  sessionPath: string,
+  mutate: SessionSummaryMutator,
+  options: SessionSummaryRewriteOptions,
+  yieldOnSharingViolation: boolean
+): SessionSummaryRewriteResult | ReplaceRetry | undefined {
   const earlyStats = options.readStats?.(sessionPath);
   const lines = fs.readFileSync(sessionPath, 'utf-8').split('\n');
   let firstLine = -1;
@@ -57,7 +182,23 @@ function rewriteLocked(
     ? earlyStats
     : fs.statSync(sessionPath);
   lines[firstLine] = escapeJsonLineSeparators(JSON.stringify(next));
-  fs.writeFileSync(sessionPath, lines.join('\n'));
+  // A flushed copy takes the file's place: a reader holding the transcript
+  // open (a daemon answering from a row and flushing it) keeps every byte it
+  // read, which a rewrite in place would truncate under it. On the async path,
+  // disable synchronous retries (`timeout: 0`) so a Windows sharing violation
+  // releases the lock and yields to let in-process readers close their handles.
+  try {
+    writeFileAtomicSync(
+      sessionPath,
+      lines.join('\n'),
+      yieldOnSharingViolation ? { timeout: 0 } : undefined
+    );
+  } catch (error) {
+    if (yieldOnSharingViolation && isSharingViolationErrno(error)) {
+      return { retry: RETRY_REPLACE, error };
+    }
+    throw error;
+  }
   options.afterWrite?.(next, originalStats);
   return {
     summary: next,
@@ -71,6 +212,7 @@ function rewriteLocked(
 
 /**
  * Read, mutate and replace a summary under the existing transcript append lock.
+ * The transcript is replaced by a flushed copy, never rewritten in place.
  * Returning undefined from mutate leaves the file untouched. The critical
  * section is synchronous, including the caller's metadata handling or moves.
  */
@@ -80,17 +222,41 @@ export function rewriteSessionSummaryLine(
   options: SessionSummaryRewriteOptions = {}
 ): SessionSummaryRewriteResult | undefined {
   return withFileLockSync(`${sessionPath}.events.lock`, () =>
-    rewriteLocked(sessionPath, mutate, options)
+    rewriteLocked(sessionPath, mutate, options, false)
   );
 }
 
-/** Wait asynchronously for the same lock, without yielding while holding it. */
+/**
+ * Wait asynchronously for the same lock, without yielding while holding it.
+ * When replacing the transcript hits a sharing violation (such as an active
+ * Windows reader holding the file open in the same process), releases the
+ * append lock, yields with bounded backoff so readers can close and concurrent
+ * appenders do not stall, then re-reads and retries under the lock. In-process
+ * calls targeting the same transcript path execute in arrival order across
+ * retries without holding the append lock while waiting.
+ */
 export function rewriteSessionSummaryLineAsync(
   sessionPath: string,
   mutate: SessionSummaryMutator,
   options: SessionSummaryRewriteOptions = {}
 ): Promise<SessionSummaryRewriteResult | undefined> {
-  return withFileLockSyncSection(`${sessionPath}.events.lock`, () =>
-    rewriteLocked(sessionPath, mutate, options)
-  );
+  return enqueueSummaryRewrite(sessionPath, async () => {
+    const deadline = Date.now() + ASYNC_REPLACE_RETRY_BUDGET_MS;
+    let delayMs = ASYNC_REPLACE_RETRY_INITIAL_DELAY_MS;
+    for (;;) {
+      const outcome = await withFileLockSyncSection(
+        `${sessionPath}.events.lock`,
+        () => rewriteLocked(sessionPath, mutate, options, true)
+      );
+      if (!isReplaceRetry(outcome)) {
+        return outcome;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        throw outcome.error;
+      }
+      await sleep(Math.min(delayMs, remainingMs));
+      delayMs = Math.min(delayMs * 2, ASYNC_REPLACE_RETRY_MAX_DELAY_MS);
+    }
+  });
 }

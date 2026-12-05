@@ -1,17 +1,21 @@
-import { logException, logWarn } from '@factory/logging';
+import os from 'os';
 
+import { UpdateComputerRequestSchema } from '@factory/common/api/v0/computers';
+import { logException, logWarn } from '@factory/logging';
+import { isByomProvider } from '@factory/utils/computers';
+
+import { getHostIdentityService } from '../../host/src';
 import {
   ComputerRegistrationClearedReason,
   ComputerRegistrationReconcileStatus,
 } from './enums';
-import { getHostIdentityService } from '../../host/src';
 
+import type { HostIdentityAuthContext } from '../../host/src';
 import type {
   ReconcileComputerRegistrationParams,
   ReconcileComputerRegistrationResult,
   RegisteredHostIdentity,
 } from './types';
-import type { HostIdentityAuthContext } from '../../host/src';
 import type { Computer } from '@factory/common/api/v0/computers';
 import type { ResolvedHostIdentity } from '@factory/droid-sdk-core/protocol/host';
 
@@ -22,11 +26,63 @@ export function hasComputerRegistration(
   return hostIdentity?.computerRegistration !== undefined;
 }
 
+/**
+ * Whether the backend binds a computer to a host other than `hostId`. A
+ * computer the backend binds to no host is not in conflict with any.
+ */
+export function hasHostConflict(
+  computer: Pick<Computer, 'hostId'>,
+  hostId: string
+): boolean {
+  return Boolean(computer.hostId) && computer.hostId !== hostId;
+}
+
 /** Clear local computer registration while preserving the stable host identity. */
 export async function clearLocalComputerRegistration(
   authContext: HostIdentityAuthContext
 ): Promise<void> {
   await getHostIdentityService().removeComputerRegistration(authContext);
+}
+
+/**
+ * Returns the daemon's current OS username when a BYOM computer's stored
+ * `remoteUser` is missing or stale. Returns undefined for non-BYOM computers,
+ * when the stored username already matches, or when the local username cannot
+ * be resolved or fails request validation.
+ */
+export function resolveByomRemoteUserUpdate(
+  computer: Pick<Computer, 'providerType' | 'remoteUser'>
+): string | undefined {
+  if (!isByomProvider(computer.providerType)) {
+    return undefined;
+  }
+
+  let currentUser: string;
+  try {
+    currentUser = os.userInfo().username;
+  } catch (error) {
+    logWarn(
+      '[computer] Failed to resolve current OS username for remoteUser sync',
+      { cause: error }
+    );
+    return undefined;
+  }
+
+  if (computer.remoteUser === currentUser) {
+    return undefined;
+  }
+
+  const parsed = UpdateComputerRequestSchema.safeParse({
+    remoteUser: currentUser,
+  });
+  if (!parsed.success) {
+    logWarn('[computer] Current OS username is invalid for remoteUser sync', {
+      reason: currentUser.length === 0 ? 'empty' : 'too_long',
+    });
+    return undefined;
+  }
+
+  return parsed.data.remoteUser;
 }
 
 /**
@@ -105,7 +161,7 @@ export async function reconcileComputerRegistration({
         hostIdentity,
       };
     }
-  } else if (computer.hostId !== hostIdentity.hostId) {
+  } else if (hasHostConflict(computer, hostIdentity.hostId)) {
     logWarn('Backend computer hostId conflicts with local host identity', {
       computerId,
     });

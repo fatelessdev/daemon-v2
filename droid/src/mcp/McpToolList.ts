@@ -11,11 +11,12 @@ import { ZodError } from 'zod';
 import { logWarn } from '@factory/logging';
 
 import { createMcpOutputSchemaValidator } from '@/mcp/clients/shared';
-import { McpToolListRejection } from '@/mcp/enums';
+import { McpPersistedCacheScope, McpToolListRejection } from '@/mcp/enums';
 import { McpInvalidToolListError } from '@/mcp/errors';
 import { LenientListToolsResultSchema } from '@/mcp/schema';
 import type {
   McpDeadlineRequestOptions,
+  McpCatalogFreshness,
   McpToolList,
   SkippedMcpTool,
 } from '@/mcp/types';
@@ -256,12 +257,32 @@ async function requestModernToolList(
   client: Client,
   serverName: string,
   timeoutMs: number
-): Promise<Tool[]> {
+): Promise<{ tools: Tool[]; freshness: McpCatalogFreshness }> {
   try {
+    let freshness: McpCatalogFreshness = {
+      cacheable: false,
+      cacheScope: McpPersistedCacheScope.Private,
+      receivedAt: Date.now(),
+      ttlMs: 0,
+      expiresAtMonotonicMs: performance.now(),
+    };
     const result = await withMcpRequestDeadline({ timeoutMs }, (request) =>
-      client.listTools(undefined, { cacheMode: 'bypass', ...request })
+      client.listTools(undefined, {
+        cacheMode: 'bypass',
+        ...request,
+        onCacheMetadata: (metadata) => {
+          freshness = {
+            ...metadata,
+            receivedAt: Date.now(),
+            ttlMs: Math.max(
+              0,
+              Math.floor(metadata.expiresAtMonotonicMs - performance.now())
+            ),
+          };
+        },
+      })
     );
-    return result.tools;
+    return { tools: result.tools, freshness };
   } catch (error) {
     // The SDK rejects the whole listing, so none of the server's tools are
     // available until the server is fixed.
@@ -291,8 +312,18 @@ export async function requestMcpToolList(
   { serverName, timeoutMs }: { serverName: string; timeoutMs: number }
 ): Promise<McpToolList> {
   if (client.getProtocolEra() === 'modern') {
-    const tools = await requestModernToolList(client, serverName, timeoutMs);
-    return { client, tools, ...callDefinitionsFor(client, tools) };
+    const { tools, freshness } = await requestModernToolList(
+      client,
+      serverName,
+      timeoutMs
+    );
+    if (new Set(tools.map((tool) => tool.name)).size !== tools.length) {
+      throw new McpInvalidToolListError(
+        serverName,
+        McpToolListRejection.InvalidResult
+      );
+    }
+    return { client, tools, freshness, ...callDefinitionsFor(client, tools) };
   }
 
   const legacy = await withMcpRequestDeadline({ timeoutMs }, (request) =>

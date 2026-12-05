@@ -36,6 +36,12 @@ export const PremServiceAccountDeletionStepRequestSchema = z.discriminatedUnion(
       .strip(),
     z
       .object({
+        step: z.literal('api_keys'),
+        ...serviceAccountDeletionTargetSchema,
+      })
+      .strip(),
+    z
+      .object({
         step: z.literal('git_credentials'),
         ...serviceAccountDeletionTargetSchema,
       })

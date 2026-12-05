@@ -10,8 +10,11 @@ import type { TranscriptionModelConfig } from './types';
 import type { InferenceRegion } from '@factory/common/shared';
 import type { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 
-export { DEFAULT_TRANSCRIPTION_MODEL_ID } from './constants';
-export type { TranscriptionModelConfig } from './types';
+export {
+  DEFAULT_TRANSCRIPTION_MODEL_ID,
+  SUPPORTED_AUDIO_MIME_TYPES,
+  SUPPORTED_AUDIO_EXTENSIONS,
+} from './constants';
 
 const TRANSCRIPTION_MODEL_IDS: ReadonlySet<string> = new Set(
   Object.values(TranscriptionModelId)

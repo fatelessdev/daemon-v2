@@ -19,9 +19,12 @@ import {
   McpCatalogPrewarmServerOutcome,
   McpCatalogPrewarmServerSkipReason,
   McpCatalogPrewarmSkipReason,
+  McpCatalogWriteResult,
 } from '@/mcp/enums';
 import {
   digestMcpCatalog,
+  isMcpCatalogFresh,
+  isPersistableMcpFreshness,
   McpCatalogStore,
   mcpCatalogKey,
   mcpProtocolEraKey,
@@ -138,8 +141,8 @@ interface Prewarm {
  * terminated and the connection closed: the catalog and the warm socket are
  * all this leaves behind. No OAuth driver is attached, so a server that
  * answers 401 fails here and is left to the session that can authenticate.
- * Resolves undefined, leaving the file as it is, when a catalog for `key`
- * was persisted while this connected.
+ * Reports a skip when another session persisted first or the fetched catalog
+ * cannot be persisted.
  */
 async function warmServer({
   prewarm: { store, cwd, protocolEras, eraNegotiation },
@@ -153,7 +156,7 @@ async function warmServer({
   serverName: string;
   config: RemoteMcpServerConfig;
   headers: Record<string, string> | undefined;
-}): Promise<number | undefined> {
+}): Promise<number | McpCatalogPrewarmServerSkipReason> {
   const logger = createMcpLogger('McpCatalogPrewarm', { name: serverName });
   const { client, transport } = await initializeHttpClient({
     serverArgs: {
@@ -176,21 +179,32 @@ async function warmServer({
     eraNegotiation: eraNegotiation(config),
   });
   try {
-    const { tools } = await requestMcpToolList(client, {
+    const { tools, freshness } = await requestMcpToolList(client, {
       serverName,
       timeoutMs: getMcpListToolsTimeoutMs(),
     });
-    // A session may have settled this server and persisted its own list
-    // while the prewarm was connecting; that list is the newer one.
-    if ((await store.read(key)) !== undefined) {
-      return undefined;
+    // A session may have persisted a newer list while this connected. An
+    // ineligible modern listing still reaches write, which removes the file.
+    const existing = await store.read(key);
+    if (
+      existing &&
+      (!freshness ||
+        (isPersistableMcpFreshness(freshness) &&
+          isMcpCatalogFresh(freshness) &&
+          existing.freshness !== undefined &&
+          existing.freshness.receivedAt > freshness.receivedAt))
+    ) {
+      return McpCatalogPrewarmServerSkipReason.AlreadyPersisted;
     }
-    store.write(key, {
+    const persisted = store.write(key, {
       serverName,
       digest: digestMcpCatalog(tools),
       tools,
+      freshness,
     });
-    return tools.length;
+    return persisted === McpCatalogWriteResult.Persisted
+      ? tools.length
+      : McpCatalogPrewarmServerSkipReason.NotPersisted;
   } finally {
     // A stateful server would otherwise hold this session until its idle
     // expiry; the session a worker opens next is its own. The SDK sends
@@ -248,6 +262,7 @@ async function prewarmServer({
     headers = resolveMcpSecretReferences({
       serverName,
       values: config.headers,
+      plugin: config.plugin,
     });
   } catch {
     return skipped(McpCatalogPrewarmServerSkipReason.SecretUnresolved);
@@ -291,8 +306,8 @@ async function prewarmServer({
       config,
       headers,
     });
-    if (toolCount === undefined) {
-      return skipped(McpCatalogPrewarmServerSkipReason.AlreadyPersisted);
+    if (typeof toolCount !== 'number') {
+      return skipped(toolCount);
     }
     return {
       serverName,

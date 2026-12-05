@@ -23,12 +23,14 @@ import { ToolAbortError } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 
+import { isInSideChat } from '@/agent/turnContext';
 import { getSandboxService } from '@/services/SandboxService';
 import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import {
   CliClientToolDependencies,
   CliClientSpecificToolDependencies,
 } from '@/tools/types';
+import { RIPGREP_DEFAULTS } from '@/utils/constants';
 import { queueDynamicContext } from '@/utils/dynamicContextDiscovery';
 import { RipgrepFailure, RipgrepOutput } from '@/utils/enums';
 import { RipgrepError } from '@/utils/errors';
@@ -37,6 +39,8 @@ import {
   formatRipgrepDiagnosticsReminder,
   formatSecretRedactionReminder,
 } from '@/utils/systemReminderUtils';
+
+const MAX_BUFFER_LABEL = `${RIPGREP_DEFAULTS.MAX_BUFFER / (1024 * 1024)} MB`;
 
 type GrepContentLine = z.infer<typeof grepContentLineSchema>;
 // The direct call renders text in ripgrep's own format; a program receives
@@ -199,8 +203,12 @@ export class GrepSearchCliExecutor implements ClientToolExecutor<
     ]);
 
     try {
-      // Build ripgrep command based on options
-      const grepArgs = [];
+      // Build ripgrep command based on options. An inherited ripgrep config
+      // can add `--pre`, which runs a program on every searched file, so a
+      // side chat ignores it.
+      const isSideChat =
+        dependencies.sessionExecutionContext?.isSideChat ?? isInSideChat();
+      const grepArgs = isSideChat ? ['--no-config'] : [];
 
       // Content comes back as records whatever the caller: text has no
       // framing, so neither scrubbing nor an overflow cut can see where a
@@ -248,8 +256,8 @@ export class GrepSearchCliExecutor implements ClientToolExecutor<
         grepArgs.push('--type', mappedType);
       }
 
-      if (options.glob_pattern) {
-        grepArgs.push('--glob', options.glob_pattern);
+      for (const glob of [options.glob_pattern ?? []].flat()) {
+        if (glob) grepArgs.push('--glob', glob);
       }
 
       // Auto-enable multiline mode when pattern contains literal newline characters.
@@ -351,12 +359,29 @@ export class GrepSearchCliExecutor implements ClientToolExecutor<
       }
 
       // Use the shared executeRipgrep function (uses 20MB default maxBuffer from grep-utils)
-      const { stdout, stderr } = await executeRipgrep(grepArgs, cwd, {
-        positional: [pattern, targetPath],
-        timeout: 30000,
-        output,
-      });
+      const { stdout, stderr, truncated } = await executeRipgrep(
+        grepArgs,
+        cwd,
+        {
+          positional: [pattern, targetPath],
+          timeout: 30000,
+          output,
+        }
+      );
       const diagnostics = formatRipgrepDiagnosticsReminder(stderr);
+
+      // A program takes the list as complete, where a reader sees the
+      // notice beside the text: a cut list is refused with the remedy.
+      if (dependencies.programmaticExecution && truncated) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: true,
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+          llmError: `Grep matched more than the ${MAX_BUFFER_LABEL} ripgrep buffer holds, so the list would be incomplete. Narrow the pattern or path, add type or glob_pattern, or lower head_limit.`,
+          userError: `Grep results exceeded the ${MAX_BUFFER_LABEL} output buffer`,
+        };
+        return;
+      }
 
       // Every record is scrubbed before the limit cuts the result: a rule can
       // need a later record (a key's closing marker) to recognise an earlier

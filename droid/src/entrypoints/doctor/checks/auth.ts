@@ -18,6 +18,7 @@ import {
   type DiagnosticContext,
   type DiagnosticResult,
 } from '@factory/runtime/diagnostics';
+import { assertNever } from '@factory/utils/errors';
 
 import { Env } from '@/entrypoints/bootstrap/effect/services';
 import {
@@ -30,6 +31,7 @@ import {
   toMillis,
 } from '@/entrypoints/doctor/probe';
 import { AuthProbe, DoctorHost } from '@/entrypoints/doctor/services';
+import commonEn from '@/i18n/locales/en/common.json';
 
 import type { AuthIdentity, RuntimeAuthConfig } from '@factory/runtime/auth';
 
@@ -50,6 +52,44 @@ function toIsoString(date: Date): string {
   return DateTime.formatIso(DateTime.fromDateUnsafe(date));
 }
 
+// Connectivity can guide a retry, but it cannot distinguish a 5xx identity
+// response from an identity request that got no response.
+const UNVALIDATED_API_KEY: Record<
+  FactoryApiReachability,
+  Pick<DiagnosticResult, 'detail' | 'remediation'>
+> = {
+  [FactoryApiReachability.Unreachable]: {
+    detail:
+      'FACTORY_API_KEY could not be validated because the Factory API is unreachable',
+    remediation:
+      'Resolve the Factory API connectivity failure above, then run `droid doctor` again.',
+  },
+  [FactoryApiReachability.Degraded]: {
+    detail:
+      'FACTORY_API_KEY validation was inconclusive because the Factory API returned a server error',
+    remediation:
+      'Retry after the Factory API service recovers before replacing the API key.',
+  },
+  [FactoryApiReachability.Unverified]: {
+    detail:
+      'FACTORY_API_KEY validation was inconclusive because the Factory API URL uses plain HTTP, so a proxy or other intermediary could have sent the response instead of the Factory API',
+    remediation:
+      'Before replacing the API key, check that the Factory API URL points to your deployment and that no proxy intercepts requests to that URL.',
+  },
+  [FactoryApiReachability.Unknown]: {
+    detail:
+      'FACTORY_API_KEY validation was inconclusive because connectivity was not checked',
+    remediation:
+      'Run `droid doctor` with connectivity checks before replacing the API key.',
+  },
+  [FactoryApiReachability.Reachable]: {
+    detail:
+      'FACTORY_API_KEY could not be validated because the Factory API identity service was unavailable',
+    remediation:
+      'Run `droid doctor` again before replacing the API key; the key was not rejected.',
+  },
+};
+
 function describeIdentity({
   identity,
   credentialSource,
@@ -65,11 +105,10 @@ function describeIdentity({
   label: string;
   durationMs: number;
 }): DiagnosticResult {
+  const base = { id, category: DoctorCategory.Auth, label, durationMs };
   if (identity.authenticated) {
     return {
-      id,
-      category: DoctorCategory.Auth,
-      label,
+      ...base,
       status: DiagnosticStatus.Pass,
       detail:
         identity.user.authority === 'customer-prem'
@@ -77,52 +116,46 @@ function describeIdentity({
           : identity.user.email
             ? `authenticated as ${maskEmail(identity.user.email)} via ${credentialSource}`
             : `authenticated to Factory via ${credentialSource}`,
-      durationMs,
     };
   }
 
-  if (identity.reason === AuthFailureReason.InvalidApiKey) {
-    if (factoryApiReachability !== FactoryApiReachability.Reachable) {
+  const reachable = factoryApiReachability === FactoryApiReachability.Reachable;
+  // A reachable Factory API that did not vouch for the key fails the check.
+  const status = reachable ? DiagnosticStatus.Fail : DiagnosticStatus.Warn;
+  switch (identity.reason) {
+    case AuthFailureReason.Unauthenticated:
       return {
-        id,
-        category: DoctorCategory.Auth,
-        label,
+        ...base,
         status: DiagnosticStatus.Warn,
-        detail:
-          factoryApiReachability === FactoryApiReachability.Unreachable
-            ? 'FACTORY_API_KEY could not be validated because the Factory API is unreachable'
-            : factoryApiReachability === FactoryApiReachability.Degraded
-              ? 'FACTORY_API_KEY validation was inconclusive because the Factory API returned a server error'
-              : 'FACTORY_API_KEY validation was inconclusive because connectivity was not checked',
-        remediation:
-          factoryApiReachability === FactoryApiReachability.Unreachable
-            ? 'Resolve the Factory API connectivity failure above, then run `droid doctor` again.'
-            : factoryApiReachability === FactoryApiReachability.Degraded
-              ? 'Retry after the Factory API service recovers before replacing the API key.'
-              : 'Run `droid doctor` with connectivity checks before replacing the API key.',
-        durationMs,
+        detail: 'no usable credentials found (not logged in)',
+        remediation: 'Run `droid` and complete the login flow.',
       };
-    }
-    return {
-      id,
-      category: DoctorCategory.Auth,
-      label,
-      status: DiagnosticStatus.Fail,
-      detail: 'FACTORY_API_KEY is set but the Factory API rejected it',
-      remediation:
-        'Generate a new API key in the Factory app, or unset FACTORY_API_KEY to use browser login instead.',
-      durationMs,
-    };
+    case AuthFailureReason.InvalidApiKey:
+      if (reachable) {
+        return {
+          ...base,
+          status: DiagnosticStatus.Fail,
+          detail: 'FACTORY_API_KEY is set but the Factory API rejected it',
+          remediation:
+            'Generate a new API key in the Factory app, or unset FACTORY_API_KEY to use browser login instead.',
+        };
+      }
+      break;
+    case AuthFailureReason.ValidationFailed:
+      return {
+        ...base,
+        status,
+        detail: commonEn.appMessages.factoryApiValidationFailed,
+      };
+    case AuthFailureReason.FactoryUnavailable:
+      break;
+    default:
+      return assertNever(identity.reason);
   }
-
   return {
-    id,
-    category: DoctorCategory.Auth,
-    label,
-    status: DiagnosticStatus.Warn,
-    detail: 'no usable credentials found (not logged in)',
-    remediation: 'Run `droid` and complete the login flow.',
-    durationMs,
+    ...base,
+    status,
+    ...UNVALIDATED_API_KEY[factoryApiReachability],
   };
 }
 

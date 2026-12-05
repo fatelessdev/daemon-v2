@@ -1,19 +1,80 @@
 import { HUMAN_INPUT_TOOL_IDS } from '@factory/droid-core/tools/definitions';
-import {
-  AutonomyLevel,
-  DroidInteractionMode,
-} from '@factory/droid-sdk-core/protocol/shared';
 import { ensureExecSessionTag } from '@factory/utils/session';
 
-import { createExecAllowedToolIdsProvider } from '@/commands/resolveToolSelection';
+import {
+  createExecAllowedToolIdsProvider,
+  resolveExecAutonomy,
+} from '@/commands/resolveToolSelection';
 import { ExecCommandOptions } from '@/commands/types';
-import { OneShotJsonRpcExecParams } from '@/exec/types';
+import type {
+  CreateSessionParams,
+  SessionController,
+} from '@/controllers/SessionController';
+import {
+  ExecSessionToolRestriction,
+  OneShotJsonRpcExecParams,
+} from '@/exec/types';
 // The default-ceiling resolution below reads the TUI registry synchronously
 // and needs the static built-in catalog, which registers at `@/tools/tui`
 // module scope. Loading it here makes that precondition local to this
 // boundary instead of inherited from the exec bootstrap's tools-ready join
 // (dynamic tools still arrive through the full hydration).
 import '@/tools/tui';
+
+/**
+ * The explicit tool restriction an exec run's flags put on its session, as
+ * raw selectors. `--only-tools` normalizes to identical enabled and restrict
+ * lists. Legacy combinations still enforce enabled ⊆ restrict, so the
+ * narrower enabled list wins. Forwarded raw rather than resolved because
+ * applyProtocolToolSelection needs a non-empty restrict list to keep the
+ * restriction active even when every entry is currently unregistered, and
+ * `MCP:` selectors must still match tools that connect later.
+ */
+export function getExecSessionToolRestriction(
+  options: ExecCommandOptions
+): ExecSessionToolRestriction {
+  const enabledTools = options.enabledTools ?? [];
+  return {
+    restrictToolIds:
+      enabledTools.length > 0 ? enabledTools : (options.restrictTools ?? []),
+    disabledToolIds: options.disabledTools ?? [],
+  };
+}
+
+/**
+ * How an exec run saves its tool restriction on the session, where Task
+ * subagents read their tool ceiling. A new session takes the non-empty lists
+ * at creation. A loaded (resumed or forked) one gets both lists, so an empty
+ * one clears a stale value, but only when the run has restriction flags: a
+ * run without them leaves the saved values alone.
+ */
+export function getExecSessionToolRestrictionWrites({
+  restrictToolIds,
+  disabledToolIds,
+}: ExecSessionToolRestriction): {
+  createSessionParams: Pick<
+    CreateSessionParams,
+    'restrictToolIds' | 'disabledToolIds'
+  >;
+  applyToLoadedSession: (
+    sessionController: Pick<SessionController, 'setToolSelectionOverrides'>
+  ) => void;
+} {
+  return {
+    createSessionParams: {
+      ...(restrictToolIds.length > 0 && { restrictToolIds }),
+      ...(disabledToolIds.length > 0 && { disabledToolIds }),
+    },
+    applyToLoadedSession: (sessionController) => {
+      if (restrictToolIds.length > 0 || disabledToolIds.length > 0) {
+        sessionController.setToolSelectionOverrides({
+          restrictToolIds,
+          disabledToolIds,
+        });
+      }
+    },
+  };
+}
 
 /**
  * Translate exec CLI flags into `initialize_session` params for one-shot
@@ -38,23 +99,19 @@ export function buildOneShotJsonRpcOptions(
   options: ExecCommandOptions
 ): Omit<OneShotJsonRpcExecParams, 'prompt'> {
   const enabledTools = options.enabledTools ?? [];
-  const restrictTools = options.restrictTools ?? [];
   const additionalToolIds = [
     ...new Set([...enabledTools, ...(options.additionalTools ?? [])]),
   ];
-  // `--only-tools` normalizes to identical enabled and restrict lists. Legacy
-  // combinations still enforce enabled ⊆ restrict, so the narrower enabled
-  // list wins. Forwarded raw rather than resolved because
-  // applyProtocolToolSelection needs a non-empty restrict list to keep the
-  // restriction active even when every entry is currently unregistered.
-  const explicitRestrictToolIds =
-    enabledTools.length > 0 ? enabledTools : restrictTools;
+  const {
+    restrictToolIds: explicitRestrictToolIds,
+    disabledToolIds: explicitDisabledToolIds,
+  } = getExecSessionToolRestriction(options);
   // Nothing can answer an `askUser` prompt or a picker on this transport.
   // `disabledToolIds` is the lever because resolveToolSelection applies it
   // last and unconditionally, so it also beats an explicit
   // `--only-tools ask-user` and the spec-mode re-add.
   const disabledToolIds = [
-    ...new Set([...(options.disabledTools ?? []), ...HUMAN_INPUT_TOOL_IDS]),
+    ...new Set([...explicitDisabledToolIds, ...HUMAN_INPUT_TOOL_IDS]),
   ];
   // The live provider governs only this process; persist the resolved default
   // ceiling so later loads of the session stay restricted. Runs with
@@ -75,9 +132,7 @@ export function buildOneShotJsonRpcOptions(
     : explicitRestrictToolIds;
 
   const tags = ensureExecSessionTag(options.tag);
-
-  // `--spec-model` implies spec mode on its own, matching the renderless path.
-  const useSpec = options.useSpec === true || options.specModel !== undefined;
+  const autonomy = resolveExecAutonomy(options);
 
   return {
     ...(options.initSessionId !== undefined && {
@@ -92,10 +147,8 @@ export function buildOneShotJsonRpcOptions(
     // Always the decoupled pair, never the combined `autonomyMode`: the daemon
     // drops that field whenever either of these is present, which would leave
     // the run on the settings.json default instead of the requested level.
-    interactionMode: useSpec
-      ? DroidInteractionMode.Spec
-      : DroidInteractionMode.Auto,
-    autonomyLevel: options.auto ?? AutonomyLevel.Low,
+    ...autonomy,
+    runAutonomy: autonomy,
     ...(options.specModel !== undefined && {
       specModeModelId: options.specModel,
     }),
@@ -118,6 +171,7 @@ export function buildOneShotJsonRpcOptions(
     ...(options.allowSubagentsInScripts !== undefined && {
       allowSubagentsInScripts: options.allowSubagentsInScripts,
     }),
+    ...(options.fusion === true && { fusion: true }),
     execToolPolicyOptions: {
       ...options,
       disabledTools: disabledToolIds,

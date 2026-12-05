@@ -1,8 +1,11 @@
 import {
+  DaemonDiskPressureRequestSchema,
   DaemonInstallSshKeyRequestSchema,
+  DaemonListListeningPortsRequestSchema,
   DaemonManagementMethod,
+  DaemonReclaimDiskRequestSchema,
+  DaemonReverifySharedSessionRequestSchema,
   DaemonTriggerUpdateRequestSchema,
-  DaemonTriggerUpdateResult,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   JsonRpcBaseRequest,
@@ -10,22 +13,34 @@ import {
 } from '@factory/droid-sdk-core/protocol/shared';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { isErrnoException } from '@factory/utils/errors';
 
-import { BaseRequestHandler } from './base-request-handler';
+import { INVALID_SSH_PUBLIC_KEY_MESSAGE } from '../../utils/constants';
 import { installSshKey } from '../../utils/ssh-keys';
+import { BaseRequestHandler } from './base-request-handler';
 
-import type { BaseResponse } from './types';
+import type { ManagementCapabilityDeps } from '../../capabilities/management/types';
 import type { IAuthedDaemonConnection } from '../types';
+import type { BaseResponse } from './types';
+import type {
+  DaemonDiskPressureResult,
+  DaemonListListeningPortsResult,
+  DaemonReclaimDiskResult,
+  DaemonReverifySharedSessionResult,
+  DaemonTriggerUpdateResult,
+} from '@factory/droid-sdk-core/protocol/daemon';
 
 export class ManagementHandler extends BaseRequestHandler {
-  constructor(private readonly onUpdate?: () => Promise<void>) {
+  constructor(
+    private readonly host: Omit<ManagementCapabilityDeps, 'env'> = {}
+  ) {
     super();
   }
 
   shutdown(): void {}
 
   protected async dispatch(
-    _context: IAuthedDaemonConnection,
+    context: IAuthedDaemonConnection,
     request: JsonRpcBaseRequest
   ): Promise<BaseResponse> {
     const requestId = String(request.id);
@@ -45,6 +60,68 @@ export class ManagementHandler extends BaseRequestHandler {
             type: 'response',
             id: requestId,
             result: this.handleInstallSshKey(parsed.params.publicKey),
+          };
+        }
+        case DaemonManagementMethod.DISK_PRESSURE: {
+          DaemonDiskPressureRequestSchema.parse(request);
+          return {
+            type: 'response',
+            id: requestId,
+            result: this.handleDiskPressure(),
+          };
+        }
+        case DaemonManagementMethod.RECLAIM_DISK: {
+          DaemonReclaimDiskRequestSchema.parse(request);
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleReclaimDisk(),
+          };
+        }
+        case DaemonManagementMethod.REVERIFY_SHARED_SESSION: {
+          // Each call costs a backend round trip per member connection, so
+          // only the daemon's own principal may ask: a connection that acts
+          // through a grant, a member's or an operator's, is refused.
+          if (context.user.operator) {
+            return {
+              type: 'response',
+              id: requestId,
+              error: {
+                code: JsonRpcErrorCode.INVALID_REQUEST,
+                message:
+                  'Only the daemon owner may re-verify shared session connections',
+              },
+            };
+          }
+          const parsed =
+            DaemonReverifySharedSessionRequestSchema.parse(request);
+          return {
+            type: 'response',
+            id: requestId,
+            result: {
+              connections:
+                this.host.reverifySharedSession?.(parsed.params.sessionId) ?? 0,
+            } satisfies DaemonReverifySharedSessionResult,
+          };
+        }
+        case DaemonManagementMethod.LIST_LISTENING_PORTS: {
+          // Process names say what the owner is running, so a connection
+          // that acts through a grant is refused.
+          if (context.user.operator) {
+            return {
+              type: 'response',
+              id: requestId,
+              error: {
+                code: JsonRpcErrorCode.INVALID_REQUEST,
+                message: 'Only the daemon owner may list listening ports',
+              },
+            };
+          }
+          DaemonListListeningPortsRequestSchema.parse(request);
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleListListeningPorts(),
           };
         }
         default:
@@ -74,13 +151,14 @@ export class ManagementHandler extends BaseRequestHandler {
   }
 
   private async handleTriggerUpdate(): Promise<DaemonTriggerUpdateResult> {
-    if (!this.onUpdate) {
+    const { onUpdate } = this.host;
+    if (!onUpdate) {
       return {
         triggered: false,
         message: 'Update not available on this daemon',
       };
     }
-    void this.onUpdate().catch((err) => {
+    void onUpdate().catch((err) => {
       logWarn('[Daemon] Failed to trigger update', {
         cause: err instanceof Error ? err : new Error(String(err)),
       });
@@ -93,7 +171,41 @@ export class ManagementHandler extends BaseRequestHandler {
       installSshKey(publicKey);
       return { installed: true };
     } catch (error) {
-      throw new MetaError('Failed to install SSH key', { cause: error });
+      if (
+        error instanceof MetaError &&
+        error.message === INVALID_SSH_PUBLIC_KEY_MESSAGE
+      ) {
+        throw error;
+      }
+      // The message is all the remote caller sees, so a filesystem failure
+      // (commonly a root-owned ~/.ssh) names its errno, syscall and path.
+      const detail = isErrnoException(error)
+        ? `: ${error.code}${error.syscall ? ` (${error.syscall}${error.path ? ` ${error.path}` : ''})` : ''}`
+        : '';
+      throw new MetaError(`Failed to install SSH key${detail}`, {
+        cause: error,
+      });
     }
+  }
+
+  private handleDiskPressure(): DaemonDiskPressureResult {
+    return this.host.getDiskPressure?.() ?? {};
+  }
+
+  private async handleListListeningPorts(): Promise<DaemonListListeningPortsResult> {
+    return (
+      (await this.host.listListeningPorts?.()) ?? {
+        supported: false,
+        ports: [],
+      }
+    );
+  }
+
+  private async handleReclaimDisk(): Promise<DaemonReclaimDiskResult> {
+    const { reclaimDisk } = this.host;
+    if (!reclaimDisk) {
+      throw new MetaError('Disk reclaim not available on this daemon');
+    }
+    return { bytesFreed: await reclaimDisk() };
   }
 }

@@ -72,7 +72,11 @@ export function readFavoriteSessionIds(sessionsDir: string): Set<string> {
   }
 }
 
-function byRecency(a: ListedSession, b: ListedSession): number {
+/** The order sessions list in: the latest modified first. */
+export function byRecency(
+  a: Pick<ListedSession, 'modifiedTime'>,
+  b: Pick<ListedSession, 'modifiedTime'>
+): number {
   return b.modifiedTime.getTime() - a.modifiedTime.getTime();
 }
 
@@ -121,9 +125,32 @@ export function selectMissionSessions(
     .sort(byRecency);
 }
 
-/** Projects a row into a listed session; creation time uses the first event. */
+/**
+ * Projects a session into a listed session; creation time uses the first
+ * event. Reads only these fields, so a session from another source, such as
+ * the backend's list, projects by the same rules.
+ */
 export function toListedSession(
-  session: IndexedSession,
+  session: Pick<
+    IndexedSession,
+    | 'archivedAt'
+    | 'callingSessionId'
+    | 'cwd'
+    | 'firstEventAtMs'
+    | 'hasUserVisibleMessages'
+    | 'isMissionRoleKnown'
+    | 'lastEventAtMs'
+    | 'messagesCount'
+    | 'mission'
+    | 'missionRole'
+    | 'modifiedTimeMs'
+    | 'orgId'
+    | 'owner'
+    | 'parent'
+    | 'sessionId'
+    | 'tags'
+    | 'title'
+  >,
   favorites: ReadonlySet<string>,
   currentCwd?: string
 ): ListedSession {
@@ -138,6 +165,10 @@ export function toListedSession(
     modifiedTime: new Date(modifiedTimeMs),
     createdTime: new Date(session.firstEventAtMs ?? modifiedTimeMs),
     isFavorite: favorites.has(session.sessionId),
+    ...(session.parent ? { parentId: session.parent } : {}),
+    ...(session.callingSessionId
+      ? { callingSessionId: session.callingSessionId }
+      : {}),
     ...(session.archivedAt ? { archivedAt: session.archivedAt } : {}),
     cwd: session.cwd,
     isCurrentProject: currentCwd !== undefined && session.cwd === currentCwd,
@@ -149,6 +180,7 @@ export function toListedSession(
     ...(hasMissionV2SessionTag(session.tags.map((name) => ({ name })))
       ? { isMissionV2: true }
       : {}),
+    tags: session.tags,
     decompSessionType: session.missionRole,
     decompMissionId: session.mission,
     isMissionRoleKnown: session.isMissionRoleKnown === true,

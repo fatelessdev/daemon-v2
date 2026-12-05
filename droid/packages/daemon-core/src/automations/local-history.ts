@@ -4,17 +4,25 @@ import { SESSION_TAG_AUTOMATION } from '@factory/common/session';
 import { discoverAllAutomations } from '@factory/droid-core/automations';
 import { isAutomationRunFailureReason } from '@factory/utils/automations';
 
-import { readRunOutcomeRecords } from './automation-state';
+import {
+  getEffectiveRunOutcome,
+  readRunOutcomeRecords,
+} from './automation-state';
 
-import type { AutomationRunOutcomeRecord } from './schemas';
-import type { GetPersistedLocalAutomationHistoryOptions } from './types';
 import type { SessionIndexEntry } from '../server/handlers/types';
+import type { AutomationRunOutcomeRecord } from './schemas';
+import type {
+  EffectiveRunOutcome,
+  GetPersistedLocalAutomationHistoryOptions,
+} from './types';
 import type { AutomationRunRecord } from '@factory/common/automations';
 
 /**
  * How recently a session must have been touched for a missing outcome to mean
  * "still running" rather than "predates outcome recording". Absence is only
- * evidence about a run the writers could plausibly have reached.
+ * evidence about a run the writers could plausibly have reached. Run history
+ * reads a missing recent record as In progress (which also locks the manual
+ * Run action).
  */
 const UNOBSERVED_RUN_IN_FLIGHT_WINDOW_MS = 24 * 60 * 60 * 1000;
 
@@ -26,10 +34,11 @@ const UNOBSERVED_RUN_IN_FLIGHT_WINDOW_MS = 24 * 60 * 60 * 1000;
  *
  * Absence only carries that signal where the outcome writers could have
  * produced a record. Setup sessions are never recorded (only runs are), and
- * sessions older than the in-flight window predate outcome recording. Both
- * keep the legacy settled-implies-success default rather than reading as
- * permanently running, which for a setup session would also lock the manual
- * Run action for as long as the client treats the row as in flight.
+ * sessions older than the in-flight window (UNOBSERVED_RUN_IN_FLIGHT_WINDOW_MS)
+ * predate outcome recording. Both keep the legacy settled-implies-success
+ * default rather than reading as permanently running, which for a setup
+ * session would also lock the manual Run action for as long as the client
+ * treats the row as in flight.
  */
 function deriveLocalRunStatus({
   outcome,
@@ -37,7 +46,7 @@ function deriveLocalRunStatus({
   startedAtMs,
   nowMs,
 }: {
-  outcome: AutomationRunOutcomeRecord | undefined;
+  outcome: EffectiveRunOutcome | undefined;
   type: AutomationRunType;
   startedAtMs: number;
   nowMs: number;
@@ -55,38 +64,58 @@ function deriveLocalRunStatus({
 }
 
 /**
+ * The row fields a user's outcome change adds: what the run was recorded
+ * as and who changed it. The row's own status fields already carry the
+ * changed outcome.
+ */
+function outcomeOverrideFields(
+  record: Pick<AutomationRunOutcomeRecord, 'status'>,
+  outcome: EffectiveRunOutcome
+): Pick<AutomationRunRecord, 'outcomeOverride'> {
+  if (outcome.override === undefined) return {};
+  return {
+    outcomeOverride: {
+      originalStatus: record.status === 'failure' ? 'failure' : 'success',
+      changedBy: outcome.override.changedBy,
+      ...(outcome.override.note ? { note: outcome.override.note } : {}),
+    },
+  };
+}
+
+/**
  * A shared-session run (an automation with `targetSessionId`) is delivered
  * into a session that is not tagged with the automation, so it has no session
- * to derive a row from; its run record is the whole row.
+ * to derive a row from; its run record is the whole row. Its delivery state
+ * is its outcome, so a user's outcome change moves it too; `outcomeOverride`
+ * keeps the recorded one.
  */
 function toSharedSessionRun(
   record: AutomationRunOutcomeRecord & { runId: string },
   automationId: string
 ): AutomationRunRecord {
+  const outcome = getEffectiveRunOutcome(record);
+  const failed = outcome.status === 'failure';
   return {
     runId: record.runId,
     sessionId: record.sessionId,
     automationId,
     type: AutomationRunType.Run,
-    status:
-      record.status === 'failure'
-        ? AutomationRunStatus.Failure
-        : AutomationRunStatus.Success,
+    status: failed ? AutomationRunStatus.Failure : AutomationRunStatus.Success,
     startedAt:
       record.startedAt ?? record.completedAt ?? new Date(0).toISOString(),
     ...(record.completedAt ? { completedAt: record.completedAt } : {}),
-    ...(record.errorMessage ? { errorMessage: record.errorMessage } : {}),
-    ...(record.failureReason &&
-    isAutomationRunFailureReason(record.failureReason)
-      ? { failureReason: record.failureReason }
+    ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+    ...(outcome.failureReason &&
+    isAutomationRunFailureReason(outcome.failureReason)
+      ? { failureReason: outcome.failureReason }
       : {}),
-    delivery:
-      record.status === 'failure'
-        ? {
-            status: 'failed',
-            ...(record.failureReason ? { reason: record.failureReason } : {}),
-          }
-        : { status: 'delivered' },
+    delivery: failed
+      ? {
+          status: 'failed',
+          ...(outcome.failureReason ? { reason: outcome.failureReason } : {}),
+        }
+      : { status: 'delivered' },
+    ...outcomeOverrideFields(record, outcome),
   };
 }
 
@@ -159,7 +188,8 @@ export async function getPersistedLocalAutomationHistory({
   const nowMs = Date.now();
 
   const sessionRuns = matched.map(({ session, type }): AutomationRunRecord => {
-    const outcome = outcomeBySessionId.get(session.sessionId);
+    const record = outcomeBySessionId.get(session.sessionId);
+    const outcome = record ? getEffectiveRunOutcome(record) : undefined;
     return {
       runId: session.sessionId,
       sessionId: session.sessionId,
@@ -172,13 +202,19 @@ export async function getPersistedLocalAutomationHistory({
         nowMs,
       }),
       startedAt: new Date(session.mtime).toISOString(),
-      ...(outcome?.completedAt ? { completedAt: outcome.completedAt } : {}),
+      ...(record?.completedAt ? { completedAt: record.completedAt } : {}),
       ...(outcome?.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+      // The effective reason, so a user's change to a failure names its own
+      // class; checked like a shared-session row's because the file is
+      // read tolerantly.
+      ...(outcome?.failureReason &&
+      isAutomationRunFailureReason(outcome.failureReason)
+        ? { failureReason: outcome.failureReason }
+        : {}),
       // Recorded at spawn time when the configured model did not resolve on
       // this machine, and independent of how the run ended.
-      ...(outcome?.modelFallback
-        ? { modelFallback: outcome.modelFallback }
-        : {}),
+      ...(record?.modelFallback ? { modelFallback: record.modelFallback } : {}),
+      ...(record && outcome ? outcomeOverrideFields(record, outcome) : {}),
     };
   });
 

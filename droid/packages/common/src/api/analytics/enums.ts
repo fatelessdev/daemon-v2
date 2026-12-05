@@ -1,3 +1,26 @@
+/**
+ * Machine-readable `code` on Analytics API error bodies, so callers can branch
+ * without parsing `detail`. Renaming or removing a value breaks callers.
+ */
+export enum AnalyticsApiErrorCode {
+  /** 403: the root organization restricts other users' individual usage. */
+  OtherUserUsageRestricted = 'other_user_usage_restricted',
+  /** 400: a query parameter is missing, malformed, or out of range. */
+  InvalidParameter = 'invalid_parameter',
+  /** 403: the organization is not on an Enterprise plan. */
+  EnterpriseRequired = 'enterprise_required',
+  /** 403: the credential is platform-minted (computer, sandbox, delegation) or has no recorded source. */
+  CredentialNotAllowed = 'credential_not_allowed',
+  /** 403: the organization is not on the Analytics API Private Preview allowlist. */
+  PreviewAccessRequired = 'preview_access_required',
+  /** 403: the organization has not consented to Advanced Analytics. */
+  AdvancedAnalyticsRequired = 'advanced_analytics_required',
+  /** 429: the organization exceeded its request rate; see `Retry-After`. */
+  RateLimited = 'rate_limited',
+  /** 503: the data has not been built in this environment yet; see `Retry-After`. */
+  DataNotReady = 'data_not_ready',
+}
+
 /** Independent observed-usage views; their invocation counts are not additive. */
 export enum ToolUsageCategory {
   Skills = 'skills',
@@ -49,6 +72,53 @@ export enum BugAttributionSourceKind {
   FixCommit = 'fix_commit',
   /** Two-stage LLM screen admit: a fix with no deterministic surface signal. */
   LlmScreen = 'llm_screen',
+  /** Jira issue of a configured bug issue type. */
+  Jira = 'jira',
+  /** Rootly incident. */
+  Rootly = 'rootly',
+  /** Record from a user-supplied JSON or JSONL signal export. */
+  Custom = 'custom',
+}
+
+/**
+ * Why a resolved bug stays out of the attribution-rate denominator. A bug
+ * with no reason is attributable: it has a fix on the default branch, the
+ * signal is new, it repairs a defect, and its inducer reached production.
+ */
+export enum BugAttributionExclusionReason {
+  /** Telemetry issue first seen before the harvest window, surfaced again. */
+  Redetection = 'redetection',
+  /** No fix commit on the default branch and no rung attributed the bug. */
+  NoFix = 'no_fix',
+  /** The fix signal names a feature or repairs test and build tooling. */
+  NonDefect = 'non_defect',
+  /** The inducer had not reached production when the fix landed. */
+  PreRelease = 'pre_release',
+  /**
+   * Every fix commit is a commit of a merged PR whose title names no fix,
+   * such as a feature PR's own fixups.
+   */
+  FixPrNotAFix = 'fix_pr_not_a_fix',
+  /**
+   * A model judged the bug out of scope: the fix repairs no defect, or no
+   * change in the repository caused it.
+   */
+  LlmNotDefect = 'llm_not_defect',
+  /**
+   * Reserved: a model judged that no change in the repository caused it.
+   * Unused while such verdicts publish LlmNotDefect.
+   */
+  ExternalCause = 'external_cause',
+}
+
+/**
+ * What decided an exclusion, so readers can show model verdicts apart from
+ * deterministic rules. Readers must tolerate sources added later.
+ */
+export enum BugAttributionExclusionSource {
+  Rule = 'rule',
+  /** The model-pick rung's verdict; see BUG_ATTRIBUTION_METHODS. */
+  LlmPick = 'llm_pick',
 }
 
 /**

@@ -1,4 +1,3 @@
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { MissionV2SessionKind } from '@factory/common/session';
 import {
   SYSTEM_NOTIFICATION_START,
@@ -7,14 +6,13 @@ import {
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
 import { logException } from '@factory/logging';
-import { getFlag } from '@factory/runtime/feature-flags';
 import {
-  enableMissionV2Ledger,
   getMissionV2SessionTagMetadata,
   hasMissionV2SessionTag,
   isMissionV2LedgerOn,
+  missionV2LedgerPatch,
 } from '@factory/utils/session';
-import { sanitizeSkillName } from '@factory/utils/skills';
+import { findSkillTokens, sanitizeSkillName } from '@factory/utils/skills';
 
 import { getSkillSlashCommandMenuGroup } from '@/commands/slashCommandMenuGroups';
 import type {
@@ -35,8 +33,8 @@ import { isMissionV1Session } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
 import { injectShallowSecurityReviewAirgapContext } from '@/skills/review/customGuidelines';
 import { SkillActivationSource } from '@/telemetry/enums';
+import { recordSkillActivation } from '@/telemetry/skillActivation';
 import { trackSkillUsage } from '@/telemetry/trackSkillUsage';
-import { findSkillTokens } from '@/utils/commandMatching';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 
 import type { Skill } from '@factory/common/settings';
@@ -49,7 +47,7 @@ type EmbeddedSkillCommandResolution =
 const NOTICE_OPTIONS = {
   messageType: MessageType.Text,
   visibility: MessageVisibility.UserOnly,
-};
+} as const;
 
 // The command's name reads like a request to migrate something, so each note
 // says it only turns on Ledger. The note follows the user's text in an
@@ -110,9 +108,13 @@ export async function resolveEmbeddedSkillCommands({
   const notices: Parameters<
     DeferredPromptResolveContext['addEphemeralSystemMessage']
   >[] = [];
+  const invocationMetrics: Array<() => void> = [];
   const bufferedContext: DeferredPromptResolveContext = {
     addEphemeralSystemMessage: (...notice) => {
       notices.push(notice);
+    },
+    deferSkillInvocationMetric: (emit) => {
+      invocationMetrics.push(emit);
     },
   };
   for (const token of tokens) {
@@ -155,6 +157,9 @@ export async function resolveEmbeddedSkillCommands({
   for (const notice of notices) {
     context.addEphemeralSystemMessage(...notice);
   }
+  for (const emit of invocationMetrics) {
+    emit();
+  }
   return {
     status: 'resolved',
     messageText: [escapeUserMessageSystemTags(promptText), ...skillBlocks].join(
@@ -186,8 +191,8 @@ function buildSystemNotificationMessage(
 
 /**
  * In a mission, `/migrate` never starts the file-based migration: a Missions
- * 2.0 orchestrator turns Ledger on when the mission_ledger gate passes, and
- * every other mission session keeps the token as plain text. Decided from the
+ * 2.0 orchestrator turns Ledger on, and every other mission session keeps the
+ * token as plain text. Decided from the
  * live tags because the skill list is built from the tags at discovery and
  * can be stale. Returns undefined outside missions.
  */
@@ -201,10 +206,7 @@ function resolveMissionMigrate(
     return undefined;
   }
   const identity = getMissionV2SessionTagMetadata(tags);
-  if (
-    identity?.kind !== MissionV2SessionKind.Orchestrator ||
-    !getFlag(FactoryFeatureFlags.MissionLedger)
-  ) {
+  if (identity?.kind !== MissionV2SessionKind.Orchestrator) {
     return { handled: false, shouldRunAgent: false };
   }
   if (isMissionV2LedgerOn(identity)) {
@@ -222,7 +224,8 @@ function resolveMissionMigrate(
     };
   }
 
-  sessionService.setTags(enableMissionV2Ledger(tags));
+  const ledgerPatch = missionV2LedgerPatch(tags);
+  if (ledgerPatch) sessionService.patchTags(ledgerPatch);
   return {
     handled: true,
     shouldRunAgent: true,
@@ -278,7 +281,7 @@ export function buildSlashCommandsForSkills(options: {
       continue;
     }
 
-    const resolveSkillPrompt = async (
+    const resolveSkillPromptResult = async (
       args: string[],
       context: DeferredPromptResolveContext,
       rawArgs?: string
@@ -306,10 +309,6 @@ export function buildSlashCommandsForSkills(options: {
         location: skill.location,
         activationSource: SkillActivationSource.SlashCommand,
       });
-      getSessionService().tagSkillInvocation(
-        sanitizedSkillName,
-        skill.location
-      );
 
       if (missionMigrate) {
         return missionMigrate;
@@ -358,6 +357,29 @@ export function buildSlashCommandsForSkills(options: {
         shouldRunAgent: true,
         messageText: buildSkillCommandMessage(skill, userText),
       };
+    };
+
+    const resolveSkillPrompt = async (
+      args: string[],
+      context: DeferredPromptResolveContext,
+      rawArgs?: string
+    ): Promise<CommandResult> => {
+      const sessionId = getSessionService().getCurrentSessionId();
+      const result = await resolveSkillPromptResult(args, context, rawArgs);
+      if (result.handled && result.messageText) {
+        const emit = () =>
+          recordSkillActivation(
+            skill,
+            SkillActivationSource.SlashCommand,
+            sessionId
+          );
+        if (context.deferSkillInvocationMetric) {
+          context.deferSkillInvocationMetric(emit);
+        } else {
+          emit();
+        }
+      }
+      return result;
     };
 
     const cmd: SlashCommand = {

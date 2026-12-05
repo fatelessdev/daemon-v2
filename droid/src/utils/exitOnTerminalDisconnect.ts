@@ -1,5 +1,7 @@
 import * as tty from 'tty';
 
+import { isDiskFullErrno } from '@factory/utils/errors/errorCode';
+
 import { TerminalDisconnectReason } from '@/utils/enums';
 
 export function registerExitOnTerminalDisconnect(options: {
@@ -43,8 +45,12 @@ export function registerExitOnTerminalDisconnect(options: {
   };
   const onStdoutError = () =>
     onDisconnectOnce(TerminalDisconnectReason.StdoutError);
-  const onStderrError = () =>
+  const onStderrError = (error: unknown) => {
+    // stderr can be redirected to a file while the terminal stays attached;
+    // that file's disk filling up is no disconnect.
+    if (isDiskFullErrno(error)) return;
     onDisconnectOnce(TerminalDisconnectReason.StderrError);
+  };
 
   process.on('SIGHUP', onSighup);
   stdin.on('end', onStdinEnd);

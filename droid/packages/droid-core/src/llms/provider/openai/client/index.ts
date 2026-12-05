@@ -1,13 +1,23 @@
 import OpenAI, { type ClientOptions } from 'openai';
 
+import { withResponseActivity } from '../../../client/streaming-telemetry';
+
 /**
- * `OpenAI` without the headers the SDK reads from `OPENAI_CUSTOM_HEADERS` and
- * adds to each request. Users set it for other tools; honoring it would send
- * those headers to the Factory proxy or a custom model host.
+ * `OpenAI` without ambient custom headers, organization, or project. Users
+ * set these for other tools; honoring them would send unrelated settings to
+ * the Factory proxy or a custom model host. Its responses record byte
+ * activity, because the SDK drops SSE comments that keep a stream alive.
  */
 export class ExplicitHeadersOpenAI extends OpenAI {
   constructor(options: ClientOptions) {
-    super(options);
+    super({
+      ...options,
+      organization: options.organization ?? null,
+      project: options.project ?? null,
+      fetch: withResponseActivity(
+        options.fetch ?? ((input, init) => globalThis.fetch(input, init))
+      ),
+    });
     this._options = {
       ...this._options,
       defaultHeaders: options.defaultHeaders,

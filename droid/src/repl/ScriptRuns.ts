@@ -3,32 +3,34 @@ import { isDeepStrictEqual } from 'node:util';
 
 import {
   convertMessageEventToFactoryDroidMessage,
+  SCRIPT_DELIVERY_ID_PREFIX,
   ScriptFailureCategory,
   type ScriptFailure,
 } from '@factory/common/session';
 import {
   TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT,
   TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
-  TOOL_RESULT_ERROR_PREFIX,
 } from '@factory/common/sessionV2';
 import {
+  REPL_OUTPUT_MAX_BYTES,
   REPL_OUTPUT_MAX_ITEMS,
   resolveWaitForScriptTarget,
 } from '@factory/droid-core/tools/definitions/cli/script';
+import { scriptPathKey } from '@factory/droid-core/tools/utils';
 import {
   MODEL_RESULT_BUDGET_BYTES,
   MODEL_TEXT_BUDGET_BYTES,
 } from '@factory/droid-core/tools/utils/constants';
+import { boundText } from '@factory/droid-core/tools/utils/large-output';
 import {
-  boundText,
-  modelResultBudget,
-} from '@factory/droid-core/tools/utils/large-output';
-import { ResolveQueuedUserMessageAction } from '@factory/droid-sdk-core/protocol/droid';
+  InterruptReason,
+  ResolveQueuedUserMessageAction,
+  type SessionBackgroundProcessesSnapshot,
+} from '@factory/droid-sdk-core/protocol/droid';
 import {
   MessageContentBlockType,
   MessageRole,
   MessageVisibility,
-  ToolResultContentSchema,
   type FactoryDroidMessage,
   type MessageAuthor,
   type ToolResultBlock,
@@ -36,30 +38,52 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   ScriptRunResultValueSchema,
-  TOOL_LLM_ID_READ,
   TOOL_LLM_ID_SCRIPT,
   TOOL_LLM_ID_WAIT_FOR_SCRIPT,
 } from '@factory/droid-sdk-core/protocol/tools';
-import { logException, logWarn, Metrics } from '@factory/logging';
+import { logException, logInfo, logWarn, Metrics } from '@factory/logging';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
-import { Metric } from '@factory/logging/metrics/enums';
+import { Metric, ScriptCountBucket } from '@factory/logging/metrics/enums';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 import {
   acquireFileLock,
+  FileLockAbortedError,
   FileLockTimeoutError,
+  readFileLockOwnerSync,
   releaseFileLock,
-} from '@factory/runtime/auth';
-import { visitTranscriptRecordBuffers } from '@factory/runtime/session-paths';
+} from '@factory/runtime/file-lock';
+import {
+  mayContainJsonString,
+  visitTranscriptRecordBuffers,
+} from '@factory/runtime/session-paths';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { withTimeout } from '@factory/utils/function/timeout';
 import { parsePersistedScriptRunResultContent } from '@factory/utils/messages';
 import { promisePool } from '@factory/utils/promise';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
 import { sleep } from '@factory/utils/time';
 
+import { getClientRequestAttribution } from '@/api/config';
+import { userMessageContentText } from '@/core/userMessageInjection';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
-import { ToolFeedbackError } from '@/hooks/errors';
-import { SCRIPT_DELIVERY_ID_PREFIX } from '@/repl/constants';
+import type { StateAction } from '@/hooks/types';
+import { EXIT_STOP_BUDGET_MS } from '@/repl/constants';
 import { PendingCallJournal } from '@/repl/lifecycle/PendingCallJournal';
 import { RunLifecycleCore } from '@/repl/lifecycle/RunLifecycleCore';
+import type {
+  ForegroundStopCause,
+  PublicationHold,
+  TerminalAdmission,
+} from '@/repl/lifecycle/types';
+import {
+  appendScriptTranscriptMessage,
+  createCallMessage,
+  errorMessage,
+  isToolAbortError,
+  launchedInFusionContext,
+  NestedCalls,
+  publishScriptTranscriptMessage,
+  transcriptMessageId,
+} from '@/repl/NestedCalls';
 import {
   createReplRunState,
   deleteReplRun,
@@ -72,30 +96,29 @@ import {
 } from '@/repl/persistence';
 import {
   REPL_INLINE_RESULT_MAX_BYTES,
-  REPL_OUTPUT_MAX_BYTES,
   REPL_TERMINAL_RUN_RETENTION_MS,
 } from '@/repl/protocol/constants';
-import { ScriptRunStatus } from '@/repl/protocol/enums';
+import {
+  QueuedOutputHoldPhase,
+  ScriptRunStatus,
+  type ScriptRuntimeErrorClass,
+} from '@/repl/protocol/enums';
 import type {
-  ReplDispatchedToolResult,
-  ReplInnerToolCall,
-  ReplInnerToolResult,
   ReplOutputContent,
   ReplOutputEntry,
   ReplRunIdentity,
   ReplRunState,
-  ReplToolBinding,
-  ReplWorkerClient,
-  ReplWorkerInnerToolCall,
+  ReplWorkerContent,
+  ScriptBackgroundTask,
   ScriptRunObservation,
   ScriptRunWaitResult,
 } from '@/repl/protocol/types';
-import { retainedLogSection, RetainedResults } from '@/repl/RetainedResults';
+import { RetainedResults } from '@/repl/RetainedResults';
 import { ScriptLog } from '@/repl/ScriptLog';
 import {
   buildCompletedScriptRunState,
+  createInterruptedResultMessage,
   fenceScriptRunState,
-  fileReadRecord,
   fitsInlineTerminalResult,
   getScriptInterruptNoticeText,
   getScriptTerminalBatchDeliveryId,
@@ -105,31 +128,47 @@ import {
   isActiveScriptRunState,
   isScriptStatusLineEntry,
   isUnfencedScriptRunState,
-  omitScriptImageData,
+  outputDelivery,
+  outputEntryMessageId,
+  outputText,
+  passedThroughBytes,
   runningScriptLabel,
+  scriptInterruptReason,
   scriptRunProgressLine,
   scriptRunStateBase,
   scriptRunStateToWaitResult,
   ScriptRunTally,
+  selectOutputReservation,
   withScriptRunStatusLine,
 } from '@/repl/ScriptRunPolicy';
 import { ScriptTasks } from '@/repl/ScriptTasks';
-import type { ObservationWindow, RunningScriptRun } from '@/repl/types';
+import type {
+  LiveEvaluation,
+  ObservationWindow,
+  OutputPublication,
+  OutputReservationKind,
+  QueuedOutputHold,
+  RunningScriptRun,
+  ScriptBinding,
+  ScriptRunToolBridge,
+  ScriptStopNotice,
+  TranscriptToolCall,
+} from '@/repl/types';
 import { ScriptRunError, ScriptRunNotFoundError } from '@/repl/worker/errors';
-import {
-  createReplWorkerClient,
-  getReplWorkerExitDiagnostic,
-} from '@/repl/worker/processClient';
+import { getReplWorkerExitDiagnostic } from '@/repl/worker/processClient';
+import { acquireReplWorker } from '@/repl/worker/workerPool';
+import { captureAgentLiveness } from '@/runtime/agent/AgentRuntimeScope';
 import { getRunningOwedWakes } from '@/services/backgroundExecuteWakes';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
-import { getConversationStateManager } from '@/services/ConversationStateManager';
 import {
   cancelSessionTurnDelivery,
   deliverSessionTurn,
+  getSessionTurnDelivery,
+  hasQueuedSteering,
   queueSessionTurn,
 } from '@/services/daemon/sessionTurnDelivery';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { SessionAppendDropReason } from '@/services/enums';
+import { stopBeforeExitKill } from '@/services/ProcessTracker';
 import { getSandboxService } from '@/services/SandboxService';
 import { getSessionService } from '@/services/SessionService';
 import {
@@ -140,52 +179,43 @@ import {
 import { getBackgroundTaskCompletionInjector } from '@/services/task-invocations/BackgroundTaskCompletionInjector';
 import { isTaskCompletionEligibleFromAdmission } from '@/services/task-invocations/completion';
 import type { TaskInvocationState } from '@/services/task-invocations/types';
-import { getTUIToolRegistry } from '@/tools/registry';
 import type { CliClientToolDependencies } from '@/tools/types';
 import type { UserMessageContentBlock } from '@/types/types';
-import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import { stoppedToolResultText } from '@/utils/error-messages';
 import { compressImageForLLM } from '@/utils/images/compressForLLM';
 import { HIGH_QUALITY_IMAGE_COMPRESSION } from '@/utils/images/constants';
 import type { CompressedImageResult } from '@/utils/images/types';
+import { HarnessReminder } from '@/utils/messages/enums';
+import {
+  generateHarnessReminderMessageId,
+  persistLlmOnlyReminder,
+} from '@/utils/messages/persistSystem';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import { startBackgroundStartupTask } from '@/utils/startupLatency';
-import { truncateToolResultStringPreview } from '@/utils/truncateToolResultPreview';
 
 import type { ScriptCliParams } from '@factory/droid-core/tools/definitions/cli';
+import type { ClientRequestAttribution } from '@factory/droid-sdk-core/protocol/shared';
 
-const SCRIPT_TOOL_RESULT_PREVIEW_MAX_CHARS = 4_000;
 const TERMINAL_DELIVERY_ATTEMPTS = 3;
 const TERMINAL_DELIVERY_RETRY_DELAY_MS = 2_000;
 const RUN_RELEASE_LOCK_WAIT_MS = 2_000;
+// A start waits, with the allowance a run's release gives Windows, whenever
+// the rename that publishes a new run's lock is refused and the lock path
+// then holds nothing: on Windows from a refusal (EPERM or EACCES) while no one
+// holds the lock, and on any platform when the holder releases between the
+// refused rename and its inspection. A lock someone holds is refused at once
+// (`refuseBlocked`): the replay read after the refusal recognizes the
+// holder's run, so waiting the holder out would only delay it.
+const RUN_START_LOCK_WAIT_MS = RUN_RELEASE_LOCK_WAIT_MS;
 // Buffered output folded into one session-load summary shares this budget;
 // output past it stays owed and is delivered by a later load or WaitForScript.
 const TERMINAL_BATCH_OUTPUT_BUDGET_BYTES = REPL_INLINE_RESULT_MAX_BYTES;
 const TASK_SHUTDOWN_CONCURRENCY = 8;
+// How long a stop another process fenced can wait before the holder sees it,
+// well inside the stopper's own wait. Reading the state on a tick, rather than
+// on every write, keeps the holder from re-reading each of its own writes.
+const FENCE_TICK_MS = 1_000;
 const SCRIPT_NOTIFICATION_LABEL = 'Script notification:';
-
-const transcriptMessageId = (kind: 'call' | 'result', toolUseId: string) =>
-  `repl-tool-${kind}:${toolUseId}`;
-
-/** Only a notify() entry carries a delivery: its own parent message. */
-function outputDelivery(entry: ReplOutputEntry | undefined) {
-  return entry?.type === 'text' ? entry.delivery : undefined;
-}
-
-function outputEntryMessageId(
-  identity: ReplRunIdentity,
-  entry: ReplOutputEntry
-): string | undefined {
-  const delivery = outputDelivery(entry);
-  return delivery
-    ? [
-        'script',
-        'notify',
-        identity.parentSessionId,
-        identity.runId,
-        delivery.eventId,
-      ].join(':')
-    : undefined;
-}
 
 function replOutputToSessionTurn(
   output: readonly ReplOutputContent[],
@@ -194,12 +224,6 @@ function replOutputToSessionTurn(
   text: string;
   content: UserMessageContentBlock[];
 } {
-  const text = [
-    ...output.flatMap((content) =>
-      content.type === 'text' ? [content.text] : []
-    ),
-    ...(trailingText === undefined ? [] : [trailingText]),
-  ].join('\n\n');
   const content = [
     ...output.map((item): UserMessageContentBlock =>
       item.type === 'text'
@@ -221,7 +245,7 @@ function replOutputToSessionTurn(
           } as const,
         ]),
   ];
-  return { text, content };
+  return { text: userMessageContentText(content), content };
 }
 
 function outputContent(entry: ReplOutputEntry): ReplOutputContent {
@@ -350,8 +374,6 @@ function materializeOutputEntries(
   return output;
 }
 
-type TranscriptToolCall = Pick<ToolUseBlock, 'id' | 'name' | 'input'>;
-
 type UnresolvedTranscriptCall = {
   call: TranscriptToolCall;
   callMessage: FactoryDroidMessage;
@@ -364,7 +386,33 @@ type TranscriptCallScan = {
   taskToolUseIds: string[];
 };
 
-type TranscriptIndex = PendingCallJournal<FactoryDroidMessage>;
+/**
+ * A run an interrupt is stopping, awaiting the notice that publishes it.
+ * The hold keeps automatic delivery and release off the run until the
+ * notice's stamp is durable.
+ */
+interface PendingInterruptNotice {
+  hold: PublicationHold;
+  /**
+   * What the stop that took the hold tells the model of the run: the notice
+   * that names it, and what an outer ToolResult carries in its place.
+   */
+  formatNotice: ScriptStopNotice;
+  /**
+   * The run's cancelled state once its stop settles, and the cause of the
+   * claim that stopped it. A notice names only these, each under the cause
+   * its fence recorded, or under the claim's where the fence recorded none.
+   */
+  stopped?: { state: ReplRunState; reason: InterruptReason };
+  /**
+   * The message that tells the model of the stop, while it is stored: the
+   * notice that names the run, or the outer ToolResult that carried the
+   * notice's words. It gives the id the transcript stored that message
+   * under, or undefined when the transcript did not take the notice. The
+   * run's state carries the id only once the stamp is written.
+   */
+  notice?: Promise<string | undefined>;
+}
 
 /** Task invocation ids classified by where their parent handoff stands. */
 interface ParentTaskHandoffs {
@@ -374,85 +422,16 @@ interface ParentTaskHandoffs {
   pendingHandoff: Set<string>;
 }
 
-interface ScriptRunToolBridge {
-  getBindingSnapshot(sessionId: string): Promise<ReplToolBinding[]>;
-  dispatchTool(
-    dependencies: CliClientToolDependencies,
-    call: ReplInnerToolCall,
-    options?: {
-      onToolUpdate?(): void;
-      beginPendingUserAction?(): void;
-      endPendingUserAction?(): void;
-      /** The Script run's own tool use id, which parents the call's telemetry. */
-      parentToolUseId?: string;
-    }
-  ): Promise<ReplDispatchedToolResult>;
-}
-
 type StartScriptRunParams = ScriptCliParams & {
   runId: string;
+  /** The bindings the call was admitted with, which its preflight and approval prompt judged. */
+  bindings: readonly ScriptBinding[];
   bridge: ScriptRunToolBridge;
   toolDependencies: CliClientToolDependencies;
 };
 
 type WaitForScriptRunParams = ReplRunIdentity & {
   timeoutMs?: number;
-  signal?: AbortSignal;
-};
-
-type LiveEvaluation = ReplRunIdentity & {
-  toolUseId: string;
-  transcriptPath: string;
-  controller: AbortController;
-  evaluationAdmission: ReturnType<typeof Promise.withResolvers<void>>;
-  promise: Promise<void>;
-  worker: ReplWorkerClient | null;
-  workerDisposal: Promise<void> | null;
-  tasks: ScriptTasks;
-  transcript: TranscriptIndex;
-  cancellationPromise: Promise<void> | null;
-  /** When this process launched the evaluation. */
-  startedAt: number;
-  /** How a compaction roster names the run; see `runningScriptLabel`. */
-  label: string;
-  lastActivityAt: number;
-  outputBytes: number;
-  outputItems: number;
-  /** text() bytes admitted for the model this run: within MODEL_TEXT_BUDGET_BYTES, or over it by at most the cut notice. */
-  modelTextBytes: number;
-  /** The budget notice was emitted; later text() output goes to the log alone. */
-  modelOutputCut: boolean;
-  /** text() calls admitted so far; the log heads each cut one `## text N`. */
-  textCalls: number;
-  /** text() calls after the cut, in the log and not shown. */
-  textAfterCap: number;
-  /** Frames of one text() the worker split, held until its last frame. */
-  heldText: { textCallId: string; frames: string[] } | null;
-  /** What this Script's closing line reports. */
-  tally: ScriptRunTally;
-  /** This Script's log: every nested result whole, under its handle. */
-  log: ScriptLog;
-  outputAdmission: Promise<void>;
-  exitRequested: boolean;
-  /**
-   * What each failed nested call failed with, by its tool use id: the tool's
-   * own error type, or the host failure that rejected the call.
-   */
-  callFailures: Map<string, ScriptFailure>;
-  /**
-   * Who answered each nested call's prompt, by tool use id. A rejection can
-   * interrupt the run before the call settles, and the interrupted result
-   * still names its responder.
-   */
-  respondedBy: Map<string, MessageAuthor>;
-};
-
-type InvocationContext = {
-  bridge: ScriptRunToolBridge;
-  handle: LiveEvaluation;
-  toolDependencies: CliClientToolDependencies;
-  allowedToolNames: ReadonlySet<string>;
-  call: ReplWorkerInnerToolCall;
 };
 
 type InterruptedCall = Extract<
@@ -469,49 +448,53 @@ type LifecycleCancellation = 'interrupt' | 'kill';
 type TerminalizationRequest =
   | { kind: 'completed' }
   | { kind: 'exited' }
-  | {
-      kind: 'failed';
-      error: string;
-      failure: ScriptFailure;
-      stopAllTasks?: boolean;
-    }
+  | { kind: 'failed'; cause: unknown; stopAllTasks?: boolean }
   | {
       kind: 'cancelled';
       publishTranscriptEvents?: boolean;
-      interruptionResultContent?: InterruptionResultContent;
     };
-type OutputReservationKind = Exclude<
-  NonNullable<ReplRunState['outputReservation']>['kind'],
-  undefined
->;
 
-function errorMessage(error: unknown): string {
-  return scrubSecrets(error instanceof Error ? error.message : String(error));
+function countBucket(count: number): ScriptCountBucket {
+  if (count === 0) return ScriptCountBucket.Zero;
+  return count === 1 ? ScriptCountBucket.One : ScriptCountBucket.TwoPlus;
 }
 
-/** Count one won terminal transition; `source` names the owner that won it. */
+/**
+ * Count one won terminal transition; `source` names the owner that won it.
+ * `live` is the evaluation that ran in this process, absent when recovery
+ * ends a run nobody here watched.
+ */
 function recordScriptRunTerminal(
   state: ReplRunState,
-  source: 'live' | 'recovery'
+  source: 'live' | 'recovery',
+  {
+    live,
+    runtimeErrorClass,
+  }: {
+    live?: Pick<LiveEvaluation, 'mutations' | 'undefinedOutputs'>;
+    runtimeErrorClass?: ScriptRuntimeErrorClass;
+  }
 ): void {
   const failure =
     state.status === ScriptRunStatus.Failed ? state.failure : undefined;
+  const errorCode =
+    failure?.category === ScriptFailureCategory.NestedTool
+      ? failure.toolErrorType
+      : failure?.category === ScriptFailureCategory.ProgramRuntime
+        ? runtimeErrorClass
+        : undefined;
   Metrics.addToCounter(Metric.CLI_SCRIPT_RUN_TERMINAL, 1, {
     status: state.status,
     source,
     ...(failure ? { errorType: failure.category } : {}),
-    ...(failure?.category === ScriptFailureCategory.NestedTool &&
-    failure.toolErrorType
-      ? { errorCode: failure.toolErrorType }
+    ...(errorCode ? { errorCode } : {}),
+    ...(live
+      ? {
+          ...(failure ? { priorMutations: countBucket(live.mutations) } : {}),
+          undefinedOutputs: countBucket(live.undefinedOutputs),
+        }
       : {}),
   });
-}
-
-function isToolAbortError(error: unknown): boolean {
-  return (
-    error instanceof ToolAbortError ||
-    (error instanceof Error && error.name === 'ToolAbortError')
-  );
 }
 
 function isAbort(error: unknown, signal: AbortSignal): boolean {
@@ -522,39 +505,49 @@ function identityFor(runId: string, parentSessionId: string): ReplRunIdentity {
   return { runId, parentSessionId };
 }
 
-function isTerminalScriptResultContent(content: unknown): boolean {
-  const lifecycleText =
-    typeof content === 'string'
-      ? content
-      : Array.isArray(content)
-        ? [...content]
-            .reverse()
-            .find(
-              (block): block is { type: 'text'; text: string } =>
-                typeof block === 'object' &&
-                block !== null &&
-                block.type === 'text' &&
-                typeof block.text === 'string'
-            )?.text
-        : undefined;
-  if (lifecycleText === undefined) return false;
-  // ToolExecutor wraps failed Script snapshots in "Error: " when no output
-  // accompanies them. Historical results still prove delivery after reload.
-  const resultText = lifecycleText.startsWith(TOOL_RESULT_ERROR_PREFIX)
-    ? lifecycleText.slice(TOOL_RESULT_ERROR_PREFIX.length)
-    : lifecycleText;
+/**
+ * A stop asked of a run: its strength, its cause, and whether its fence
+ * records that cause. A stop of the session (`interruptSession`) and of a
+ * foreground call (`interrupt`) record theirs, at either strength. The
+ * model's `kill` of one run and the kill at process exit record none, so the
+ * calls of a run no other stop fenced before them read as interrupted
+ * wherever their results are written.
+ */
+type RunStop = {
+  cancellation: LifecycleCancellation;
+  reason: InterruptReason;
+  recordsCause: boolean;
+};
+
+/**
+ * What is written for the nested calls a stop cut off, wherever it is
+ * written: the text of the cause the run's fence recorded, and that they
+ * were interrupted where it recorded none.
+ */
+function interruptionResultContentFor(
+  state: ReplRunState
+): InterruptionResultContent {
+  const cause = scriptInterruptReason(state);
+  return cause === undefined
+    ? TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT
+    : stoppedToolResultText(cause);
+}
+
+function isTerminalScriptResultContent(
+  content: ToolResultBlock['content']
+): boolean {
+  let parsed: ReturnType<typeof parsePersistedScriptRunResultContent>;
   try {
-    const parsed = parsePersistedScriptRunResultContent(resultText);
-    if (!parsed) return false;
-    const { status } = parsed;
-    return (
-      status === ScriptRunStatus.Completed ||
-      status === ScriptRunStatus.Failed ||
-      status === ScriptRunStatus.Cancelled
-    );
+    parsed = parsePersistedScriptRunResultContent(content);
   } catch {
     return false;
   }
+  const status = parsed?.status;
+  return (
+    status === ScriptRunStatus.Completed ||
+    status === ScriptRunStatus.Failed ||
+    status === ScriptRunStatus.Cancelled
+  );
 }
 
 const REPL_TRANSCRIPT_ID_MARKERS = {
@@ -572,7 +565,6 @@ const SCRIPT_DELIVERY_MESSAGE_ID_MARKER = Buffer.from(
   `"id":"${SCRIPT_DELIVERY_ID_PREFIX}`
 );
 const SCRIPT_TOOL_CALL_ID_FIELD = Buffer.from('toolCallId');
-const JSON_UNICODE_ESCAPE = Buffer.from('\\u');
 
 function parseTranscriptMessage(
   record: Buffer,
@@ -596,11 +588,24 @@ function isExpectedOuterToolResult(
   if (!result) return false;
   if (expectedOutput.length === 0) return true;
   const resultContent = result.content;
-  return (
-    Array.isArray(resultContent) &&
+  if (!Array.isArray(resultContent)) return false;
+  // The reserved output opens the result. Earlier builds led it with a
+  // PreToolUse hook's warning, as a block of its own or written into the first
+  // text block as `${warning}\n\n${text}`, and a recovered transcript can
+  // still hold either.
+  const carriedFrom = (content: readonly unknown[], offset: number) =>
     expectedOutput.every((expectedContent, index) =>
-      isDeepStrictEqual(resultContent[index], expectedContent)
-    )
+      isDeepStrictEqual(content[offset + index], expectedContent)
+    );
+  const [first, ...rest] = resultContent;
+  const [expectedFirst] = expectedOutput;
+  return (
+    carriedFrom(resultContent, 0) ||
+    carriedFrom(resultContent, 1) ||
+    (first?.type === MessageContentBlockType.Text &&
+      expectedFirst?.type === MessageContentBlockType.Text &&
+      first.text.endsWith(`\n\n${expectedFirst.text}`) &&
+      carriedFrom([{ ...first, text: expectedFirst.text }, ...rest], 0))
   );
 }
 
@@ -783,12 +788,14 @@ async function buildSessionPublicationIndex(
         return;
       }
       // Lifecycle calls name a Script tool and terminal results carry a
-      // toolCallId. Preserve JSON Unicode escapes while skipping payloads
-      // that cannot prove publication.
+      // toolCallId; a payload that can spell neither cannot prove
+      // publication.
       if (
-        !record.includes(SCRIPT_TOOL_NAME_MARKER) &&
-        !record.includes(SCRIPT_TOOL_CALL_ID_FIELD) &&
-        !record.includes(JSON_UNICODE_ESCAPE)
+        !mayContainJsonString(
+          record,
+          SCRIPT_TOOL_NAME_MARKER,
+          SCRIPT_TOOL_CALL_ID_FIELD
+        )
       ) {
         return;
       }
@@ -974,96 +981,20 @@ function transcriptCallsFromMessage(params: {
   return { unresolvedCalls, taskToolUseIds };
 }
 
-function createCallMessage(
-  handle: LiveEvaluation,
-  call: TranscriptToolCall
-): FactoryDroidMessage {
-  const now = Date.now();
-  return {
-    id: transcriptMessageId('call', call.id),
-    role: MessageRole.Assistant,
-    content: [
-      {
-        type: MessageContentBlockType.ToolUse,
-        ...call,
-        scriptExecution: {
-          runId: handle.runId,
-          outerToolUseId: handle.toolUseId,
-        },
-      },
-    ],
-    createdAt: now,
-    updatedAt: now,
-    visibility: MessageVisibility.UserOnly,
-  };
-}
-
-function createResultMessage(
-  toolUseId: string,
-  result: ReplDispatchedToolResult
-): FactoryDroidMessage {
-  const now = Date.now();
-  // The row shows what the direct call would have shown: a data result's
-  // display text, or text and image blocks kept as-is so tool renderers (a
-  // GenerateImage preview, say) still find their images. Only other
-  // structured values are encoded as JSON.
-  const blocks = ToolResultContentSchema.safeParse(result.content);
-  const content =
-    result.userContent ??
-    (blocks.success
-      ? blocks.data
-      : JSON.stringify(result.content, omitScriptImageData));
-  return {
-    id: transcriptMessageId('result', toolUseId),
-    role: MessageRole.Tool,
-    content: [
-      {
-        type: MessageContentBlockType.ToolResult,
-        toolUseId,
-        ...(content === undefined ? {} : { content }),
-        ...(result.isError ? { isError: true } : {}),
-        ...(result.respondedBy ? { respondedBy: result.respondedBy } : {}),
-      },
-    ],
-    createdAt: now,
-    updatedAt: now,
-    visibility: MessageVisibility.UserOnly,
-  };
-}
-
-function createInterruptedResultMessage(
-  toolUseId: string,
-  content: InterruptionResultContent,
-  respondedBy: MessageAuthor | undefined
-): FactoryDroidMessage {
-  return {
-    id: transcriptMessageId('result', toolUseId),
-    role: MessageRole.Tool,
-    content: [
-      {
-        type: MessageContentBlockType.ToolResult,
-        toolUseId,
-        content,
-        isError: true,
-        ...(respondedBy ? { respondedBy } : {}),
-      },
-    ],
-    createdAt: 0,
-    updatedAt: 0,
-    visibility: MessageVisibility.UserOnly,
-  };
-}
-
 async function notifyTerminalTurn(params: {
+  requestAttribution: ClientRequestAttribution | undefined;
   sessionId: string;
   messageId: string;
   turn: ReturnType<typeof replOutputToSessionTurn>;
+  admission: TerminalAdmission;
 }): Promise<void> {
-  const { messageId, sessionId, turn } = params;
+  const { messageId, sessionId, turn, admission } = params;
+  const ownerAlive = captureAgentLiveness();
   const client = getTuiDaemonAdapter();
   for (let attempt = 1; attempt <= TERMINAL_DELIVERY_ATTEMPTS; attempt += 1) {
     try {
-      await deliverSessionTurn({
+      const delivered = deliverSessionTurn({
+        requestAttribution: params.requestAttribution,
         client,
         sessionId,
         messageId,
@@ -1077,6 +1008,7 @@ async function notifyTerminalTurn(params: {
           ? MessageRole.User
           : MessageRole.System,
         visibility: MessageVisibility.LLMOnly,
+        survivesProcess: true,
         cancelQueuedTurn: async () => {
           await client.resolveQueuedUserMessage({
             sessionId,
@@ -1085,24 +1017,42 @@ async function notifyTerminalTurn(params: {
           });
         },
       });
+      const delivery = getSessionTurnDelivery({ sessionId, messageId });
+      admission.attempt = delivery && {
+        turnId: messageId,
+        returned: false,
+        delivery,
+      };
+      await delivered;
+      // A delivery also returns without its host queuing the turn, when the
+      // turn's outcome was already on record or the turn was withdrawn.
+      admission.attempt = { turnId: messageId, returned: true };
       return;
     } catch (error) {
+      // A host can queue the turn and then drop it (a refused or closing
+      // host, a failed outcome check), so a failed attempt is never held.
+      admission.attempt = undefined;
       if (attempt === TERMINAL_DELIVERY_ATTEMPTS) throw error;
       await sleep(TERMINAL_DELIVERY_RETRY_DELAY_MS);
+      if (!ownerAlive()) throw error;
     }
   }
 }
 
 async function notifyTerminalState(
   state: ReplRunState,
-  turn: ReturnType<typeof replOutputToSessionTurn>
+  turn: ReturnType<typeof replOutputToSessionTurn>,
+  admission: TerminalAdmission,
+  requestAttribution: ClientRequestAttribution | undefined
 ): Promise<void> {
   const messageId = getScriptTerminalDeliveryId(state);
   if (!messageId) return;
   await notifyTerminalTurn({
+    requestAttribution,
     sessionId: state.parentSessionId,
     messageId,
     turn,
+    admission,
   });
 }
 
@@ -1158,85 +1108,8 @@ async function scanTranscriptCalls(params: {
   };
 }
 
-/** Show one Script transcript row on the live surfaces of its session. */
-function publishScriptTranscriptMessage(
-  sessionId: string,
-  message: FactoryDroidMessage
-): void {
-  if (getSessionService().getCurrentSessionId() === sessionId) {
-    getConversationStateManager().appendScriptTranscriptMessage(message);
-  }
-
-  if (message.role !== MessageRole.Tool) {
-    return;
-  }
-  const result = message.content.find(
-    (block): block is ToolResultBlock =>
-      block.type === MessageContentBlockType.ToolResult
-  );
-  if (!result || result.content === undefined) return;
-  agentEventBus.emit(AgentEvent.ToolResult, {
-    toolUseId: result.toolUseId,
-    messageId: message.id,
-    content:
-      typeof result.content === 'string'
-        ? truncateToolResultStringPreview(
-            result.content,
-            SCRIPT_TOOL_RESULT_PREVIEW_MAX_CHARS
-          )
-        : result.content,
-    isError: result.isError === true,
-    ...(result.respondedBy ? { respondedBy: result.respondedBy } : {}),
-    sessionId,
-  });
-}
-
-async function appendScriptTranscriptMessage(params: {
-  sessionId: string;
-  transcriptPath: string;
-  message: FactoryDroidMessage;
-  publish?: boolean;
-}): Promise<void> {
-  const sessionService = getSessionService();
-  let appendResult: Awaited<
-    ReturnType<typeof sessionService.appendMessageToSession>
-  >;
-  try {
-    appendResult = await sessionService.appendMessageToSession(params.message, {
-      sessionId: params.sessionId,
-      sessionPath: params.transcriptPath,
-      id: params.message.id,
-      fsync: true,
-      publish: params.publish,
-    });
-  } catch (error) {
-    throw new ScriptRunError(
-      error instanceof Error ? error.message : String(error),
-      ScriptFailureCategory.Persistence,
-      { cause: error }
-    );
-  }
-  if (!appendResult.appended) {
-    // A frozen transcript drops the write silently, which would read as
-    // durable; a terminal fence must record it as a repair owed to the next
-    // session load, the same as a write the disk refused.
-    if (appendResult.reason === SessionAppendDropReason.TranscriptFrozen) {
-      throw new ScriptRunError(
-        'Session transcript is frozen',
-        ScriptFailureCategory.Persistence
-      );
-    }
-    return;
-  }
-  if (params.publish === false) return;
-  publishScriptTranscriptMessage(
-    params.sessionId,
-    appendResult.committedMessage
-  );
-}
-
 async function isTerminalPublished(state: ReplRunState): Promise<boolean> {
-  // A user interrupt already told the model about this run; its remaining
+  // An interrupt notice already told the model about this run; its remaining
   // output is pull-only through WaitForScript rather than an automatic turn.
   if (state.interruptNoticeMessageId !== undefined) return true;
   const output = state.output ?? [];
@@ -1264,12 +1137,15 @@ async function isTerminalPublished(state: ReplRunState): Promise<boolean> {
     : false;
 }
 
-/** Observe whether one exact outer ToolResult's append settled durably. */
+/**
+ * Observe one exact outer ToolResult's append. `settled` gets the id of the
+ * message the transcript stored it in, or undefined when the append failed.
+ */
 export function observeOuterToolResultAppend(params: {
   sessionId: string;
   toolUseId: string;
   expectedOutput?: () => readonly ReplOutputContent[];
-  settled(published: boolean): void;
+  settled(messageId: string | undefined): void;
 }): () => void {
   let finished = false;
   const matchingResult = (event: {
@@ -1293,17 +1169,17 @@ export function observeOuterToolResultAppend(params: {
         block.toolUseId === params.toolUseId
     );
   let unsubscribe = (): void => {};
-  const settle = (published: boolean): void => {
+  const settle = (messageId: string | undefined): void => {
     if (finished) return;
     finished = true;
     unsubscribe();
-    params.settled(published);
+    params.settled(messageId);
   };
   const onMessageCreated = (event: {
     sessionId: string;
     message: FactoryDroidMessage;
   }): void => {
-    if (matchingResult(event)) settle(true);
+    if (matchingResult(event)) settle(event.message.id);
   };
   const onToolMessage = (event: {
     sessionId: string;
@@ -1311,7 +1187,7 @@ export function observeOuterToolResultAppend(params: {
   }): void => {
     // ToolMessage settles after the append attempt. MessageCreated fires first
     // on success, so an unmatched prior success means the append failed.
-    if (matchingId(event)) settle(false);
+    if (matchingId(event)) settle(undefined);
   };
   unsubscribe = () => {
     agentEventBus.off(AgentEvent.MessageCreated, onMessageCreated);
@@ -1494,20 +1370,61 @@ export class ScriptRuns {
     ScriptRunWaitResult
   >;
 
-  private readonly activeOutputReservations = new Map<string, string>();
+  // Runs whose start waits for its evaluation lock, before their durable
+  // state exists. A WaitForScript sent beside the Script can ask then.
+  private readonly startingRuns = new Map<string, ReplRunIdentity>();
 
-  private readonly pendingQueuedOutputIds = new Set<string>();
+  // This existing per-run delivery owner also retains the producer after its
+  // live evaluation drains, until deferred output/terminal publication ends.
+  // Never persist it: recovery by a different process/auth owner is unknown.
+  private readonly outputDeliveryStates = new Map<
+    string,
+    {
+      activeReservation?: string;
+      requestAttribution?: ClientRequestAttribution;
+    }
+  >();
 
-  private readonly retained = new RetainedResults();
+  /**
+   * Every queued notify() turn this process admitted and has not seen
+   * settle, one hold per admission. Each keeps its notification out of any
+   * other message id until it settles, whoever owns it. Only a live owner's
+   * hold paces queued turns: admitted, it keeps that notification out of a
+   * second queued turn until its outcome is durable; retrying, it keeps the
+   * failed turn's place, and the notifications behind it, through its backoff.
+   */
+  private readonly pendingQueuedOutput = new Set<QueuedOutputHold>();
 
-  /** Runs a user interrupt terminated whose notice the session has not persisted yet. */
+  /**
+   * Refused completions of each queued notify() turn, by message id. One at
+   * the cap is not queued again by this process.
+   */
+  private readonly queuedOutputRefusals = new Map<string, number>();
+
+  readonly retained = new RetainedResults();
+
+  private readonly nested = new NestedCalls(this);
+
+  /** Runs an interrupt terminated whose notice the session has not persisted yet. */
   private readonly pendingInterruptNotices = new Map<
     string,
-    Map<string, ReplRunState>
+    Map<string, PendingInterruptNotice>
   >();
 
   /** Live runs already named in a turn-end reminder. */
   private readonly turnEndRemindedToolUseIds = new Set<string>();
+
+  private exitStop: Promise<void> | undefined;
+
+  /**
+   * The lifetime of the starts begun since the last shutdown. A shutdown and
+   * the exit stop end it before taking their snapshot, so a start still
+   * acquiring its run's lock stops instead of adding a run the snapshot
+   * missed. Once the exit stop has begun none is ended again: a later start
+   * still acquires and may replay a recorded run, and `exitStop` alone
+   * refuses its new one.
+   */
+  private generation = new AbortController();
 
   constructor() {
     this.lifecycle = new RunLifecycleCore({
@@ -1517,10 +1434,9 @@ export class ScriptRuns {
         await mutateReplRunState(this.rootDir, identity, update),
       missingRunError: (identity) => new ScriptRunNotFoundError(identity.runId),
       isActive: isActiveScriptRunState,
-      isUnfenced: isUnfencedScriptRunState,
-      fenceState: (state, cancellation) =>
+      fenceState: (state, cancellation, interruptReason) =>
         isActiveScriptRunState(state)
-          ? fenceScriptRunState(state, cancellation)
+          ? fenceScriptRunState(state, cancellation, interruptReason)
           : state,
       projectWaitResult: scriptRunStateToWaitResult,
       reconcileAbandoned: async (state) =>
@@ -1529,32 +1445,51 @@ export class ScriptRuns {
         ),
       terminalDeliveryId: getScriptTerminalDeliveryId,
       isTerminalPublished: (state) => isTerminalPublished(state),
-      deliverTerminal: async (state) => {
+      // A count pins no owner of its own, so the agent reading it is the one
+      // its turns would reach.
+      admitsTurn: (identity) =>
+        this.owesOutputTurn(identity, captureAgentLiveness()),
+      deliverTerminal: async (state, admission) => {
         const messageId = getScriptTerminalDeliveryId(state);
         const identity = identityFor(state.runId, state.parentSessionId);
         await this.dispatchOutputEvents(identity);
         if (!fitsInlineTerminalResult(state)) {
           await this.markResultOwed(identity);
         }
-        const output = messageId
-          ? await this.reserveOutput({
-              identity,
-              toolCallId: state.toolUseId,
-              outerToolUseId: messageId,
-              kind: 'terminal-turn',
-              forceOutputLabel: true,
-            })
-          : [];
+        // Settlement reads this id's message in the transcript as proof that
+        // the reservation was delivered, so one id must carry one payload. The
+        // message exists only once this run's terminal turn was recorded, and
+        // `isTerminalPublished` can still be false afterwards because output
+        // stayed unreserved; reserving that output now would settle it as
+        // delivered without ever sending it. It stays owed instead: a refused
+        // notification's own retry carries it, and plain output waits for
+        // WaitForScript, as the coalesced summary already tells the model.
+        const terminalTurnRecorded =
+          messageId !== undefined &&
+          hasTranscriptMessageSync(state.transcriptPath, messageId);
+        const output =
+          messageId && !terminalTurnRecorded
+            ? await this.reserveOutput({
+                identity,
+                toolCallId: state.toolUseId,
+                outerToolUseId: messageId,
+                kind: 'terminal-turn',
+                forceOutputLabel: true,
+              })
+            : [];
         try {
           await notifyTerminalState(
             state,
             replOutputToSessionTurn(
               output,
               getScriptTerminalDeliveryText(state)
-            )
+            ),
+            admission,
+            this.outputDeliveryStates.get(this.outputReservationKey(identity))
+              ?.requestAttribution
           );
           if (messageId) {
-            await this.settleOutputReservation(
+            await this.settleTerminalOutputAndResumeNotifications(
               identity,
               messageId,
               hasTranscriptMessageSync(state.transcriptPath, messageId)
@@ -1576,7 +1511,11 @@ export class ScriptRuns {
                 { runId: state.runId }
               );
             }
-            await this.settleOutputReservation(identity, messageId, recorded);
+            await this.settleTerminalOutputAndResumeNotifications(
+              identity,
+              messageId,
+              recorded
+            );
           }
           throw error;
         }
@@ -1606,11 +1545,14 @@ export class ScriptRuns {
     });
   }
 
-  /** Whether this process is evaluating a run or observing it from an outer call. */
+  /**
+   * Whether this process is evaluating a run or holds its publication: an
+   * outer call observing it, or an interrupt notice not yet stamped on it.
+   */
   observes(identity: ReplRunIdentity): boolean {
     return (
       this.lifecycle.hasLive(identity) ||
-      this.lifecycle.hasForegroundLease(identity)
+      this.lifecycle.hasPublicationHold(identity)
     );
   }
 
@@ -1634,7 +1576,7 @@ export class ScriptRuns {
     // The owner releases the evaluation lock only after its evaluation
     // settles; deleting under that lock would be refused anyway.
     await this.lifecycle.getLive(identity)?.promise.catch(() => {});
-    if (this.lifecycle.hasForegroundLease(identity)) return;
+    if (this.lifecycle.hasPublicationHold(identity)) return;
     const { runDir } = getReplRunPaths(this.rootDir, identity);
     // Judge only records read under the lock: callers may hold a snapshot
     // taken before the delivery that just settled its output, or before an
@@ -1643,7 +1585,7 @@ export class ScriptRuns {
     // landing), and the one holding the lock may have read the record before
     // the other settled it, so a release waits for the lock instead of
     // leaving the run on disk until the next startup. An outer call can start
-    // observing the run during that wait, so its lease is checked again under
+    // observing the run during that wait, so its hold is checked again under
     // the lock.
     const releasable = (
       current: ReplRunState | null,
@@ -1651,7 +1593,7 @@ export class ScriptRuns {
     ) =>
       current !== null &&
       current.toolUseId === state.toolUseId &&
-      !this.lifecycle.hasForegroundLease(identity) &&
+      !this.lifecycle.hasPublicationHold(identity) &&
       isReleasableScriptRunState(current, carriedByToolResult);
     const releaseUnderLock = (carriedByToolResult: boolean) =>
       deleteReplRun(
@@ -1660,7 +1602,10 @@ export class ScriptRuns {
         { waitMs: RUN_RELEASE_LOCK_WAIT_MS }
       );
     try {
-      if (await releaseUnderLock(false)) return;
+      if (await releaseUnderLock(false)) {
+        this.outputDeliveryStates.delete(this.outputReservationKey(identity));
+        return;
+      }
       // A result its notice could not carry is proven by the outer ToolResult
       // in the transcript. That read stays outside the lock, so the record is
       // judged again under it once the proof is in.
@@ -1670,7 +1615,9 @@ export class ScriptRuns {
       ) {
         return;
       }
-      await releaseUnderLock(true);
+      if (await releaseUnderLock(true)) {
+        this.outputDeliveryStates.delete(this.outputReservationKey(identity));
+      }
     } catch (error) {
       // The publication stands; a directory that cannot be removed now is
       // left to the startup reap rather than failing the delivery it ended.
@@ -1683,6 +1630,8 @@ export class ScriptRuns {
   /**
    * A run whose terminal result has been published has no durable state
    * left; the transcript that holds that result also proves the run existed.
+   * Any other missing run gets the session's running Scripts, starting ones
+   * included, or the bare error when they cannot be listed.
    */
   private async explainMissingRun(
     identity: ReplRunIdentity,
@@ -1694,18 +1643,54 @@ export class ScriptRuns {
     const transcriptPath = getSessionService().getSessionTranscriptPath(
       identity.parentSessionId
     );
-    if (!transcriptPath) return error;
-    const index = await buildSessionPublicationIndex(transcriptPath);
-    // The Script call's own ToolUse id is its run id; a WaitForScript naming
-    // the id only proves that something asked about it.
-    return index.lifecycleCallsByToolCallId
-      .get(identity.runId)
-      ?.includes(identity.runId)
-      ? new MetaError(
+    if (transcriptPath) {
+      const index = await buildSessionPublicationIndex(transcriptPath);
+      // The Script call's own ToolUse id is its run id; a WaitForScript naming
+      // the id only proves that something asked about it.
+      if (
+        index.lifecycleCallsByToolCallId
+          .get(identity.runId)
+          ?.includes(identity.runId)
+      ) {
+        return new MetaError(
           'Script run already finished and reported its result in this session; there is nothing left to wait for',
           { runId: identity.runId }
-        )
-      : error;
+        );
+      }
+    }
+    // Taken before the scan: a start that leaves this set during the scan
+    // has already written the state the scan then reads.
+    const starting = [...this.startingRuns.values()]
+      .filter((run) => run.parentSessionId === identity.parentSessionId)
+      .map(({ runId }) => runId);
+    const running: ReplRunState[] = [];
+    try {
+      for await (const { state } of iterateReplRunDirectories(this.rootDir)) {
+        if (
+          state?.parentSessionId === identity.parentSessionId &&
+          isActiveScriptRunState(state)
+        ) {
+          running.push(state);
+        }
+      }
+    } catch (listError) {
+      logException(listError, '[Script] Failed to list session runs', {
+        sessionId: identity.parentSessionId,
+      });
+      return error;
+    }
+    // A run still taking its lock is the newest, then one not yet admitted,
+    // which has no start time.
+    const durable = running
+      .sort(
+        (a, b) =>
+          (b.evaluationStartedAt ?? Infinity) -
+          (a.evaluationStartedAt ?? Infinity)
+      )
+      .map(({ runId }) => runId);
+    return new ScriptRunNotFoundError(identity.runId, [
+      ...new Set([...starting, ...durable]),
+    ]);
   }
 
   /**
@@ -1713,7 +1698,7 @@ export class ScriptRuns {
    * Durable writes only: every session turn goes through the daemon, which
    * admits it only once this load has answered, so a turn awaited here would
    * wait on the load that is waiting on it. Owed output and wake-ups are
-   * published by `publishSessionDeliveries` after the load.
+   * published by the publisher `prepareSessionDeliveries` returns.
    */
   async reconcileSession(parentSessionId: string): Promise<{
     repairedMessages: FactoryDroidMessage[];
@@ -1744,67 +1729,167 @@ export class ScriptRuns {
     return { repairedMessages };
   }
 
-  /** Deliver owed output and wake-ups once the owning session has loaded. */
-  publishSessionDeliveries(parentSessionId: string): void {
-    void this.publishOwedSessionDeliveries(parentSessionId).catch((error) => {
-      logException(
-        error,
-        '[Script] Failed to publish owed session deliveries',
-        {
-          sessionId: parentSessionId,
-        }
-      );
-    });
+  /**
+   * Classify every terminal run of a session about to load, and return the
+   * publisher to call once the load has answered. Like reconcileSession this
+   * queues no turn, so the load awaits it. The publisher owes each run not
+   * yet published from its call, before any await, so the load's answer
+   * already counts them. It lists the session's runs again once the load has
+   * answered, which skips state it can no longer read and finds runs written
+   * since, and queues each run's owed notify() turns first, so they precede
+   * the wake-up that reports the run's end. Those turns can publish a run or
+   * expose output a reservation hid, so each run is read again after its
+   * turns, and the model is woken once from that answer: a single owed run
+   * takes the ordinary per-run turn, several owed runs are folded into one
+   * summary turn instead of a burst of concurrent turns, and a run no longer
+   * owed stops counting. A run live when the load prepares stays its owner's
+   * to publish throughout. Its promise settles with every delivery and never
+   * rejects.
+   */
+  async prepareSessionDeliveries(
+    parentSessionId: string
+  ): Promise<() => Promise<void>> {
+    const persisted = [
+      ...iterateReplRunStatesForSession(this.rootDir, parentSessionId),
+    ];
+    const live = new Set(
+      persisted.flatMap((state) =>
+        this.lifecycle.hasLive(state) ? [state.runId] : []
+      )
+    );
+    const prepared = await this.classifyTerminalRuns(
+      parentSessionId,
+      persisted.filter((state) => !live.has(state.runId))
+    );
+    const owed = [
+      ...[...prepared.recorded.values()].flat(),
+      ...prepared.unread,
+    ];
+    const classified = new Set(
+      [...owed, ...prepared.published].map((state) => state.runId)
+    );
+
+    return () => {
+      const deliveries: Array<Promise<void>> = [];
+      const settle = (delivery: Promise<void>) =>
+        delivery.catch((error: unknown) => {
+          logException(
+            error,
+            '[Script] Failed to publish owed session deliveries',
+            { sessionId: parentSessionId }
+          );
+        });
+      const deliverBatch = (batch: {
+        batchId: string;
+        states: ReplRunState[];
+        recorded: boolean;
+      }) =>
+        settle(
+          this.lifecycle.deliverOwed(
+            batch.states,
+            async (admission) =>
+              await this.deliverCoalescedTerminalStates({
+                ...batch,
+                parentSessionId,
+                admission,
+              })
+          )
+        );
+      // Listed before the first await, so the span owes from its start every
+      // run written since the load prepared that it may publish, beside the
+      // runs the load's answer already owes. The listing runs inside the
+      // settled body, so a directory it cannot read fails this load's
+      // deliveries like any other error instead of escaping the load.
+      const route = async () => {
+        const listed = [
+          ...iterateReplRunStatesForSession(this.rootDir, parentSessionId),
+        ].filter((state) => !live.has(state.runId));
+        const added = listed.filter(
+          (state) =>
+            !classified.has(state.runId) &&
+            this.recoverableDeliveryId(state) !== undefined
+        );
+        await this.lifecycle.owe([...owed, ...added], async () => {
+          const recovered: ReplRunState[] = [];
+          for (const listedState of listed) {
+            let state = listedState;
+            if (!this.lifecycle.hasLive(state)) {
+              const identity = identityFor(state.runId, state.parentSessionId);
+              try {
+                await this.dispatchOutputEvents(identity, true);
+              } catch (error) {
+                logException(error, '[Script] Failed to publish owed output', {
+                  runId: state.runId,
+                });
+              }
+              // Like a run the listing could not read, a run removed or
+              // unreadable since it was listed is left out of this load's
+              // wake-up instead of holding back the others.
+              let current: ReplRunState | null;
+              try {
+                current = readReplRunState(this.rootDir, identity);
+              } catch (error) {
+                logException(
+                  error,
+                  '[Script] Failed to read a run after publishing its owed output',
+                  { runId: state.runId }
+                );
+                continue;
+              }
+              if (!current) continue;
+              state = current;
+            }
+            recovered.push(state);
+          }
+          const { published, recorded, unread } =
+            await this.classifyTerminalRuns(parentSessionId, recovered);
+          // Every delivery owes its runs before its first await, so this span
+          // hands them over instead of waiting on them, and stops owing the
+          // runs the replay published.
+          for (const state of published) {
+            deliveries.push(settle(this.lifecycle.terminalPublished(state)));
+          }
+          for (const [batchId, states] of recorded) {
+            deliveries.push(deliverBatch({ batchId, states, recorded: true }));
+          }
+          if (unread.length === 1) {
+            deliveries.push(this.lifecycle.notify(unread[0]!));
+          } else if (unread.length > 1) {
+            // One publication shares one output budget. The batch formatter
+            // retains a common producer, or seals mixed producers as unknown.
+            deliveries.push(
+              deliverBatch({
+                batchId: getScriptTerminalBatchDeliveryId(
+                  parentSessionId,
+                  unread
+                ),
+                states: unread,
+                recorded: false,
+              })
+            );
+          }
+        });
+      };
+      return settle(route()).then(async () => {
+        await Promise.all(deliveries);
+      });
+    };
   }
 
   /**
-   * Queue every run's owed notify() turns first, so they
-   * precede the wake-up that reports the run's end. Then classify every
-   * terminal run of the freshly loaded session from one transcript pass and
-   * wake the model once: a single owed run takes the ordinary per-run turn,
-   * several owed runs are folded into one summary turn instead of a burst of
-   * concurrent turns.
+   * Classify the terminal runs among `states` that nothing else publishes,
+   * reading each transcript once.
    */
-  private async publishOwedSessionDeliveries(
-    parentSessionId: string
-  ): Promise<void> {
-    const candidates: ReplRunState[] = [];
-    for (const persisted of iterateReplRunStatesForSession(
-      this.rootDir,
-      parentSessionId
-    )) {
-      let state = persisted;
-      if (!this.lifecycle.hasLive(state)) {
-        const identity = identityFor(state.runId, state.parentSessionId);
-        try {
-          await this.dispatchOutputEvents(identity, true);
-        } catch (error) {
-          logException(error, '[Script] Failed to publish owed output', {
-            runId: state.runId,
-          });
-        }
-        state = readReplRunState(this.rootDir, identity) ?? state;
-      }
-      if (!getScriptTerminalDeliveryId(state)) continue;
-      if (this.lifecycle.hasForegroundLease(state)) continue;
-      candidates.push(state);
-    }
-    if (candidates.length === 0) return;
-    const indexes = new Map<string, SessionPublicationIndex>();
-    const owed: ReplRunState[] = [];
-    for (const state of candidates) {
-      let index = indexes.get(state.transcriptPath);
-      if (!index) {
-        index = await buildSessionPublicationIndex(state.transcriptPath);
-        indexes.set(state.transcriptPath, index);
-      }
-      if (isTerminalPublishedInIndex(state, index)) {
-        await this.lifecycle.terminalPublished(state);
-      } else {
-        owed.push(state);
-      }
-    }
-    if (owed.length === 0) return;
+  private async classifyTerminalRuns(
+    parentSessionId: string,
+    states: readonly ReplRunState[]
+  ): Promise<{
+    published: ReplRunState[];
+    recorded: Map<string, ReplRunState[]>;
+    unread: ReplRunState[];
+  }> {
+    const indexes = new Map<string, SessionPublicationIndex | undefined>();
+    const published: ReplRunState[] = [];
     // A delivery already in the transcript was admitted by a turn whose
     // outcome never became durable. It is sent again under its id only so its
     // host writes that outcome: AgentLoop does not append it twice, so it
@@ -1813,10 +1898,28 @@ export class ScriptRuns {
     // summary.
     const recorded = new Map<string, ReplRunState[]>();
     const unread: ReplRunState[] = [];
-    for (const state of owed) {
-      const deliveryId = getScriptTerminalDeliveryId(state);
-      const index = indexes.get(state.transcriptPath);
-      if (deliveryId && index?.deliveryMessageIds.has(deliveryId)) {
+    for (const state of states) {
+      const deliveryId = this.recoverableDeliveryId(state);
+      if (!deliveryId) continue;
+      let index = indexes.get(state.transcriptPath);
+      if (!indexes.has(state.transcriptPath)) {
+        index = await buildSessionPublicationIndex(state.transcriptPath).catch(
+          (error: unknown) => {
+            logException(
+              error,
+              '[Script] Failed to index a session transcript for owed deliveries',
+              { sessionId: parentSessionId }
+            );
+            return undefined;
+          }
+        );
+        indexes.set(state.transcriptPath, index);
+      }
+      // A failed classification skips wake-ups, not output or transcript repairs.
+      if (!index) continue;
+      if (isTerminalPublishedInIndex(state, index)) {
+        published.push(state);
+      } else if (index.deliveryMessageIds.has(deliveryId)) {
         const members = recorded.get(deliveryId);
         if (members) members.push(state);
         else recorded.set(deliveryId, [state]);
@@ -1824,28 +1927,18 @@ export class ScriptRuns {
         unread.push(state);
       }
     }
-    const deliveries = [...recorded].map(([batchId, states]) =>
-      this.deliverCoalescedTerminalStates({
-        parentSessionId,
-        batchId,
-        states,
-        recorded: true,
-      })
-    );
-    if (unread.length === 1) {
-      this.lifecycle.notify(unread[0]!);
-    } else if (unread.length > 1) {
-      unread.sort((left, right) => left.runId.localeCompare(right.runId));
-      deliveries.push(
-        this.deliverCoalescedTerminalStates({
-          parentSessionId,
-          batchId: getScriptTerminalBatchDeliveryId(parentSessionId, unread),
-          states: unread,
-          recorded: false,
-        })
-      );
-    }
-    await Promise.all(deliveries);
+    unread.sort((left, right) => left.runId.localeCompare(right.runId));
+    return { published, recorded, unread };
+  }
+
+  /**
+   * The terminal delivery a load may publish `state` under: none while it
+   * runs, or while something else holds its publication.
+   */
+  private recoverableDeliveryId(state: ReplRunState): string | undefined {
+    return this.lifecycle.hasPublicationHold(state)
+      ? undefined
+      : getScriptTerminalDeliveryId(state);
   }
 
   private pendingOutputBytes(state: ReplRunState): number {
@@ -1857,22 +1950,26 @@ export class ScriptRuns {
   }
 
   /**
-   * Publish one message carrying several runs' terminal results. A message
-   * already `recorded` in the transcript is final: sending it again settles
-   * its outcome but reserves no output and decides no result debt, since
-   * nothing it sends now would reach the model.
+   * Publish one message carrying several runs' terminal results, and return
+   * the states of the runs it published. A message already `recorded` in the
+   * transcript is final: sending it again settles its outcome but reserves no
+   * output and decides no result debt, since nothing it sends now would reach
+   * the model.
    */
   private async deliverCoalescedTerminalStates({
     parentSessionId,
     batchId,
     states,
     recorded,
+    admission,
   }: {
     parentSessionId: string;
     batchId: string;
     states: readonly ReplRunState[];
     recorded: boolean;
-  }): Promise<void> {
+    admission: TerminalAdmission;
+  }): Promise<ReplRunState[]> {
+    const ownerAlive = captureAgentLiveness();
     const members: Array<{
       identity: ReplRunIdentity;
       state: ReplRunState;
@@ -1926,25 +2023,38 @@ export class ScriptRuns {
       summary.text
     );
     const { transcriptPath } = members[0]!.state;
+    const requestAttribution = this.outputDeliveryStates.get(
+      this.outputReservationKey(members[0]!.identity)
+    )?.requestAttribution;
+    const sameProducer = members.every((member) =>
+      isDeepStrictEqual(
+        requestAttribution,
+        this.outputDeliveryStates.get(
+          this.outputReservationKey(member.identity)
+        )?.requestAttribution
+      )
+    );
+    let published: boolean;
     try {
       await notifyTerminalTurn({
+        requestAttribution: sameProducer ? requestAttribution : undefined,
         sessionId: parentSessionId,
         messageId: batchId,
         turn,
+        admission,
       });
       const carried = hasTranscriptMessageSync(transcriptPath, batchId);
       for (const member of members) {
-        await this.settleOutputReservation(member.identity, batchId, carried);
+        await this.settleTerminalOutputAndResumeNotifications(
+          member.identity,
+          batchId,
+          carried
+        );
       }
-      const published = await getSessionService().hasAgentTurnOutcome({
+      published = await getSessionService().hasAgentTurnOutcome({
         sessionId: parentSessionId,
         turnId: batchId,
       });
-      if (!published) return;
-      for (const member of members) {
-        const current = readReplRunState(this.rootDir, member.identity);
-        if (current) await this.lifecycle.terminalPublished(current);
-      }
     } catch (error) {
       let carried = false;
       try {
@@ -1958,7 +2068,7 @@ export class ScriptRuns {
         );
       }
       for (const member of members) {
-        await this.settleOutputReservation(
+        await this.settleTerminalOutputAndResumeNotifications(
           member.identity,
           batchId,
           carried
@@ -1970,8 +2080,22 @@ export class ScriptRuns {
           );
         });
       }
+      // An agent that ends mid-delivery leaves the batch owed to the next
+      // load, exactly as a single run's delivery does.
+      if (!ownerAlive()) {
+        logInfo('[Script] Left a terminal batch owed after its agent ended', {
+          batchId,
+          reason: 'owner-ended',
+          cause: error,
+        });
+        return [];
+      }
       throw error;
     }
+    if (!published) return [];
+    return members.flatMap(
+      (member) => readReplRunState(this.rootDir, member.identity) ?? []
+    );
   }
 
   /**
@@ -1996,6 +2120,7 @@ export class ScriptRuns {
             activity: {
               lastActivityAt: live.lastActivityAt,
               pendingCalls: live.tasks.pendingCalls,
+              status: live.tasks.latestStatus,
             },
           }
         : {}),
@@ -2006,12 +2131,12 @@ export class ScriptRuns {
   /**
    * Observe a run through one exact outer Script lifecycle ToolUse. Every
    * observation, running or terminal, returns the output collected since the
-   * previous one and keeps its in-memory lease until AgentLoop reports that
+   * previous one and keeps its publication hold until AgentLoop reports that
    * outer ToolResult's durable append, which settles that output as delivered.
    * AgentLoop appends a batch's ToolResults together, so with parallel calls a
-   * running result's lease lasts until the slowest sibling returns; until
+   * running result's hold lasts until the slowest sibling returns; until
    * then the run's queued notify() turns and completion delivery wait behind
-   * it. `onPermissionRejected` stays registered only while `operation` runs.
+   * it. `onForegroundStop` stays registered only while `operation` runs.
    * `window` is the wait `operation` observes, read once it returns, so a
    * running result that came back late can say so.
    */
@@ -2019,35 +2144,30 @@ export class ScriptRuns {
     identity: ReplRunIdentity;
     outerToolUseId: string;
     publicationAborted?: AbortSignal;
-    onPermissionRejected?: () => void;
+    onForegroundStop?: (cause: ForegroundStopCause) => void;
     window?: ObservationWindow;
     operation(): Promise<ScriptRunWaitResult>;
   }): Promise<ScriptRunObservation> {
-    const lease = this.lifecycle.acquireForegroundLease(
+    const hold = this.lifecycle.acquirePublicationHold(
       params.identity,
-      params.onPermissionRejected
+      params.onForegroundStop
     );
     let finished = false;
     let reservedOutput: ReplOutputContent[] = [];
     let outputReservationReady = false;
     let publicationWasAborted = false;
     let observedTerminalSnapshot = false;
+    let carriedInterruptNotice = false;
     let unsubscribe = (): void => {};
     let removePublicationAbortListener = (): void => {};
-    const finish = async (published: boolean): Promise<void> => {
-      if (finished) return;
-      finished = true;
-      unsubscribe();
-      removePublicationAbortListener();
-      if (published && observedTerminalSnapshot) {
-        // This ToolResult is the run's terminal publication, so an interrupt
-        // notice naming the run would report the same stop twice.
-        this.pendingInterruptNotices
-          .get(params.identity.parentSessionId)
-          ?.delete(params.identity.runId);
-      }
+    /**
+     * Settle this observation's output and return the run's state if its
+     * ToolResult carried the terminal result and all of its output. Anything
+     * less resumes publication here, while this call still owes the run, so
+     * notify takes it over without a gap.
+     */
+    const handOff = async (published: boolean): Promise<ReplRunState[]> => {
       let shouldRetry = !published;
-      let publishedState: ReplRunState | undefined;
       try {
         const observed = readReplRunState(this.rootDir, params.identity);
         if (observed) {
@@ -2062,11 +2182,8 @@ export class ScriptRuns {
             const outputStillOwed =
               (settled.output ?? []).length >
               (settled.outputDeliveredThrough ?? 0);
-            if (!observedTerminalSnapshot || outputStillOwed) {
-              shouldRetry = true;
-            } else {
-              publishedState = settled;
-            }
+            if (observedTerminalSnapshot && !outputStillOwed) return [settled];
+            shouldRetry = true;
           }
         }
       } catch (error) {
@@ -2075,42 +2192,55 @@ export class ScriptRuns {
           runId: params.identity.runId,
         });
       } finally {
-        lease.release();
+        hold.release();
       }
-      if (publishedState) {
-        // After the lease: publication ends this observation, and the run's
-        // state is released only once no outer call holds it.
-        try {
-          await this.lifecycle.terminalPublished(publishedState);
-        } catch (error) {
-          shouldRetry = true;
-          logException(error, '[Script] Failed to release published run', {
-            runId: params.identity.runId,
-          });
-        }
+      if (shouldRetry) {
+        // Completion can race the state read above while this call's hold
+        // still suppresses automatic publication. Resume only after releasing
+        // the hold so either side of that boundary schedules the wake-up.
+        await this.resumePublication(params.identity);
+        return [];
       }
       const current = readReplRunState(this.rootDir, params.identity);
-      if (shouldRetry) {
-        // Completion can race the state read above while the foreground lease
-        // still suppresses automatic publication. Re-read only after releasing
-        // the lease so either side of that boundary schedules the wake-up.
-        if (current) {
-          if (isActiveScriptRunState(current)) {
-            await this.dispatchOutputEvents(params.identity);
-          } else {
-            this.lifecycle.notify(current);
-          }
-        }
-      } else if (current && isActiveScriptRunState(current)) {
+      if (current && isActiveScriptRunState(current)) {
         await this.dispatchOutputEvents(params.identity);
       }
+      return [];
+    };
+    /** `resultMessageId`: the stored message of this call's ToolResult, if any. */
+    const finish = async (resultMessageId?: string): Promise<void> => {
+      if (finished) return;
+      finished = true;
+      unsubscribe();
+      removePublicationAbortListener();
+      const published = resultMessageId !== undefined;
+      if (published && observedTerminalSnapshot) {
+        // This ToolResult is the run's terminal publication, so an interrupt
+        // notice naming the run would report the same stop twice. One that
+        // carried the notice's words is the run's notice: its message names
+        // the run here, before any await, so wrap-up writes none, and stamps
+        // it.
+        const pending = this.pendingInterruptNotice(params.identity);
+        if (pending && carriedInterruptNotice) {
+          pending.notice = Promise.resolve(resultMessageId);
+          await this.stampInterruptNotice(params.identity, pending);
+        } else {
+          this.forgetInterruptNotice(params.identity);
+        }
+      }
+      // The parent turn can end before this settles, and this call's hold
+      // keeps notify from owing the run until handOff releases it.
+      await this.lifecycle.deliverOwed(
+        [params.identity],
+        async () => await handOff(published)
+      );
     };
     unsubscribe = observeOuterToolResultAppend({
       sessionId: params.identity.parentSessionId,
       toolUseId: params.outerToolUseId,
       expectedOutput: () => reservedOutput,
-      settled: (published) => {
-        finish(published).catch((error) => {
+      settled: (messageId) => {
+        finish(messageId).catch((error) => {
           logException(error, '[Script] Failed to settle outer publication', {
             runId: params.identity.runId,
           });
@@ -2120,7 +2250,7 @@ export class ScriptRuns {
     const abortPublication = () => {
       publicationWasAborted = true;
       if (!outputReservationReady) return;
-      finish(false).catch((error) => {
+      finish().catch((error) => {
         logException(error, '[Script] Failed to abandon outer publication', {
           runId: params.identity.runId,
         });
@@ -2138,7 +2268,7 @@ export class ScriptRuns {
       try {
         result = await params.operation();
       } finally {
-        lease.stopPermissionRejectionRouting();
+        hold.stopForegroundRouting();
       }
       observedTerminalSnapshot = result.status !== ScriptRunStatus.Running;
       reservedOutput = await this.reserveOutput({
@@ -2154,6 +2284,14 @@ export class ScriptRuns {
       });
       outputReservationReady = true;
       if (result.status === ScriptRunStatus.Running) {
+        const live = this.lifecycle.getLive(params.identity);
+        // The run can end between the wait's answer and here. Marked after
+        // its terminal commit, it would be listed until its evaluation let
+        // it go.
+        if (live && !live.background && this.isStillRunning(live)) {
+          live.background = true;
+          backgroundProcessTracker.notifyChanged();
+        }
         const output = [
           ...reservedOutput,
           ...this.progressOutput(
@@ -2164,11 +2302,11 @@ export class ScriptRuns {
         ];
         // With nothing reserved, publication has nothing to settle.
         if (reservedOutput.length === 0 || publicationWasAborted) {
-          await finish(false);
+          await finish();
         }
         return { snapshot: result, output };
       }
-      if (publicationWasAborted) await finish(false);
+      if (publicationWasAborted) await finish();
       const recorded =
         result.status === ScriptRunStatus.Failed
           ? readReplRunState(this.rootDir, params.identity)
@@ -2177,19 +2315,24 @@ export class ScriptRuns {
         recorded?.status === ScriptRunStatus.Failed
           ? recorded.failure
           : undefined;
+      const notice = this.owedInterruptNotice(params.identity);
+      carriedInterruptNotice = notice.length > 0;
       return {
         snapshot: result,
-        output: reservedOutput,
+        output: [...reservedOutput, ...notice],
         ...(failure ? { failure } : {}),
       };
     } catch (error) {
-      await finish(false);
+      await finish();
       throw error;
     }
   }
 
-  endForegroundTurnOnPermissionRejection(identity: ReplRunIdentity): void {
-    this.lifecycle.endForegroundTurnOnPermissionRejection(identity);
+  endForegroundTurn(
+    identity: ReplRunIdentity,
+    cause: ForegroundStopCause
+  ): void {
+    this.lifecycle.endForegroundTurn(identity, cause);
   }
 
   /** Launch one new logical run. A retained run id cannot be reused. */
@@ -2223,19 +2366,52 @@ export class ScriptRuns {
     }
 
     const paths = getReplRunPaths(this.rootDir, identity);
+    const toolSignal = params.toolDependencies.abortSignal;
+    const generation = this.generation.signal;
+    const signal = toolSignal
+      ? AbortSignal.any([toolSignal, generation])
+      : generation;
     let lockToken: string;
+    const startingKey = this.outputReservationKey(identity);
+    this.startingRuns.set(startingKey, identity);
     try {
       lockToken = await acquireFileLock(paths.evaluationLockPath, {
-        waitMs: 0,
+        waitMs: RUN_START_LOCK_WAIT_MS,
+        refuseBlocked: true,
+        signal,
       });
+      // Nothing awaits between here and createReplRunState, so no reader
+      // finds the run in neither place.
+      this.startingRuns.delete(startingKey);
     } catch (error) {
+      this.startingRuns.delete(startingKey);
       const current = readReplRunState(this.rootDir, identity);
       if (current && current.toolUseId === toolUseId) {
+        // Only this start's own signal ended the acquisition, so it publishes
+        // the record as the join under the lock would have.
+        if (error instanceof FileLockAbortedError)
+          void this.lifecycle.notify(current);
         onDurableRunCreated?.();
         await this.waitForEvaluationAdmission(identity, toolUseId);
         return;
       }
+      if (error instanceof FileLockAbortedError) throw new ToolAbortError();
       if (error instanceof FileLockTimeoutError) {
+        let holder: { pids: number[] } | { cause: unknown };
+        try {
+          const owner = readFileLockOwnerSync(paths.evaluationLockPath);
+          holder = { pids: owner ? [owner.pid] : [] };
+        } catch (cause) {
+          holder = { cause };
+        }
+        // The tool executor records only a thrown error's message, so the
+        // holder reaches the log here or nowhere.
+        logWarn('[Script] Run lock held at start', {
+          runId: identity.runId,
+          toolUseId,
+          pid: process.pid,
+          ...holder,
+        });
         throw new MetaError('Script run is already running', {
           runId: identity.runId,
         });
@@ -2248,7 +2424,7 @@ export class ScriptRuns {
     try {
       const current = readReplRunState(this.rootDir, identity);
       if (current) {
-        this.lifecycle.notify(current);
+        void this.lifecycle.notify(current);
         if (current.toolUseId === toolUseId) {
           existingRun = true;
         } else {
@@ -2259,8 +2435,12 @@ export class ScriptRuns {
       }
 
       if (!existingRun) {
+        // Checked after the lock await and synchronously before the run is
+        // registered, so a start its caller, a shutdown or the exit stop
+        // ended during the await cannot add a run that stop never sees.
+        if (this.exitStop || signal.aborted) throw new ToolAbortError();
         const source = params.script;
-        const transcript: TranscriptIndex = new PendingCallJournal();
+        const transcript = new PendingCallJournal<FactoryDroidMessage>();
         const running: ReplRunState = {
           ...identity,
           toolUseId,
@@ -2270,6 +2450,9 @@ export class ScriptRuns {
           outputDeliveredThrough: 0,
         };
         createReplRunState(this.rootDir, running);
+        this.outputDeliveryStates.set(this.outputReservationKey(identity), {
+          requestAttribution: getClientRequestAttribution(),
+        });
 
         const evaluationAdmission = Promise.withResolvers<void>();
         void evaluationAdmission.promise.catch(() => {});
@@ -2281,10 +2464,10 @@ export class ScriptRuns {
           evaluationAdmission,
           promise: Promise.resolve(),
           worker: null,
-          workerDisposal: null,
           tasks: new ScriptTasks(),
           transcript,
-          cancellationPromise: null,
+          cancellation: null,
+          background: false,
           startedAt: Date.now(),
           label: runningScriptLabel(source),
           lastActivityAt: Date.now(),
@@ -2294,7 +2477,6 @@ export class ScriptRuns {
           modelOutputCut: false,
           textCalls: 0,
           textAfterCap: 0,
-          heldText: null,
           tally: new ScriptRunTally(),
           log: new ScriptLog({
             sessionId: parentSessionId,
@@ -2304,24 +2486,31 @@ export class ScriptRuns {
           outputAdmission: Promise.resolve(),
           exitRequested: false,
           callFailures: new Map(),
+          mutations: 0,
+          undefinedOutputs: 0,
           respondedBy: new Map(),
         };
         this.lifecycle.registerLive(handle);
+        const endFenceWatch = this.watchFence(handle);
         const evaluation = this.evaluateRun({
           bridge: params.bridge,
+          bindings: params.bindings,
           handle,
           source,
           inputs: params.inputs,
           toolDependencies: params.toolDependencies,
         }).finally(async () => {
           try {
-            await handle.cancellationPromise?.catch(() => {});
+            endFenceWatch();
+            await handle.cancellation?.promise.catch(() => {});
             await handle.tasks.drainAdmissions();
             await handle.transcript.drainAdmissions();
             await handle.transcript.drainResults();
           } finally {
             await releaseFileLock(paths.evaluationLockPath, lockToken);
             this.lifecycle.deleteLive(handle);
+            // A run let go with its row still up committed no end here.
+            if (handle.background) backgroundProcessTracker.notifyChanged();
           }
         });
         handle.promise = evaluation;
@@ -2348,31 +2537,97 @@ export class ScriptRuns {
     await this.waitForEvaluationAdmission(identity, toolUseId);
   }
 
+  /**
+   * A stop requested by a process that does not hold the run can only write
+   * its fence; the holder carries the stop out once a tick sees the fence,
+   * and publishes its end as it would any end it reached on its own. The
+   * returned end of the watch checks once more, since a fence can land as
+   * the program ends.
+   */
+  private watchFence(handle: LiveEvaluation): () => void {
+    const identity = identityFor(handle.runId, handle.parentSessionId);
+    const check = () => {
+      if (handle.cancellation?.kind === 'kill') return;
+      let state: ReplRunState | null;
+      try {
+        state = readReplRunState(this.rootDir, identity);
+      } catch (error) {
+        logWarn('[Script] Run state unreadable while watching for a fence', {
+          runId: handle.runId,
+          cause: error,
+        });
+        return;
+      }
+      if (
+        !state ||
+        state.toolUseId !== handle.toolUseId ||
+        !isActiveScriptRunState(state) ||
+        isUnfencedScriptRunState(state)
+      ) {
+        return;
+      }
+      const cancellation: LifecycleCancellation =
+        state.status === ScriptRunStatus.Killing ? 'kill' : 'interrupt';
+      if (handle.cancellation?.kind === cancellation) return;
+      // A stop of this process claims the run in the synchronous stretch
+      // that asks for its fence (`claimLiveCancellation`), so a fence on an
+      // unclaimed run came from another process (or is this process's own
+      // stop that failed and gave its claim back).
+      const foreign = !handle.cancellation;
+      // The claim takes the cause the fence recorded; a fence that recorded
+      // none is another process's stop named as a user's.
+      void this.cancelEvaluation(identity, {
+        cancellation,
+        reason: scriptInterruptReason(state) ?? InterruptReason.User,
+        // The fence carried out is already written and keeps its own cause.
+        recordsCause: cancellation === 'interrupt',
+      })
+        .then((stopped) => {
+          if (foreign) void this.lifecycle.notify(stopped);
+        })
+        .catch((error: unknown) => {
+          logException(error, '[Script] Failed to carry out a fenced stop', {
+            runId: handle.runId,
+          });
+        });
+    };
+    const tick = setInterval(check, FENCE_TICK_MS);
+    tick.unref();
+    return () => {
+      check();
+      clearInterval(tick);
+    };
+  }
+
   /** Permanently stop a run and terminalize every unresolved inner call. */
   async kill(params: ReplRunIdentity) {
     const identity = identityFor(params.runId, params.parentSessionId);
     let state: ReplRunState;
     try {
-      state = await this.cancelEvaluation(
-        identity,
-        'kill',
-        TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT
-      );
+      // The model's kill records no cause, so a stop that joins it publishes
+      // the ordinary notice.
+      state = await this.cancelEvaluation(identity, {
+        cancellation: 'kill',
+        reason: InterruptReason.User,
+        recordsCause: false,
+      });
     } catch (error) {
       throw await this.explainMissingRun(identity, error);
     }
     // A terminal state has already won ownership. Its exported Tasks are now
     // controlled by TaskOutput/TaskStop; a later Script kill is a no-op.
-    this.lifecycle.notify(state);
+    void this.lifecycle.notify(state);
     return scriptRunStateToWaitResult(state);
   }
 
   /** Kill a run because its foreground Script or WaitForScript was cancelled. */
-  async interrupt(params: ReplRunIdentity): Promise<ScriptRunWaitResult> {
+  async interrupt(
+    params: ReplRunIdentity,
+    reason: InterruptReason
+  ): Promise<ScriptRunWaitResult> {
     const state = await this.cancelEvaluation(
       identityFor(params.runId, params.parentSessionId),
-      'interrupt',
-      TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT
+      { cancellation: 'interrupt', reason, recordsCause: true }
     );
     return scriptRunStateToWaitResult(state);
   }
@@ -2404,24 +2659,15 @@ export class ScriptRuns {
    * The session's runs still evaluating in this process, each simply running.
    * Runs of in-process Task subagents
    * are keyed by their own session, so they never appear in a parent's list.
-   * A run stays live while its worker is disposed after the terminal state is
-   * committed, so the persisted state decides whether it is still running.
    */
   runningScripts(parentSessionId: string): RunningScriptRun[] {
     return this.lifecycle
       .liveSnapshot()
-      .filter((handle) => {
-        if (handle.parentSessionId !== parentSessionId) return false;
-        const state = readReplRunState(
-          this.rootDir,
-          identityFor(handle.runId, parentSessionId)
-        );
-        return (
-          state !== null &&
-          isActiveScriptRunState(state) &&
-          state.toolUseId === handle.toolUseId
-        );
-      })
+      .filter(
+        (handle) =>
+          handle.parentSessionId === parentSessionId &&
+          this.isStillRunning(handle)
+      )
       .map((handle) => ({
         toolCallId: handle.toolUseId,
         label: handle.label,
@@ -2431,26 +2677,158 @@ export class ScriptRuns {
   }
 
   /**
-   * Interrupt every live run of a session because the user stopped its agent.
-   * Script is a meta tool call, so this follows the direct-tool policy: runs
-   * the model already released as running are cancelled too, their nested
-   * calls are interrupted, and only detached background Tasks survive. The
-   * terminated runs wait for publishInterruptNotice, which is how a run with
-   * no outer tool call left to report through reaches the model.
+   * The session's runs that outlived their Script call, as the background
+   * processes clients list: each named by its call, which is also what stops
+   * it, with the pid of the worker evaluating it.
    */
-  async interruptSession(parentSessionId: string): Promise<ReplRunState[]> {
+  backgroundProcesses(
+    parentSessionId: string
+  ): SessionBackgroundProcessesSnapshot['processes'] {
+    return this.lifecycle.liveSnapshot().flatMap((handle) =>
+      handle.parentSessionId === parentSessionId && this.isListed(handle)
+        ? [
+            {
+              id: handle.toolUseId,
+              pid: handle.worker.pid,
+              command: handle.label,
+              startedAtMs: handle.startedAt,
+              toolUseId: handle.toolUseId,
+            },
+          ]
+        : []
+    );
+  }
+
+  /**
+   * How many of its runs the session is still owed, by the lifecycle's rule
+   * ({@link RunLifecycleCore.countOwedRuns}). The turn that rule asks about
+   * is, for a Script, one that may still carry the run's output
+   * ({@link admitsOutputTurn}): a run an interrupt stopped (a user stop or a
+   * shutdown) owes none, whether or not its interrupt notice is written yet.
+   */
+  countOwedRuns(
+    parentSessionId: string,
+    releases: (turnId: string) => boolean
+  ): number {
+    return this.lifecycle.countOwedRuns(parentSessionId, releases);
+  }
+
+  /** The completion turns {@link countOwedRuns} asks `releases` about. */
+  heldCompletionTurnIds(parentSessionId: string): string[] {
+    return this.lifecycle.heldCompletionTurnIds(parentSessionId);
+  }
+
+  completionQueued(parentSessionId: string): boolean {
+    return this.lifecycle.completionQueued(parentSessionId);
+  }
+
+  /**
+   * Whether a live run is still running. Its handle stays registered while
+   * its evaluation cleans up after its terminal state is committed, so the
+   * persisted state decides.
+   */
+  private isStillRunning(handle: LiveEvaluation): boolean {
+    const state = readReplRunState(
+      this.rootDir,
+      identityFor(handle.runId, handle.parentSessionId)
+    );
+    return (
+      state !== null &&
+      isActiveScriptRunState(state) &&
+      state.toolUseId === handle.toolUseId
+    );
+  }
+
+  /**
+   * Whether clients list the run ({@link backgroundProcesses}). The handle
+   * alone decides, so a state that cannot be read fails no listing: the
+   * terminal commit clears the mark, and only the process holding the handle
+   * can make that commit.
+   */
+  private isListed(handle: LiveEvaluation): handle is LiveEvaluation & {
+    worker: NonNullable<LiveEvaluation['worker']>;
+  } {
+    return handle.background && handle.worker !== null;
+  }
+
+  /**
+   * Stop every live run of a session because its agent was stopped or its
+   * host is closing it: an `interrupt` leaves the background Tasks the runs
+   * detached running, and a `kill` closes them too, for a session nothing
+   * reads again. Script is a meta tool call, so this follows the direct-tool
+   * policy: runs the model already released as running are cancelled too,
+   * and their nested calls are interrupted. The terminated runs wait for
+   * publishInterruptNotice, which is how a run with no outer tool call left
+   * to report through reaches the model.
+   *
+   * Either strength resolves with the runs the stop left cancelled, which
+   * the notice names.
+   *
+   * Only a run still running as the stop arrives is this stop's to cancel and
+   * name. One already terminal ended by itself or by an earlier stop: it is
+   * left as it is, and so is the notice an earlier stop still owes it.
+   *
+   * Every run the stop takes is held for that notice before this first
+   * awaits, so a caller that starts it with the stop keeps the runs' output
+   * out of new turns while their cancellations are still running. A run its
+   * stop did not cancel goes back to automatic publication.
+   *
+   * `only` narrows the stop to the run of that Script call, if clients list
+   * it ({@link backgroundProcesses}): a person's stop of one background run.
+   * `held` is told each run the stop takes as it is held, so a host whose
+   * turn goes on can refuse what the run had already queued for it.
+   * `formatNotice` is what the stop tells the model of the runs it takes,
+   * which an automatic cleanup words for itself.
+   */
+  async interruptSession(
+    parentSessionId: string,
+    reason: InterruptReason,
+    {
+      cancellation = 'interrupt',
+      only,
+      held,
+      formatNotice = getScriptInterruptNoticeText,
+    }: {
+      cancellation?: LifecycleCancellation;
+      only?: string;
+      held?: (run: ReplRunIdentity) => void;
+      formatNotice?: ScriptStopNotice;
+    } = {}
+  ): Promise<ReplRunState[]> {
     const handles = this.lifecycle
       .liveSnapshot()
-      .filter((handle) => handle.parentSessionId === parentSessionId);
+      .filter(
+        (handle) =>
+          handle.parentSessionId === parentSessionId &&
+          (only === undefined ||
+            (handle.toolUseId === only && this.isListed(handle)))
+      );
     const settled = await Promise.allSettled(
-      handles.map(
-        async (handle) =>
-          await this.cancelEvaluation(
-            identityFor(handle.runId, parentSessionId),
-            'interrupt',
-            TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT
-          )
-      )
+      handles.map(async (handle): Promise<ReplRunState | null> => {
+        if (!this.isStillRunning(handle)) return null;
+        const identity = identityFor(handle.runId, parentSessionId);
+        this.holdForInterruptNotice(identity, formatNotice);
+        try {
+          held?.(identity);
+          const state = await this.cancelEvaluation(identity, {
+            cancellation,
+            reason,
+            recordsCause: true,
+          });
+          // The claim that stopped the run, this stop's or an earlier one it
+          // joined, recorded the cause the run's nested results name.
+          const claim = handle.cancellation;
+          if (state.status !== ScriptRunStatus.Cancelled || !claim) {
+            this.releaseInterruptHold(identity);
+            return state;
+          }
+          this.recordInterruptStop(state, claim.reason);
+          return state;
+        } catch (error) {
+          this.releaseInterruptHold(identity);
+          throw error;
+        }
+      })
     );
     const terminated: ReplRunState[] = [];
     settled.forEach((outcome, index) => {
@@ -2462,61 +2840,237 @@ export class ScriptRuns {
         );
         return;
       }
-      if (outcome.value.status === ScriptRunStatus.Cancelled) {
+      if (outcome.value?.status === ScriptRunStatus.Cancelled) {
         terminated.push(outcome.value);
       }
     });
-    if (terminated.length > 0) {
-      const pending =
-        this.pendingInterruptNotices.get(parentSessionId) ?? new Map();
-      for (const state of terminated) pending.set(state.runId, state);
-      this.pendingInterruptNotices.set(parentSessionId, pending);
-    }
     return terminated;
   }
 
+  private holdForInterruptNotice(
+    identity: ReplRunIdentity,
+    formatNotice: ScriptStopNotice
+  ): void {
+    const pending =
+      this.pendingInterruptNotices.get(identity.parentSessionId) ??
+      new Map<string, PendingInterruptNotice>();
+    if (!pending.has(identity.runId)) {
+      pending.set(identity.runId, {
+        hold: this.lifecycle.acquirePublicationHold(identity),
+        formatNotice,
+      });
+    }
+    this.pendingInterruptNotices.set(identity.parentSessionId, pending);
+  }
+
   /**
-   * Persist the LLM-only notice for runs interruptSession terminated, then
-   * stamp them so recovery treats the notice as their terminal publication.
-   * Returns false when the session owes no notice.
+   * Give a held run the cancelled state its notice names, and the cause it
+   * names it under. The hold is gone when the run's foreground ToolResult
+   * already reported the stop, which leaves no notice to name it in.
+   */
+  private recordInterruptStop(
+    state: ReplRunState,
+    reason: InterruptReason
+  ): void {
+    const pending = this.pendingInterruptNotice(state);
+    if (pending) pending.stopped = { state, reason };
+  }
+
+  /**
+   * Drop the hold of a run its stop did not cancel. Notifications the hold
+   * kept back and a terminal transition that landed under it woke nothing,
+   * so publication resumes here, without making the stop wait for it.
+   */
+  private releaseInterruptHold(identity: ReplRunIdentity): void {
+    this.forgetInterruptNotice(identity);
+    void this.lifecycle
+      .owe([identity], () => this.resumePublication(identity))
+      .catch((error: unknown) => {
+        logException(
+          error,
+          '[Script] Failed to resume publication after a stop',
+          {
+            runId: identity.runId,
+          }
+        );
+      });
+  }
+
+  /**
+   * Resume a run's automatic publication once whatever held it back lets go:
+   * a retry backoff, an outer call's hold, or an interrupt notice's. Owed
+   * notifications are queued first, since a terminal result must not stand
+   * in for them, and the terminal lifecycle is woken from the state that
+   * leaves. A notification that cannot be queued stays owed and does not
+   * cost the run its wake-up.
+   */
+  private async resumePublication(identity: ReplRunIdentity): Promise<void> {
+    await this.dispatchOutputEvents(identity).catch((error: unknown) => {
+      logException(error, '[Script] Failed to queue owed output', {
+        runId: identity.runId,
+      });
+    });
+    const current = readReplRunState(this.rootDir, identity);
+    if (current && !isActiveScriptRunState(current)) {
+      void this.lifecycle.notify(current);
+    }
+  }
+
+  /**
+   * Write the LLM-only notice for runs interruptSession terminated into
+   * their session's transcript, one per cause their stops recorded and in
+   * their stops' own words, then stamp them so recovery treats the notice
+   * as their terminal publication. `updateAction` publishes each stored
+   * notice to that session's live history.
    */
   async publishInterruptNotice(
     parentSessionId: string,
-    persist: (text: string) => { id: string },
-    formatNotice: (states: readonly ReplRunState[]) => string = (states) =>
-      getScriptInterruptNoticeText(
-        states,
-        getSessionService().getAllowSubagentsInScripts()
-      )
-  ): Promise<boolean> {
+    updateAction: (action: StateAction) => void
+  ): Promise<void> {
     const pending = this.pendingInterruptNotices.get(parentSessionId);
-    this.pendingInterruptNotices.delete(parentSessionId);
-    if (!pending || pending.size === 0) return false;
-    const states = [...pending.values()];
-    const message = persist(formatNotice(states));
-    await Promise.all(
-      states.map(async (state) => {
-        const identity = identityFor(state.runId, state.parentSessionId);
-        try {
-          const stamped = await mutateReplRunState(
-            this.rootDir,
-            identity,
-            (current) =>
-              isActiveScriptRunState(current)
-                ? current
-                : { ...current, interruptNoticeMessageId: message.id }
-          );
-          this.lifecycle.notify(stamped);
-        } catch (error) {
-          // The run's outer call published it and released its state first.
-          if (error instanceof ScriptRunNotFoundError) return;
-          logException(error, '[Script] Failed to record interrupt notice', {
-            runId: state.runId,
-          });
-        }
-      })
+    if (!pending) return;
+    // A run stays pending until its stamp is written, so this process
+    // neither queues its output nor publishes or releases it until the
+    // durable stamp takes over. A run still being cancelled waits for the
+    // next notice, which names it stopped.
+    const stopped = [...pending.values()].filter(
+      (
+        entry
+      ): entry is PendingInterruptNotice & {
+        stopped: NonNullable<PendingInterruptNotice['stopped']>;
+      } => entry.stopped !== undefined
     );
-    return true;
+    // A pending run an earlier notice names gets no second one: that notice
+    // is still being written, or its stamp failed.
+    const unnamed = stopped.filter(({ notice }) => notice === undefined);
+    // One notice per wording and cause: the first is written in this call,
+    // each next one once the one before it settled, so their rows keep the
+    // causes' order.
+    let earlier: Promise<unknown> | undefined;
+    for (const [formatNotice, worded] of Map.groupBy(
+      unnamed,
+      (entry) => entry.formatNotice
+    )) {
+      for (const [reason, entries] of Map.groupBy(
+        worded,
+        (entry) =>
+          scriptInterruptReason(entry.stopped.state) ?? entry.stopped.reason
+      )) {
+        const write = async () => {
+          const text = formatNotice(
+            entries.map(({ stopped: { state } }) => state),
+            reason
+          );
+          const id = generateHarnessReminderMessageId(
+            HarnessReminder.ScriptInterrupted
+          );
+          const stored = await persistLlmOnlyReminder(updateAction, text, {
+            messageId: id,
+            sessionId: parentSessionId,
+          });
+          return stored ? id : undefined;
+        };
+        const notice = (earlier ? earlier.then(write) : write()).catch(
+          (error: unknown) => {
+            logException(error, '[Script] Failed to write interrupt notice');
+            return undefined;
+          }
+        );
+        // Named before any write settles, so a call that enters meanwhile
+        // waits for these notices instead of writing a second one.
+        for (const entry of entries) entry.notice = notice;
+        earlier = notice;
+      }
+    }
+    await Promise.all(
+      stopped.map(
+        async (entry) =>
+          await this.stampInterruptNotice(
+            identityFor(entry.stopped.state.runId, parentSessionId),
+            entry
+          )
+      )
+    );
+  }
+
+  /**
+   * Stamp a run with the message that told the model of its stop, once that
+   * message is stored: the notice `entry` names, or the outer ToolResult that
+   * carried its words. The stamp takes over from the pending notice as what
+   * keeps the output the run still owes pull-only.
+   */
+  private async stampInterruptNotice(
+    identity: ReplRunIdentity,
+    entry: PendingInterruptNotice
+  ): Promise<void> {
+    const noticeId = await entry.notice;
+    // The run's outer call published it while the notice was written.
+    if (this.pendingInterruptNotice(identity) !== entry) return;
+    // A notice the transcript does not hold names no run, so the run
+    // stays held: nothing of it starts a turn after the stop, and the
+    // next notice names it. The stop ended the delivery its parent's Idle
+    // waits on, which a stamped run releases at its stamp.
+    if (noticeId === undefined) {
+      entry.notice = undefined;
+      getBackgroundTaskCompletionInjector().releaseScriptRun(identity);
+      return;
+    }
+    try {
+      const stamped = await mutateReplRunState(
+        this.rootDir,
+        identity,
+        (current) =>
+          isActiveScriptRunState(current)
+            ? current
+            : { ...current, interruptNoticeMessageId: noticeId }
+      );
+      this.forgetInterruptNotice(identity);
+      void this.lifecycle.notify(stamped);
+    } catch (error) {
+      // The run's outer call published it and released its state first.
+      if (error instanceof ScriptRunNotFoundError) {
+        this.forgetInterruptNotice(identity);
+        return;
+      }
+      // Still pending: the next notice stamps it again.
+      logException(error, '[Script] Failed to record interrupt notice', {
+        runId: identity.runId,
+      });
+    }
+  }
+
+  private pendingInterruptNotice(
+    identity: ReplRunIdentity
+  ): PendingInterruptNotice | undefined {
+    return this.pendingInterruptNotices
+      .get(identity.parentSessionId)
+      ?.get(identity.runId);
+  }
+
+  /**
+   * What the interrupt notice a stop owes the run says beyond the outer
+   * ToolResult that reports the run in the notice's place: a model waiting
+   * on a run reads there why it stopped, under the cause the notice would
+   * name and in the stop's own words.
+   */
+  private owedInterruptNotice(identity: ReplRunIdentity): ReplOutputContent[] {
+    const pending = this.pendingInterruptNotice(identity);
+    if (!pending) return [];
+    const state = readReplRunState(this.rootDir, identity);
+    if (state?.status !== ScriptRunStatus.Cancelled) return [];
+    const reason = scriptInterruptReason(state) ?? pending.stopped?.reason;
+    return reason === undefined
+      ? []
+      : [{ type: 'text', text: pending.formatNotice([state], reason, true) }];
+  }
+
+  private forgetInterruptNotice(identity: ReplRunIdentity): void {
+    const pending = this.pendingInterruptNotices.get(identity.parentSessionId);
+    pending?.get(identity.runId)?.hold.release();
+    pending?.delete(identity.runId);
+    if (pending?.size === 0) {
+      this.pendingInterruptNotices.delete(identity.parentSessionId);
+    }
   }
 
   /**
@@ -2536,7 +3090,10 @@ export class ScriptRuns {
     return resolveWaitForScriptTarget(params.runId, scriptToolUseIds);
   }
 
-  /** Wait until a run stops running, or return its current state on timeout. */
+  /**
+   * Wait until a run stops running, or return its current state on timeout
+   * or once the session queues steering for its running turn.
+   */
   async wait(params: WaitForScriptRunParams): Promise<ScriptRunWaitResult> {
     const identity = identityFor(params.runId, params.parentSessionId);
     try {
@@ -2544,7 +3101,7 @@ export class ScriptRuns {
       return await this.lifecycle.wait({
         identity,
         timeoutMs: params.timeoutMs,
-        signal: params.signal,
+        isReleased: () => hasQueuedSteering(params.parentSessionId),
       });
     } catch (error) {
       throw await this.explainMissingRun(identity, error);
@@ -2552,10 +3109,13 @@ export class ScriptRuns {
   }
 
   /**
-   * Stop local workers during CLI teardown without inventing a user or model
-   * cancellation. Durable active state remains recoverable by the next owner.
+   * Stop local workers without inventing a user or model cancellation.
+   * Durable active state remains recoverable by the next owner.
    */
   async shutdown(): Promise<void> {
+    this.endGeneration();
+    // A sandbox enforcement reset invalidates the delivery owner immediately.
+    this.outputDeliveryStates.clear();
     const handles = this.lifecycle.liveSnapshot();
     for (const handle of handles) {
       handle.controller.abort();
@@ -2564,6 +3124,81 @@ export class ScriptRuns {
     await Promise.allSettled(
       handles.map(async (handle) => await handle.promise.catch(() => {}))
     );
+  }
+
+  /**
+   * Droid is exiting, so every run this process holds stops, detached work
+   * included, once: every exit kill starts it (`stopBeforeExitKill`), and a
+   * later kill joins the stop the first one started. From the first call no
+   * new run starts, so the runs it stops are all there are. Settles when
+   * every stop has, or when the exit's budget for them runs out.
+   */
+  stopForExit(): Promise<void> {
+    this.endGeneration();
+    this.exitStop ??= this.stopHeldRuns();
+    return this.exitStop;
+  }
+
+  private endGeneration(): void {
+    if (this.exitStop) return;
+    this.generation.abort();
+    this.generation = new AbortController();
+  }
+
+  /**
+   * Each run is claimed for the stop before its fence can be read, so the
+   * fence watch reads the exit's fence as this process's own stop and the
+   * wake-up stays owed to the run's next owner. The program is aborted on
+   * the claim, ahead of its fence when the state lock is busy, so a worker
+   * the exit kill ends meanwhile ends the stop instead of failing the run.
+   * The reminders the run's nested results already carried are recorded
+   * beside the stop, which would otherwise admit them only after its worker
+   * is gone. The exit is held for all of it, inside one budget: an exit
+   * owner with a deadline of its own (the TUI) abandons the shutdown hooks
+   * long before a stop settles.
+   */
+  private async stopHeldRuns(): Promise<void> {
+    // Teardown invalidates the delivery owner immediately.
+    this.outputDeliveryStates.clear();
+    const handles = this.lifecycle.liveSnapshot();
+    const stops = handles.flatMap((handle) => {
+      const identity = identityFor(handle.runId, handle.parentSessionId);
+      const stopped = this.claimLiveCancellation(handle, {
+        cancellation: 'kill',
+        reason: InterruptReason.Shutdown,
+        recordsCause: false,
+      });
+      handle.controller.abort();
+      return [
+        stopped.catch((error: unknown) => {
+          logException(error, '[Script] Failed to stop run at exit', {
+            runId: handle.runId,
+          });
+        }),
+        this.admitClosingLine(identity, handle, 'cancelled').catch(
+          (error: unknown) => {
+            logWarn('[Script] Owed reminders not recorded at exit', {
+              runId: handle.runId,
+              cause: error,
+            });
+          }
+        ),
+      ];
+    });
+    const settled = withTimeout(Promise.all(stops), EXIT_STOP_BUDGET_MS);
+    getShutdownCoordinator().deferExit(settled);
+    // Every stop catches its own failure, so only the budget rejects.
+    await settled.catch(() => {
+      logWarn(
+        '[Script] Runs still stopping at exit; their next owner ends them',
+        {
+          count: handles.filter(
+            (handle) => this.lifecycle.getLive(handle) === handle
+          ).length,
+          timeout: EXIT_STOP_BUDGET_MS,
+        }
+      );
+    });
   }
 
   /**
@@ -2614,25 +3249,24 @@ export class ScriptRuns {
 
   private async evaluateRun(params: {
     bridge: ScriptRunToolBridge;
+    bindings: readonly ScriptBinding[];
     handle: LiveEvaluation;
     source: string;
     inputs?: Readonly<Record<string, string>>;
     toolDependencies: CliClientToolDependencies;
   }): Promise<void> {
-    const { handle } = params;
+    const { bindings, handle } = params;
     const identity = identityFor(handle.runId, handle.parentSessionId);
+    let completed = false;
     try {
       if (handle.controller.signal.aborted) return;
-      const bindings = await params.bridge.getBindingSnapshot(
-        handle.parentSessionId
+      const allowedToolBindings = new Map(
+        bindings.map(({ path, selector }) => [scriptPathKey(path), selector])
       );
-      if (handle.controller.signal.aborted) return;
-      const allowedToolNames = new Set(
-        bindings.map(({ toolName }) => toolName)
-      );
-      const worker = await createReplWorkerClient({
+      const worker = await acquireReplWorker({
         sessionId: handle.parentSessionId,
         cwd: params.toolDependencies.workingDirectoryFullPath,
+        signal: handle.controller.signal,
       });
       handle.worker = worker;
       handle.lastActivityAt = Date.now();
@@ -2643,12 +3277,14 @@ export class ScriptRuns {
       const evaluation = worker.evaluate({
         code: params.source,
         ...(params.inputs === undefined ? {} : { inputs: params.inputs }),
-        bindings,
+        bindings: [...bindings],
         abortSignal: handle.controller.signal,
-        onContent: async (content, textCallId, more) =>
-          await this.admitOutputContent(identity, handle, content, {
-            textCallId,
-            more,
+        onContent: async (content, textCallId) =>
+          await this.enqueueOutputAdmission(handle, async () => {
+            await this.admitOutputItem(identity, handle, {
+              content,
+              textCallId,
+            });
           }),
         onNotify: async (eventId, message) =>
           await this.enqueueOutputAdmission(handle, async () => {
@@ -2667,12 +3303,8 @@ export class ScriptRuns {
         },
         onToolCallQueued: (call) => {
           handle.lastActivityAt = Date.now();
-          const admittedCall = {
-            id: call.toolUseId,
-            name: call.toolName,
-            input: call.input,
-          };
           handle.tasks.accept(call);
+          handle.tally.dispatched();
           if (handle.tasks.isTaskToolName(call.toolName)) {
             // The parent's Idle waits for this run's own result from here: an
             // awaited child's result reaches the program first.
@@ -2681,9 +3313,9 @@ export class ScriptRuns {
               runId: handle.runId,
             });
           }
-          const message = createCallMessage(handle, admittedCall);
+          const message = createCallMessage(handle, call);
           handle.transcript.admit({
-            callId: admittedCall.id,
+            callId: call.toolUseId,
             persistedCall: message,
             persist: async () => {
               await appendScriptTranscriptMessage({
@@ -2694,14 +3326,22 @@ export class ScriptRuns {
             },
           });
         },
+        // A host-side rejection the worker received (a transcript admission
+        // or result append that failed) settles the call for the closing
+        // line as a tool's own error does; the program has the rejection.
+        // It says nothing about a launch: only the tool's answer does.
+        onToolCallRefused: (call) => {
+          handle.tally.settled(call);
+        },
+        onTaskClaimed: (toolUseId) => handle.tasks.claim(toolUseId),
         onToolCall: async (call) => {
           handle.lastActivityAt = Date.now();
           try {
-            return await this.invokeTool({
+            return await this.nested.invokeTool({
               bridge: params.bridge,
               handle,
               toolDependencies: params.toolDependencies,
-              allowedToolNames,
+              allowedToolBindings,
               call,
             });
           } catch (error) {
@@ -2738,10 +3378,22 @@ export class ScriptRuns {
         handle.evaluationAdmission.resolve();
       }
       await evaluation.result;
-      if (handle.exitRequested) {
+      if (launchedInFusionContext(params.toolDependencies)) {
+        await this.ensureAdmittedCallsPersisted(handle);
+        // Settle detached Task launches too, so a failed one is reported in
+        // this result rather than after it. A launch is tracked only once its
+        // call record is durable, so this waits for the records first.
         await handle.tasks.drainAdmissions();
+        if (handle.exitRequested) {
+          await handle.tasks.drainCommitted();
+        }
+      } else {
+        if (handle.exitRequested) {
+          await handle.tasks.drainAdmissions();
+          await handle.tasks.drainCommitted();
+        }
+        await this.ensureAdmittedCallsPersisted(handle);
       }
-      await this.ensureAdmittedCallsPersisted(handle);
       await handle.transcript.drainResults();
       if (handle.transcript.firstAdmissionError) {
         throw handle.transcript.firstAdmissionError;
@@ -2759,14 +3411,15 @@ export class ScriptRuns {
       }
       if (handle.controller.signal.aborted && !handle.exitRequested) return;
       await this.admitClosingLine(identity, handle, { failed: false });
-      const completed = await this.terminalizeRun(identity, {
+      // A refused launch the program never claimed fails a run that ended
+      // well, so a failure is published here too.
+      const ended = await this.terminalizeRun(identity, {
         kind: handle.exitRequested ? 'exited' : 'completed',
       });
-      if (
-        completed.status === ScriptRunStatus.Completed &&
-        completed.toolUseId === handle.toolUseId
-      ) {
-        this.lifecycle.notify(completed);
+      if (ended.toolUseId !== handle.toolUseId) return;
+      completed = ended.status === ScriptRunStatus.Completed;
+      if (completed || ended.status === ScriptRunStatus.Failed) {
+        void this.lifecycle.notify(ended);
       }
     } catch (error) {
       if (isAbort(error, handle.controller.signal)) {
@@ -2787,20 +3440,12 @@ export class ScriptRuns {
       await this.disposeWorker(handle, 'abort');
       await handle.outputAdmission;
       await handle.tasks.drainAdmissions();
+      await handle.tasks.drainCommitted();
       await this.retryAdmittedCallRecords(handle);
       await handle.transcript.drainResults();
-      // A failed run still hands back what it emitted, a text() whose worker
-      // died before its last frame included; the closing line says where it
-      // stopped and which results it retained, so a chained edit → test →
-      // verify that dies midway is not a blank.
-      await this.flushHeldText(identity, handle).catch(
-        (flushError: unknown) => {
-          logWarn('[Script] held text() output not admitted after failure', {
-            runId: identity.runId,
-            cause: flushError,
-          });
-        }
-      );
+      // A failed run still hands back what it emitted; the closing line says
+      // where it stopped and which results it retained, so a chained edit →
+      // test → verify that dies midway is not a blank.
       await this.admitClosingLine(identity, handle, { failed: true }).catch(
         (closingError: unknown) => {
           logWarn('[Script] failure closing line not admitted', {
@@ -2811,87 +3456,28 @@ export class ScriptRuns {
       );
       const failed = await this.terminalizeRun(identity, {
         kind: 'failed',
-        error: await this.boundFailureText(handle, errorMessage(error)),
-        failure:
-          error instanceof ScriptRunError
-            ? error.failure(handle.callFailures)
-            : { category: ScriptFailureCategory.Unknown },
+        cause: error,
         stopAllTasks: handle.exitRequested,
       });
       if (
         failed.status === ScriptRunStatus.Failed &&
         failed.toolUseId === handle.toolUseId
       ) {
-        this.lifecycle.notify(failed);
+        void this.lifecycle.notify(failed);
       }
     } finally {
+      // Only a run this process completed as its own, with nothing stopping
+      // it by then, parks its worker for the session's next run.
       await this.disposeWorker(
         handle,
-        handle.controller.signal.aborted || handle.exitRequested
-          ? 'abort'
-          : 'complete'
+        completed && !handle.exitRequested && !handle.controller.signal.aborted
+          ? 'complete'
+          : 'abort'
       );
       handle.worker = null;
       await handle.log.settled();
       handle.log.close();
     }
-  }
-
-  /**
-   * Admit one worker output frame. The worker marks every frame of a split
-   * text() but the last with `more`, and sends them back to back, so the call
-   * is admitted whole: the echo match and the budget see it as the program
-   * made it, and a result larger than a frame still previews instead of
-   * being cut raw.
-   */
-  private async admitOutputContent(
-    identity: ReplRunIdentity,
-    handle: LiveEvaluation,
-    content: ReplOutputContent,
-    options: {
-      textCallId?: string;
-      more?: true;
-    }
-  ): Promise<void> {
-    await this.enqueueOutputAdmission(handle, async () => {
-      if (content.type === 'text' && options.textCallId !== undefined) {
-        const held = handle.heldText;
-        const frames =
-          held?.textCallId === options.textCallId
-            ? [...held.frames, content.text]
-            : [content.text];
-        if (options.more) {
-          handle.heldText = { textCallId: options.textCallId, frames };
-          return;
-        }
-        handle.heldText = null;
-        await this.admitOutputItem(identity, handle, {
-          content: { type: 'text', text: frames.join('') },
-          textCallId: options.textCallId,
-        });
-        return;
-      }
-      await this.admitOutputItem(identity, handle, {
-        content,
-        textCallId: options.textCallId,
-      });
-    });
-  }
-
-  /** Admit a split text() whose last frame never came: the worker failed. */
-  private async flushHeldText(
-    identity: ReplRunIdentity,
-    handle: LiveEvaluation
-  ): Promise<void> {
-    await this.enqueueOutputAdmission(handle, async () => {
-      const held = handle.heldText;
-      if (held === null) return;
-      handle.heldText = null;
-      await this.admitOutputItem(identity, handle, {
-        content: { type: 'text', text: held.frames.join('') },
-        textCallId: held.textCallId,
-      });
-    });
   }
 
   /**
@@ -2902,15 +3488,9 @@ export class ScriptRuns {
     handle: LiveEvaluation,
     section: { heading: string; body: string }
   ): Promise<string> {
-    const pointer: { logPath?: string } = {};
-    handle.log.append(section, pointer);
+    const accepted = handle.log.append(section, {});
     await handle.log.settled();
-    if (pointer.logPath !== undefined) {
-      return `${section.heading} in ${pointer.logPath}`;
-    }
-    return handle.log.failed
-      ? 'not kept (log write failed)'
-      : 'not in the log (log full)';
+    return handle.log.whole(section.heading, accepted);
   }
 
   /**
@@ -2935,15 +3515,14 @@ export class ScriptRuns {
   private async admitOutputItem(
     identity: ReplRunIdentity,
     handle: LiveEvaluation,
-    { content, textCallId }: { content: ReplOutputContent; textCallId?: string }
+    { content, textCallId }: { content: ReplWorkerContent; textCallId?: string }
   ): Promise<void> {
-    let admitted: ReplOutputContent = content;
+    let admitted: ReplOutputContent;
     if (content.type === 'text') {
       handle.textCalls += 1;
-      const section = {
-        heading: `## text ${handle.textCalls}`,
-        body: content.text,
-      };
+      const text = outputText(content.value, content.render);
+      if (text === 'undefined') handle.undefinedOutputs += 1;
+      const section = { heading: `## text ${handle.textCalls}`, body: text };
       // Once the budget has been cut, later text() goes whole to the log and
       // not to the model; the closing line counts it.
       if (handle.modelOutputCut) {
@@ -2954,28 +3533,29 @@ export class ScriptRuns {
       // A log pointer is published once its write has landed, so an echo of
       // a result this Script received waits for the log before the preview
       // names where the whole lives; text() that echoes nothing does not wait.
-      let previewed = this.retained.preview(
-        handle.parentSessionId,
-        content.text
-      );
-      if (previewed.previewed > 0) {
+      let echoes = this.retained.echoes(handle.parentSessionId, content.value);
+      if (echoes.previewed > 0) {
         await handle.log.settled();
-        previewed = this.retained.preview(handle.parentSessionId, content.text);
+        echoes = this.retained.echoes(handle.parentSessionId, content.value);
       }
+      const shown =
+        echoes.value === content.value
+          ? text
+          : outputText(echoes.value, content.render);
       const remaining = MODEL_TEXT_BUDGET_BYTES - handle.modelTextBytes;
       let whole = '';
-      if (Buffer.byteLength(previewed.text) > remaining) {
+      if (Buffer.byteLength(shown) > remaining) {
         whole = await this.logSectionPointer(handle, section);
         handle.modelOutputCut = true;
       }
       admitted = {
-        ...content,
-        text: boundText(previewed.text, remaining, whole).text,
+        type: 'text',
+        text: boundText(shown, remaining, whole).text,
       };
       handle.modelTextBytes += Buffer.byteLength(admitted.text);
-      handle.tally.emitted(
-        this.retained.echoedBytes(handle.parentSessionId, admitted.text)
-      );
+      handle.tally.emitted(passedThroughBytes(echoes.echoed, admitted.text));
+    } else {
+      admitted = content;
     }
     const decodedBytes =
       admitted.type === 'text'
@@ -2994,7 +3574,7 @@ export class ScriptRuns {
       const output = current.output ?? [];
       if (output.length >= REPL_OUTPUT_MAX_ITEMS) {
         throw new ScriptRunError(
-          'Script output exceeds the 1024 item limit',
+          `Script output exceeds the ${REPL_OUTPUT_MAX_ITEMS} item limit`,
           ScriptFailureCategory.OutputLimit
         );
       }
@@ -3043,13 +3623,41 @@ export class ScriptRuns {
                 ).length,
               })
             : undefined;
-        const entries = [reminders, closingLine].filter(
+        const entries = [reminders?.entry, closingLine].filter(
           (entry) => entry !== undefined
         );
         if (entries.length === 0) return current;
         return { ...current, output: [...(current.output ?? []), ...entries] };
       });
-      handle.tally.remindersAdmitted();
+      reminders?.admitted();
+    });
+  }
+
+  /**
+   * Reports a detached Task launch that failed as host output in the
+   * Script's result, since the program never sees that call's result.
+   */
+  async admitDetachedTaskFailure(
+    handle: LiveEvaluation,
+    failure: string
+  ): Promise<void> {
+    const text = `A tools.Task(...) call this Script did not await failed, so no subagent started:\n${failure}`;
+    const identity = identityFor(handle.runId, handle.parentSessionId);
+    await this.enqueueOutputAdmission(handle, async () => {
+      await mutateReplRunState(this.rootDir, identity, (current) =>
+        current.status === ScriptRunStatus.Running &&
+        current.toolUseId === handle.toolUseId
+          ? {
+              ...current,
+              output: [...(current.output ?? []), { type: 'text', text }],
+            }
+          : current
+      );
+    }).catch((admissionError: unknown) => {
+      logWarn('[Script] detached Task failure not admitted', {
+        runId: handle.runId,
+        cause: admissionError,
+      });
     });
   }
 
@@ -3069,13 +3677,13 @@ export class ScriptRuns {
   ): void {
     if (handle.outputBytes + bytes > REPL_OUTPUT_MAX_BYTES) {
       throw new ScriptRunError(
-        'Script output exceeds the 5 MiB aggregate limit',
+        `Script output exceeds the ${REPL_OUTPUT_MAX_BYTES / (1024 * 1024)} MiB aggregate limit`,
         ScriptFailureCategory.OutputLimit
       );
     }
     if (handle.outputItems + items > REPL_OUTPUT_MAX_ITEMS) {
       throw new ScriptRunError(
-        'Script output exceeds the 1024 item limit',
+        `Script output exceeds the ${REPL_OUTPUT_MAX_ITEMS} item limit`,
         ScriptFailureCategory.OutputLimit
       );
     }
@@ -3127,8 +3735,12 @@ export class ScriptRuns {
     messageId: string;
     text: string;
     content: UserMessageContentBlock[];
-  }): Promise<{ completion?: Promise<void> }> {
+  }): Promise<{ completion?: Promise<void> } | null> {
+    const ownerAlive = captureAgentLiveness();
     return await queueSessionTurn({
+      requestAttribution: this.outputDeliveryStates.get(
+        this.outputReservationKey(params.identity)
+      )?.requestAttribution,
       client: getTuiDaemonAdapter(),
       sessionId: params.identity.parentSessionId,
       messageId: params.messageId,
@@ -3136,6 +3748,11 @@ export class ScriptRuns {
       content: params.content,
       role: MessageRole.User,
       visibility: MessageVisibility.LLMOnly,
+      survivesProcess: true,
+      // Decided after the durable-outcome lookup, the last await before the
+      // host takes the turn: an agent end or a stop that lands during
+      // any earlier step, that lookup included, withdraws it here.
+      admit: () => this.admitsOutputTurn(params.identity, ownerAlive),
     });
   }
 
@@ -3149,7 +3766,7 @@ export class ScriptRuns {
     toolCallId: string;
     messageId: string;
     entries: readonly ReplOutputEntry[];
-  }): Promise<{ completion?: Promise<void> }> {
+  }): Promise<{ completion?: Promise<void> } | null> {
     const turn = replOutputToSessionTurn(
       materializeOutputEntries(scriptOutputLabel(toolCallId), entries, true)
     );
@@ -3160,32 +3777,73 @@ export class ScriptRuns {
     });
   }
 
-  private pendingQueuedOutputThrough(
-    identity: ReplRunIdentity,
-    output: readonly ReplOutputEntry[]
-  ): number {
-    let through = 0;
-    while (through < output.length) {
-      const messageId = outputEntryMessageId(identity, output[through]!);
-      if (!messageId || !this.pendingQueuedOutputIds.has(messageId)) break;
-      through += 1;
-    }
-    return through;
+  /**
+   * Whether an interrupt (a user stop or a shutdown) stopped this run. Its
+   * notice, recorded or still to be written at turn wrap-up, is the run's
+   * publication, so the output the run still owes is pull-only through
+   * WaitForScript. A notice still to be written is known in memory, so a
+   * bare identity answers for it without the run's state.
+   */
+  private isStoppedByInterrupt(
+    run: ReplRunIdentity & Pick<ReplRunState, 'interruptNoticeMessageId'>
+  ): boolean {
+    return (
+      run.interruptNoticeMessageId !== undefined ||
+      this.pendingInterruptNotice(run) !== undefined
+    );
   }
 
-  private markQueuedOutputPending(messageId: string): void {
-    this.pendingQueuedOutputIds.add(messageId);
+  /**
+   * Whether an automatic turn may still carry this run's output for the
+   * owner `ownerAlive` checks: that owner has not ended, the run still has a
+   * state, and no interrupt made the output pull-only. What memory
+   * shows answers before the state is read: an ended owner or a stop whose
+   * notice is still to be written admits no turn. Past those, a state that
+   * cannot be read throws: it admits no turn.
+   */
+  private admitsOutputTurn(
+    identity: ReplRunIdentity,
+    ownerAlive: () => boolean
+  ): boolean {
+    if (!ownerAlive() || this.isStoppedByInterrupt(identity)) return false;
+    const current = readReplRunState(this.rootDir, identity);
+    return current !== null && !this.isStoppedByInterrupt(current);
+  }
+
+  /**
+   * Whether the session is still owed this run: an automatic turn may still
+   * carry its output ({@link admitsOutputTurn}). An Idle report reads the
+   * count (countOwedRuns) and must not throw, so a state that cannot be read
+   * keeps owed a run that nothing in memory has withdrawn: its owner has not
+   * ended and no interrupt notice is pending. A run stays owed that way until
+   * its state reads or the count no longer asks about it; a refused output,
+   * through its one backoff (trackQueuedOutputCompletion).
+   */
+  private owesOutputTurn(
+    identity: ReplRunIdentity,
+    ownerAlive: () => boolean
+  ): boolean {
+    try {
+      return this.admitsOutputTurn(identity, ownerAlive);
+    } catch (error) {
+      logWarn('[Script] Failed to read whether a run is still owed', {
+        runId: identity.runId,
+        cause: error,
+      });
+      return true;
+    }
   }
 
   private trackQueuedOutputCompletion(
     identity: ReplRunIdentity,
-    messageId: string,
-    completion: Promise<void>
+    completion: Promise<void>,
+    hold: QueuedOutputHold
   ): void {
     void completion
       .then(
         async () => {
-          await this.finishQueuedOutput(identity, messageId, true);
+          this.queuedOutputRefusals.delete(hold.messageId);
+          await this.finishQueuedOutput(identity, hold);
           // Retained queued entries may have been the last thing a terminal
           // run owed; release it now rather than on the session's next load.
           const current = readReplRunState(this.rootDir, identity);
@@ -3194,14 +3852,58 @@ export class ScriptRuns {
           }
         },
         async () => {
-          await this.finishQueuedOutput(identity, messageId, false);
-          await sleep(TERMINAL_DELIVERY_RETRY_DELAY_MS);
-          const current = readReplRunState(this.rootDir, identity);
-          if (!current) return;
-          if (isActiveScriptRunState(current)) {
-            await this.dispatchOutputEvents(identity);
-          } else {
-            this.lifecycle.notify(current);
+          // A failed completion does not prove its turn was withdrawn: a turn
+          // already running keeps its copy. The hold stays through the backoff
+          // so no other message id carries that copy's notification meanwhile.
+          hold.phase = QueuedOutputHoldPhase.Retrying;
+          const refusals =
+            (this.queuedOutputRefusals.get(hold.messageId) ?? 0) + 1;
+          this.queuedOutputRefusals.set(hold.messageId, refusals);
+          if (refusals === TERMINAL_DELIVERY_ATTEMPTS) {
+            logWarn(
+              '[Script] Stopped queuing a notification its session refused on every attempt',
+              {
+                sessionId: identity.parentSessionId,
+                runId: identity.runId,
+                attempt: refusals,
+              }
+            );
+          }
+          // A run whose retry may queue it again is owed from the refusal, not
+          // only once the retry starts, and notify takes over without a gap.
+          // One whose owner ended or that an interrupt stopped owes no turn.
+          try {
+            await this.lifecycle.owe(
+              this.owesOutputTurn(identity, hold.ownerAlive) ? [identity] : [],
+              async () => {
+                await sleep(TERMINAL_DELIVERY_RETRY_DELAY_MS);
+                this.pendingQueuedOutput.delete(hold);
+                // The one backoff is all an unreadable state is owed here.
+                // A retry needs the state it queues from, so a run whose
+                // state still cannot be read ends this delivery as one whose
+                // owner ended does: the output stays on disk for the
+                // session's next load.
+                let retry: boolean;
+                try {
+                  retry = this.admitsOutputTurn(identity, hold.ownerAlive);
+                } catch (error) {
+                  logWarn(
+                    '[Script] Left refused output to the next session load: its run state still cannot be read',
+                    {
+                      sessionId: identity.parentSessionId,
+                      runId: identity.runId,
+                      cause: error,
+                    }
+                  );
+                  retry = false;
+                }
+                if (retry) await this.resumePublication(identity);
+              }
+            );
+          } finally {
+            // A span that ends before its backoff must not leave the hold
+            // behind.
+            this.pendingQueuedOutput.delete(hold);
           }
         }
       )
@@ -3217,25 +3919,25 @@ export class ScriptRuns {
     messageId: string,
     completion: Promise<void>
   ): Promise<void> {
-    this.markQueuedOutputPending(messageId);
+    const hold: QueuedOutputHold = {
+      messageId,
+      phase: QueuedOutputHoldPhase.Admitted,
+      ownerAlive: captureAgentLiveness(),
+    };
+    this.pendingQueuedOutput.add(hold);
     try {
       await this.settleOutputReservation(identity, messageId, false);
     } catch (error) {
-      this.pendingQueuedOutputIds.delete(messageId);
+      this.pendingQueuedOutput.delete(hold);
       throw error;
     }
-    this.trackQueuedOutputCompletion(identity, messageId, completion);
+    this.trackQueuedOutputCompletion(identity, completion, hold);
   }
 
   private async finishQueuedOutput(
     identity: ReplRunIdentity,
-    messageId: string,
-    published: boolean
+    hold: QueuedOutputHold
   ): Promise<void> {
-    if (!published) {
-      this.pendingQueuedOutputIds.delete(messageId);
-      return;
-    }
     try {
       await mutateReplRunState(this.rootDir, identity, (current) => {
         const currentOutput = current.output ?? [];
@@ -3244,7 +3946,9 @@ export class ScriptRuns {
         let removedBeforeFrom = 0;
         let removedBeforeThrough = 0;
         const output = currentOutput.filter((entry, index) => {
-          if (outputEntryMessageId(identity, entry) !== messageId) return true;
+          if (outputEntryMessageId(identity, entry) !== hold.messageId) {
+            return true;
+          }
           removed += 1;
           if (reservation?.from !== undefined && index < reservation.from) {
             removedBeforeFrom += 1;
@@ -3255,25 +3959,29 @@ export class ScriptRuns {
           return false;
         });
         if (removed === 0) return current;
-        const adjustedReservation = reservation
-          ? {
-              ...reservation,
-              ...(reservation.from === undefined
-                ? {}
-                : { from: reservation.from - removedBeforeFrom }),
-              through: reservation.through - removedBeforeThrough,
-            }
-          : undefined;
+        const adjustedReservation = reservation && {
+          ...reservation,
+          ...(reservation.from === undefined
+            ? {}
+            : { from: reservation.from - removedBeforeFrom }),
+          through: reservation.through - removedBeforeThrough,
+        };
+        // A replacement owner may have reserved this very entry before the
+        // ended owner's turn landed. Removing it empties that reservation,
+        // and an empty range is no reservation: the replacement's own
+        // settlement then finds nothing left to settle.
+        const stillReserved =
+          adjustedReservation !== undefined &&
+          adjustedReservation.through >
+            (adjustedReservation.from ?? current.outputDeliveredThrough ?? 0);
         return {
           ...current,
           output,
-          ...(adjustedReservation
-            ? { outputReservation: adjustedReservation }
-            : { outputReservation: undefined }),
+          outputReservation: stillReserved ? adjustedReservation : undefined,
         };
       });
     } finally {
-      this.pendingQueuedOutputIds.delete(messageId);
+      this.pendingQueuedOutput.delete(hold);
     }
   }
 
@@ -3296,7 +4004,7 @@ export class ScriptRuns {
       ];
       if (nextOutput.length > REPL_OUTPUT_MAX_ITEMS) {
         throw new ScriptRunError(
-          'Script output exceeds the 1024 item limit',
+          `Script output exceeds the ${REPL_OUTPUT_MAX_ITEMS} item limit`,
           ScriptFailureCategory.OutputLimit
         );
       }
@@ -3311,34 +4019,33 @@ export class ScriptRuns {
     identity: ReplRunIdentity,
     force = false
   ): Promise<void> {
-    if (!force && this.lifecycle.hasForegroundLease(identity)) return;
-    while (true) {
+    if (!force && this.lifecycle.hasPublicationHold(identity)) return;
+    const ownerAlive = captureAgentLiveness();
+    // An ended owner reconciles and reserves nothing: a reservation another
+    // process persisted stays with that process.
+    while (ownerAlive()) {
       const initial = readReplRunState(this.rootDir, identity);
-      if (!initial) return;
+      if (!initial || this.isStoppedByInterrupt(initial)) return;
       const state = await this.reconcileOutputReservation(initial);
       if (state.outputReservation) return;
-      const output = state.output ?? [];
-      const start = Math.max(
-        state.outputDeliveredThrough ?? 0,
-        this.pendingQueuedOutputThrough(identity, output)
-      );
-      const next = output[start];
-      const messageId = next && outputEntryMessageId(identity, next);
-      if (!messageId) return;
-      const reservedEntries = await this.reserveOutputEntries(
-        identity,
-        messageId,
-        'queued-turn',
-        { limit: 1 }
-      );
-      if (reservedEntries.length === 0) return;
+      const reserved = await this.reserveOutputEntries(identity, {
+        kind: 'queued-turn',
+      });
+      if (!reserved) return;
+      const { outerToolUseId: messageId, entries } = reserved;
       try {
         const queued = await this.queueOutputEntries({
           identity,
           toolCallId: state.toolUseId,
           messageId,
-          entries: reservedEntries,
+          entries,
         });
+        // Withdrawn: an ended agent leaves the entry to the parent session's
+        // recovery, and a stopped run's output is pull-only.
+        if (!queued) {
+          await this.settleOutputReservation(identity, messageId, false);
+          return;
+        }
         if (queued.completion) {
           await this.retainQueuedOutputUntilCompletion(
             identity,
@@ -3362,7 +4069,7 @@ export class ScriptRuns {
     if (!reservation) return state;
     const reservationKey = this.outputReservationKey(state);
     if (
-      this.activeOutputReservations.get(reservationKey) ===
+      this.outputDeliveryStates.get(reservationKey)?.activeReservation ===
       reservation.outerToolUseId
     ) {
       return state;
@@ -3377,8 +4084,11 @@ export class ScriptRuns {
       reservation.from ?? state.outputDeliveredThrough ?? 0,
       reservation.through
     );
+    // A stopped run's output is pull-only, so its reserved turn is settled by
+    // whether it landed rather than queued again.
+    const requeue = kind === 'queued-turn' && !this.isStoppedByInterrupt(state);
     let published: boolean;
-    if (kind === 'queued-turn') {
+    if (requeue) {
       const identity = identityFor(state.runId, state.parentSessionId);
       const queued = await this.queueOutputEntries({
         identity,
@@ -3386,7 +4096,7 @@ export class ScriptRuns {
         messageId: reservation.outerToolUseId,
         entries: reservedEntries,
       });
-      if (queued.completion) {
+      if (queued?.completion) {
         await this.retainQueuedOutputUntilCompletion(
           identity,
           reservation.outerToolUseId,
@@ -3394,8 +4104,8 @@ export class ScriptRuns {
         );
         return readReplRunState(this.rootDir, identity) ?? state;
       }
-      published = true;
-    } else if (kind === 'terminal-turn') {
+      published = queued !== null;
+    } else if (kind === 'terminal-turn' || kind === 'queued-turn') {
       // The delivery message was composed from the output reserved under its
       // id and is never appended twice, so it carried exactly that
       // reservation, whether or not its turn outcome became durable.
@@ -3443,108 +4153,144 @@ export class ScriptRuns {
     identity: ReplRunIdentity;
     toolCallId: string;
     outerToolUseId: string;
-    kind: OutputReservationKind;
+    kind: Exclude<OutputReservationKind, 'queued-turn'>;
     forceOutputLabel?: boolean;
     beforeStatusLine?: boolean;
   }): Promise<ReplOutputContent[]> {
-    const entries = await this.reserveOutputEntries(
-      identity,
-      outerToolUseId,
+    const reserved = await this.reserveOutputEntries(identity, {
       kind,
-      { labeled: forceOutputLabel, beforeStatusLine }
-    );
+      outerToolUseId,
+      labeled: forceOutputLabel,
+      beforeStatusLine,
+    });
     return materializeOutputEntries(
       scriptOutputLabel(toolCallId),
-      entries,
+      reserved?.entries ?? [],
       forceOutputLabel
     );
   }
 
   private async reserveOutputEntries(
     identity: ReplRunIdentity,
-    outerToolUseId: string,
-    kind: OutputReservationKind,
-    options: {
-      limit?: number;
-      labeled?: boolean;
-      beforeStatusLine?: boolean;
-    } = {}
-  ): Promise<ReplOutputEntry[]> {
+    publication: OutputPublication
+  ): Promise<
+    { outerToolUseId: string; entries: ReplOutputEntry[] } | undefined
+  > {
     const state = readReplRunState(this.rootDir, identity);
     if (!state) throw new ScriptRunNotFoundError(identity.runId);
     const reconciled = await this.reconcileOutputReservation(state);
-    const persistedOutput = reconciled.output ?? [];
-    const persistedStart = Math.max(
-      reconciled.outputDeliveredThrough ?? 0,
-      this.pendingQueuedOutputThrough(identity, persistedOutput)
-    );
-    if (persistedOutput.length <= persistedStart) {
-      return [];
-    }
+    // A refusal that recurs on every copy, as a different stored row under
+    // the same id gives, never clears. At the cap no queued turn takes the
+    // notification, and those behind it wait as they wait behind a retrying
+    // one, so the terminal turn's one range carries it and everything after
+    // it. A read carries it too.
+    const select = (current: ReplRunState) => {
+      const selected = selectOutputReservation({
+        state: current,
+        publication,
+        holds: this.pendingQueuedOutput,
+      });
+      return publication.kind === 'queued-turn' &&
+        selected !== undefined &&
+        (this.queuedOutputRefusals.get(selected.outerToolUseId) ?? 0) >=
+          TERMINAL_DELIVERY_ATTEMPTS
+        ? undefined
+        : selected;
+    };
+    if (!select(reconciled)) return undefined;
     const reservationKey = this.outputReservationKey(identity);
-    const activeReservation = this.activeOutputReservations.get(reservationKey);
+    const activeReservation =
+      this.outputDeliveryStates.get(reservationKey)?.activeReservation;
     if (activeReservation) {
       const terminalDeliveryId = getScriptTerminalDeliveryId(reconciled);
       if (
         activeReservation === terminalDeliveryId &&
-        outerToolUseId !== terminalDeliveryId &&
+        (publication.kind === 'queued-turn' ||
+          publication.outerToolUseId !== terminalDeliveryId) &&
         (await cancelSessionTurnDelivery({
           sessionId: identity.parentSessionId,
           messageId: activeReservation,
         }))
       ) {
         await this.settleOutputReservation(identity, activeReservation, false);
-        return await this.reserveOutputEntries(
-          identity,
-          outerToolUseId,
-          kind,
-          options
-        );
+        return await this.reserveOutputEntries(identity, publication);
       }
-      return [];
+      return undefined;
     }
-    this.activeOutputReservations.set(reservationKey, outerToolUseId);
-    let output: ReplOutputEntry[] = [];
+    // The in-process marker is claimed under the write, once the selection
+    // it names is known; only this attempt's own claim is released.
+    let claimed: string | undefined;
+    let reserved:
+      | { outerToolUseId: string; entries: ReplOutputEntry[] }
+      | undefined;
+    const release = () => {
+      if (
+        claimed !== undefined &&
+        this.outputDeliveryStates.get(reservationKey)?.activeReservation ===
+          claimed
+      ) {
+        this.clearActiveOutputReservation(reservationKey);
+      }
+    };
     try {
       await mutateReplRunState(this.rootDir, identity, (current) => {
+        reserved = undefined;
         if (current.outputReservation) return current;
-        const currentOutput = current.output ?? [];
-        const start = Math.max(
-          current.outputDeliveredThrough ?? 0,
-          this.pendingQueuedOutputThrough(identity, currentOutput)
-        );
-        const end =
-          options.limit === undefined
-            ? currentOutput.length
-            : Math.min(currentOutput.length, start + options.limit);
-        const statusLine = options.beforeStatusLine
-          ? currentOutput.slice(start, end).findIndex(isScriptStatusLineEntry)
-          : -1;
-        const through = statusLine === -1 ? end : start + statusLine;
-        output = currentOutput.slice(start, through);
-        return output.length === 0
-          ? current
-          : {
-              ...current,
-              outputReservation: {
-                outerToolUseId,
-                from: start,
-                through,
-                kind,
-                ...(options.labeled === undefined
-                  ? {}
-                  : { labeled: options.labeled }),
-              },
-            };
+        const selected = select(current);
+        if (!selected) return current;
+        const { outerToolUseId, from, through } = selected;
+        claimed = outerToolUseId;
+        this.outputDeliveryStates.set(reservationKey, {
+          ...this.outputDeliveryStates.get(reservationKey),
+          activeReservation: outerToolUseId,
+        });
+        reserved = {
+          outerToolUseId,
+          entries: (current.output ?? []).slice(from, through),
+        };
+        return {
+          ...current,
+          outputReservation: {
+            outerToolUseId,
+            from,
+            through,
+            kind: publication.kind,
+            ...(publication.kind === 'queued-turn'
+              ? {}
+              : { labeled: publication.labeled }),
+          },
+        };
       });
     } catch (error) {
-      this.activeOutputReservations.delete(reservationKey);
+      release();
       throw error;
     }
-    if (output.length === 0) {
-      this.activeOutputReservations.delete(reservationKey);
+    if (!reserved) release();
+    return reserved;
+  }
+
+  /**
+   * Settle a terminal turn's output reservation, then queue what it held
+   * back: a notification whose retry ran into the reservation is admitted
+   * once the reservation and its marker are gone, by a live owner only.
+   */
+  private async settleTerminalOutputAndResumeNotifications(
+    identity: ReplRunIdentity,
+    messageId: string,
+    published: boolean
+  ): Promise<void> {
+    await this.settleOutputReservation(identity, messageId, published);
+    try {
+      await this.dispatchOutputEvents(identity);
+    } catch (error) {
+      logException(
+        error,
+        '[Script] Failed to queue output after a terminal turn',
+        {
+          runId: identity.runId,
+        }
+      );
     }
-    return output;
   }
 
   /**
@@ -3575,201 +4321,28 @@ export class ScriptRuns {
       });
     } finally {
       if (
-        this.activeOutputReservations.get(reservationKey) === outerToolUseId
+        this.outputDeliveryStates.get(reservationKey)?.activeReservation ===
+        outerToolUseId
       ) {
-        this.activeOutputReservations.delete(reservationKey);
+        this.clearActiveOutputReservation(reservationKey);
       }
     }
+  }
+
+  private clearActiveOutputReservation(key: string): void {
+    const delivery = this.outputDeliveryStates.get(key);
+    if (!delivery) return;
+    delivery.activeReservation = undefined;
+    if (!delivery.requestAttribution) this.outputDeliveryStates.delete(key);
   }
 
   private outputReservationKey(identity: ReplRunIdentity): string {
     return [identity.parentSessionId, identity.runId].join('\0');
   }
 
-  private async invokeTool(
-    params: InvocationContext
-  ): Promise<ReplInnerToolResult> {
-    const callAppend = params.handle.transcript.admissionFor(
-      params.call.toolUseId
-    );
-    if (!callAppend) {
-      throw new MetaError('Script tool call was not admitted durably', {
-        toolUseId: params.call.toolUseId,
-      });
-    }
-    await callAppend;
-    this.assertCanPersistResult(params.handle);
-    const policyError = params.allowedToolNames.has(params.call.toolName)
-      ? undefined
-      : `Script tool ${params.call.toolName} is no longer available in the current script environment`;
-    const call: TranscriptToolCall = {
-      id: params.call.toolUseId,
-      name: params.call.toolName,
-      input: params.call.input,
-    };
-    if (policyError) {
-      const result = { isError: true, content: policyError };
-      await this.appendResult(params, call.id, result);
-      return result;
-    }
-    return await this.executeAttempt(params, call);
-  }
-
-  private async executeAttempt(
-    params: InvocationContext,
-    call: TranscriptToolCall
-  ): Promise<ReplInnerToolResult> {
-    const isDetachedTask = params.call.detached === true;
-    // Foreground interruption preserves a bare Task just like a direct
-    // background Task. Explicit kill separately aborts this controller and
-    // closes every durable Task invocation owned by the run.
-    const signal = params.handle.tasks.signalFor(
-      params.call,
-      params.call.abortSignal
-    );
-    this.assertCanPersistResult(params.handle);
-    let result: ReplDispatchedToolResult;
-    const dispatchPromise = params.bridge.dispatchTool(
-      {
-        ...params.toolDependencies,
-        sessionId: params.handle.parentSessionId,
-        toolCallId: call.id,
-        abortSignal: signal,
-        // This invocation owns its answer, including a rejection or a tool
-        // failure after approval. Never stamp the enclosing Script instead.
-        onRespondedBy: (author) => {
-          params.handle.respondedBy.set(call.id, author);
-        },
-        ...(params.handle.tasks.isTaskToolName(call.name)
-          ? { runTaskInBackground: isDetachedTask }
-          : {}),
-      },
-      {
-        toolUseId: call.id,
-        toolName: call.name,
-        input: call.input,
-      },
-      {
-        parentToolUseId: params.handle.toolUseId,
-        onToolUpdate: () => {
-          params.handle.lastActivityAt = Date.now();
-        },
-        beginPendingUserAction: () => {
-          params.handle.lastActivityAt = Date.now();
-        },
-        endPendingUserAction: () => {
-          params.handle.lastActivityAt = Date.now();
-        },
-      }
-    );
-    params.handle.tasks.trackDispatch(params.call, dispatchPromise);
-    try {
-      result = await dispatchPromise;
-    } catch (error) {
-      // Only the selected run signal owns Script-level cancellation. A nested
-      // tool can be cancelled independently while Promise.allSettled keeps the
-      // Script alive. Persist its ordinary interrupted result so the transcript
-      // cannot retain a permanently pending ToolUse.
-      if (signal.aborted) throw new ToolAbortError();
-      if (error instanceof ToolFeedbackError && error.errorType) {
-        params.handle.callFailures.set(call.id, {
-          category: ScriptFailureCategory.NestedTool,
-          toolErrorType: error.errorType,
-        });
-      }
-      result = {
-        isError: true,
-        content: isToolAbortError(error)
-          ? TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT
-          : errorMessage(error),
-      };
-    } finally {
-      params.handle.tasks.finishDispatch(dispatchPromise);
-    }
-    const respondedBy = params.handle.respondedBy.get(call.id);
-    if (respondedBy) {
-      result = { ...result, respondedBy };
-    }
-
-    // The transcript's display text stays on the host; the program, the echo
-    // policy and the log all see the same data the Script code received, an
-    // error's message included. A detached Task has no result yet to keep.
-    const scriptResult: ReplInnerToolResult = {
-      isError: result.isError,
-      content: result.content,
-    };
-    // The file is the record of a Read: the transcript row and the log name
-    // the range and its size, and only the program holds the bytes.
-    const record =
-      !result.isError &&
-      call.name === TOOL_LLM_ID_READ &&
-      typeof scriptResult.content === 'string'
-        ? fileReadRecord(call.input, scriptResult.content)
-        : undefined;
-    await this.appendResult(
-      params,
-      call.id,
-      record === undefined ? result : { ...result, userContent: record },
-      isDetachedTask
-    );
-    const entry = isDetachedTask
-      ? undefined
-      : this.retained.retain({
-          sessionId: params.handle.parentSessionId,
-          toolName: call.name,
-          input: call.input,
-          content: scriptResult.content,
-          budgetBytes: modelResultBudget(
-            getTUIToolRegistry().getToolByLlmId(call.name)
-          ),
-        });
-    // A detached Task's admission is not retained, but the guidance it
-    // carried (a PreToolUse hook warning) is still the model's.
-    if (result.llmReminders?.length) {
-      params.handle.tally.reminded(
-        entry ?? { toolName: call.name, input: call.input },
-        result.llmReminders
-      );
-    }
-    if (entry !== undefined) {
-      params.handle.log.append(
-        retainedLogSection(entry, record ?? scriptResult.content),
-        entry
-      );
-    }
-    return scriptResult;
-  }
-
-  private async appendResult(
-    params: InvocationContext,
-    toolUseId: string,
-    result: ReplDispatchedToolResult,
-    allowAfterAbort = false
-  ): Promise<void> {
-    this.assertCanPersistResult(params.handle, allowAfterAbort);
-    await params.handle.transcript.settle(toolUseId, async () => {
-      this.assertCanPersistResult(params.handle, allowAfterAbort);
-      const resultMessage = createResultMessage(toolUseId, result);
-      await appendScriptTranscriptMessage({
-        sessionId: params.handle.parentSessionId,
-        transcriptPath: params.handle.transcriptPath,
-        message: resultMessage,
-      });
-      if (
-        resultMessage.content[0]?.type !== MessageContentBlockType.ToolResult
-      ) {
-        throw new MetaError('Script result message is invalid');
-      }
-      params.handle.tally.settled({
-        toolName: params.call.toolName,
-        input: params.call.input,
-      });
-    });
-  }
-
-  private assertCanPersistResult(
+  assertCanPersistResult(
     handle: LiveEvaluation,
-    allowAfterAbort = false
+    afterAbort?: ReadonlySet<`${ScriptRunStatus}`>
   ): void {
     const identity = identityFor(handle.runId, handle.parentSessionId);
     const state = readReplRunState(this.rootDir, identity);
@@ -3777,10 +4350,12 @@ export class ScriptRuns {
       !state ||
       !(
         state.status === ScriptRunStatus.Running ||
-        (allowAfterAbort && state.status === ScriptRunStatus.Interrupting)
+        afterAbort?.has(state.status)
       ) ||
-      (!allowAfterAbort &&
-        (handle.controller.signal.aborted || handle.exitRequested)) ||
+      (!afterAbort &&
+        (handle.cancellation !== null ||
+          handle.controller.signal.aborted ||
+          handle.exitRequested)) ||
       state.toolUseId !== handle.toolUseId ||
       this.lifecycle.getLive(identity) !== handle
     ) {
@@ -3790,13 +4365,13 @@ export class ScriptRuns {
 
   private async cancelLiveEvaluation(
     handle: LiveEvaluation,
-    cancellation: LifecycleCancellation,
-    interruptionResultContent: InterruptionResultContent
+    { cancellation, reason, recordsCause }: RunStop
   ): Promise<void> {
     const identity = identityFor(handle.runId, handle.parentSessionId);
     const fenced = await this.lifecycle.beginCancellation(
       identity,
-      cancellation
+      cancellation,
+      recordsCause ? reason : undefined
     );
     if (!isActiveScriptRunState(fenced)) {
       return;
@@ -3812,6 +4387,7 @@ export class ScriptRuns {
     // cancellation begins. Let that abort path close the child before reading
     // its durable public task id.
     await handle.tasks.drainAdmissions();
+    await handle.tasks.drainCommitted();
     await this.retryAdmittedCallRecords(handle);
     await handle.transcript.drainResults();
     await this.admitClosingLine(identity, handle, 'cancelled').catch(
@@ -3823,16 +4399,59 @@ export class ScriptRuns {
       }
     );
 
-    await this.terminalizeRun(identity, {
-      kind: 'cancelled',
-      interruptionResultContent,
-    });
+    await this.terminalizeRun(identity, { kind: 'cancelled' });
+  }
+
+  /**
+   * Claims a run this process holds for a stop, or joins the stop already
+   * claimed (raised to a kill when one is asked for), and returns that stop.
+   * The claim carries the cause of the stop that took it, which its fences
+   * record when the stop records one (`RunStop`) and a stop that joins it
+   * does not change. The claim is assigned in the same synchronous stretch
+   * that asks for the stop's fence. With the run's state lock free the fence
+   * is on disk just before the claim; with it held, the claim comes first
+   * and the fence waits. In neither order does anything run while this
+   * stop's fence is written and the run unclaimed, so a fence the watch
+   * reads on an unclaimed run came from another process, and a caller can
+   * abort the program on the claim right away.
+   */
+  private claimLiveCancellation(
+    live: LiveEvaluation,
+    stop: RunStop
+  ): Promise<void> {
+    const claimed = live.cancellation;
+    if (!claimed) {
+      const attempt = {
+        kind: stop.cancellation,
+        reason: stop.reason,
+        promise: this.cancelLiveEvaluation(live, stop),
+      };
+      live.cancellation = attempt;
+      attempt.promise.catch(() => {
+        if (live.cancellation === attempt) live.cancellation = null;
+      });
+      return attempt.promise;
+    }
+    if (stop.cancellation !== 'kill' || claimed.kind === 'kill') {
+      return claimed.promise;
+    }
+    return (async () => {
+      // This fence can land before the claim's own, so it records the cause
+      // of the interrupt the kill joined.
+      await this.lifecycle.beginCancellation(
+        identityFor(live.runId, live.parentSessionId),
+        'kill',
+        claimed.reason
+      );
+      claimed.kind = 'kill';
+      live.tasks.abortDetached();
+      await claimed.promise;
+    })();
   }
 
   private async cancelEvaluation(
     identity: ReplRunIdentity,
-    cancellation: LifecycleCancellation,
-    interruptionResultContent: InterruptionResultContent
+    stop: RunStop
   ): Promise<ReplRunState> {
     let state = readReplRunState(this.rootDir, identity);
     if (!state) {
@@ -3841,23 +4460,9 @@ export class ScriptRuns {
 
     const live = this.lifecycle.getLive(identity);
     if (isActiveScriptRunState(state) && live?.toolUseId === state.toolUseId) {
-      if (!live.cancellationPromise) {
-        live.cancellationPromise = this.cancelLiveEvaluation(
-          live,
-          cancellation,
-          interruptionResultContent
-        );
-      } else if (cancellation === 'kill') {
-        await this.lifecycle.beginCancellation(identity, 'kill');
-        live.tasks.abortDetached();
-      }
-      await live.cancellationPromise;
+      await this.claimLiveCancellation(live, stop);
     } else if (isActiveScriptRunState(state)) {
-      await this.cancelPersistedEvaluation(
-        identity,
-        cancellation,
-        interruptionResultContent
-      );
+      await this.cancelPersistedEvaluation(identity, stop);
     }
 
     state = readReplRunState(this.rootDir, identity) ?? state;
@@ -3895,10 +4500,10 @@ export class ScriptRuns {
 
   private async cancelPersistedEvaluation(
     identity: ReplRunIdentity,
-    cancellation: LifecycleCancellation,
-    interruptionResultContent: InterruptionResultContent
+    { cancellation, reason, recordsCause }: RunStop
   ): Promise<ReplRunState> {
     const paths = getReplRunPaths(this.rootDir, identity);
+    const cause = recordsCause ? reason : undefined;
     let lockToken: string;
     try {
       lockToken = await acquireFileLock(paths.evaluationLockPath, {
@@ -3906,13 +4511,11 @@ export class ScriptRuns {
       });
     } catch (error) {
       if (error instanceof FileLockTimeoutError) {
-        const joined =
-          await this.lifecycle.joinConcurrentCancellation(identity);
-        if (joined) return joined;
-        throw new MetaError(
-          'Script run is owned by another process; cancellation is unavailable from this process',
-          { runId: identity.runId }
-        );
+        await this.lifecycle.beginCancellation(identity, cancellation, cause);
+        return await this.lifecycle.joinCancellation(identity);
+      }
+      if (this.releasedDuringLockAttempt(identity, error)) {
+        throw new ScriptRunNotFoundError(identity.runId);
       }
       throw error;
     }
@@ -3922,17 +4525,33 @@ export class ScriptRuns {
         throw new ScriptRunNotFoundError(identity.runId);
       }
       if (isActiveScriptRunState(state)) {
-        state = await this.lifecycle.beginCancellation(identity, cancellation);
+        state = await this.lifecycle.beginCancellation(
+          identity,
+          cancellation,
+          cause
+        );
       }
       return isActiveScriptRunState(state)
-        ? await this.terminalizeRun(identity, {
-            kind: 'cancelled',
-            interruptionResultContent,
-          })
+        ? await this.terminalizeRun(identity, { kind: 'cancelled' })
         : state;
     } finally {
       await releaseFileLock(paths.evaluationLockPath, lockToken);
     }
+  }
+
+  /**
+   * The evaluation lock lives inside the run directory, so a lock attempt
+   * that finds part of it gone raced the release of the run by its holder,
+   * which removes the directory once the run's result is published.
+   */
+  private releasedDuringLockAttempt(
+    identity: ReplRunIdentity,
+    error: unknown
+  ): boolean {
+    return (
+      getErrorCode(error) === 'ENOENT' &&
+      readReplRunState(this.rootDir, identity) === null
+    );
   }
 
   private async reconcileAbandonedRun(
@@ -3957,6 +4576,9 @@ export class ScriptRuns {
       token = await acquireFileLock(paths.evaluationLockPath, { waitMs: 0 });
     } catch (error) {
       if (error instanceof FileLockTimeoutError) return state;
+      if (this.releasedDuringLockAttempt(identity, error)) {
+        throw new ScriptRunNotFoundError(identity.runId);
+      }
       throw error;
     }
     try {
@@ -3973,8 +4595,10 @@ export class ScriptRuns {
             identity,
             {
               kind: 'failed',
-              error: 'Script worker owner exited before evaluation started',
-              failure: { category: ScriptFailureCategory.WorkerStartup },
+              cause: new ScriptRunError(
+                'Script worker owner exited before evaluation started',
+                ScriptFailureCategory.WorkerStartup
+              ),
             },
             { repairedMessages }
           );
@@ -4014,20 +4638,32 @@ export class ScriptRuns {
       throw new ScriptRunNotFoundError(identity.runId);
     }
     if (!isActiveScriptRunState(state)) return state;
-    const cancellation =
-      request.kind === 'exited' ||
-      (request.kind === 'failed' && request.stopAllTasks) ||
-      state.status === ScriptRunStatus.Killing
-        ? 'kill'
-        : 'interrupt';
+    // Read before the first await: a nested call, a detached Task included,
+    // that settles while Tasks are closed or the terminal state is written
+    // must not change the counts the run ends with.
+    const live = this.lifecycle.getLive(identity);
+    const liveCounts = live && {
+      mutations: live.mutations,
+      undefinedOutputs: live.undefinedOutputs,
+    };
     const effectiveTranscriptPath = state.transcriptPath;
-    const { unresolvedCalls, taskToolUseIds } = await scanTranscriptCalls({
+    const scan = await scanTranscriptCalls({
       transcriptPath: effectiveTranscriptPath,
       state,
       relevantTaskToolUseIds: scriptTasks.unfinishedToolUseIds(
         identity.parentSessionId
       ),
     });
+    const { taskToolUseIds } = scan;
+    // A committed call whose own outcome was an abort wrote the interrupted
+    // text itself; that row is its result, not one this run interrupted.
+    const unresolvedCalls = scan.unresolvedCalls.filter(
+      ({ call, interruptedResultPresent }) =>
+        !(
+          interruptedResultPresent &&
+          live?.tasks.isCommitted({ toolUseId: call.id })
+        )
+    );
     const seenInvocations = new Set<string>();
     const taskIds = new Map<string, string>();
     const taskShutdownErrors: unknown[] = [];
@@ -4062,30 +4698,76 @@ export class ScriptRuns {
       );
     };
 
-    const stopsAllTasksRequested =
-      (request.kind === 'cancelled' && cancellation === 'kill') ||
+    let stopsAllTasksRequested =
+      (request.kind === 'cancelled' &&
+        state.status === ScriptRunStatus.Killing) ||
       request.kind === 'exited' ||
       (request.kind === 'failed' && request.stopAllTasks === true);
-    if (stopsAllTasksRequested) {
-      await captureTaskInvocations(taskToolUseIds, true);
-    } else if (request.kind !== 'completed') {
-      await captureTaskInvocations(
-        unresolvedCalls.flatMap(({ call }) =>
-          scriptTasks.isTaskToolName(call.name) ? [call.id] : []
-        ),
-        false
-      );
-    }
-
-    const cleanupFailed = taskShutdownErrors.length > 0;
-    const stopsAllTasks = stopsAllTasksRequested && !cleanupFailed;
-    const backgroundTasks = stopsAllTasks
-      ? undefined
-      : scriptTasks.prepareHandoff({
-          parentSessionId: identity.parentSessionId,
-          taskToolUseIds,
-          includeForeground: cleanupFailed,
-        });
+    let cleanupFailed = false;
+    let backgroundTasks: ScriptBackgroundTask[] | undefined;
+    let refusals: ScriptRunError[] = [];
+    const closeTasks = async () => {
+      if (stopsAllTasksRequested) {
+        await captureTaskInvocations(taskToolUseIds, true);
+      } else if (request.kind !== 'completed') {
+        await captureTaskInvocations(
+          scan.unresolvedCalls.flatMap(({ call }) =>
+            scriptTasks.isTaskToolName(call.name) ? [call.id] : []
+          ),
+          false
+        );
+      }
+      cleanupFailed = taskShutdownErrors.length > 0;
+      const handoff =
+        stopsAllTasksRequested && !cleanupFailed
+          ? new Map<string, ScriptBackgroundTask>()
+          : scriptTasks.prepareHandoff({
+              parentSessionId: identity.parentSessionId,
+              taskToolUseIds,
+              includeForeground: cleanupFailed,
+            });
+      backgroundTasks = handoff.size > 0 ? [...handoff.values()] : undefined;
+      // One read of the store decides both, so a refused launch is reported
+      // either in the handoff or in the run's error. exit() and a kill stop
+      // every Task, so they leave no launch to report.
+      refusals = stopsAllTasksRequested
+        ? []
+        : (live?.tasks.unclaimedRefusals(handoff) ?? []);
+    };
+    await closeTasks();
+    // The program's own failure stays first; each launch it left refused
+    // follows, since nothing else reports that the Task never ran, and fails
+    // a run whose program ended well.
+    const causes =
+      request.kind === 'failed'
+        ? [request.cause, ...refusals]
+        : request.kind === 'completed'
+          ? refusals
+          : [];
+    const [cause] = causes;
+    const causeText = causes.map((each) => errorMessage(each)).join('; ');
+    const runFailure =
+      causes.length === 0
+        ? undefined
+        : {
+            contract:
+              cause instanceof ScriptRunError
+                ? cause.failure(live?.callFailures)
+                : { category: ScriptFailureCategory.Unknown },
+            error: live
+              ? await this.boundFailureText(live, causeText)
+              : causeText,
+            runtimeErrorClass:
+              cause instanceof ScriptRunError
+                ? cause.runtimeErrorClass
+                : undefined,
+          };
+    // Another process can fence a kill while an interrupt closes its Tasks;
+    // the cancellation it commits must not hand off what the kill stops.
+    const killOutranCleanup = (current: ReplRunState) =>
+      request.kind === 'cancelled' &&
+      !stopsAllTasksRequested &&
+      current.status === ScriptRunStatus.Killing;
 
     let transcriptRepairPending = false;
     let transcriptRepairRespondedBy: Record<string, MessageAuthor> | undefined;
@@ -4120,8 +4802,17 @@ export class ScriptRuns {
             : next;
         }
       );
-      if (won)
-        recordScriptRunTerminal(committed, recovery ? 'recovery' : 'live');
+      if (won) {
+        recordScriptRunTerminal(committed, recovery ? 'recovery' : 'live', {
+          live: liveCounts,
+          runtimeErrorClass: runFailure?.runtimeErrorClass,
+        });
+        // The row leaves with the commit that ends the run.
+        if (live?.background) {
+          live.background = false;
+          backgroundProcessTracker.notifyChanged();
+        }
+      }
       return committed;
     };
 
@@ -4139,7 +4830,7 @@ export class ScriptRuns {
           : current
       );
 
-    if (request.kind === 'completed') {
+    if (request.kind === 'completed' && runFailure === undefined) {
       return await commitCompleted();
     }
 
@@ -4149,9 +4840,9 @@ export class ScriptRuns {
       transcriptPath: effectiveTranscriptPath,
       unresolvedCalls,
       content:
-        (request.kind === 'cancelled'
-          ? request.interruptionResultContent
-          : undefined) ?? TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
+        request.kind === 'cancelled'
+          ? interruptionResultContentFor(state)
+          : TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
       publish:
         request.kind === 'cancelled'
           ? (request.publishTranscriptEvents ?? true)
@@ -4178,54 +4869,85 @@ export class ScriptRuns {
         ...(taskIds.has(call.id) ? { taskId: taskIds.get(call.id)! } : {}),
       })
     );
+    // A failed result has no interruptedCalls, and released readers parse it
+    // strictly, so its error names the awaited Tasks the run stopped: the
+    // task id is the model's only handle on a child it can still resume.
+    const stoppedTasks = interruptedCalls.flatMap(({ toolUseId, taskId }) =>
+      taskId ? [`${toolUseId} (taskId ${taskId})`] : []
+    );
+    const failed = (
+      current: ReplRunState,
+      failure: ScriptFailure,
+      error: string
+    ): Extract<ReplRunState, { status: 'failed' }> => ({
+      ...scriptRunStateBase(current),
+      status: ScriptRunStatus.Failed,
+      failure,
+      error:
+        stoppedTasks.length === 0
+          ? error
+          : `${error}; interrupted Task calls: ${stoppedTasks.join(', ')}`,
+      ...(backgroundTasks ? { backgroundTasks } : {}),
+    });
+    const cleanupFailure = (
+      current: ReplRunState,
+      ending: 'exit' | 'cancellation'
+    ): ReplRunState => ({
+      ...failed(
+        current,
+        { category: ScriptFailureCategory.TaskCleanup },
+        `Script ${ending} could not stop ${taskShutdownErrors.length} Task invocation${taskShutdownErrors.length === 1 ? '' : 's'}: ${errorMessage(taskShutdownErrors[0])}`
+      ),
+      // A cancellation wrote its cut-off calls' results under the cause of
+      // the fenced state it ends here; a repair of those results reads the
+      // cause from this state.
+      ...(current.interruptReason === undefined
+        ? {}
+        : { interruptReason: current.interruptReason }),
+    });
     if (request.kind === 'exited') {
       if (cleanupFailed) {
         return await commitTerminal((current) =>
           current.status === ScriptRunStatus.Running
-            ? {
-                ...scriptRunStateBase(current),
-                status: ScriptRunStatus.Failed,
-                failure: { category: ScriptFailureCategory.TaskCleanup },
-                error: `Script exit could not stop ${taskShutdownErrors.length} Task invocation${taskShutdownErrors.length === 1 ? '' : 's'}: ${errorMessage(taskShutdownErrors[0])}`,
-                ...(backgroundTasks ? { backgroundTasks } : {}),
-              }
+            ? cleanupFailure(current, 'exit')
             : current
         );
       }
       return await commitCompleted();
     }
-    return await commitTerminal((current) => {
-      if (!isActiveScriptRunState(current)) return current;
-      if (request.kind === 'failed') {
-        // A failed run whose Task cleanup also failed keeps its own category.
-        return current.status === ScriptRunStatus.Running
-          ? {
-              ...scriptRunStateBase(current),
-              status: ScriptRunStatus.Failed,
-              failure: request.failure,
-              error: cleanupFailed
-                ? `${request.error}; Task cleanup failed: ${errorMessage(taskShutdownErrors[0])}`
-                : request.error,
-              ...(backgroundTasks ? { backgroundTasks } : {}),
-            }
-          : current;
-      }
-      if (cleanupFailed) {
+    const commitStopped = async (): Promise<ReplRunState> =>
+      await commitTerminal((current) => {
+        if (!isActiveScriptRunState(current) || killOutranCleanup(current)) {
+          return current;
+        }
+        if (runFailure) {
+          // A failed run whose Task cleanup also failed keeps its own category.
+          return current.status === ScriptRunStatus.Running
+            ? failed(
+                current,
+                runFailure.contract,
+                cleanupFailed
+                  ? `${runFailure.error}; Task cleanup failed: ${errorMessage(taskShutdownErrors[0])}`
+                  : runFailure.error
+              )
+            : current;
+        }
+        if (cleanupFailed) return cleanupFailure(current, 'cancellation');
         return {
           ...scriptRunStateBase(current),
-          status: ScriptRunStatus.Failed,
-          failure: { category: ScriptFailureCategory.TaskCleanup },
-          error: `Script cancellation could not stop ${taskShutdownErrors.length} Task invocation${taskShutdownErrors.length === 1 ? '' : 's'}: ${errorMessage(taskShutdownErrors[0])}`,
+          status: ScriptRunStatus.Cancelled,
+          interruptedCalls,
           ...(backgroundTasks ? { backgroundTasks } : {}),
+          ...(current.interruptReason === undefined
+            ? {}
+            : { interruptReason: current.interruptReason }),
         };
-      }
-      return {
-        ...scriptRunStateBase(current),
-        status: ScriptRunStatus.Cancelled,
-        interruptedCalls,
-        ...(backgroundTasks ? { backgroundTasks } : {}),
-      };
-    });
+      });
+    const stopped = await commitStopped();
+    if (!killOutranCleanup(stopped)) return stopped;
+    stopsAllTasksRequested = true;
+    await closeTasks();
+    return await commitStopped();
   }
 
   /**
@@ -4249,6 +4971,7 @@ export class ScriptRuns {
       let resultMessage = unresolved.interruptedResultMessage;
       if (!unresolved.interruptedResultPresent) {
         const interrupted = createInterruptedResultMessage(
+          transcriptMessageId('result', unresolved.call.id),
           unresolved.call.id,
           params.content,
           params.respondedBy?.get(unresolved.call.id)
@@ -4260,6 +4983,11 @@ export class ScriptRuns {
             transcriptPath: params.transcriptPath,
             message: interrupted,
             publish: params.publish,
+            // The terminal state, or the cleared repair debt, is committed
+            // next and claims this row is durable. Script-owned calls are
+            // excluded from ordinary orphaned tool_use recovery, so a row lost
+            // after that commit leaves its call pending forever.
+            fsync: true,
           });
         } catch (error) {
           logException(
@@ -4303,7 +5031,7 @@ export class ScriptRuns {
       identity,
       transcriptPath: state.transcriptPath,
       unresolvedCalls,
-      content: TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
+      content: interruptionResultContentFor(state),
       publish: publishTranscriptEvents,
       repairedMessages,
       respondedBy: new Map(
@@ -4322,13 +5050,12 @@ export class ScriptRuns {
     });
   }
 
+  /** The first disposal of the run's worker decides its reason; later ones join it. */
   private disposeWorker(
     handle: LiveEvaluation,
     reason: 'abort' | 'complete'
   ): Promise<void> {
-    if (!handle.worker) return Promise.resolve();
-    handle.workerDisposal ??= handle.worker.dispose(reason).catch(() => {});
-    return handle.workerDisposal;
+    return handle.worker?.dispose(reason).catch(() => {}) ?? Promise.resolve();
   }
 }
 
@@ -4398,8 +5125,9 @@ export async function reapDeadScriptRuns(
       if (state === null) {
         // start() creates the directory through its evaluation lock before
         // it writes the state, and releases the lock only when the run
-        // settles. A directory still empty under this lock is one nothing
-        // can read again.
+        // settles. A directory still without state under this lock is one
+        // nothing can read again, unless a start is still waiting for the
+        // lock, whose candidate `deleteReplRun` keeps.
         if (await deleteReplRun(runDir, (current) => current === null)) {
           reaped += 1;
         }
@@ -4455,13 +5183,12 @@ export function startDeadScriptRunReap(): void {
 export function getScriptRuns(): ScriptRuns {
   if (!scriptRuns) {
     scriptRuns = new ScriptRuns();
-    getShutdownCoordinator().registerHook(
-      'repl-runs',
-      () => scriptRuns!.shutdown(),
-      { priority: SHUTDOWN_HOOK_PRIORITY.ReplRuns }
-    );
-    getSandboxService().onReinitialized(() => {
-      void scriptRuns?.shutdown();
+    stopBeforeExitKill(() => scriptRuns!.stopForExit());
+    // Workers keep the confinement they were spawned with. Rule-only changes
+    // are still enforced because nested tool calls run on the host against
+    // the live policy, so only restart workers when enforcement itself changed.
+    getSandboxService().onReinitialized(({ enforcementChanged }) => {
+      if (enforcementChanged) void scriptRuns?.shutdown();
     });
   }
   return scriptRuns;
@@ -4476,9 +5203,13 @@ export async function prepareScriptSessionRecovery(
 }> {
   const runs = getScriptRuns();
   const { repairedMessages } = await runs.reconcileSession(parentSessionId);
+  const publishDeliveries =
+    await runs.prepareSessionDeliveries(parentSessionId);
   return {
     repairedMessages,
-    sessionLoaded: () => runs.publishSessionDeliveries(parentSessionId),
+    sessionLoaded: () => {
+      void publishDeliveries();
+    },
   };
 }
 

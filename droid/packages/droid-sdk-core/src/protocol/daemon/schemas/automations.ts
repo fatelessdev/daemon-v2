@@ -1,57 +1,25 @@
 import z from 'zod';
 
-import {
-  AutomationCreationSource,
-  DaemonDroidMethod,
-  SlackAutomationSessionPrivacy,
-} from './enums';
+import { AutomationRunOutcomeStatusSchema } from '../../droid';
 import {
   ModelFallbackReasonSchema,
   ModelFallbackSchema,
 } from '../../models/schemas';
-import { JsonRpcBaseRequestSchema } from '../../shared';
-import { filterInvalidArrayEntries } from '../../shared/schemas';
-
-/**
- * Mirrors `AutomationTemplateId` in `@factory/common/automations`; the two
- * must carry identical members so values read from HEARTBEAT.md and
- * automation docs type-check across the daemon boundary.
- */
-export enum AutomationTemplateId {
-  CodeReview = 'code-review',
-  Qa = 'qa',
-  Wiki = 'wiki',
-  SecurityAudit = 'security-audit',
-  CodeWalkthrough = 'code-walkthrough',
-  Triage = 'triage',
-  IncidentResponse = 'incident-response',
-  TicketToPr = 'ticket-to-pr',
-  PrReviewer = 'pr-reviewer',
-  DailyStatusDigest = 'daily-status-digest',
-  CodeHealth = 'code-health',
-  MeetingNotesSync = 'meeting-notes-sync',
-  ErrorTriage = 'error-triage',
-  SlackDigest = 'slack-digest',
-  SlackBugFixer = 'slack-bug-fixer',
-  ChannelQa = 'channel-qa',
-  SlackTicketFiler = 'slack-ticket-filer',
-  AlertResponder = 'alert-responder',
-  CiFailureTriage = 'ci-failure-triage',
-  NewIssueInvestigator = 'new-issue-investigator',
-  ReviewCommentFixer = 'review-comment-fixer',
-  TestCoverage = 'test-coverage',
-  DocsRefresh = 'docs-refresh',
-}
-
-export enum AutomationPrivacyLevel {
-  Private = 'private',
-  Organization = 'organization',
-}
-
-export enum AutomationRunType {
-  Create = 'create',
-  Run = 'run',
-}
+import { JsonRpcBaseRequestSchema, wireRole } from '../../shared';
+import {
+  filterInvalidArrayEntries,
+  UnknownKindVariantSchema,
+  unknownKindVariant,
+  withUnknownVariant,
+} from '../../shared/schemas';
+import {
+  AutomationCreationSource,
+  AutomationPrivacyLevel,
+  AutomationRunType,
+  AutomationTemplateId,
+  DaemonDroidMethod,
+  SlackAutomationSessionPrivacy,
+} from './enums';
 
 // LIST_AUTOMATIONS - discover automations from the filesystem
 const DaemonListAutomationsRequestParamsSchema = z.object({
@@ -227,6 +195,14 @@ const DaemonRunAutomationRequestParamsSchema = z.object({
    * already exists on disk.
    */
   memoryFiles: z.array(AutomationScaffoldSkillFileSchema).optional(),
+  /**
+   * Set when the automation runs on a fresh Computer provisioned from an
+   * execution template for every run, so nothing on this disk outlives the
+   * run and the cloud copy of its memory is the source of truth. The daemon
+   * records it in the automation's state so the run's memory tools edit the
+   * cloud copy through the backend instead of the local files.
+   */
+  executionTemplateBacked: z.boolean().optional(),
 });
 
 export const DaemonRunAutomationRequestSchema = JsonRpcBaseRequestSchema.extend(
@@ -322,6 +298,14 @@ const DaemonDispatchAutomationRunRequestParamsSchema = z.object({
    * run's intro line. Sent with `triggerContext` under the same gate.
    */
   sourceAutomationName: z.string().optional(),
+  /**
+   * Chain dispatch only: the dispatcher's receipt for its reservation of the
+   * target, stamped on the run's session tag so the backend's session-status
+   * writers can release the reservation on the dispatcher's behalf, fenced.
+   * An older daemon's non-strict schema drops it; the reservation then
+   * lapses on its own when the dispatch goes unanswered.
+   */
+  reservationId: z.string().optional(),
 });
 
 export const DaemonDispatchAutomationRunRequestSchema =
@@ -341,7 +325,7 @@ export const DaemonDispatchAutomationRunResultSchema = z.discriminatedUnion(
   [
     z.object({
       success: z.literal(true),
-      /** Session id of the run the daemon started. */
+      /** The run's own new session, or a shared-session run's target session. */
       sessionId: z.string(),
     }),
     z.object({
@@ -409,6 +393,26 @@ export const DaemonGetAutomationHistoryRequestSchema =
     params: DaemonGetAutomationHistoryRequestParamsSchema,
   });
 
+/**
+ * A user's change of a run's outcome, as run history shows it next to the
+ * changed outcome. Shared with the backend run history API
+ * (`@factory/common/api/v0/automations`), so the daemon and the backend name
+ * the recorded outcome in one vocabulary: `success` or `failure`, as
+ * `outcome` on the same row does.
+ */
+export const AutomationRunOutcomeOverrideSummarySchema = z.object({
+  /**
+   * The outcome the run was recorded with, before the change. A plain string
+   * so a verdict a newer writer records still reaches the reader, which
+   * labels the two it knows and shows any other as reported.
+   */
+  originalStatus: z.string(),
+  /** Opaque label of who changed it: a user id, email, or display name. */
+  changedBy: z.string(),
+  /** The user's reason for the change. */
+  note: z.string().optional(),
+});
+
 const AutomationRunRecordSchema = z.object({
   runId: z.string(),
   automationId: z.string(),
@@ -418,6 +422,14 @@ const AutomationRunRecordSchema = z.object({
   completedAt: z.string().optional(),
   durationMs: z.number().optional(),
   errorMessage: z.string().optional(),
+  /**
+   * Machine-readable failure classification (AutomationRunFailureReason) of
+   * the recorded failure; absent under a user's change unless the run was
+   * recorded as a failure too. A plain string so a reason added by a newer
+   * daemon still reaches the client, which maps the codes it knows and keeps
+   * the rest as reported.
+   */
+  failureReason: z.string().optional(),
   isRetry: z.boolean().optional(),
   originalRunId: z.string().optional(),
   /** Droid session that executed this run, when dispatched as a real session. */
@@ -445,6 +457,15 @@ const AutomationRunRecordSchema = z.object({
       reason: z.string().optional(),
     })
     .optional(),
+  /**
+   * Present when a user changed the run's outcome: `status` already shows
+   * the changed outcome, this names the recorded one and who changed it. An
+   * override this build cannot read (one missing the fields the indicator
+   * needs) drops the indicator rather than failing the history response; a
+   * recorded outcome it does not know is kept and shown as reported.
+   */
+  outcomeOverride:
+    AutomationRunOutcomeOverrideSummarySchema.optional().catch(undefined),
 });
 
 export const DaemonGetAutomationHistoryResultSchema = z.object({
@@ -509,6 +530,12 @@ const DaemonCreateAutomationRequestParamsSchema = z.object({
    * Firestore doc.
    */
   creationSource: z.nativeEnum(AutomationCreationSource).optional(),
+  /**
+   * Session whose agent is creating the automation. Persisted into
+   * HEARTBEAT.md frontmatter so the daemon sync can hand it to the backend,
+   * which keeps it only when it creates the record.
+   */
+  creationSessionId: z.string().optional(),
   /** Skills to write under `skills/` after the scaffold (fork-time push). */
   skills: z.array(AutomationScaffoldSkillSchema).optional(),
   /** Run-session privacy persisted into HEARTBEAT.md frontmatter (absent = private). */
@@ -800,3 +827,599 @@ export const DaemonUpdateAutomationResultSchema = z.object({
   success: z.boolean(),
   error: z.string().optional(),
 });
+
+// -----------------------------------------------------------------------------
+// Automation memory files, as every store answers for them: the shapes the
+// memory API (`@factory/common/api/v0/automations`) and a daemon's own memory
+// RPCs share, so a client reads a file the cloud copy lists and one the
+// daemon hosting it lists the same way. Each API extends them with what only
+// it carries.
+// -----------------------------------------------------------------------------
+
+/**
+ * What may be done with a memory file. A value this reader does not know
+ * reads as read-only, the safe assumption for a file a newer peer protects.
+ */
+export const AutomationMemoryFileAccessSchema = z
+  .enum(['editable', 'read_only'])
+  .catch('read_only');
+
+/** One memory file as a store lists it; `path` is posix, relative to `memory/`. */
+export const AutomationMemoryFileSchema = wireRole(
+  z.object({
+    path: z.string(),
+    sizeBytes: z.number(),
+    /** ISO timestamp of the file's last change. */
+    modifiedAt: z.string(),
+    access: AutomationMemoryFileAccessSchema,
+  }),
+  'read'
+);
+
+/** One memory file's text as a store serves it, whole. */
+export const AutomationMemoryFileReadSchema = wireRole(
+  z.object({
+    path: z.string(),
+    content: z.string(),
+    /** Hex sha256 of the whole file; the base a later whole-file write or delete names. */
+    sha256: z.string(),
+    sizeBytes: z.number(),
+    access: AutomationMemoryFileAccessSchema,
+  }),
+  'read'
+);
+
+/** A memory file's text with its version id, as a store answers an edit with it. */
+export const AutomationMemoryFileVersionSchema = z.object({
+  content: z.string(),
+  /** Hex sha256 of the whole text; the base a whole-file write or a delete of it names. */
+  sha256: z.string(),
+});
+
+/**
+ * What a store did with an edit, for the outcome kinds every reader knows.
+ * A `conflict` is an answer, not an error: it carries the current file so
+ * the caller can redo the edit on top of it. `reason` is read as a plain
+ * string so a reason a newer store adds reaches the caller. The file an
+ * outcome carries is whole, except from a host daemon whose answer it would
+ * not fit: the edit has already landed by then, so `content` is cut and
+ * `truncated` set, while `sha256` is always of the whole file.
+ */
+export const AutomationMemoryEditOutcomeSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('applied'),
+    path: z.string(),
+    /** The file after the edit; absent when it was deleted. */
+    file: AutomationMemoryFileVersionSchema.optional(),
+    truncated: z.boolean().optional(),
+    /** One plain sentence per sync limit the memory is over after the edit. */
+    warnings: z.array(z.string()),
+  }),
+  z.object({ kind: z.literal('unchanged'), path: z.string() }),
+  z.object({
+    kind: z.literal('conflict'),
+    path: z.string(),
+    reason: z.string(),
+    matches: z.number().optional(),
+    /** The file as it is; absent when it does not exist or is not text. */
+    file: AutomationMemoryFileVersionSchema.optional(),
+    truncated: z.boolean().optional(),
+  }),
+]);
+
+// -----------------------------------------------------------------------------
+// Automation memory on a persistent computer. The backend calls these on the
+// daemon that hosts an automation's files (a Droid computer, a self-hosted
+// computer, or a BYOM-registered desktop) so a user elsewhere reads and edits
+// that automation's `memory/` through the disk store, the one write path
+// every local edit takes; a run on that computer uses the in-process store,
+// never these RPCs. Every result is a discriminated union on `success`; a
+// refusal names a code the backend maps to its own status.
+// -----------------------------------------------------------------------------
+
+/**
+ * Why a memory RPC could not be served. `automation_not_found`: no automation
+ * with that cloud id is hosted here. `discovery_failed`: the automation
+ * directories could not be read, so it is unknown whether one is. The `path_*`
+ * codes are the disk store's path refusals; `too_large` and `binary_file` are
+ * its refusals of the file itself (over the bound a file can be read or
+ * answered as, or not text); `store_failed` is any other failure of the
+ * store (an I/O error, a lock that could not be taken). Each refusal's
+ * message is written for the caller. `unreadable_result` is never sent by a
+ * daemon: it is what this reader substitutes for an answer it cannot read
+ * at all (`UNREADABLE_MEMORY_RPC_RESULT`), kept apart from the daemon's own
+ * refusals because a mutation's answer that cannot be read says nothing
+ * about whether the mutation was applied.
+ */
+export const DaemonAutomationMemoryErrorCodeSchema = z.enum([
+  'automation_not_found',
+  'discovery_failed',
+  'path_invalid',
+  'path_hidden',
+  'path_read_only',
+  'too_large',
+  'binary_file',
+  'store_failed',
+  'unreadable_result',
+]);
+
+/** A refusal code this reader does not know (a newer daemon's) reads as `store_failed`: the host could not do it. */
+const DaemonAutomationMemoryErrorSchema = z.object({
+  code: DaemonAutomationMemoryErrorCodeSchema.catch('store_failed'),
+  message: z.string(),
+});
+
+/**
+ * What a memory RPC result reads as when the daemon's answer cannot be read
+ * at all (a shape this reader does not know, from a newer daemon): a
+ * refusal with its own code rather than a failed parse of the whole
+ * response (`docs/api-compatibility.md`). The backend answers it as a
+ * failed dependency for a read, and for an edit or a run outcome change as
+ * a partial change: the daemon may have committed it before answering.
+ */
+const UNREADABLE_MEMORY_RPC_RESULT = {
+  success: false,
+  error: {
+    code: 'unreadable_result',
+    message: "The host daemon's answer could not be read.",
+  },
+} as const;
+
+// AUTOMATION_MEMORY_LIST - every memory file of a hosted automation and the
+// sync limits its memory is over.
+const DaemonAutomationMemoryListRequestParamsSchema = z.object({
+  /**
+   * The automation's cloud record id, which the daemon matches against the
+   * id stamped in its `memory/state.json` and never against a directory
+   * name: a record naming another automation's slug must not reach its files.
+   */
+  automationId: z.string(),
+});
+
+export const DaemonAutomationMemoryListRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_MEMORY_LIST),
+    params: DaemonAutomationMemoryListRequestParamsSchema,
+  });
+
+export const DaemonAutomationMemoryListResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({
+      success: z.literal(true),
+      /** Every memory file, in path order; a tree too large to answer is refused as `too_large`. */
+      files: filterInvalidArrayEntries(AutomationMemoryFileSchema),
+      /** One plain sentence per sync limit the memory is over. */
+      warnings: z.array(z.string()),
+    }),
+    z.object({
+      success: z.literal(false),
+      error: DaemonAutomationMemoryErrorSchema,
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);
+
+// AUTOMATION_MEMORY_READ - one memory file of a hosted automation.
+const DaemonAutomationMemoryReadRequestParamsSchema = z.object({
+  automationId: z.string(),
+  /** Path under `memory/`. */
+  path: z.string(),
+});
+
+export const DaemonAutomationMemoryReadRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_MEMORY_READ),
+    params: DaemonAutomationMemoryReadRequestParamsSchema,
+  });
+
+export const DaemonAutomationMemoryReadResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({
+      success: z.literal(true),
+      /**
+       * The file, whole; absent when no file exists at the requested path.
+       * A file this reader cannot parse fails the whole answer, which reads
+       * as `unreadable_result`: a file the host holds must never read as
+       * missing.
+       */
+      file: AutomationMemoryFileReadSchema.optional(),
+    }),
+    z.object({
+      success: z.literal(false),
+      error: DaemonAutomationMemoryErrorSchema,
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);
+
+// AUTOMATION_MEMORY_EDIT - apply one edit to a memory file of a hosted
+// automation under the disk store's lock.
+/** A hex sha256 digest in either case; the engine compares it lowercased. */
+const AutomationMemorySha256Schema = z.string().regex(/^[0-9a-f]{64}$/i);
+
+/**
+ * One edit of a memory file: the four operations and their fields, defined
+ * once for every schema that carries one, with `text` as the schema of each
+ * text field. The daemon's wire form takes any string; the API's
+ * (`AutomationMemoryEditSchema` in @factory/common, whose type is the
+ * engine's `AutomationMemoryEdit`) bounds the texts as its policy. A
+ * `write` names the sha256 of the text it was edited from (`baseSha256`)
+ * and lands only while the file still has that sha256; without one it is
+ * accepted only for a file that does not exist yet.
+ */
+export function automationMemoryEditSchema<Text extends z.ZodType<string>>(
+  text: Text
+) {
+  return z.discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal('replace'),
+      oldText: text,
+      newText: text,
+      replaceAll: z.boolean().optional(),
+    }),
+    z.object({
+      kind: z.literal('write'),
+      content: text,
+      baseSha256: AutomationMemorySha256Schema.optional(),
+      /** Lets the write replace a file larger than one view; refused as `larger_than_one_view` otherwise. */
+      rewriteLargeFile: z.boolean().optional(),
+    }),
+    z.object({ kind: z.literal('append'), content: text }),
+    z.object({
+      kind: z.literal('delete'),
+      /** The sha256 of the text the deleter read; only that version is deleted. */
+      baseSha256: AutomationMemorySha256Schema,
+    }),
+  ]);
+}
+
+/**
+ * One operation on a path under an automation's `memory/` or `skills/`:
+ * the four file edits of {@link automationMemoryEditSchema}, which apply to
+ * a file, plus the two that apply only to a skill directory
+ * (`skills/<name>`). `create` makes the directory from `files`, each a
+ * path relative to it with its content, `SKILL.md` among them; `move`
+ * renames it to `destination` (`skills/<new-name>`) and rewrites the
+ * frontmatter name to match. A `move`, and a `delete` addressed to a
+ * directory, name the directory's sha256 as `baseSha256` (the digest the
+ * listing and every read of its files report) and land only while its text
+ * files still have it. Defined once for every schema that carries one, with
+ * `text` as the schema of each text field and `path` of each path field.
+ */
+export function automationFileOperationSchema<
+  Text extends z.ZodType<string>,
+  Path extends z.ZodType<string>,
+>(text: Text, path: Path) {
+  return z.discriminatedUnion('kind', [
+    ...automationMemoryEditSchema(text).options,
+    z.object({
+      kind: z.literal('create'),
+      files: z.array(z.object({ path, content: text })),
+    }),
+    z.object({
+      kind: z.literal('move'),
+      destination: path,
+      baseSha256: AutomationMemorySha256Schema,
+    }),
+  ]);
+}
+
+/**
+ * The wire form of the engine's `AutomationMemoryEdit`
+ * (`@factory/utils/automations`); the daemon hands it to the disk store as
+ * is, which the one definition of the operations keeps assignable.
+ */
+export const DaemonAutomationMemoryEditSchema = automationMemoryEditSchema(
+  z.string()
+);
+
+const DaemonAutomationMemoryEditRequestParamsSchema = z.object({
+  automationId: z.string(),
+  /** Path under `memory/`. */
+  path: z.string(),
+  edit: DaemonAutomationMemoryEditSchema,
+});
+
+export const DaemonAutomationMemoryEditRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_MEMORY_EDIT),
+    params: DaemonAutomationMemoryEditRequestParamsSchema,
+  });
+
+/**
+ * The edit outcome as the backend reads it: what the store did
+ * (`AutomationMemoryEditOutcomeSchema`), or `unknown` for an outcome this
+ * reader cannot interpret (a kind a newer daemon added, or a known kind in
+ * a shape it does not read), which parses rather than failing the read
+ * (`docs/api-compatibility.md`); the backend answers it as a partial change,
+ * since the edit may have been applied.
+ */
+export const DaemonAutomationMemoryEditOutcomeSchema = withUnknownVariant(
+  AutomationMemoryEditOutcomeSchema,
+  UnknownKindVariantSchema,
+  unknownKindVariant
+);
+
+export const DaemonAutomationMemoryEditResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({
+      success: z.literal(true),
+      outcome: DaemonAutomationMemoryEditOutcomeSchema,
+    }),
+    z.object({
+      success: z.literal(false),
+      error: DaemonAutomationMemoryErrorSchema,
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);
+
+// AUTOMATION_RUN_OUTCOME_SET - set or clear a user's outcome override on one
+// record of the hosted automation's `memory/runs.json`.
+/**
+ * Why the daemon refused the change: no automation hosted here, or one of the
+ * run-record refusals (`AutomationRunRecordErrorCode` in daemon-core): no
+ * record for the run, the run has no terminal status yet, or the file could
+ * not be read and was left untouched. `unreadable_result` is this reader's
+ * own (see `DaemonAutomationMemoryErrorCodeSchema`).
+ */
+export const DaemonAutomationRunOutcomeSetErrorCodeSchema = z.enum([
+  'automation_not_found',
+  'discovery_failed',
+  'not_found',
+  'in_progress',
+  'unreadable',
+  'store_failed',
+  'unreadable_result',
+]);
+
+const DaemonAutomationRunOutcomeSetRequestParamsSchema = z.object({
+  automationId: z.string(),
+  /** The run's session id, or the run id of a run delivered into a shared session. */
+  runId: z.string(),
+  /** The override to set, or `null` to clear it and restore the recorded outcome. */
+  override: z
+    .object({
+      status: AutomationRunOutcomeStatusSchema,
+      note: z.string().optional(),
+    })
+    .nullable(),
+  /** Opaque label of who changed it: a user id, email, or display name. */
+  changedBy: z.string(),
+});
+
+export const DaemonAutomationRunOutcomeSetRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_RUN_OUTCOME_SET),
+    params: DaemonAutomationRunOutcomeSetRequestParamsSchema,
+  });
+
+/**
+ * Whether the record was rewritten; the backend's own record is what it
+ * answers the caller with. A refusal code this reader does not know reads
+ * as `store_failed`; an answer it cannot read at all reads as
+ * `unreadable_result`, since the record may have been rewritten.
+ */
+export const DaemonAutomationRunOutcomeSetResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({ success: z.literal(true) }),
+    z.object({
+      success: z.literal(false),
+      error: z.object({
+        code: DaemonAutomationRunOutcomeSetErrorCodeSchema.catch(
+          'store_failed'
+        ),
+        message: z.string(),
+      }),
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);
+
+// -----------------------------------------------------------------------------
+// Automation skills and files on a persistent computer. The backend calls
+// these on the daemon that hosts an automation's files so a user elsewhere
+// reads and changes that automation's `skills/` through the disk store
+// (`file-store.ts` in daemon-core), the one path every local edit takes.
+// The listing is the skills section's own; the read and the edit address a
+// file by automation-relative path and serve either section, with the one
+// operation the file tools take (`automationFileOperationSchema`), under the
+// same rule as every store: a whole-file write lands only on the sha256 it
+// names, a move or a delete of a skill directory only on the directory
+// digest it names. Which section a route may reach is the route's rule, not
+// the daemon's. A daemon that predates these methods answers them with
+// METHOD_NOT_FOUND, which the backend reads as a daemon to update.
+// -----------------------------------------------------------------------------
+
+/**
+ * Why a skills or file RPC could not be served: the memory codes
+ * (`DaemonAutomationMemoryErrorCodeSchema`) plus the file store's refusals
+ * of a name a writer picked for a new or moved skill directory
+ * (`invalid_name`) and of a file given twice to a create (`duplicate_path`).
+ * `unreadable_result` is this reader's own, as for memory.
+ */
+export const DaemonAutomationFileErrorCodeSchema = z.enum([
+  ...DaemonAutomationMemoryErrorCodeSchema.options,
+  'invalid_name',
+  'duplicate_path',
+]);
+
+/** A refusal code this reader does not know (a newer daemon's) reads as `store_failed`: the host could not do it. */
+const DaemonAutomationFileErrorSchema = z.object({
+  code: DaemonAutomationFileErrorCodeSchema.catch('store_failed'),
+  message: z.string(),
+});
+
+/** One file under `skills/<skill>/` as the disk store lists it (`AutomationSkillFile` in daemon-core); `path` is relative to the skill directory. */
+export const DaemonAutomationSkillFileSchema = z.object({
+  path: z.string(),
+  sizeBytes: z.number(),
+  /** ISO timestamp of the file's last change. */
+  modifiedAt: z.string(),
+  /** The text's digest; absent for a file that is not text or is past the read bound. */
+  sha256: z.string().optional(),
+});
+
+/** One skill directory as the disk store lists it (`AutomationSkillEntry` in daemon-core). */
+export const DaemonAutomationSkillSchema = z.object({
+  /** The skill directory name, which the tools address the skill by (`skills/<name>`). */
+  name: z.string(),
+  /** The directory's digest over its text files, the `baseSha256` a move or delete names. */
+  sha256: z.string(),
+  description: z.string().optional(),
+  loadedAs: z.string().optional(),
+  errors: z.array(z.string()).optional(),
+  files: filterInvalidArrayEntries(DaemonAutomationSkillFileSchema),
+});
+
+// AUTOMATION_SKILLS_LIST - every skill of a hosted automation and the sync
+// limits its skills are over.
+const DaemonAutomationSkillsListRequestParamsSchema = z.object({
+  /** The automation's cloud record id, matched as the memory RPCs match it. */
+  automationId: z.string(),
+});
+
+export const DaemonAutomationSkillsListRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_SKILLS_LIST),
+    params: DaemonAutomationSkillsListRequestParamsSchema,
+  });
+
+export const DaemonAutomationSkillsListResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({
+      success: z.literal(true),
+      skills: filterInvalidArrayEntries(DaemonAutomationSkillSchema),
+      /** One plain sentence per sync limit the skills are over. */
+      warnings: z.array(z.string()),
+    }),
+    z.object({
+      success: z.literal(false),
+      error: DaemonAutomationFileErrorSchema,
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);
+
+// AUTOMATION_FILE_READ - one file of a hosted automation, under `memory/` or
+// `skills/`, by automation-relative path.
+const DaemonAutomationFileReadRequestParamsSchema = z.object({
+  automationId: z.string(),
+  /** Automation-relative path of the file (`skills/triage/SKILL.md`, `memory/notes.md`). */
+  path: z.string(),
+});
+
+export const DaemonAutomationFileReadRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_FILE_READ),
+    params: DaemonAutomationFileReadRequestParamsSchema,
+  });
+
+/**
+ * The file as the disk store reads it by automation-relative path
+ * (`AutomationFileRead` in daemon-core): the memory read's fields, `path`
+ * automation-relative, and for a file of a skill directory the digest of
+ * that directory beside its own, the `baseSha256` a move or delete of the
+ * directory names.
+ */
+export const DaemonAutomationFileReadSchema =
+  AutomationMemoryFileReadSchema.extend({
+    directorySha256: z.string().optional(),
+  });
+
+export const DaemonAutomationFileReadResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({
+      success: z.literal(true),
+      /** The file, whole; absent when no file exists at the path. A file this reader cannot parse fails the whole answer, as for memory. */
+      file: DaemonAutomationFileReadSchema.optional(),
+    }),
+    z.object({
+      success: z.literal(false),
+      error: DaemonAutomationFileErrorSchema,
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);
+
+// AUTOMATION_FILE_EDIT - apply one operation to an automation-relative path
+// of a hosted automation under the disk store's lock.
+/**
+ * The wire form of the engine's `AutomationFileOperation`
+ * (`@factory/utils/automations`); the daemon hands it to the disk store as
+ * is, which the one definition of the operations keeps assignable.
+ */
+const DaemonAutomationFileOperationSchema = automationFileOperationSchema(
+  z.string(),
+  z.string()
+);
+
+const DaemonAutomationFileEditRequestParamsSchema = z.object({
+  automationId: z.string(),
+  /** Automation-relative path of the file, or of the skill directory (`skills/<name>`) for `create`, `move`, and a directory `delete`. */
+  path: z.string(),
+  operation: DaemonAutomationFileOperationSchema,
+});
+
+export const DaemonAutomationFileEditRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.AUTOMATION_FILE_EDIT),
+    params: DaemonAutomationFileEditRequestParamsSchema,
+  });
+
+/** A text file's identity after an operation (`AutomationFileStamp` in the engine): its path relative to the directory, its digest and size. */
+export const DaemonAutomationFileStampSchema = z.object({
+  path: z.string(),
+  sha256: z.string(),
+  sizeBytes: z.number(),
+});
+
+/**
+ * What the disk store did with an operation, for the outcome kinds every
+ * reader knows (`AutomationFileOperationResult` in daemon-core): the memory
+ * outcome's fields about the automation-relative `path` the operation was
+ * on (the directory's for a directory operation, the destination after a
+ * move), plus the directory's text files afterwards, or as they stand for a
+ * conflict that compared against them (`files`). An answer that would not
+ * fit the relay is cut and `truncated` set, since the operation has landed
+ * by then: a file's content first, then `files` dropped whole; `sha256`
+ * stays the whole file's, and a listing names the files a cut dropped.
+ */
+export const DaemonAutomationFileOperationKnownOutcomeSchema =
+  z.discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal('applied'),
+      path: z.string(),
+      /** The file as written; absent when the edit deleted it, and for a directory operation. */
+      file: AutomationMemoryFileVersionSchema.optional(),
+      truncated: z.boolean().optional(),
+      /** Every text file of the directory after a directory operation; empty after a delete. */
+      files: z.array(DaemonAutomationFileStampSchema).optional(),
+      warnings: z.array(z.string()),
+    }),
+    z.object({ kind: z.literal('unchanged'), path: z.string() }),
+    z.object({
+      kind: z.literal('conflict'),
+      path: z.string(),
+      reason: z.string(),
+      matches: z.number().optional(),
+      detail: z.string().optional(),
+      file: AutomationMemoryFileVersionSchema.optional(),
+      truncated: z.boolean().optional(),
+      files: z.array(DaemonAutomationFileStampSchema).optional(),
+    }),
+  ]);
+
+/** The outcome as the backend reads it: a kind above, or `unknown` for one it cannot interpret, which parses rather than failing the read (`docs/api-compatibility.md`). */
+const DaemonAutomationFileOperationOutcomeSchema = withUnknownVariant(
+  DaemonAutomationFileOperationKnownOutcomeSchema,
+  UnknownKindVariantSchema,
+  unknownKindVariant
+);
+
+export const DaemonAutomationFileEditResultSchema = z
+  .discriminatedUnion('success', [
+    z.object({
+      success: z.literal(true),
+      outcome: DaemonAutomationFileOperationOutcomeSchema,
+    }),
+    z.object({
+      success: z.literal(false),
+      error: DaemonAutomationFileErrorSchema,
+    }),
+  ])
+  .catch(UNREADABLE_MEMORY_RPC_RESULT);

@@ -43,7 +43,12 @@ export class ToolRegistry<
 > implements ToolRegistryInterface<TDependencies> {
   private registry: Map<string, ToolImplementation<TDependencies>> = new Map();
 
-  private toolIdsByLlmId = new Map<string, Set<string>>();
+  /**
+   * The one tool id each llmId names. The catalog advertises a tool, a Script
+   * binds it, and dispatch runs it all by llmId, so a second tool under one
+   * llmId would let each of them pick a different one.
+   */
+  private readonly toolIdByLlmId = new Map<string, string>();
 
   private mutationCount = 0;
 
@@ -56,25 +61,29 @@ export class ToolRegistry<
     return this.mutationCount;
   }
 
+  /**
+   * Register `implementation` as the one tool under its id and the one under
+   * its llmId, replacing whichever tools held either. A source that must
+   * yield a name to another source's tool checks what is registered first.
+   */
   register<TInputSchema extends z.ZodTypeAny>(
     implementation: ToolImplementation<TDependencies, TInputSchema>
   ): void {
-    validateToolSandboxSideEffects(implementation.tool);
-    const previousTool = this.registry.get(implementation.tool.id)?.tool;
-    if (previousTool && previousTool.llmId !== implementation.tool.llmId) {
-      this.removeFromLlmIdIndex(previousTool);
+    const { tool, executorFactory, executorInstance } = implementation;
+    validateToolSandboxSideEffects(tool);
+    const previousTool = this.registry.get(tool.id)?.tool;
+    if (previousTool) {
+      this.toolIdByLlmId.delete(previousTool.llmId);
+    }
+    const holder = this.toolIdByLlmId.get(tool.llmId);
+    if (holder !== undefined) {
+      this.registry.delete(holder);
     }
     this.mutationCount += 1;
     // Stored with its input type erased; native tools' inputs are validated
     // against `tool.inputZodSchema` before the executor runs.
-    const { tool, executorFactory, executorInstance } = implementation;
     this.registry.set(tool.id, { tool, executorFactory, executorInstance });
-    let toolIds = this.toolIdsByLlmId.get(implementation.tool.llmId);
-    if (!toolIds) {
-      toolIds = new Set();
-      this.toolIdsByLlmId.set(implementation.tool.llmId, toolIds);
-    }
-    toolIds.add(implementation.tool.id);
+    this.toolIdByLlmId.set(tool.llmId, tool.id);
   }
 
   /**
@@ -110,27 +119,12 @@ export class ToolRegistry<
   }
 
   /**
-   * Every registered Tool definition with the given llmId, in registration
-   * order. Distinct ids can share an llmId when their provider-facing names
-   * sanitize alike.
-   */
-  getToolsByLlmId(llmId: string): FactoryTool[] {
-    const toolIds = this.toolIdsByLlmId.get(llmId);
-    if (!toolIds) return [];
-    const tools: FactoryTool[] = [];
-    for (const toolId of toolIds) {
-      const tool = this.registry.get(toolId)?.tool;
-      if (tool) tools.push(tool);
-    }
-    return tools;
-  }
-
-  /**
-   * Retrieves the first-registered Tool definition for the given llmId.
-   * Returns undefined if no such tool llmId is registered.
+   * The registered Tool definition for the given llmId, or undefined when no
+   * tool is registered under it.
    */
   getToolByLlmId(llmId: string): FactoryTool | undefined {
-    return this.getToolsByLlmId(llmId)[0];
+    const toolId = this.toolIdByLlmId.get(llmId);
+    return toolId === undefined ? undefined : this.registry.get(toolId)?.tool;
   }
 
   unregisterTool(toolId: string): void {
@@ -138,17 +132,8 @@ export class ToolRegistry<
     if (!tool) {
       return;
     }
-    this.removeFromLlmIdIndex(tool);
+    this.toolIdByLlmId.delete(tool.llmId);
     this.registry.delete(toolId);
     this.mutationCount += 1;
-  }
-
-  private removeFromLlmIdIndex(tool: FactoryTool): void {
-    const toolIds = this.toolIdsByLlmId.get(tool.llmId);
-    if (!toolIds) return;
-    toolIds.delete(tool.id);
-    if (toolIds.size === 0) {
-      this.toolIdsByLlmId.delete(tool.llmId);
-    }
   }
 }

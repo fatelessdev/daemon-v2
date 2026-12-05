@@ -1,16 +1,97 @@
 import { z } from 'zod';
 
-import { isPostgresText } from '@factory/droid-sdk-core/protocol/shared';
-
 import {
+  filterInvalidArrayEntries,
+  isPostgresText,
+} from '@factory/droid-sdk-core/protocol/shared';
+
+import { ApiKeyExpiresAtSchema } from '../../factoryApiKeys/schemas';
+import {
+  AGENT_PROFILE_ACCESS_GROUPS_MAX,
+  AGENT_PROFILE_ACCESS_USER_ID_MAX_LENGTH,
+  AGENT_PROFILE_ACCESS_USERS_MAX,
+} from '../organization/agent-profiles/constants';
+import { AgentProfileGroupSource } from '../organization/agent-profiles/enums';
+import {
+  OWNER_USER_ID_MAX_LENGTH,
+  OWNER_USER_IDS_MAX,
   SERVICE_ACCOUNT_GIT_CREDENTIAL_INTEGRATIONS,
   SERVICE_ACCOUNT_NAME_PATTERN,
   SERVICE_ACCOUNT_NAME_RULE_MESSAGE,
 } from './constants';
 import { ServiceAccountStatus } from './enums';
-import { ApiKeyExpiresAtSchema } from '../../factoryApiKeys/schemas';
 
 export const PrincipalKindSchema = z.enum(['human', 'service']);
+
+/** One individually listed user in `ServiceAccountAccessSchema`. */
+export const ServiceAccountAccessUserIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(AGENT_PROFILE_ACCESS_USER_ID_MAX_LENGTH);
+
+/**
+ * Who may use a service account, or the custom agent profile that runs as
+ * one: members of any listed directory group, plus the individually listed
+ * users. Absent access serves everyone, so access naming no one is rejected
+ * rather than read as either everyone or no one. `groups` is always written,
+ * even empty, because readers that predate `userIds` require it.
+ */
+export const ServiceAccountAccessSchema = z
+  .object({
+    groups: z
+      .array(
+        z.object({
+          source: z.nativeEnum(AgentProfileGroupSource),
+          id: z.string().trim().min(1).max(256).refine(isPostgresText, {
+            message:
+              'Group IDs must contain well-formed Unicode and no U+0000 characters',
+          }),
+        })
+      )
+      .max(AGENT_PROFILE_ACCESS_GROUPS_MAX)
+      .refine(
+        (groups) =>
+          new Set(groups.map(({ source, id }) => `${source}:${id}`)).size ===
+          groups.length,
+        { message: 'Access groups must be unique' }
+      )
+      .default([]),
+    userIds: z
+      .array(ServiceAccountAccessUserIdSchema)
+      .max(AGENT_PROFILE_ACCESS_USERS_MAX)
+      .refine((userIds) => new Set(userIds).size === userIds.length, {
+        message: 'Access users must be unique',
+      })
+      .optional(),
+  })
+  .refine(({ groups, userIds }) => groups.length + (userIds?.length ?? 0) > 0, {
+    message: 'Access must name at least one group or user',
+  });
+
+/**
+ * `ServiceAccountAccessSchema` as a response reads it. Its limits and
+ * uniqueness rules are the writer's to enforce, so a newer server may raise
+ * them, and a group from a directory source this reader does not know is
+ * skipped rather than failing the whole account.
+ */
+export const ServiceAccountAccessReadSchema = z.object({
+  groups: filterInvalidArrayEntries(
+    z.object({
+      source: z
+        .nativeEnum(AgentProfileGroupSource)
+        .describe(
+          'Where the group comes from. More values may be added; treat a value you do not know as unknown.'
+        ),
+      id: z
+        .string()
+        .describe(
+          'Stable group ID from the source, so a renamed group keeps its access'
+        ),
+    })
+  ).default([]),
+  userIds: z.array(z.string()).optional(),
+});
 
 export const PrincipalRefSchema = z.object({
   kind: PrincipalKindSchema,
@@ -30,6 +111,25 @@ export const ServiceAccountConfigSchema = z
     // the team-link handlers. Exposed so callers can tell a team-linked
     // account from an unlinked one without a read per account.
     teamIds: z.array(z.string()).optional(),
+    // Set by the server when the account is the identity of an agent profile
+    // (`default` for Org Default), so callers can tell a custom profile's
+    // account, which service account pickers and lists hide, from the rest.
+    agentProfileId: z.string().optional(),
+    // Mutable label for a profile-owned account; `name` remains immutable.
+    displayName: z.string().optional(),
+    // Members who may view and edit the account without being Managers. An
+    // agent profile's owners also own its account but are not listed here.
+    ownerUserIds: z.array(z.string()).optional(),
+    // While true, only the account's owners and Admins may change it. Absent
+    // means unlocked. An agent profile's account follows its profile's lock
+    // instead and never stores one.
+    locked: z.boolean().optional(),
+    // Who may run as or act as the account besides Managers and its owners.
+    // `null` was written on purpose and means everyone. Absent means never
+    // written: everyone for an account no custom profile owns, and the
+    // profile's own access for one that a custom profile owns, so an account
+    // whose access was never copied over does not open up.
+    access: ServiceAccountAccessReadSchema.nullable().optional(),
     // wrappedDEK + encryptionVersion intentionally omitted: CMEK key
     // material never crosses the API boundary (mirrors how
     // FirestoreUserProfile.wrappedDEK is stripped from the FactoryUser
@@ -86,6 +186,46 @@ export const UpdateServiceAccountRequestSchema = z
     message: 'At least one service account field must be provided',
   });
 
+/**
+ * Human members named as owners of a service account or agent profile, by
+ * user id. Shared by both resources so their limits stay the same.
+ */
+export const OwnerUserIdsSchema = z
+  .array(z.string().trim().min(1).max(OWNER_USER_ID_MAX_LENGTH))
+  .max(OWNER_USER_IDS_MAX)
+  .refine((userIds) => new Set(userIds).size === userIds.length, {
+    message: 'Owners must be unique',
+  });
+
+/**
+ * Body for `PUT /api/service-accounts/{id}/owners`: the full owners list,
+ * replacing the stored one. An empty list clears it.
+ */
+export const UpdateServiceAccountOwnersRequestSchema = z.object({
+  ownerUserIds: OwnerUserIdsSchema.describe(
+    `The full list of owners, replacing the stored one: at most ${OWNER_USER_IDS_MAX} unique user IDs of active members. People already listed are kept even if they have since left. An empty list removes every owner.`
+  ),
+});
+
+/**
+ * Body for `PUT /api/service-accounts/{id}/access`: the full access,
+ * replacing the stored one. `null` opens the account to everyone.
+ */
+export const UpdateServiceAccountAccessRequestSchema = z.object({
+  access: ServiceAccountAccessSchema.nullable().describe(
+    `Who may run as or act as the service account besides Managers and its owners, replacing the stored access: members of any listed directory group (at most ${AGENT_PROFILE_ACCESS_GROUPS_MAX}), plus the listed users (at most ${AGENT_PROFILE_ACCESS_USERS_MAX} active members). It must name at least one group or user. \`null\` opens the account to everyone.`
+  ),
+});
+
+/** Body for `PUT /api/service-accounts/{id}/lock`. */
+export const UpdateServiceAccountLockRequestSchema = z.object({
+  locked: z
+    .boolean()
+    .describe(
+      'Whether to lock the service account. While locked, only its owners and organization Owners may change it.'
+    ),
+});
+
 export const ServiceAccountResponseSchema = z
   .object({
     serviceAccount: ServiceAccountConfigSchema,
@@ -110,6 +250,10 @@ export const ServiceAccountRunAsOptionSchema = z.object({
   status: z
     .nativeEnum(ServiceAccountStatus)
     .catch(ServiceAccountStatus.Inactive),
+  /** Set when the account is an agent profile's identity. */
+  agentProfileId: z.string().optional().catch(undefined),
+  /** The profile-owned account's label; `name` stays its immutable id. */
+  displayName: z.string().optional().catch(undefined),
 });
 
 export const ServiceAccountRunAsOptionsResponseSchema = z.object({
@@ -139,6 +283,8 @@ export const CreatedServiceAccountApiKeySchema = z
     value: z.string().min(1),
     fingerprint: z.string().min(1),
     name: z.string().min(1),
+    /** Epoch-ms expiry the key was stored with, including one the org's lifetime cap supplied. */
+    expiresAt: z.number().optional(),
   })
   .strict();
 
@@ -159,6 +305,19 @@ export const ServiceAccountApiKeyListItemSchema = z
     isRevoked: z.boolean().optional(),
     /** Epoch-ms timestamp of revocation, when revoked. */
     revokedAt: z.number().optional(),
+    /**
+     * Epoch milliseconds of the most recent observed successful validation
+     * of this key's credential. Absent on keys never observed since
+     * tracking began: absent means unknown, not never used.
+     */
+    lastAuthenticatedAt: z.number().optional(),
+    /**
+     * Creation-context marker: true only when this key was minted by a
+     * tracking-enabled backend on a selected personal or service-account
+     * path. Absent on legacy rows and keys with unknown history - it is
+     * creation context, not tracking capability.
+     */
+    createdWithAuthTracking: z.boolean().optional(),
   })
   .strict();
 
@@ -252,6 +411,13 @@ export const ServiceAccountGitCredentialMetadataSchema = z.object({
 /** Validates the API response for one service-owned Git credential. */
 export const ServiceAccountGitCredentialMetadataResponseSchema = z.object({
   gitCredential: ServiceAccountGitCredentialMetadataSchema,
+});
+
+/** Revocation acknowledgment; the erased token is never returned. */
+export const RevokedServiceAccountGitCredentialResponseSchema = z.object({
+  // Readers preserve unknown providers, as in the credential metadata.
+  integration: z.string(),
+  deleted: z.literal(true),
 });
 
 /** Validates the API response listing service-owned Git credentials. */

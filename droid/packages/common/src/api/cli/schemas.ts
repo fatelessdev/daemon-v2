@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { MessageAuthorSchema } from '@factory/droid-sdk-core/protocol/sessionV2/messages/schemas';
+import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
 
 import { FactoryRegion, InferenceRegion } from '../../shared/enums';
 import { HttpBaseHostSchema } from '../../shared/schemas';
@@ -75,3 +76,46 @@ export const WhoamiResponseSchema = PremRoutingDiscoverySchema.extend({
 });
 
 export type WhoamiResponse = z.infer<typeof WhoamiResponseSchema>;
+
+/**
+ * The body the Global API document publishes for `GET /api/cli/whoami`: the
+ * fields `buildWhoamiResponse` in
+ * `apps/backend/src/app/api/cli/whoami/handler.ts` writes. Clients read it
+ * with `WhoamiResponseSchema`, which also tolerates fields this server no
+ * longer writes.
+ */
+export const WhoamiResponseWriteSchema = wireRole(
+  z.object({
+    userId: z
+      .string()
+      .min(1)
+      .describe(
+        "For a user access token or a user API key, the user's ID; for a " +
+          "service account API key, the service account's ID."
+      ),
+    orgId: z
+      .string()
+      .min(1)
+      .describe(
+        "For an API key, the key's organization; for a user access token, " +
+          'the organization the request acts in, as `X-Factory-Org-Id` ' +
+          'describes.'
+      ),
+    region: z.nativeEnum(FactoryRegion).optional(),
+    inferenceRegion: z.nativeEnum(InferenceRegion).optional(),
+    isEnterprise: z.boolean().optional(),
+    principalKind: PrincipalKindSchema.optional().describe(
+      '`human` for a user access token or a user API key, `service` for a ' +
+        'service account API key.'
+    ),
+    premBaseHostV2: z.string().optional(),
+    attribution: SessionAttributionSchema.optional(),
+  }),
+  'write'
+);
+
+/** The body the Global API document publishes for `GET /api/cli/org`. */
+export const CliOrgResponseWriteSchema = wireRole(
+  z.object({ workosOrgIds: z.array(z.string()) }),
+  'write'
+);

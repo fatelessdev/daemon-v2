@@ -2,6 +2,7 @@ import {
   DEFAULT_COMMAND_BLOCKLIST as SHARED_COMMAND_BLOCKLIST,
   DEFAULT_COMMAND_DENYLIST as SHARED_COMMAND_DENYLIST,
 } from '@factory/common/policy';
+import { ContextMapBlockKind } from '@factory/droid-sdk-core/protocol/droid';
 import {
   TOOL_LLM_ID_APPLY_PATCH,
   TOOL_LLM_ID_CREATE,
@@ -10,6 +11,10 @@ import {
 } from '@factory/droid-sdk-core/protocol/tools';
 
 import { HookEventName } from '@/hooks/enums';
+
+/** ListSettings and StageSettingsChanges result when no client sent a settings catalog. */
+export const SETTINGS_UNAVAILABLE_LLM_ERROR =
+  'App settings are only available in messages sent from the Factory desktop or web app. CLI settings are not affected: change them directly, for example by adding or editing keys in ~/.factory/settings.json, and send the user to the app only for app-only settings.';
 
 /**
  * Tools a subagent session also resumes after a daemon respawn while their
@@ -23,13 +28,21 @@ export const SUBAGENT_RESUMABLE_TOOL_LLM_IDS: readonly string[] = [
 ];
 
 /**
- * How long one background Execute may keep its session awake. Its
- * keep-alive stops here unless a held turn waits on it, and an exec root
- * stops waiting for its completion, so a forgotten command (e.g. a dev server) cannot hold
- * a session or its Computer open indefinitely. Two hours still covers long
- * builds and test runs.
+ * How long one background Execute may keep its session awake on its own
+ * (see createBackgroundExecuteOwedWorkSource for how the wait ends there),
+ * so a forgotten command (e.g. a dev server) cannot hold a session or its
+ * Computer open indefinitely. Two hours still covers long builds and test
+ * runs.
  */
 export const BACKGROUND_EXECUTE_KEEP_ALIVE_MAX_MS = 2 * 60 * 60 * 1000;
+
+/** Closing guidance of a completion whose process the user killed. */
+export const BACKGROUND_EXECUTE_USER_STOP_CLOSING =
+  'This background process was intentionally stopped by the user, not by the command itself. Do not restart it or treat this as a failure to recover from; briefly acknowledge the stop unless the user asks you to relaunch it.';
+
+/** Closing guidance of a completion whose process ended on its own. */
+export const BACKGROUND_EXECUTE_EXIT_CLOSING =
+  'This is a new asynchronous completion event, not a repeat of the launch request. Do not repeat the earlier launch acknowledgement. Briefly report the terminal outcome or use its result for any necessary follow-up.';
 
 /** How often a watched background process is polled for its exit. */
 export const BACKGROUND_EXIT_POLL_INTERVAL_MS = 1000;
@@ -131,3 +144,9 @@ export const DEFAULT_COMMAND_DENYLIST = [...SHARED_COMMAND_DENYLIST];
 
 // Default blocked commands (hard denylist) - never run, never approvable
 export const DEFAULT_COMMAND_BLOCKLIST = [...SHARED_COMMAND_BLOCKLIST];
+
+/** First line of the reminder that tells Droid who it can mention. */
+export const SESSION_MEMBERS_NOTE_SENTINEL = 'Members of this shared session:';
+
+/** The /context map block holding the instruction files the system prompt carries. */
+export const SYSTEM_INSTRUCTIONS_BLOCK_ID = `${ContextMapBlockKind.Instructions}:${ContextMapBlockKind.System}`;

@@ -28,3 +28,12 @@ export const AuthCredentialSchema = z.union([
     ...BaseCredentialFields,
   }),
 ]);
+
+/**
+ * A query parameter given once per value, as in `label=bug&label=ui`,
+ * read as the list of its values: repeated query keys arrive as an array, a
+ * single one as a string.
+ */
+export const RepeatedQueryValueSchema = z
+  .union([z.string(), z.array(z.string())])
+  .transform((value) => (typeof value === 'string' ? [value] : value));

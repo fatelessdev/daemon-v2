@@ -16,7 +16,7 @@ import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey, plainChar } from '@/keyboard/keyEventMatcher';
-import { getAllowedModelIds } from '@/models/availability';
+import { getRunnableModelIds } from '@/models/availability';
 import {
   DROID_DETAIL_CHROME_ROWS,
   DROID_DETAIL_WIDTH_PADDING,
@@ -195,9 +195,10 @@ export function DroidsMenu({
     if (selectedDroid?.pluginId) {
       // Droids from plug-ins cannot be edited, except to fix invalid pinned model.
       if (
-        !DroidValidator.validateModel(selectedDroid.metadata.model, [
-          ...getAllowedModelIds(),
-        ]).valid
+        !DroidValidator.validateModel(
+          selectedDroid.metadata.model,
+          getRunnableModelIds()
+        ).valid
       ) {
         options.push({
           action: 'fixModel',

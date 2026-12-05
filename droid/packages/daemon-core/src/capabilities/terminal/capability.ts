@@ -1,7 +1,7 @@
 import { TERMINAL_METHODS } from './methods';
 
-import type { TerminalCapabilityDeps } from './types';
 import type { DaemonCapability } from '../../server/core/types';
+import type { TerminalCapabilityDeps } from './types';
 
 export function createTerminalCapability(): DaemonCapability<TerminalCapabilityDeps> {
   return {
@@ -9,6 +9,8 @@ export function createTerminalCapability(): DaemonCapability<TerminalCapabilityD
     buildDeps: (toolbox) => ({
       env: toolbox.env,
       setConnectionCleanup: toolbox.setConnectionCleanup,
+      getSessionCwd: (sessionId) =>
+        toolbox.registry.getSessionState(sessionId)?.cwd,
     }),
     load: async (deps) => {
       const { TerminalManager } =
@@ -24,7 +26,9 @@ export function createTerminalCapability(): DaemonCapability<TerminalCapabilityD
         terminalEnv: deps.env.loginShellEnv ?? Promise.resolve({}),
         getChildEnvironment: deps.env.getChildEnvironment,
       });
-      const handler = new TerminalRequestHandler(manager);
+      const handler = new TerminalRequestHandler(manager, {
+        getSessionCwd: deps.getSessionCwd,
+      });
       deps.setConnectionCleanup(handler.buildConnectionCleanup());
       return handler;
     },

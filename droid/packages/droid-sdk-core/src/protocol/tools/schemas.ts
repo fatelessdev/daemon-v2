@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
-import { RiskLevel } from './enums';
 import { filterInvalidArrayEntries } from '../shared/schemas';
+import { RiskLevel } from './enums';
 
 type ScriptRunResultValue =
   | null
@@ -140,6 +140,14 @@ export const ChatSettingsCatalogSchema = z
   .array(ChatSettingsCatalogItemSchema)
   .max(300);
 
+/** Model request to list the settings operations the sending client offers. */
+export const ListSettingsToolInputSchema = z.object({});
+
+/** The settings operations StageSettingsChanges can stage this session. */
+export const ListSettingsToolResultSchema = z.object({
+  operations: filterInvalidArrayEntries(ChatSettingsCatalogItemSchema),
+});
+
 /** Model request to stage one or more catalog-backed settings operations. */
 export const StageSettingsChangesToolInputSchema = z
   .object({
@@ -241,7 +249,7 @@ export const GlobToolInputSchema = z.object({
 export const GrepToolInputSchema = z.object({
   pattern: z.string(),
   path: z.string().optional(),
-  glob_pattern: z.string().optional(),
+  glob_pattern: z.union([z.string(), z.array(z.string())]).optional(),
   case_insensitive: z.boolean().optional(),
   output_mode: z.enum(['file_paths', 'content']).optional(),
   context: z.number().optional(),
@@ -376,22 +384,28 @@ export const DiffLineSchema = z.object({
     .optional(),
 });
 
-/** Successful Create result persisted as JSON text. */
-export const CreateToolResultSchema = z.object({
+const FileWriteResultSchema = z.object({
   success: z.literal(true),
   file_path: z.string(),
   systemReminder: z.string().optional(),
 });
 
 /** Successful Edit result persisted as JSON text. */
-export const EditToolResultSchema = z.object({
-  success: z.literal(true),
-  file_path: z.string(),
+export const EditToolResultSchema = FileWriteResultSchema.extend({
   diffLines: filterInvalidArrayEntries(DiffLineSchema),
   linesAdded: z.number().int().nonnegative(),
   linesRemoved: z.number().int().nonnegative(),
-  systemReminder: z.string().optional(),
 });
+
+/**
+ * Successful Create result persisted as JSON text. A new file has nothing to
+ * compare against, so its result names only the path; a Create that replaced
+ * a file reports the change as an Edit does.
+ */
+export const CreateToolResultSchema = z.union([
+  FileWriteResultSchema.extend({ diffLines: z.never().optional() }),
+  EditToolResultSchema,
+]);
 
 /**
  * Common result payload for file operation tools (Edit, Create, ApplyPatch)

@@ -3,8 +3,8 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
-import { Box, Text } from 'ink';
-import { useState } from 'react';
+import { Box, Text, colorize, type CellPainter } from 'ink';
+import { useContext, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -28,27 +28,35 @@ import {
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logException } from '@factory/logging';
-import { impactLevelToNumber } from '@factory/utils';
+import { impactLevelToNumber, isNewSessionOutcome } from '@factory/utils';
 
 import {
   expandScriptConfirmations,
-  hasDenylistedExecuteCommand,
+  isExpandableDiffTool,
 } from '@/agent/tool-confirmation';
 import type { ApprovedSpecNewSessionPayload } from '@/agent/types';
+import { NEW_ASK_USER_FORM } from '@/components/askUser/state';
 import { AskUserConfirmation } from '@/components/AskUserConfirmation';
 import { MAX_DIFF_LINES } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
+import { MouseTargetBox } from '@/components/common/MouseTargetBox';
 import { DiffRenderer } from '@/components/DiffRenderer';
 import { MissionProposalConfirmation } from '@/components/MissionProposalConfirmation';
+import { PromptHostContext } from '@/components/PromptHostContext';
 import { SandboxViolationPrompt } from '@/components/SandboxViolationPrompt';
 import { SpecModeConfirmation } from '@/components/SpecModeConfirmation';
 import {
   getFileChangeLabel,
   getFileChangeLabels,
 } from '@/components/tools/file-change/utils';
-import { useKeypressProvider } from '@/contexts/KeypressProvider';
+import {
+  InputAfterDraw,
+  useKeypressProvider,
+} from '@/contexts/KeypressProvider';
+import { useDraft } from '@/hooks/permissionQueue';
+import type { ApprovalDraft } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import { isCtrlLetter } from '@/keyboard/keyEventMatcher';
 import { resolveAskUserAnswers } from '@/services/AskUserAnswerStore';
@@ -57,6 +65,7 @@ import { sessionConfigService } from '@/services/SessionConfigService';
 import { VSCodeIdeClient } from '@/services/VSCodeIdeClient';
 import { MissionProposalAction, SpecModeAction } from '@/types/enums';
 import type { BatchToolConfirmationDetails } from '@/types/types';
+import { getSubmittedExecuteCommand } from '@/utils/command-utils';
 import {
   getDiffSummary,
   generateUnifiedDiff,
@@ -66,8 +75,9 @@ import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText
 import {
   getApplyPatchConfirmationFiles,
   getBuiltInNetworkToolInputPreview,
+  getMcpConfirmationDisplayName,
 } from '@/utils/tool-display';
-import { truncateMiddle } from '@/utils/truncate';
+import { truncateLongLine, truncateMiddle } from '@/utils/truncate';
 
 interface BatchToolConfirmationMessageProps {
   confirmationDetails: BatchToolConfirmationDetails;
@@ -81,6 +91,8 @@ interface BatchToolConfirmationMessageProps {
   defaultAutonomyLevel?: AutonomyLevel;
   pendingPermissionCount: number;
   pendingPermissionTotal?: number;
+  /** The queue entry's draft, which `useDraft` reads and writes. */
+  draft?: ApprovalDraft;
 }
 
 function getExecuteRiskLabel(
@@ -114,6 +126,51 @@ function getMcpImpactLabel(
   }
   return undefined;
 }
+
+/**
+ * Rows a command's risk explanation may take in a host, which cuts a prompt
+ * taller than itself from the top: the model writes the explanation, of any
+ * length, between the command and the options.
+ */
+const HOSTED_RISK_REASON_ROWS = 3;
+
+/** A border of blank cells: a side drawn with it shows as its background. */
+const BLANK_BORDER = {
+  topLeft: ' ',
+  top: ' ',
+  topRight: ' ',
+  right: ' ',
+  bottomRight: ' ',
+  bottom: ' ',
+  bottomLeft: ' ',
+  left: ' ',
+};
+
+/**
+ * Takes the rule off the rows of its box that hold nothing else. A border is
+ * drawn on every row of its box, and a row of one styled blank is a row a
+ * terminal's selection copies a space from, where the row was empty. Ink runs
+ * this before the painters of the boxes around it, so a selection or a hover
+ * tint a surface draws over the row is not yet there to be read as text.
+ */
+const clearRuleOnEmptyRows: CellPainter = (cells, { x, y, width, height }) => {
+  const rule = colorize(' ', COLORS.text.muted, 'background');
+  for (const row of cells.slice(Math.max(y, 0), Math.max(y + height, 0))) {
+    const cell = row[x];
+    const [style, ...others] = cell?.styles ?? [];
+    if (
+      cell &&
+      style &&
+      others.length === 0 &&
+      `${style.code}${cell.value}${style.endCode}` === rule &&
+      row
+        .slice(x + 1, x + width)
+        .every((right) => right.value === ' ' && right.styles.length === 0)
+    ) {
+      row[x] = { ...cell, styles: [] };
+    }
+  }
+};
 
 function getSanitizedCommandPreview(command: string, width: number): string {
   const sanitized = sanitizeTerminalDisplayText(command, {
@@ -309,73 +366,6 @@ function DiffPreviewBlock({
   );
 }
 
-// Helper function to get display text for a tool
-function getToolDisplayText(toolInfo: ToolConfirmationInfo): string {
-  const { toolName, confirmationType, details } = toolInfo;
-
-  const t = getI18n().t;
-
-  switch (confirmationType) {
-    case ToolConfirmationType.Edit: {
-      const editDetails = details as EditToolConfirmationDetails;
-      return t('common:batchConfirmation.editFile', {
-        fileName: editDetails.fileName,
-      });
-    }
-    case ToolConfirmationType.Create: {
-      const createDetails = details as CreateToolConfirmationDetails;
-      return t('common:batchConfirmation.createFile', {
-        fileName: createDetails.fileName,
-      });
-    }
-    case ToolConfirmationType.ExitSpecMode: {
-      return t('common:batchConfirmation.exitSpecMode');
-    }
-    case ToolConfirmationType.ProposeMission: {
-      return t('common:batchConfirmation.reviewMission');
-    }
-
-    case ToolConfirmationType.Execute: {
-      const executeDetails = details as ExecuteToolConfirmationDetails;
-      const isDenied = sessionConfigService.isCommandDenied(
-        executeDetails.fullCommand
-      );
-      const isAllowed = sessionConfigService.isCommandAllowed(
-        executeDetails.fullCommand
-      );
-      const prefix = isDenied
-        ? t('common:batchConfirmation.runDenylisted')
-        : isAllowed
-          ? t('common:batchConfirmation.runAllowlisted')
-          : t('common:batchConfirmation.run');
-      return `${prefix} ${executeDetails.fullCommand}`;
-    }
-    case ToolConfirmationType.ApplyPatch: {
-      const patchDetails = details as ApplyPatchToolConfirmationDetails;
-      const labels = getFileChangeLabels({
-        toolName: 'ApplyPatch',
-        input: { input: patchDetails.patchContent },
-      });
-      return getApplyPatchConfirmationFiles(patchDetails)
-        .map(
-          (file, index) =>
-            `${labels?.[index] ?? getFileChangeLabel('unknown')} ${file.fileName}`
-        )
-        .join(', ');
-    }
-    case ToolConfirmationType.SandboxViolation: {
-      const sandboxDetails = details as SandboxViolationConfirmationDetails;
-      return `${t('common:sandbox.label')}: ${sandboxDetails.operationType} → ${sandboxDetails.target}`;
-    }
-    case ToolConfirmationType.DroidShieldViolation: {
-      const shieldDetails = details as DroidShieldViolationConfirmationDetails;
-      return `${t('common:droidShield.label')}: ${shieldDetails.command}`;
-    }
-    default:
-      return t('common:batchConfirmation.defaultOperation', { toolName });
-  }
-}
-
 function isBuiltInNetworkTool(toolInfo: ToolConfirmationInfo): boolean {
   return (
     toolInfo.toolName === TOOL_LLM_ID_WEB_SEARCH ||
@@ -399,7 +389,7 @@ function getMaxExecuteRiskDetails(
   );
 }
 
-export function BatchToolConfirmationMessage({
+function BatchToolConfirmation({
   confirmationDetails,
   ctrlCPressed,
   isFocused = true,
@@ -411,8 +401,10 @@ export function BatchToolConfirmationMessage({
   defaultAutonomyLevel,
   pendingPermissionCount,
   pendingPermissionTotal,
+  draft,
 }: BatchToolConfirmationMessageProps) {
   const { t } = useTranslation();
+  const hosted = useContext(PromptHostContext);
   const {
     tools: requestedTools,
     onConfirm,
@@ -430,20 +422,25 @@ export function BatchToolConfirmationMessage({
   );
   const hasPermissionQueue = permissionQueueTotal > 1;
   const [openedDiffPaths, setOpenedDiffPaths] = useState<string[]>([]);
-  const [showExpandedDiff, setShowExpandedDiff] = useState(false);
+  const [highlight, setHighlight] = useDraft(draft, 'highlight');
+  const [showExpandedDiff = false, setShowExpandedDiff] = useDraft(
+    draft,
+    'expandedDiff'
+  );
+  const [askUserForm = NEW_ASK_USER_FORM, setAskUserForm] = useDraft(
+    draft,
+    'askUser'
+  );
   const keypressProvider = useKeypressProvider();
 
   // Check if there are any tools with diffs that can be expanded
-  const hasDiffTools = tools.some(
-    (tool) =>
-      tool.confirmationType === ToolConfirmationType.Edit ||
-      tool.confirmationType === ToolConfirmationType.Create ||
-      tool.confirmationType === ToolConfirmationType.ApplyPatch
-  );
+  const hasDiffTools = tools.some(isExpandableDiffTool);
 
-  const hasDeniedCommands = hasDenylistedExecuteCommand(requestedTools);
   // Handle VS Code diff opening for edit, create, and apply patch tools
   const [vscodeOpened] = useState(() => {
+    // A host has no IDE client to close the diffs, and mounts prompts again
+    // and for other sessions, so only the main chat opens them in the IDE.
+    if (hosted) return false;
     const editToolsVsc = tools.filter(
       (tool) => tool.confirmationType === ToolConfirmationType.Edit
     );
@@ -643,12 +640,19 @@ export function BatchToolConfirmationMessage({
     }
   };
 
-  const { selectedIndex } = useMenuListSelection({
+  const confirmOption = (option: (typeof options)[number]) => {
+    void handleConfirm(option.value as ToolConfirmationOutcome);
+  };
+
+  const takesInput = !isDelegated && isFocused && keypressProvider.isEnabled;
+  const { selectedIndex, hoverRow, pressRow } = useMenuListSelection({
     rows: options,
     rowKey: (option) => option.value,
-    onSelect: (item) => {
-      void handleConfirm(item.value as ToolConfirmationOutcome);
+    anchorKey: highlight,
+    onIndexChange: (index) => {
+      setHighlight(options[index]?.value);
     },
+    onSelect: confirmOption,
     onCancel: () => {
       void handleConfirm(ToolConfirmationOutcome.Cancel);
     },
@@ -656,10 +660,10 @@ export function BatchToolConfirmationMessage({
       if (!hasDiffTools || !isCtrlLetter(event, 'o')) {
         return false;
       }
-      setShowExpandedDiff((prev) => !prev);
+      setShowExpandedDiff(!showExpandedDiff);
       return true;
     },
-    isActive: !isDelegated && isFocused && keypressProvider.isEnabled,
+    isActive: takesInput,
     enableCharKeys: false,
   });
 
@@ -694,6 +698,8 @@ export function BatchToolConfirmationMessage({
         onCancel={handleCancel}
         isFocused={isFocused}
         width={width}
+        state={askUserForm}
+        onStateChange={setAskUserForm}
       />
     );
   }
@@ -813,7 +819,14 @@ export function BatchToolConfirmationMessage({
     return (
       <SpecModeConfirmation
         key={specTool.toolUseId}
-        allowedOutcomes={options.map((option) => option.value)}
+        // Only a handler can start the new session.
+        allowedOutcomes={options
+          .map((option) => option.value)
+          .filter(
+            (outcome) =>
+              onSpecNewSessionHandoff !== undefined ||
+              !isNewSessionOutcome(outcome)
+          )}
         title={specDetails.title}
         plan={specDetails.plan}
         onConfirm={handleSpecConfirm}
@@ -825,6 +838,7 @@ export function BatchToolConfirmationMessage({
         width={width}
         contextSavingsPercent={specDetails.contextSavingsPercent}
         ctrlCPressed={ctrlCPressed}
+        draft={draft}
       />
     );
   }
@@ -848,6 +862,7 @@ export function BatchToolConfirmationMessage({
         onConfirm={onConfirm}
         isFocused={isFocused}
         width={width}
+        draft={draft}
       />
     );
   }
@@ -916,9 +931,11 @@ export function BatchToolConfirmationMessage({
     : hasDiffTools && !vscodeOpened
       ? t('common:batchConfirmation.helpWithDiff')
       : t('common:batchConfirmation.helpDefault');
-  const approvalHelpText = `${baseHelpText} · ${t(
-    'common:batchConfirmation.approvalDetailsHint'
-  )}`;
+  // Approval details (Alt+E) belong to the main chat, so a host leaves out
+  // their hint.
+  const approvalHelpText = hosted
+    ? baseHelpText
+    : `${baseHelpText} · ${t('common:batchConfirmation.approvalDetailsHint')}`;
 
   // const exitSpecModeTools = tools.filter(
   //   (tool) => tool.confirmationType === ToolConfirmationType.ExitSpecMode
@@ -970,16 +987,12 @@ export function BatchToolConfirmationMessage({
               const executeDetails =
                 tool.details as ExecuteToolConfirmationDetails;
               const isBuiltInNetwork = isBuiltInNetworkTool(tool);
-              const isDenied =
-                !isBuiltInNetwork &&
-                sessionConfigService.isCommandDenied(
-                  executeDetails.fullCommand
-                );
-              const isAllowed =
-                !isBuiltInNetwork &&
-                sessionConfigService.isCommandAllowed(
-                  executeDetails.fullCommand
-                );
+              const command =
+                getSubmittedExecuteCommand(tool.toolName, tool.toolInput) ??
+                executeDetails.fullCommand;
+              const decision = isBuiltInNetwork
+                ? undefined
+                : sessionConfigService.evaluateCommandPolicy(command).decision;
               let baseTitle: string;
               let preview: string;
               if (isBuiltInNetwork) {
@@ -996,12 +1009,11 @@ export function BatchToolConfirmationMessage({
                     ? 'Web search'
                     : 'Unknown URL');
               } else {
-                baseTitle = isDenied
-                  ? t('common:batchConfirmation.commandToApproveDenylisted')
-                  : isAllowed
+                baseTitle =
+                  decision === 'allow'
                     ? t('common:batchConfirmation.commandToApproveAllowlisted')
                     : t('common:batchConfirmation.commandToApprove');
-                preview = executeDetails.fullCommand;
+                preview = command;
               }
               const riskLabel = getExecuteRiskLabel(
                 executeDetails.impactLevel,
@@ -1019,11 +1031,12 @@ export function BatchToolConfirmationMessage({
                       }
                     ).trim()
                   : '';
+              const indent = 2;
               return (
                 <Box
                   key={tool.toolUseId}
                   flexDirection="column"
-                  marginLeft={2}
+                  marginLeft={indent}
                   marginTop={
                     (subagentSessionTitle || hasPermissionQueue) && index === 0
                       ? 0
@@ -1031,7 +1044,7 @@ export function BatchToolConfirmationMessage({
                   }
                 >
                   <Text
-                    color={isDenied ? COLORS.error : COLORS.primary}
+                    color={decision === 'ask' ? COLORS.error : COLORS.primary}
                     wrap="wrap"
                   >
                     {titleLabel}
@@ -1040,10 +1053,46 @@ export function BatchToolConfirmationMessage({
                     ↳ {getSanitizedCommandPreview(preview, width - 4)}
                   </Text>
                   {riskReason.length > 0 && (
-                    <Text color={COLORS.text.muted} wrap="wrap">
-                      {t('common:batchConfirmation.commandRiskReasonHeader')}{' '}
-                      {riskReason}
-                    </Text>
+                    // The explanation can be the model's own text, so a rule in
+                    // the indent marks its rows apart from the options box. The
+                    // rule is a blank cell's background: a copy, and a terminal
+                    // without colour, get the rows without it. A column
+                    // stretches the text to the box, so it wraps where it does
+                    // without the rule.
+                    <Box
+                      flexDirection="column"
+                      borderStyle={BLANK_BORDER}
+                      borderLeftBackgroundColor={COLORS.text.muted}
+                      borderTop={false}
+                      borderRight={false}
+                      borderBottom={false}
+                      paddingLeft={indent - 1}
+                      marginLeft={-indent}
+                      paintCells={clearRuleOnEmptyRows}
+                    >
+                      {hosted ? (
+                        // Cut to what its rows hold; the box keeps it to them
+                        // where wrapping at words takes a row more.
+                        <Box
+                          maxHeight={HOSTED_RISK_REASON_ROWS}
+                          overflow="hidden"
+                        >
+                          <Text color={COLORS.text.muted} wrap="wrap">
+                            {truncateLongLine(
+                              `${t('common:batchConfirmation.commandRiskReasonHeader')} ${riskReason.replace(/\s*\n\s*/g, ' ')}`,
+                              HOSTED_RISK_REASON_ROWS * Math.max(20, width - 4)
+                            )}
+                          </Text>
+                        </Box>
+                      ) : (
+                        <Text color={COLORS.text.muted} wrap="wrap">
+                          {t(
+                            'common:batchConfirmation.commandRiskReasonHeader'
+                          )}{' '}
+                          {riskReason}
+                        </Text>
+                      )}
+                    </Box>
                   )}
                 </Box>
               );
@@ -1062,13 +1111,16 @@ export function BatchToolConfirmationMessage({
             )}
             {editTools.map((tool) => {
               const editDetails = tool.details as EditToolConfirmationDetails;
+              const editLabel = t('common:batchConfirmation.editFile', {
+                fileName: editDetails.fileName,
+              });
 
               return (
                 <Box key={tool.toolUseId} flexDirection="column">
                   {typeof editDetails.oldContent !== 'string' ||
                   typeof editDetails.newContent !== 'string' ? (
                     <Text wrap="wrap" color={COLORS.text.muted}>
-                      {getToolDisplayText(tool)} (
+                      {editLabel} (
                       {t('common:batchConfirmation.previewUnavailable')})
                     </Text>
                   ) : (
@@ -1077,7 +1129,7 @@ export function BatchToolConfirmationMessage({
                         oldContent={editDetails.oldContent}
                         newContent={editDetails.newContent}
                         filePath={editDetails.filePath}
-                        label={getToolDisplayText(tool)}
+                        label={editLabel}
                         vscodeOpened={isDiffOpenInVSCode(editDetails.filePath)}
                         showExpandedDiff={showExpandedDiff}
                         width={width}
@@ -1118,7 +1170,9 @@ export function BatchToolConfirmationMessage({
                         oldContent=""
                         newContent={createDetails.content}
                         filePath={createDetails.filePath}
-                        label={getToolDisplayText(tool)}
+                        label={t('common:batchConfirmation.createFile', {
+                          fileName: createDetails.fileName,
+                        })}
                         vscodeOpened={isDiffOpenInVSCode(
                           createDetails.filePath
                         )}
@@ -1225,13 +1279,10 @@ export function BatchToolConfirmationMessage({
             {mcpTools.map((tool) => {
               const mcpDetails = tool.details as McpToolConfirmationDetails;
               const impactLabel = getMcpImpactLabel(mcpDetails.impactLevel, t);
-              const displayToolName =
-                mcpDetails.serverName && mcpDetails.actualToolName
-                  ? `${mcpDetails.serverName}___${mcpDetails.actualToolName}`
-                  : mcpDetails.toolName;
+              const displayToolName = getMcpConfirmationDisplayName(mcpDetails);
               const titleLabel = impactLabel
-                ? `${t('common:batchConfirmation.mcpToolToApprove')} · ${impactLabel}`
-                : t('common:batchConfirmation.mcpToolToApprove');
+                ? `${t('common:batchConfirmation.toolToApprove')} · ${impactLabel}`
+                : t('common:batchConfirmation.toolToApprove');
               return (
                 <Box
                   key={tool.toolUseId}
@@ -1263,13 +1314,6 @@ export function BatchToolConfirmationMessage({
 
       {/* Options */}
       <MenuContainer
-        title={
-          hasDeniedCommands
-            ? ` ${t('common:batchConfirmation.denylistTitle')}`
-            : undefined
-        }
-        titleBold={false}
-        titleColor={hasDeniedCommands ? COLORS.error : undefined}
         helpText={approvalHelpText}
         marginTop={0}
         showDefaultHelp={false}
@@ -1278,17 +1322,46 @@ export function BatchToolConfirmationMessage({
         {options.map((option, index) => {
           const isSelected = index === selectedIndex;
           return (
-            <Text
+            <MouseTargetBox
               key={option.value}
-              bold={isSelected}
-              color={isSelected ? COLORS.text.primary : COLORS.text.muted}
+              // A click answers as Enter on the option does.
+              onPress={pressRow && (() => pressRow(index))}
+              onHover={() => hoverRow(index)}
             >
-              {'  '}
-              {option.label}
-            </Text>
+              <Text
+                bold={isSelected}
+                color={isSelected ? COLORS.text.primary : COLORS.text.muted}
+              >
+                {'  '}
+                {option.label}
+              </Text>
+            </MouseTargetBox>
           );
         })}
       </MenuContainer>
     </Box>
+  );
+}
+
+interface ShownApprovalProps extends BatchToolConfirmationMessageProps {
+  /** The session it is answered in, for `InputAfterDraw`. */
+  place?: string;
+  /** The request it asks under. */
+  request?: string;
+}
+
+/**
+ * An approval takes no key or press read before it was shown: nobody answers
+ * a request they have not seen.
+ */
+export function BatchToolConfirmationMessage({
+  place,
+  request,
+  ...form
+}: ShownApprovalProps) {
+  return (
+    <InputAfterDraw place={place} prompt={request}>
+      <BatchToolConfirmation {...form} />
+    </InputAfterDraw>
   );
 }

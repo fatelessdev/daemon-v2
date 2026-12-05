@@ -114,14 +114,29 @@ async function filterIgnoredEntries(
   return ignored;
 }
 
+/** Whether the real path `target` lies beneath the real path `root`. */
+function resolvesInside(root: string, target: string): boolean {
+  return target.startsWith(root + path.sep);
+}
+
 /**
  * Copy one entry into the worktree without clobbering anything that is
  * already there: existing files are left untouched, and directories are
- * merged file by file. A stop rejects with the signal's reason.
+ * merged file by file. `realRepoRoot` and `realWorktree` are the real paths
+ * of `repoRoot` and `worktreePath`. A stop rejects with the signal's reason.
  */
 async function copyEntry(
-  repoRoot: string,
-  worktreePath: string,
+  {
+    repoRoot,
+    worktreePath,
+    realRepoRoot,
+    realWorktree,
+  }: {
+    repoRoot: string;
+    worktreePath: string;
+    realRepoRoot: string;
+    realWorktree: string;
+  },
   entry: string,
   signal?: AbortSignal
 ): Promise<boolean> {
@@ -144,10 +159,26 @@ async function copyEntry(
     // refuses pathspecs beyond a symlink in `check-ignore`, but that is
     // git's implementation detail; enforce the containment here too rather
     // than copy content whose real location is outside the repository.
-    const realSource = fs.realpathSync(source);
-    if (!realSource.startsWith(fs.realpathSync(repoRoot) + path.sep)) {
+    if (!resolvesInside(realRepoRoot, fs.realpathSync(source))) {
       logWarn(
         '[Daemon] Worktree include skipping entry resolving outside the repository'
+      );
+      return false;
+    }
+    // The checkout's own symlinks are dereferenced the same way, so the
+    // deepest part of the destination that exists must resolve inside the
+    // worktree before anything is created or copied beneath it.
+    let existing = destination;
+    while (!fs.lstatSync(existing, { throwIfNoEntry: false })) {
+      existing = path.dirname(existing);
+    }
+    const realExisting = fs.realpathSync(existing);
+    if (
+      realExisting !== realWorktree &&
+      !resolvesInside(realWorktree, realExisting)
+    ) {
+      logWarn(
+        '[Daemon] Worktree include skipping entry resolving outside the worktree'
       );
       return false;
     }
@@ -240,10 +271,25 @@ export async function copyWorktreeIncludes(
     );
   }
 
+  let roots: Parameters<typeof copyEntry>[0];
+  try {
+    roots = {
+      repoRoot,
+      worktreePath,
+      realRepoRoot: fs.realpathSync(repoRoot),
+      realWorktree: fs.realpathSync(worktreePath),
+    };
+  } catch (error) {
+    logWarn('[Daemon] Worktree include failed to resolve the checkouts', {
+      code: getErrorCode(error),
+      errorName: getErrorName(error),
+    });
+    return;
+  }
   let copied = 0;
   for (const entry of ignoredEntries) {
     signal?.throwIfAborted();
-    if (await copyEntry(repoRoot, worktreePath, entry, signal)) copied++;
+    if (await copyEntry(roots, entry, signal)) copied++;
   }
   // `fs.cp` takes no signal, so a stop that lands while the last copy runs
   // lets that copy finish; it must still fail the seed.

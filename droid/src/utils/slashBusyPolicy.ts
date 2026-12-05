@@ -24,6 +24,13 @@ const BARE_IMMEDIATE_CONFIRM_INTERRUPT_COMMANDS = new Set<string>([
   SlashCommandName.Cd,
 ]);
 
+/** Commands that start a compression; a second one is reported, not offered. */
+const COMPRESS_COMMANDS = new Set<string>([
+  SlashCommandName.Compact,
+  SlashCommandName.Compress,
+  SlashCommandName.Handoff,
+]);
+
 /**
  * Decide how a slash-command submission dispatches given the matched command
  * (or `undefined` when none owns the input), whether it carries arguments, and
@@ -33,8 +40,10 @@ export function decideSlashBusyDispatch(input: {
   command: SlashCommand | undefined;
   hasArgs: boolean;
   isAgentRunning: boolean;
+  /** The run is a compression, which any client may have started. */
+  isCompacting: boolean;
 }): SlashBusyDispatch {
-  const { command, hasArgs, isAgentRunning } = input;
+  const { command, hasArgs, isAgentRunning, isCompacting } = input;
 
   // Idle: the busy policy gates nothing — every submission takes the normal
   // idle dispatch path (an unknown `/command` falls through to the agent,
@@ -55,6 +64,11 @@ export function decideSlashBusyDispatch(input: {
     case 'steer-or-queue':
       return SlashBusyDispatch.SteerOrQueue;
     case 'confirm-interrupt':
+      // Stopping a running compression to start another would cancel work a
+      // client (this one or another) already asked for.
+      if (isCompacting && COMPRESS_COMMANDS.has(command.name.toLowerCase())) {
+        return SlashBusyDispatch.AlreadyCompressing;
+      }
       // Conversation/session mutators ask before interrupting the turn. The
       // sole exception is the bare `/cwd`/`/cd` current-directory receipt, which
       // mutates nothing and runs immediately over the live stream.
@@ -79,14 +93,17 @@ export function decideSlashBusyDispatch(input: {
  * Command names (lowercased, matching `SlashCommand.name`) whose confirm-interrupt
  * dialog folds in a data-loss/behavioral caveat (§4.1: one dialog, not two),
  * mapped to their warning i18n key. Commands absent here show only the prompt.
- * `/cd` reuses `/cwd`'s warning (it is a pure alias).
+ * `/cd` and `/compress` reuse `/cwd`'s and `/compact`'s warnings (they are
+ * pure aliases).
  */
 const CONFIRM_INTERRUPT_WARNING_I18N_KEYS: Record<string, string> = {
   [SlashCommandName.New]: 'commands:slashMessages.confirmInterrupt.warning.new',
   [SlashCommandName.Clear]:
     'commands:slashMessages.confirmInterrupt.warning.clear',
+  [SlashCommandName.Compact]:
+    'commands:slashMessages.confirmInterrupt.warning.compact',
   [SlashCommandName.Compress]:
-    'commands:slashMessages.confirmInterrupt.warning.compress',
+    'commands:slashMessages.confirmInterrupt.warning.compact',
   [SlashCommandName.RewindConversation]:
     'commands:slashMessages.confirmInterrupt.warning.rewindConversation',
   [SlashCommandName.Cwd]: 'commands:slashMessages.confirmInterrupt.warning.cwd',
@@ -102,7 +119,7 @@ const CONFIRM_INTERRUPT_WARNING_I18N_KEYS: Record<string, string> = {
  * `busyInterruptConfirmed`, which skips their own scheduled-task-leave
  * warning — so the loop caveat is folded into the confirm dialog copy here to
  * keep the consent informed. `/handoff` still runs its own leave warning and is
- * deliberately absent. `/compress` and `/fork` keep the current session's
+ * deliberately absent. `/compact` and `/fork` keep the current session's
  * scheduled loops; `/fork` is `immediate` rather than `confirm-interrupt`.
  */
 const LOOP_ABANDONING_CONFIRM_INTERRUPT_COMMANDS = new Set<string>([

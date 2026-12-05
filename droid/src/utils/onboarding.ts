@@ -8,6 +8,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { assertNever } from '@factory/utils/errors';
 import {
+  GENERATED_SESSION_SOURCES,
   hasExecSessionTag,
   matchesSessionManagementTypeFilter,
 } from '@factory/utils/session';
@@ -49,11 +50,8 @@ export function classifyOnboardingPrompt({
     principalKind === 'service' ||
     message.hiddenFromUserViews ||
     message.hookEventName !== undefined ||
-    message.userMessageSource === SessionOrigin.Automation ||
-    message.userMessageSource === SessionOrigin.ReadinessRemediation ||
-    message.userMessageSource === SessionOrigin.ReadinessEvaluation ||
-    message.userMessageSource === SessionOrigin.WikiGeneration ||
-    message.userMessageSource === SessionOrigin.WikiCiSetup
+    (message.userMessageSource !== undefined &&
+      GENERATED_SESSION_SOURCES.has(message.userMessageSource))
   )
     return 'excluded';
   if (
@@ -115,6 +113,7 @@ export function getOnboardingResponseEndOutcome(
     case AgentTurnCompletionReason.PromptRejected:
     case AgentTurnCompletionReason.CompletionPersistenceFailed:
     case AgentTurnCompletionReason.NoApproverAvailable:
+    case AgentTurnCompletionReason.HostResourcesExhausted:
       return 'failed';
     default:
       return assertNever(reason);

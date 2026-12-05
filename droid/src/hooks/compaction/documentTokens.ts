@@ -36,20 +36,45 @@ function estimatePdfPageCountFromObjects(decoded: string): number {
   return Math.max(pageObjects, pageTreeCount);
 }
 
+/**
+ * Page count from the compressed object streams in `decoded`. The scan
+ * passes over the file once: a message carries whatever file its sender
+ * made, and reading on from every `<<`, or from every stream dictionary to
+ * an `endstream` they share, takes time quadratic in the file's size.
+ */
 function estimatePdfPageCountFromObjectStreams(decoded: string): number {
   let pageCount = 0;
   let remainingObjectStreamBytes = MAX_PDF_OBJECT_STREAM_BYTES;
-  const objectStreamPattern = /<<(?:[^>]|>(?!>))*>>\s*stream\r?\n/g;
-  for (const match of decoded.matchAll(objectStreamPattern)) {
+  const streamKeyword = />>\s*stream\r?\n/y;
+  let position = 0;
+  for (
+    let dictionaryStart = decoded.indexOf('<<');
+    dictionaryStart >= 0;
+    dictionaryStart = decoded.indexOf('<<', position)
+  ) {
+    // A stream's dictionary ends at the first `>>`, so when no stream
+    // follows that `>>`, none follows any `<<` before it either.
+    const dictionaryEnd = decoded.indexOf('>>', dictionaryStart + 2);
+    if (dictionaryEnd < 0) break;
+    streamKeyword.lastIndex = dictionaryEnd;
+    const keyword = streamKeyword.exec(decoded);
+    if (!keyword) {
+      position = dictionaryEnd + 2;
+      continue;
+    }
+    const streamStart = dictionaryEnd + keyword[0].length;
+    position = streamStart;
+    const dictionary = decoded.slice(dictionaryStart, dictionaryEnd);
     if (
-      !/\/Type\s*\/ObjStm\b/.test(match[0]) ||
-      !/\/FlateDecode\b/.test(match[0])
+      !/\/Type\s*\/ObjStm\b/.test(dictionary) ||
+      !/\/FlateDecode\b/.test(dictionary)
     ) {
       continue;
     }
-    const streamStart = (match.index ?? 0) + match[0].length;
     const streamEnd = decoded.indexOf('endstream', streamStart);
-    if (streamEnd < 0) continue;
+    // No stream after this one ends either.
+    if (streamEnd < 0) break;
+    position = streamEnd;
     if (remainingObjectStreamBytes === 0) return MAX_PDF_PAGES;
     try {
       const inflated = inflateSync(

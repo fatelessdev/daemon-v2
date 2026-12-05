@@ -1,6 +1,11 @@
 import { logWarn } from '@factory/logging';
 
-import type { DroidScreenSwitchRequest } from '@/services/droids-view/types';
+import type {
+  DroidScreenSwitchRequest,
+  DroidSwitchPreparation,
+} from '@/services/droids-view/types';
+
+const SCREEN_FREE = Promise.resolve();
 
 /** A switch not settled yet, ordered among picks by `pick`. */
 interface PendingSwitch {
@@ -9,6 +14,10 @@ interface PendingSwitch {
   stillWanted: (() => boolean) | undefined;
   /** Its preparation, such as connecting to a machine, still runs. */
   preparing: boolean;
+  /** Loads the session again, as a resume or a reopening does. */
+  reload: boolean;
+  /** The newest request for it was a pick, not a resume or a reopening. */
+  picked: boolean;
   done: Promise<boolean>;
 }
 
@@ -26,7 +35,7 @@ export class DroidScreenSwitches {
   private readonly pending = new Map<string, PendingSwitch>();
 
   /** Settles once the switch holding the screen lets go of it. */
-  private screenFree: Promise<void> = Promise.resolve();
+  private screenFree: Promise<void> = SCREEN_FREE;
 
   /** The switch holding the screen. */
   private holder: PendingSwitch | null = null;
@@ -40,6 +49,15 @@ export class DroidScreenSwitches {
   /** The pick of the switch that last resolved true. */
   private openedPick = 0;
 
+  /** Settles when the newest pick changes or stops being wanted. */
+  private picksChanged = Promise.withResolvers<void>();
+
+  /** Which sessions each close under way takes off screen. */
+  private readonly closing = new Set<(sessionId: string) => boolean>();
+
+  /** Torn down: no switch takes the screen any more, no session is put back. */
+  private disposed = false;
+
   /** The session on screen, whose draft the composer holds. */
   private shownId: string | null = null;
 
@@ -48,6 +66,9 @@ export class DroidScreenSwitches {
    * one means something other than a switch put a session on screen since.
    */
   private seenCurrentId: string | null = null;
+
+  /** Builds the switch that puts a session closed on screen back. */
+  private reopen: ((sessionId: string) => DroidScreenSwitchRequest) | undefined;
 
   /**
    * A switch may still take the screen, which a reload of the session on
@@ -79,10 +100,16 @@ export class DroidScreenSwitches {
   /**
    * The session of the newest pick, while its switch hasn't settled and
    * doesn't hold the screen, so abandoning picks stops it from loading.
+   * A resume or the reopening of a closed session is no pick until a pick
+   * joins it.
    */
   getAbandonableNewestPick(): string | undefined {
     for (const [sessionId, entry] of this.pending) {
-      if (entry.pick === this.latestPick && this.holder !== entry) {
+      if (
+        entry.pick === this.latestPick &&
+        this.holder !== entry &&
+        entry.picked
+      ) {
         return sessionId;
       }
     }
@@ -102,12 +129,55 @@ export class DroidScreenSwitches {
       const holder = this.holder;
       if (holder?.pick !== this.latestPick) this.latestPick++;
       this.abandonedThrough = this.latestPick;
-      // A failed holder lets go of the screen before it puts the previous
-      // session back, so its whole switch is awaited too.
-      await Promise.all([this.screenFree, holder?.done]);
+      this.notePicksChanged();
+      await this.screenSettled();
     } finally {
       this.abandoning--;
     }
+  }
+
+  /**
+   * Runs `close` once no switch holds the screen, with the session then on
+   * it as these switches see it, and keeps the sessions `closes` names off
+   * it until `close` settles: a pick of one resolves false without loading,
+   * a switch to one never takes the screen, and a close of one reported
+   * meanwhile is left to this one.
+   */
+  keepOffScreen = async <T>(
+    closes: (sessionId: string) => boolean,
+    getCurrentSessionId: () => string | null,
+    close: (onScreen: string | null) => Promise<T>
+  ): Promise<T> => {
+    this.closing.add(closes);
+    for (const [sessionId, entry] of this.pending) {
+      if (entry === this.holder || !closes(sessionId)) continue;
+      // Dropped from pending so that picking the session again cannot join
+      // the switch; the holder stays pending until it settles.
+      entry.stillWanted = () => false;
+      this.pending.delete(sessionId);
+      this.notePicksChanged();
+    }
+    try {
+      // Starts at once when the screen is free, as callers may count on. A
+      // failed holder's restore, or a pick made meanwhile, holds it next.
+      while (this.holder || this.screenFree !== SCREEN_FREE) {
+        await this.screenSettled();
+      }
+      // A failed holder may have left a session not on screen current.
+      this.followScreen(getCurrentSessionId);
+      return await close(this.shownId);
+    } finally {
+      this.closing.delete(closes);
+    }
+  };
+
+  /**
+   * On screen: the last switch put it there, or it was current while no
+   * switch held the screen; one a switch is still loading is not on it yet.
+   */
+  isOnScreen(sessionId: string, current: () => string | null): boolean {
+    if (!this.holder) this.followScreen(current);
+    return this.isShown(sessionId);
   }
 
   /** The session is on screen, or a switch to it hasn't settled yet. */
@@ -134,22 +204,113 @@ export class DroidScreenSwitches {
     return this.start(request, false);
   }
 
+  /**
+   * Resumes a session as a switch: `resume` loads and shows it, even one
+   * already on screen, and no draft carries over, since resuming closes the
+   * session on screen. Rejects as `resume` did when this switch reports it.
+   */
+  async resume(
+    sessionId: string,
+    getCurrentSessionId: () => string | null,
+    resume: (shownId: string, onShow: () => void) => Promise<boolean>
+  ): Promise<boolean> {
+    const failures: unknown[] = [];
+    const resumed = await this.switchTo({
+      sessionId,
+      reload: true,
+      getCurrentSessionId,
+      show: async (shownId, beforeShow, onShow) =>
+        (await beforeShow()) && (await resume(shownId, onShow)),
+      saveDraft: () => {},
+      restoreDraft: () => {},
+      onFailed: (error) => failures.push(error),
+    });
+    if (failures.length > 0) throw failures[0];
+    return resumed;
+  }
+
+  /** Registers how a session closed on screen is put back; returns the undo. */
+  reopenWith(
+    build: (sessionId: string) => DroidScreenSwitchRequest
+  ): () => void {
+    this.reopen = build;
+    return () => {
+      if (this.reopen === build) this.reopen = undefined;
+    };
+  }
+
+  /**
+   * Tears down: no switch takes the screen any more and no session is put
+   * back. Resolves once the switch holding the screen, admitted while this
+   * was live, has shown its session, so that nothing shows afterwards.
+   */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    await this.screenSettled();
+  }
+
+  /**
+   * A session closed, by something other than a switch away from it: the
+   * Task executor that ran it, or the close of its droid's subtree. One a
+   * close under way keeps off screen is left to that close.
+   * Otherwise, once no switch holds the screen or is the newest pick still
+   * wanted, it is loaded and shown again if on screen, with `prepare`
+   * readying that switch, or its reload under way is joined. A reload a
+   * later pick superseded is tried again; one that fails is reported once.
+   */
+  async sessionClosed(
+    sessionId: string,
+    prepare?: DroidSwitchPreparation
+  ): Promise<void> {
+    // Decided as the close is reported, since its fence ends with it.
+    if (this.isClosing(sessionId)) return;
+    for (;;) {
+      await this.screenSettled();
+      if (this.holder) continue;
+      // A wanted pick is never superseded; a reload of the session is joined
+      // as it is, not as a newer pick that would read as superseding it.
+      const newest = this.newestPending();
+      const own = newest === this.pending.get(sessionId) ? newest : undefined;
+      if (newest && !own?.reload && this.isNewestPickWanted()) {
+        await Promise.race([newest.done, this.picksChanged.promise]);
+        continue;
+      }
+      let reloaded = own?.reload ? own.done : undefined;
+      if (!reloaded) {
+        if (!this.reopen) return;
+        const request = this.reopen(sessionId);
+        if (!this.isOnScreen(sessionId, request.getCurrentSessionId)) return;
+        reloaded = this.start({ ...request, prepare, reload: true }, false);
+      }
+      const pick = this.latestPick;
+      if ((await reloaded) || pick === this.latestPick) return;
+    }
+  }
+
   private start(
     request: DroidScreenSwitchRequest,
     restoring: boolean
   ): Promise<boolean> {
     const { sessionId } = request;
+    if (this.isClosing(sessionId)) return Promise.resolve(false);
     const pick = ++this.latestPick;
+    this.notePicksChanged();
     const pending = this.pending.get(sessionId);
-    if (pending) {
+    // A reload joining a pick abandoned since would open it after all.
+    const abandoned =
+      pending?.picked === true && pending.pick <= this.abandonedThrough;
+    if (pending && (request.reload ? pending.reload && !abandoned : true)) {
       pending.pick = pick;
       pending.stillWanted = request.stillWanted;
+      pending.picked = request.reload !== true;
       return pending.done;
     }
     const entry: PendingSwitch = {
       pick,
       stillWanted: request.stillWanted,
       preparing: request.prepare !== undefined,
+      reload: request.reload === true,
+      picked: request.reload !== true,
       done: Promise.resolve(false),
     };
     entry.done = this.run(request, entry, restoring)
@@ -164,6 +325,12 @@ export class DroidScreenSwitches {
 
   private settle(sessionId: string, entry: PendingSwitch): void {
     if (this.pending.get(sessionId) === entry) this.pending.delete(sessionId);
+  }
+
+  /** A pick stopped being wanted: whatever waits on picks looks again. */
+  notePicksChanged(): void {
+    this.picksChanged.resolve();
+    this.picksChanged = Promise.withResolvers<void>();
   }
 
   private async run(
@@ -181,7 +348,10 @@ export class DroidScreenSwitches {
       onFailed,
     } = request;
     const isLatest = () => entry.pick === this.latestPick;
-    const isWanted = () => isLatest() && (entry.stillWanted?.() ?? true);
+    const isWanted = () =>
+      isLatest() &&
+      !this.isClosing(sessionId) &&
+      (entry.stillWanted?.() ?? true);
     let release: (() => void) | undefined;
     const letGo = () => {
       if (!release) return;
@@ -206,7 +376,7 @@ export class DroidScreenSwitches {
       // on screen once it lets go, so the pick waits for its turn below.
       if (!this.holder) {
         this.followScreen(getCurrentSessionId);
-        if (this.isShown(sessionId)) return true;
+        if (!entry.reload && this.isShown(sessionId)) return true;
       }
       const shown = await show(
         sessionId,
@@ -214,7 +384,7 @@ export class DroidScreenSwitches {
           release = await this.takeScreen(entry);
           if (!isWanted()) return false;
           this.followScreen(getCurrentSessionId);
-          if (this.isShown(sessionId)) {
+          if (!entry.reload && this.isShown(sessionId)) {
             alreadyShown = true;
             return false;
           }
@@ -225,6 +395,10 @@ export class DroidScreenSwitches {
           // Taken as the screen switches, not before the session loads, so
           // it keeps what was typed while it loaded.
           if (leavingId) saveDraft(leavingId);
+          // On screen from here: the app attaches the session before `show`
+          // returns, and whatever that closes asks which session is on it.
+          this.shownId = sessionId;
+          this.seenCurrentId = sessionId;
         }
       );
       if (!shown) return alreadyShown;
@@ -232,8 +406,10 @@ export class DroidScreenSwitches {
       restoreDraft(sessionId);
       return true;
     } catch (error) {
-      // Let go first: the switch putting the previous session back below
-      // waits for the screen.
+      // While this switch holds the screen, a commit the failure cut short
+      // is undone, so neither session reads as on screen until the previous
+      // one is put back below. Let go first: that switch waits for the screen.
+      if (release) this.shownId = leavingId;
       letGo();
       logWarn('[DroidsView] Could not open a droid', {
         sessionId,
@@ -292,13 +468,31 @@ export class DroidScreenSwitches {
 
   /** The newest pick's switch hasn't settled and may still take the screen. */
   private isNewestPickWanted(): boolean {
-    const newest = this.newestPending();
-    return newest !== undefined && (newest.stillWanted?.() ?? true);
+    for (const [sessionId, entry] of this.pending) {
+      if (entry.pick !== this.latestPick) continue;
+      return !this.isClosing(sessionId) && (entry.stillWanted?.() ?? true);
+    }
+    return false;
   }
 
   /** On screen, and no failed load left another session current. */
   private isShown(sessionId: string): boolean {
     return this.shownId === sessionId && this.seenCurrentId === sessionId;
+  }
+
+  /** A close under way, or the teardown, takes the session off screen. */
+  private isClosing(sessionId: string): boolean {
+    return (
+      this.disposed ||
+      Array.from(this.closing).some((closes) => closes(sessionId))
+    );
+  }
+
+  /** Resolves once no switch holds the screen. */
+  private async screenSettled(): Promise<void> {
+    // A failed holder lets go of the screen before it puts the previous
+    // session back, so its whole switch is awaited too.
+    await Promise.all([this.screenFree, this.holder?.done]);
   }
 
   /** Waits for the switch holding the screen; call the result to let go. */
@@ -310,6 +504,7 @@ export class DroidScreenSwitches {
     this.holder = entry;
     return () => {
       this.holder = null;
+      if (this.screenFree === free.promise) this.screenFree = SCREEN_FREE;
       free.resolve();
     };
   }

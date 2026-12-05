@@ -3,45 +3,91 @@
  */
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { riskLevelToNumber as impactLevelToNumber } from '@factory/droid-core/messages/utils';
+import { parseRiskLevel } from '@factory/droid-core/tools/utils';
 import {
   ToolConfirmationType,
   type ToolConfirmationInfo,
-  type ExecuteToolConfirmationDetails,
-  type McpToolConfirmationDetails,
-  type ScriptToolConfirmationDetails,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
   AutonomyLevel,
   AutonomyMode,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { RiskLevel } from '@factory/droid-sdk-core/protocol/tools';
+import { logInfo } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { autonomyLevelToNumber } from '@factory/utils';
+import { assertNever } from '@factory/utils/errors';
 import { isReadOnlyShellSearchCommand } from '@factory/utils/shell';
 
+import { ExecuteAuthorizationKind } from '@/agent/enums';
 import type {
   ConfirmationSessionPolicy,
+  ExecuteAuthorization,
   ExecuteConfirmationBasis,
 } from '@/agent/types';
 import {
   getExecRuntimeConfig,
   getExecuteShellSearchDialect,
+  resolveAutonomyLevelInForce,
 } from '@/services/ExecRuntimeConfigService';
 import { sessionConfigService } from '@/services/SessionConfigService';
 import { getSessionService } from '@/services/SessionService';
+import { getSettingsService } from '@/services/SettingsService';
 
-/** The autonomy level confirmations are checked against. */
-export function resolveConfirmationAutonomyLevel(
-  sessionPolicy?: ConfirmationSessionPolicy
-): AutonomyLevel {
-  if (sessionPolicy) {
-    return sessionPolicy.isMissionMode
-      ? AutonomyLevel.High
-      : sessionPolicy.autonomyLevel;
-  }
+function readSessionConfirmationPolicy(): ConfirmationSessionPolicy {
   const sessionService = getSessionService();
-  return sessionService.isLegacyMissionMode()
-    ? AutonomyLevel.High
-    : sessionService.getAutonomyLevel();
+  return {
+    autonomyLevel: sessionService.getAutonomyLevel(),
+    autoApproveFileEdits: sessionService.shouldAutoApproveFileEdits(),
+  };
+}
+
+/**
+ * The session settings a call is judged by: the settings a program captured
+ * when it launched, for its calls, otherwise the session's own. The level
+ * goes through `resolveAutonomyLevelInForce` and the file-edit approval
+ * follows the result, while a launch-time refusal of file-edit approval
+ * stays. Captured settings are the session's own
+ * (`SessionService.getSessionAutonomyLevel`); a direct call's level has been
+ * through the same rule, so for it this changes nothing.
+ */
+export function resolveConfirmationSessionPolicy(
+  captured?: Readonly<ConfirmationSessionPolicy>
+): ConfirmationSessionPolicy {
+  const source = captured ?? readSessionConfirmationPolicy();
+  const autonomyLevel = resolveAutonomyLevelInForce(source.autonomyLevel, {
+    bypassesConfirmations: getExecRuntimeConfig().getSkipAllConfirmations(),
+    maxAutonomyLevel: getSettingsService().getMaxAutonomyLevel(),
+  });
+  return {
+    autonomyLevel,
+    autoApproveFileEdits:
+      source.autoApproveFileEdits && autonomyLevel !== AutonomyLevel.Off,
+  };
+}
+
+/**
+ * The impact an approval that outlives its prompt must fit under the autonomy
+ * level or managed cap for: a command's, MCP call's or Script's own, with a
+ * missing or unrecognized one counted as high; low for anything else, such as
+ * a file operation. Keyed by the outer `confirmationType`, which the wire
+ * schema does not tie to `details.type`.
+ */
+export function getConfirmationImpactLevel({
+  confirmationType,
+  details,
+}: Pick<ToolConfirmationInfo, 'confirmationType' | 'details'>): RiskLevel {
+  switch (confirmationType) {
+    case ToolConfirmationType.Execute:
+    case ToolConfirmationType.McpTool:
+    case ToolConfirmationType.Script:
+      return parseRiskLevel(
+        'impactLevel' in details ? details.impactLevel : undefined
+      );
+    default:
+      return RiskLevel.LOW;
+  }
 }
 
 /**
@@ -55,33 +101,13 @@ export function getRequiredAutonomyLevel(
   tools: ToolConfirmationInfo[]
 ): AutonomyMode {
   let maxRequiredLevel = AutonomyMode.AutoLow;
-
   for (const tool of tools) {
-    if (
-      tool.confirmationType === ToolConfirmationType.Execute ||
-      tool.confirmationType === ToolConfirmationType.McpTool ||
-      tool.confirmationType === ToolConfirmationType.Script
-    ) {
-      const executeDetails = tool.details as
-        | ExecuteToolConfirmationDetails
-        | McpToolConfirmationDetails
-        | ScriptToolConfirmationDetails;
-      const impactLevel = executeDetails.impactLevel;
-
-      // Treat undefined/missing impactLevel as high for safety
-      if (impactLevel === RiskLevel.HIGH || !impactLevel) {
-        return AutonomyMode.AutoHigh; // High impact needs AutoHigh, return immediately
-      }
-      if (impactLevel === RiskLevel.MEDIUM) {
-        maxRequiredLevel = AutonomyMode.AutoMedium; // Medium impact needs at least AutoMedium
-      }
-      // Only explicitly 'low' impact stays at AutoLow (no change needed)
-    } else {
-      // File operations (Create, Edit, ApplyPatch) are considered low impact
-      // They stay at AutoLow level (no change needed)
+    const impactLevel = getConfirmationImpactLevel(tool);
+    if (impactLevel === RiskLevel.HIGH) return AutonomyMode.AutoHigh;
+    if (impactLevel === RiskLevel.MEDIUM) {
+      maxRequiredLevel = AutonomyMode.AutoMedium;
     }
   }
-
   return maxRequiredLevel;
 }
 
@@ -94,7 +120,7 @@ export function getRequiredAutonomyLevel(
 export function resolveExecuteConfirmationBasis(
   command: string
 ): ExecuteConfirmationBasis {
-  if (getExecRuntimeConfig().getSkipAllConfirmations()) {
+  if (getSessionService().skipsConfirmations()) {
     return { kind: 'skip-all' };
   }
   // One policy decision covers the block/deny/allow lists and, behind the
@@ -107,9 +133,66 @@ export function resolveExecuteConfirmationBasis(
   // POSIX-safe spellings such as `\;` can start a new, mutating command.
   if (
     getFlag(FactoryFeatureFlags.RollSearchIntoExecute) &&
+    // The search classifier unwraps `cmd /c` too, and reads its payload
+    // as POSIX shell.
+    sessionConfigService.isShellWrapperProven(command) &&
     isReadOnlyShellSearchCommand(command, getExecuteShellSearchDialect())
   ) {
     return { kind: 'read-only-search' };
   }
   return { kind: 'risk-level' };
+}
+
+/**
+ * The session's permission decision for an Execute call, without the
+ * confirmation UI: the confirmation basis, with a risk-level basis settled
+ * by comparing the call's risk level with the session's autonomy threshold.
+ */
+export function authorizeExecuteCall(
+  command: string,
+  riskLevel: unknown,
+  sessionPolicy?: Readonly<ConfirmationSessionPolicy>
+): ExecuteAuthorization {
+  const basis = resolveExecuteConfirmationBasis(command);
+  switch (basis.kind) {
+    case 'skip-all':
+    case 'read-only-search':
+      return { kind: ExecuteAuthorizationKind.Run };
+    case 'policy': {
+      const { policyDecision } = basis;
+      switch (policyDecision.decision) {
+        case 'block':
+          return { kind: ExecuteAuthorizationKind.Block };
+        case 'allow':
+          return { kind: ExecuteAuthorizationKind.Run };
+        case 'ask':
+          return { kind: ExecuteAuthorizationKind.PolicyAsk, policyDecision };
+        default:
+          return assertNever(policyDecision);
+      }
+    }
+    case 'risk-level':
+      break;
+    default:
+      return assertNever(basis);
+  }
+
+  // Invalid or missing risk levels count as high.
+  const impactLevel = parseRiskLevel(riskLevel);
+  try {
+    const userThreshold =
+      resolveConfirmationSessionPolicy(sessionPolicy).autonomyLevel;
+    // Impact levels: none=0, low=1, medium=2, high=3
+    // Autonomy levels: Off=0, Low=1, Medium=2, High=3
+    if (
+      impactLevelToNumber(impactLevel) <= autonomyLevelToNumber(userThreshold)
+    ) {
+      return { kind: ExecuteAuthorizationKind.Run };
+    }
+  } catch (error) {
+    // On any error, fall through to confirmation. The tool's own input is
+    // user-generated content and must not reach telemetry.
+    logInfo('[Tool] Execute impact parsing error', { error });
+  }
+  return { kind: ExecuteAuthorizationKind.OverThreshold, impactLevel };
 }

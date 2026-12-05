@@ -1,3 +1,14 @@
+/** The pointer shapes a full-screen surface asks for on hover (OSC 22). */
+export enum PointerShape {
+  Default = 'default',
+  /** A click target: a hand. */
+  Pointer = 'pointer',
+  /** A vertical border that drags sideways. */
+  ColumnResize = 'column-resize',
+  /** A horizontal border that drags up and down. */
+  RowResize = 'row-resize',
+}
+
 export enum ClientMode {
   TUI = 'tui',
   HEADLESS = 'headless',
@@ -20,6 +31,12 @@ export enum GuidelineReadStatus {
   Skipped = 'skipped',
 }
 
+/** The tag that wraps a guideline file's content in the prompt. */
+export enum GuidelineTag {
+  Coding = 'coding_guidelines',
+  Design = 'design_guidelines',
+}
+
 /** Why an existing guideline (AGENTS.md / design.md) candidate was not loaded. */
 export enum GuidelineSkipReason {
   SymlinkOutsideProject = 'symlink_outside_project',
@@ -27,6 +44,13 @@ export enum GuidelineSkipReason {
   OutsideDirectory = 'outside_directory',
   BrokenSymlink = 'broken_symlink',
   NotRegularFile = 'not_regular_file',
+}
+
+/** Which session path a disk entry in the environment block measures. */
+export enum SessionPathRole {
+  WorkingDirectory = 'working_directory',
+  Temp = 'temp',
+  Home = 'home',
 }
 
 /** Which instruction surface a guideline file belongs to. */
@@ -47,6 +71,12 @@ export enum MissionFileErrorType {
   PermissionError = 'permission_error',
   /** Unknown error reading file */
   ReadError = 'read_error',
+}
+
+/** Where the file named by an open-file reminder is open. */
+export enum OpenFileReminderSource {
+  Ide = 'ide',
+  App = 'app',
 }
 
 export enum IdeType {
@@ -128,7 +158,7 @@ export enum ExitStage {
 
 /** Bounded phases of coordinated shutdown; the final export is not traced. */
 export enum ShutdownPhase {
-  // The TUI's owner steps, from the exit trigger until they end.
+  // The owner's steps, from the exit trigger until they end.
   ExitCleanup = 'exit-cleanup',
   InkUnmount = 'ink-unmount',
   TuiTeardown = 'tui-teardown',
@@ -160,6 +190,7 @@ export enum ShutdownSignal {
   SIGINT = 'SIGINT',
   SIGTERM = 'SIGTERM',
   SIGHUP = 'SIGHUP',
+  SIGBREAK = 'SIGBREAK',
 }
 
 /**
@@ -230,6 +261,32 @@ export enum NpmDepKind {
   Ripgrep = 'ripgrep',
   AgentBrowser = 'agent-browser',
   Keytar = 'keytar',
+}
+
+/**
+ * What the owner's `ensure*` would do with the on-disk copy of a bundled
+ * binary, as its read-only `inspect*` sees it.
+ */
+export enum BundledBinaryState {
+  /** Used as it is. */
+  Current = 'current',
+  /** An older build's copy, replaced with this build's before use. */
+  Stale = 'stale',
+  /**
+   * At a path named by this build's digest but with other bytes, or not a
+   * regular file; replaced before use and never run as it is.
+   */
+  Modified = 'modified',
+  /** Extracted before first use. */
+  Missing = 'missing',
+  /** Extracted once, then deleted; extracted again before next use. */
+  Removed = 'removed',
+  /** A user-configured path is used instead of the bundled copy. */
+  Override = 'override',
+  /** A user-configured path is ignored because it is not a usable file. */
+  OverrideIgnored = 'override-ignored',
+  /** This build has no copy for this platform. */
+  NotBundled = 'not-bundled',
 }
 
 /**
@@ -318,4 +375,131 @@ export enum DeliveryPhase {
   Queued = 'queued',
   /** Listeners kept notifying, so the rest waits for a later task. */
   Deferred = 'deferred',
+}
+
+/**
+ * Names `/context` gives parts that have none of their own. They cross the
+ * wire in English, and the map translates them by value.
+ */
+export enum ContextPartName {
+  DeferredTools = 'Deferred tools listing',
+  CompactionSummary = 'Compaction summary',
+  EarlierCompactionSummary = 'Earlier compaction summary',
+  RedactedThinking = 'Redacted thinking',
+  OrphanResult = 'Result without its call',
+  OrphanTool = 'Other',
+  PersonalInstructions = 'Personal instructions',
+}
+
+/** What one run of an ANSI string is: visible text or one escape sequence. */
+export enum AnsiRunKind {
+  Visible = 'visible',
+  Sgr = 'sgr',
+  Escape = 'escape',
+  Unterminated = 'unterminated',
+}
+
+/** Why the terminal can't report the mouse. */
+export enum MouseReportingBlock {
+  /** FACTORY_DISABLE_MOUSE. */
+  EnvOptOut = 'env_opt_out',
+  /** TERM=dumb, such as an Emacs shell buffer. */
+  DumbTerminal = 'dumb_terminal',
+  GnuScreen = 'gnu_screen',
+  /** Native Windows outside Windows Terminal and VS Code. */
+  WindowsHost = 'windows_host',
+}
+
+/** Where a copied selection went, for the notice that says so. */
+export enum SelectionCopyKind {
+  /** A clipboard tool on this machine took it. */
+  Copied = 'copied',
+  /** Handed to the terminal (OSC 52) or tmux, which may still drop it. */
+  SentToTerminal = 'sent-to-terminal',
+  /** The terminal drops OSC 52, so only its bypass key can copy. */
+  TerminalDrops = 'terminal-drops',
+  /** Browser VS Code's terminal can't reach the user's clipboard. */
+  BrowserVscode = 'browser-vscode',
+  Failed = 'failed',
+}
+
+/** How a Concise tool row colors one of its segments. */
+export enum ToolRowTone {
+  /** The verb or tool name a row leads with. */
+  Action = 'action',
+  /** A Script block's `//` text, which heads a step row. */
+  Title = 'title',
+  Text = 'text',
+  Muted = 'muted',
+  Added = 'added',
+  Removed = 'removed',
+  Error = 'error',
+  Warning = 'warning',
+}
+
+/** An outcome a Concise count names that no shared call state does. */
+export enum ToolCallOutcome {
+  /** Refused before it ran, with a reason of its own: no failure. */
+  Rejected = 'rejected',
+}
+
+/** The gutter of a Concise step row that draws lines under its header. */
+export enum ScriptLaneGlyph {
+  /** Before the header. */
+  Open = '╭',
+  /** Beside a listed call that is not the last line. */
+  Call = '┃',
+  /** Beside the last line. */
+  Close = '╰',
+}
+
+/** The two levels of the Ctrl+O transcript view. */
+export enum TranscriptViewLevel {
+  /** As the Expanded chat draws the turns. */
+  Expanded = 'expanded',
+  /** Every call with its full output, thinking included. */
+  Detailed = 'detailed',
+}
+
+/** What a key did to the Ctrl+O view, for telemetry. */
+export enum TranscriptViewAction {
+  Open = 'open',
+  SwitchLevel = 'switch_level',
+  Close = 'close',
+}
+
+/** The key that changed the Ctrl+O view, for telemetry. */
+export enum TranscriptViewTrigger {
+  CtrlO = 'ctrl_o',
+  Tab = 'tab',
+  Esc = 'esc',
+}
+
+/** Classes of Concise rows that can still fold into one another. */
+export enum ToolSummaryMergeClass {
+  Explore = 'explore',
+  Edit = 'edit',
+  Command = 'command',
+  Task = 'task',
+  TaskCheck = 'task-check',
+  /** A Minimal run: every call until the next message. */
+  Run = 'run',
+}
+
+/** The clauses of a Minimal line, in the order they print. */
+export enum ToolRunClauseKind {
+  Exploration = 'exploration',
+  SubagentGroup = 'subagent-group',
+  Subagent = 'subagent',
+  TaskCheck = 'task-check',
+  Edit = 'edit',
+  Create = 'create',
+  Command = 'command',
+  Fetch = 'fetch',
+  Other = 'other',
+}
+
+export enum ModelRefusalReason {
+  Unknown = 'unknown',
+  PolicyBlocked = 'policy_blocked',
 }

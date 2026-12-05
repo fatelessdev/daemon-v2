@@ -1,29 +1,31 @@
 import {
   askUserTool,
-  proposeWorkstreamTool,
   exitSpecModeTool,
-  getAgentEffectivenessUsageTool,
   scriptCliTool,
   slackArchiveCodeChannelTool,
   slackCreateOrUpdateCodeChannelTool,
   slackListChannelsTool,
   slackPostFileTool,
   slackPostMessageTool,
-  storeAgentReadinessReportRemoteTool,
   taskCliTool,
   toolSearchCliTool,
   waitForScriptCliTool,
 } from '@factory/droid-core/tools/definitions';
 import { ModelKind } from '@factory/droid-sdk-core/protocol/llm';
+import {
+  AutonomyLevel,
+  DroidInteractionMode,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { MetaError } from '@factory/logging/errors';
 
 import { ExecCommandOptions, ToolSelectionResult } from '@/commands/types';
 import { getReadOnlyModeToolIds } from '@/exec/tool-groups';
-import { selectMcpTools } from '@/mcp/utils';
+import { exactSelector, isMcpSelector } from '@/mcp/utils';
 import { getDefaultModelId } from '@/models/availability';
 import { getTuiModelConfig } from '@/models/config';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { getSessionService } from '@/services/SessionService';
+import type { SessionAutonomy } from '@/services/types';
 import {
   evaluateToolEnabled,
   resolveToolModelContext,
@@ -33,6 +35,7 @@ import {
   buildIdentifierMap,
   getRegisteredTools,
   isHiddenTool,
+  resolveToolsByIdentifier,
 } from '@/utils/toolCatalog';
 
 import type { FactoryTool } from '@factory/droid-core/tools/types';
@@ -86,50 +89,42 @@ export function normalizeToolSelectionOptions(
   };
 }
 
-function parseMcpSelector(
-  raw: string
-): { serverName: string; toolName?: string } | undefined {
-  const [encodedServerName, ...encodedToolNames] = raw
-    .trim()
-    .slice('mcp:'.length)
-    .split('/');
-  const encodedToolName = encodedToolNames[0];
-  if (
-    !encodedServerName ||
-    encodedToolNames.length > 1 ||
-    encodedToolName === ''
-  ) {
-    return undefined;
-  }
-
-  const serverName = decodeURIComponent(encodedServerName);
-  if (!serverName.trim()) {
-    return undefined;
-  }
-  if (encodedToolName === undefined) {
-    return { serverName };
-  }
-
-  const toolName = decodeURIComponent(encodedToolName);
-  return toolName ? { serverName, toolName } : undefined;
-}
-
-function resolveToolsByIdentifier(
-  raw: string,
-  identifierMap: Map<string, FactoryTool>,
-  tools: FactoryTool[]
-): FactoryTool[] {
-  const normalized = normalizeIdentifier(raw);
-  if (normalized.startsWith('mcp:')) {
-    try {
-      const selector = parseMcpSelector(raw);
-      return selector ? selectMcpTools(tools, [selector]) : [];
-    } catch {
-      return [];
+/** Current tools by each retired tool id they replace, keyed for lookup. */
+function indexToolsByReplacedId(
+  tools: readonly FactoryTool[]
+): ReadonlyMap<string, readonly FactoryTool[]> {
+  const index = new Map<string, FactoryTool[]>();
+  for (const tool of tools) {
+    for (const retiredId of tool.replaces ?? []) {
+      const key = normalizeIdentifier(retiredId);
+      const replacing = index.get(key);
+      if (replacing) {
+        replacing.push(tool);
+      } else {
+        index.set(key, [tool]);
+      }
     }
   }
-  const exact = identifierMap.get(normalized);
-  return exact ? [exact] : [];
+  return index;
+}
+
+/**
+ * The tools a disable selector denies. A selector that names no current tool
+ * may name a retired one; its denial carries over to the tools that replaced
+ * it, so a saved denial outlives the tool's retirement.
+ */
+function resolveDisabledTools(
+  raw: string,
+  identifierMap: ReadonlyMap<string, FactoryTool[]>,
+  tools: readonly FactoryTool[],
+  replacingTools: ReadonlyMap<string, readonly FactoryTool[]>
+): readonly FactoryTool[] {
+  const matches = resolveToolsByIdentifier(raw, identifierMap, tools, {
+    foldCase: true,
+  });
+  return matches.length > 0
+    ? matches
+    : (replacingTools.get(normalizeIdentifier(raw)) ?? []);
 }
 
 interface ResolveToolSelectionOptions {
@@ -152,13 +147,15 @@ interface ResolveToolSelectionOptions {
    */
   ignoreUnknownRestrictTools?: boolean;
   /**
-   * Keep Task available at depth 0 regardless of autonomy, unless it is
-   * disabled or excluded by a restrict list. Protocol sessions use this so
-   * that restricting unrelated tools does not silently remove subagents
-   * (unrestricted protocol sessions already expose Task at every autonomy
-   * level). The exec CLI keeps its `--auto high` opt-in.
+   * Start from every registered tool at every autonomy level instead of the
+   * exec CLI's read-only baseline. At depth 0, also allow Task unless a
+   * disabled list names it, and report it as default-allowed. Protocol
+   * sessions use this because their autonomy decides which calls ask first,
+   * not which tools exist. Everything else the resolver applies (both lists,
+   * spec tooling, Script carriers, the deferred loader, hidden tools) runs
+   * unchanged.
    */
-  taskAvailableAtAnyAutonomy?: boolean;
+  allToolsAtAnyAutonomy?: boolean;
 }
 
 /**
@@ -243,8 +240,6 @@ export function resolveToolSelection(
     slackCreateOrUpdateCodeChannelTool,
     slackArchiveCodeChannelTool,
     slackListChannelsTool,
-    storeAgentReadinessReportRemoteTool,
-    getAgentEffectivenessUsageTool,
   ];
   if (resolveOptions.persistEnabledSpecialTools !== false) {
     // Selectors may use either spelling (the stable id or the model-facing
@@ -285,6 +280,7 @@ export function resolveToolSelection(
     }
     return evaluateToolEnabled(tool, modelContext, {
       enabledToolIds: resolveOptions.additiveToolIds,
+      toolExecutionMode: options.toolExecutionMode,
     }).enabled;
   };
   const isAvailableForModel = (tool: FactoryTool): boolean => {
@@ -311,9 +307,12 @@ export function resolveToolSelection(
   // Tool availability is determined here, not by autonomyMode.
   // Without --auto, only read-only tools (+ Execute for low-risk commands) are available.
   // With --auto or --skip-permissions-unsafe, all tools are available and autonomyMode
-  // separately governs what risk level the Execute tool auto-approves.
+  // separately governs what risk level the Execute tool auto-approves. Protocol
+  // sessions (`allToolsAtAnyAutonomy`) start from all tools at every level.
   const autoLevelBaseAllowed =
-    options.skipPermissionsUnsafe || options.auto
+    options.skipPermissionsUnsafe ||
+    options.auto ||
+    resolveOptions.allToolsAtAnyAutonomy
       ? new Set(allToolIds)
       : new Set(readOnlyToolIds);
 
@@ -336,6 +335,22 @@ export function resolveToolSelection(
 
   const modelDisplay = modelConfig.displayName ?? activeModel;
 
+  // A grant must land on exactly the tool the user meant. An identifier
+  // several live tools share (the registry id two MCP pairs spell) grants
+  // none of them, so a server joining later can never be granted a tool slot
+  // meant for another; it still denies them all. An `mcp:` selector names
+  // tools by identity, so every tool it matches is meant, and a denial folds
+  // its server's case so it covers every case variant.
+  const isAmbiguousGrant = (raw: string, matches: FactoryTool[]): boolean => {
+    if (matches.length < 2 || isMcpSelector(raw)) return false;
+    warningMessages.add(
+      `Tool "${raw.trim()}" skipped: it names ${matches.length} tools; select one with ${matches
+        .map(exactSelector)
+        .join(' or ')}.`
+    );
+    return true;
+  };
+
   for (const raw of enableRaw) {
     const matches = resolveToolsByIdentifier(raw, identifierMap, tools);
     if (matches.length === 0) {
@@ -343,6 +358,7 @@ export function resolveToolSelection(
       unknownIdentifiers.push(raw);
       continue;
     }
+    if (isAmbiguousGrant(raw, matches)) continue;
     for (const lookup of matches) {
       if (isHiddenTool(lookup.id)) {
         if (resolveOptions.ignoreUnknownToolOverrides) continue;
@@ -369,6 +385,7 @@ export function resolveToolSelection(
       unknownIdentifiers.push(raw);
       continue;
     }
+    if (isAmbiguousGrant(raw, matches)) continue;
     for (const lookup of matches) {
       if (isHiddenTool(lookup.id)) {
         if (resolveOptions.ignoreUnknownToolOverrides) continue;
@@ -388,8 +405,14 @@ export function resolveToolSelection(
     }
   }
 
+  const replacingTools = indexToolsByReplacedId(tools);
   for (const raw of disableRaw) {
-    const matches = resolveToolsByIdentifier(raw, identifierMap, tools);
+    const matches = resolveDisabledTools(
+      raw,
+      identifierMap,
+      tools,
+      replacingTools
+    );
     if (matches.length === 0) {
       if (resolveOptions.ignoreUnknownToolOverrides) continue;
       unknownIdentifiers.push(raw);
@@ -404,12 +427,6 @@ export function resolveToolSelection(
       disableSet.add(lookup.id);
     }
   }
-  // ProposeWorkstream blocks on the same user answer as AskUser, so any caller
-  // that disables AskUser, including backends that predate the split, also
-  // disables it.
-  if (disableSet.has(askUserTool.id)) {
-    disableSet.add(proposeWorkstreamTool.id);
-  }
 
   for (const raw of restrictRaw) {
     const matches = resolveToolsByIdentifier(raw, identifierMap, tools);
@@ -418,6 +435,7 @@ export function resolveToolSelection(
       unknownIdentifiers.push(raw);
       continue;
     }
+    if (isAmbiguousGrant(raw, matches)) continue;
     for (const lookup of matches) {
       if (isHiddenTool(lookup.id)) {
         if (resolveOptions.ignoreUnknownRestrictTools) continue;
@@ -482,12 +500,14 @@ export function resolveToolSelection(
   // to `allowed` without collapsing `baseAllowed`. Invalid entries are skipped
   // silently because this is persisted state, not typed input.
   for (const raw of resolveOptions.additiveToolIds ?? []) {
-    const lookup = identifierMap.get(normalizeIdentifier(raw));
-    if (!lookup) continue;
-    if (isHiddenTool(lookup.id)) continue;
-    if (!isAvailableForModel(lookup)) continue;
-    if (disableSet.has(lookup.id)) continue;
-    addToolWithDeferredLoader(allowed, lookup);
+    const matches = resolveToolsByIdentifier(raw, identifierMap, tools);
+    if (isAmbiguousGrant(raw, matches)) continue;
+    for (const lookup of matches) {
+      if (isHiddenTool(lookup.id)) continue;
+      if (!isAvailableForModel(lookup)) continue;
+      if (disableSet.has(lookup.id)) continue;
+      addToolWithDeferredLoader(allowed, lookup);
+    }
   }
 
   // Special handling for ExitSpecMode tool when --use-spec is provided
@@ -522,7 +542,7 @@ export function resolveToolSelection(
   // --remove-tools.
   const currentDepth = options.depth ?? getExecRuntimeConfig().getDepth();
   const taskInProtocolBaseline =
-    resolveOptions.taskAvailableAtAnyAutonomy === true && currentDepth === 0;
+    resolveOptions.allToolsAtAnyAutonomy === true && currentDepth === 0;
   if (
     (options.auto === 'high' ||
       options.skipPermissionsUnsafe ||
@@ -585,7 +605,7 @@ export function resolveToolSelection(
       );
     }
     for (const carrier of scriptCarriers) {
-      const registered = identifierMap.get(carrier.id);
+      const registered = tools.find((tool) => tool.id === carrier.id);
       if (
         hasNonCarrier &&
         registered &&
@@ -659,5 +679,32 @@ export function createExecAllowedToolIdsProvider(
         ignoreUnknownRestrictTools: true,
       }
     ).allowed;
+  };
+}
+
+/**
+ * The autonomy an exec run applies to the session it resumes and saves into
+ * the session it creates. `--use-spec` and `--spec-model` start the session
+ * in spec mode; every other run is in Auto, so a spec-mode saved default never
+ * holds back the requested level. The level governs only what the Execute
+ * tool auto-approves (tool availability is resolved above): `--mission`
+ * requests High, and a run without `--auto` requests Low. The session bounds
+ * the requested level by the organization's current maximum
+ * (`SessionService.getAutonomyLevel`). `--skip-permissions-unsafe` is not a
+ * level: it sets the exec runtime's confirmation bypass, which
+ * `getAutonomyLevel` turns into a High base level, within that same maximum,
+ * for as long as the flag lasts.
+ */
+export function resolveExecAutonomy(
+  options: Readonly<ExecCommandOptions>
+): SessionAutonomy {
+  return {
+    interactionMode:
+      options.useSpec || options.specModel !== undefined
+        ? DroidInteractionMode.Spec
+        : DroidInteractionMode.Auto,
+    autonomyLevel: options.mission
+      ? AutonomyLevel.High
+      : (options.auto ?? AutonomyLevel.Low),
   };
 }

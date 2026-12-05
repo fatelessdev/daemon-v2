@@ -4,14 +4,22 @@ import {
   type AutomationRunFailureReason,
   type ValidAutomationDescriptor,
 } from '@factory/common/automations';
+import { SessionNotFoundError } from '@factory/droid-sdk';
+import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { buildSharedSessionRunPrompt } from '@factory/utils/automations';
 
-import { readAutomationState, readRunOutcomeRecords } from './automation-state';
+import {
+  describeRunRecordFailure,
+  readAutomationState,
+  readRunOutcomeRecords,
+} from './automation-state';
 import { readAutomationRunPrompt } from './resolveAutomationRunContext';
 import { markRunCompleted, markRunStarted } from './run-state';
 
 import type { AutomationSyncService } from './automation-sync-service';
+import type { AutomationRunOutcomeRecord } from './schemas';
 import type { SharedSessionRun } from './types';
 import type { DroidClient } from '@factory/droid-sdk';
 import type { AutomationRunTriggerSource } from '@factory/utils/automations';
@@ -26,33 +34,6 @@ type AddUserMessageResponse = Awaited<
 
 const UNCONFIRMED_TARGET_SESSION_DETAIL =
   "Not delivered: Factory has not confirmed this automation's target session yet. The session in HEARTBEAT.md is confirmed on the next sync once the automation's cloud record names it; until then runs are skipped.";
-
-/**
- * The message a shared-session run delivers into its target session. Matches
- * the backend's remote shared-session prompt so a run reads the same wherever
- * it executes. The target session was not created for the automation, so the
- * VISUAL.html, memory, and HEARTBEAT lines of a new-session prompt are left
- * out.
- */
-function buildSharedSessionRunPrompt({
-  automationName,
-  triggerSource,
-  runId,
-  body,
-}: {
-  automationName: string;
-  triggerSource: AutomationRunTriggerSource;
-  runId: string;
-  body: string;
-}): string {
-  return [
-    `Automation run: ${JSON.stringify(automationName)} (trigger: ${triggerSource}, run id: ${runId})`,
-    'You are running a scheduled automation. This is a non-interactive execution.',
-    'Do NOT use AskUser. The user is not present and cannot respond.',
-    '',
-    body,
-  ].join('\n');
-}
 
 function assertDelivered(response: AddUserMessageResponse): void {
   if (response.error) {
@@ -90,13 +71,6 @@ function recordSkippedRun({
   errorMessage: string;
   failureReason?: AutomationRunFailureReason;
 }): void {
-  logWarn('[Automation] Shared-session run skipped; not delivered', {
-    automationId: automation.id,
-    runId,
-    sessionId: targetSessionId,
-    source: triggerSource,
-    ...(failureReason ? { reason: failureReason } : {}),
-  });
   const now = Date.now();
   void recordRun({
     automationPath: automation.path,
@@ -111,6 +85,38 @@ function recordSkippedRun({
       completedAt: now,
     },
     skippedDetail: errorMessage,
+  });
+}
+
+/**
+ * Whether a settled run was skipped before delivery. A skip is recorded with
+ * its detail and no failure reason other than delivery being turned off. A
+ * delivery that was attempted and failed always has its own failure reason,
+ * and gains an `errorMessage` too when its unsent report is dropped.
+ */
+function isSkippedRunRecord(
+  record: AutomationRunOutcomeRecord
+): record is AutomationRunOutcomeRecord & { errorMessage: string } {
+  return (
+    record.status === 'failure' &&
+    record.errorMessage !== undefined &&
+    (record.failureReason === undefined ||
+      record.failureReason === 'shared_session_delivery_disabled')
+  );
+}
+
+/** What a manual run that was skipped is refused with, first time or retried. */
+function skippedManualRunError(
+  run: SharedSessionRun,
+  errorMessage: string,
+  failureReason?: string
+): MetaError {
+  return new MetaError(errorMessage, {
+    automationId: run.automation.id,
+    runId: run.runId,
+    sessionId: run.targetSessionId,
+    reason: 'shared_session_run_skipped',
+    ...(failureReason && { failureReason }),
   });
 }
 
@@ -144,11 +150,13 @@ export class SharedSessionDelivery {
    * Deliver one run. The run's outcome is the delivery itself; it is
    * recorded locally and reported to the backend, and a failed delivery is
    * reported rather than thrown, so the poller does not record a second,
-   * pre-session failure for the same run.
+   * pre-session failure for the same run. A skipped manual run is the one
+   * that throws, after it is recorded: its caller is waiting for a start.
    *
    * Keyed by `runId`: a delivery of a run already in flight joins it, and one
    * of a run already settled is a no-op, so a retried dispatch never sends
-   * the message twice.
+   * the message twice. A retried manual run that was skipped gets the
+   * refusal it was recorded with, not a start it never had.
    */
   async deliver(run: SharedSessionRun): Promise<{ sessionId: string }> {
     const { automation, targetSessionId, runId } = run;
@@ -156,11 +164,17 @@ export class SharedSessionDelivery {
     if (inFlight) {
       return await inFlight;
     }
-    if (
-      readRunOutcomeRecords(automation.path).some(
-        (record) => record.runId === runId
-      )
-    ) {
+    const settled = readRunOutcomeRecords(automation.path).find(
+      (record) => record.runId === runId
+    );
+    if (settled) {
+      if (run.triggerSource === 'manual' && isSkippedRunRecord(settled)) {
+        throw skippedManualRunError(
+          run,
+          settled.errorMessage,
+          settled.failureReason
+        );
+      }
       logInfo('[Automation] Shared-session run already settled', {
         automationId: automation.id,
         runId,
@@ -181,33 +195,20 @@ export class SharedSessionDelivery {
     const automationId = automation.id;
     const verdict = readAutomationState(automation.path)?.targetSession;
     if (verdict?.targetSessionId !== targetSessionId) {
-      recordSkippedRun({
-        recordRun: this.deps.recordRun,
-        automation,
-        targetSessionId,
-        runId,
-        triggerSource,
-        errorMessage: UNCONFIRMED_TARGET_SESSION_DETAIL,
-      });
-      return { sessionId: targetSessionId };
+      return this.skip(run, UNCONFIRMED_TARGET_SESSION_DETAIL);
     }
     if (verdict.status === 'disabled') {
-      recordSkippedRun({
-        recordRun: this.deps.recordRun,
-        automation,
-        targetSessionId,
-        runId,
-        triggerSource,
-        errorMessage: SHARED_SESSION_DELIVERY_DISABLED_DETAIL,
-        failureReason: 'shared_session_delivery_disabled',
-      });
-      return { sessionId: targetSessionId };
+      return this.skip(
+        run,
+        SHARED_SESSION_DELIVERY_DISABLED_DETAIL,
+        'shared_session_delivery_disabled'
+      );
     }
     const text = buildSharedSessionRunPrompt({
       automationName: automation.config.name,
       triggerSource,
       runId,
-      body: await readAutomationRunPrompt(automation),
+      automationBody: await readAutomationRunPrompt(automation),
     });
 
     const startedAt = Date.now();
@@ -221,7 +222,7 @@ export class SharedSessionDelivery {
     } catch (error) {
       logWarn('[Automation] Failed to mark shared-session run started', {
         automationId,
-        cause: error,
+        ...describeRunRecordFailure(error),
       });
     }
 
@@ -231,7 +232,13 @@ export class SharedSessionDelivery {
         : await this.send({
             automationId,
             targetSessionId,
-            message: { messageId: runId, text },
+            // The worker hands a refused prompt without this source back to
+            // its clients as the user's draft.
+            message: {
+              messageId: runId,
+              text,
+              userMessageSource: SessionOrigin.Automation,
+            },
             openTargetSession: run.openTargetSession,
           });
 
@@ -248,6 +255,9 @@ export class SharedSessionDelivery {
         sessionId: targetSessionId,
         status: failureReason ? 'failed' : 'delivered',
         ...(failureReason ? { reason: failureReason } : {}),
+        ...(failureReason === 'target_session_unavailable' && {
+          targetSessionGone: true,
+        }),
         triggerSource,
         startedAt,
         completedAt: Date.now(),
@@ -263,6 +273,40 @@ export class SharedSessionDelivery {
     return { sessionId: targetSessionId };
   }
 
+  /**
+   * Settle a run that was not delivered. A scheduled run's slot is spent
+   * and the run is in local history; a manual run's caller is also told it
+   * did not start, rather than handed the target as though it had.
+   */
+  private skip(
+    run: SharedSessionRun,
+    errorMessage: string,
+    failureReason?: AutomationRunFailureReason
+  ): { sessionId: string } {
+    recordSkippedRun({
+      recordRun: this.deps.recordRun,
+      automation: run.automation,
+      targetSessionId: run.targetSessionId,
+      runId: run.runId,
+      triggerSource: run.triggerSource,
+      errorMessage,
+      ...(failureReason && { failureReason }),
+    });
+    // The dispatch boundary logs the refusal it answers with; a warning here
+    // would report the same failure twice.
+    if (run.triggerSource === 'manual') {
+      throw skippedManualRunError(run, errorMessage, failureReason);
+    }
+    logWarn('[Automation] Shared-session run skipped; not delivered', {
+      automationId: run.automation.id,
+      runId: run.runId,
+      sessionId: run.targetSessionId,
+      source: run.triggerSource,
+      ...(failureReason ? { reason: failureReason } : {}),
+    });
+    return { sessionId: run.targetSessionId };
+  }
+
   /** Resolves to the failure reason, or undefined once the message is sent. */
   private async send({
     automationId,
@@ -272,7 +316,7 @@ export class SharedSessionDelivery {
   }: {
     automationId: string;
     targetSessionId: string;
-    message: { messageId: string; text: string };
+    message: Parameters<DroidClient['addUserMessage']>[0];
     openTargetSession: SharedSessionRun['openTargetSession'];
   }): Promise<AutomationRunFailureReason | undefined> {
     let client: DroidClient;
@@ -284,7 +328,12 @@ export class SharedSessionDelivery {
         sessionId: targetSessionId,
         cause: error,
       });
-      return 'target_session_unavailable';
+      // Only a session this daemon cannot find is unavailable, which the
+      // backend pauses the automation on. Any other load failure (a timeout,
+      // a worker that died starting) is one the next run may well get past.
+      return error instanceof SessionNotFoundError
+        ? 'target_session_unavailable'
+        : 'target_session_delivery_failed';
     }
 
     try {

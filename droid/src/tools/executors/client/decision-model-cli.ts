@@ -6,12 +6,25 @@ import {
   DecisionModelEvaluateResponseSchema,
   DecisionModelPath,
 } from '@factory/common/api/decision-models';
+import { WORKSTREAM_ID_HEADER } from '@factory/common/llm';
 import { ToolExecutionErrorType } from '@factory/common/session';
 import { fetch } from '@factory/droid-core/api/fetch';
+import { withManagedRequestGzip } from '@factory/droid-core/llms/client/redirectGuard';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
-import { isFetchError, ToolAbortError } from '@factory/logging/errors';
+import {
+  isFetchError,
+  MetaError,
+  ToolAbortError,
+} from '@factory/logging/errors';
+import { isByokOnlyPolicy } from '@factory/utils/models/policy';
 
+import { getUsageTurnAttributionHeaders } from '@/agent/turnContext';
 import { getFactoryApiConfig } from '@/api/config';
+import {
+  canGzipManagedLlmRequests,
+  resolveSessionWorkstreamId,
+} from '@/llm-proxy/utils';
+import { getSettingsService } from '@/services/SettingsService';
 import type {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -25,6 +38,7 @@ import type {
   ClientToolExecutor,
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
+import type { FetchLike } from '@factory/utils/api/types';
 
 /** Headers carrying unvalidated strings are dropped rather than failing fetch. */
 const HEADER_SAFE_VALUE = /^[\x20-\x7e]+$/;
@@ -41,33 +55,68 @@ function buildOptionalHeader(
     : {};
 }
 
+const NO_FACTORY_MODEL_REFUSAL =
+  "Decision models are not available under your organization's model policy.";
+
 /**
- * Evaluates a decision request through the Factory decision API. The session
- * and tool call ids attribute the billed usage. Throws a `FetchError` for
- * HTTP failures and a `ZodError` for a malformed response.
+ * Whether the org's model policy admits decision models. They are
+ * Factory-managed inference, so a BYOK-only policy excludes them; the server
+ * refuses a managed-inference-disabled org only after its content arrived.
+ * Reads the policy in force without waiting: a turn joins the org settings
+ * load before it starts, and the ambient gates run under their own deadline.
+ */
+export function isDecisionModelAllowedByOrgPolicy(): boolean {
+  return !isByokOnlyPolicy(getSettingsService().getModelPolicy());
+}
+
+/**
+ * Evaluates a decision request through the Factory decision API. The session,
+ * its workstream and the tool call id attribute the billed usage. Throws a
+ * `FetchError` for HTTP failures and a `ZodError` for a malformed response,
+ * and refuses before building a request when the org policy excludes decision
+ * models.
  */
 export async function evaluateDecisionModel(
   request: DecisionModelEvaluateRequest,
-  options: { sessionId?: string; toolCallId?: string; signal?: AbortSignal }
+  options: {
+    sessionId?: string;
+    toolCallId?: string;
+    signal?: AbortSignal;
+    /**
+     * Names the turn the billed usage reports, for a caller that waited
+     * between the turn it belongs to and this call. Without it the usage
+     * reports the turn open when the call is made.
+     */
+    usageTurnAttributionHeaders?: Record<string, string>;
+  }
 ): Promise<DecisionModelEvaluateResponse> {
-  const response = await fetch(
-    DecisionModelPath.Evaluate,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...buildOptionalHeader('x-session-id', options.sessionId),
-        ...buildOptionalHeader(
-          DECISION_MODEL_TOOL_CALL_ID_HEADER,
-          options.toolCallId,
-          DECISION_MODEL_TOOL_CALL_ID_MAX_LENGTH
-        ),
-      },
-      body: JSON.stringify(request),
-      signal: options.signal,
+  if (!isDecisionModelAllowedByOrgPolicy()) {
+    throw new MetaError(NO_FACTORY_MODEL_REFUSAL);
+  }
+  const send: FetchLike = (input, init) =>
+    fetch(input, init, getFactoryApiConfig({ headerPurpose: 'usage' }));
+  const response = await (
+    canGzipManagedLlmRequests() ? withManagedRequestGzip(send) : send
+  )(DecisionModelPath.Evaluate, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(options.usageTurnAttributionHeaders ??
+        getUsageTurnAttributionHeaders()),
+      ...buildOptionalHeader('x-session-id', options.sessionId),
+      ...buildOptionalHeader(
+        WORKSTREAM_ID_HEADER,
+        options.sessionId && resolveSessionWorkstreamId(options.sessionId)
+      ),
+      ...buildOptionalHeader(
+        DECISION_MODEL_TOOL_CALL_ID_HEADER,
+        options.toolCallId,
+        DECISION_MODEL_TOOL_CALL_ID_MAX_LENGTH
+      ),
     },
-    getFactoryApiConfig()
-  );
+    body: JSON.stringify(request),
+    signal: options.signal,
+  });
   return DecisionModelEvaluateResponseSchema.parse(await response.json());
 }
 
@@ -89,6 +138,12 @@ function readBackendDetail(errorBody: unknown): string | undefined {
 }
 
 function describeFailure(error: unknown): string {
+  if (
+    error instanceof MetaError &&
+    error.message === NO_FACTORY_MODEL_REFUSAL
+  ) {
+    return NO_FACTORY_MODEL_REFUSAL;
+  }
   if (!isFetchError(error)) {
     return 'The decision model request failed or returned an invalid response.';
   }

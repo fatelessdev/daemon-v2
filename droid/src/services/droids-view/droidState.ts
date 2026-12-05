@@ -17,10 +17,14 @@ import {
   SESSION_TAG_SOFTWARE_FACTORY_WORKER,
   SESSION_TAG_SUBAGENT,
 } from '@factory/common/session';
+import { ActivitySource } from '@factory/daemon-sdk/activity';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
 import {
+  DroidIdleActivity,
   DroidWorkingState,
+  toTurnState,
   type AskUserQuestion,
+  type DroidDisplayState,
   type SubagentInvocationSummary,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { SessionArtifactKind } from '@factory/droid-sdk-core/protocol/session';
@@ -34,10 +38,12 @@ import {
 import { DroidInteractionMode } from '@factory/droid-sdk-core/protocol/shared';
 import {
   TOOL_LLM_ID_ASK_USER,
+  TOOL_LLM_ID_MESSAGE_USER,
   TOOL_LLM_ID_SEND_MESSAGE,
 } from '@factory/droid-sdk-core/protocol/tools';
-import { logInfo } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { readSavedAskUserQuestions } from '@factory/utils/askUser';
 import {
   formatPullRequestReference,
   parseSupportedPullRequest,
@@ -65,6 +71,8 @@ import {
   DroidEligibility,
   DroidGroup,
   DroidPromptKind,
+  DroidSource,
+  PendingDroidPromptKind,
 } from '@/services/droids-view/enums';
 import type {
   Droid,
@@ -77,6 +85,8 @@ import type {
   DroidPreview,
   DroidPrompt,
   DroidSeenSnapshot,
+  HeardActivity,
+  PendingDroidPrompt,
   PullRequestSession,
   RemoteCall,
   SessionPreviewRead,
@@ -87,7 +97,8 @@ import type {
 import { MachineKind, MachineState } from '@/services/machines/enums';
 import type { MachineEntry } from '@/services/machines/types';
 import { isByomDialPending } from '@/services/machines/utils';
-import { parseAskUserQuestionnaire } from '@/utils/askUser/parseQuestionnaire';
+import { getTaskInvocationByChildSessionId } from '@/services/task-invocations/taskInvocationStore';
+import type { SessionMetadata } from '@/services/types';
 import { createTranscriptBlockFilter } from '@/utils/deriveCliMessages';
 import { isVisibleUserMessage } from '@/utils/sessionTitleSource';
 import { drawsNoTranscriptRow } from '@/utils/transcriptLiveness';
@@ -97,11 +108,32 @@ import type {
   MultiSessionStateManager,
   PendingPermission,
 } from '@factory/daemon-sdk';
+import type { ActivitySnapshot } from '@factory/daemon-sdk/activity';
 import type {
   SessionArtifact,
   SessionTag,
 } from '@factory/droid-sdk-core/protocol/session';
-import type { ActedOnPullRequest } from '@factory/utils/sessionArtifacts';
+import type {
+  ActedOnPullRequest,
+  SessionArtifactLists,
+} from '@factory/utils/sessionArtifacts';
+
+/**
+ * The newest Task invocation that started `sessionId` on this host, for the
+ * views and recovery that can do without it: a ledger that can't be read is
+ * logged and reads as no invocation, like one that has none. A caller that
+ * must tell the two apart reads `getTaskInvocationByChildSessionId`.
+ */
+export function readSubagentInvocation(sessionId: string) {
+  try {
+    return getTaskInvocationByChildSessionId(sessionId);
+  } catch (error) {
+    logWarn('[DroidsView] Could not read the subagent invocation', {
+      sessionId,
+      cause: error,
+    });
+  }
+}
 
 const EXCLUDED_SESSION_TAGS: ReadonlySet<string> = new Set([
   MISSION_SESSION_TAG,
@@ -113,11 +145,14 @@ const EXCLUDED_SESSION_TAGS: ReadonlySet<string> = new Set([
   SESSION_TAG_MISSION_WORKER,
   SESSION_TAG_PULL_REQUEST_REVIEW,
   SESSION_TAG_REMOTE_DELEGATION_LIFECYCLE,
+  // Persisted Software Factory sessions still come back from the backend
+  // session list.
   SESSION_TAG_SOFTWARE_FACTORY_WORKER,
   SESSION_TAG_SOFTWARE_FACTORY_AUTOMATION,
 ]);
 
 let droidsViewFlag: boolean | undefined;
+const droidsViewFlagLatched = Promise.withResolvers<void>();
 
 /**
  * Reads `droids_view` once, after the startup flag fetch, and keeps the value
@@ -129,6 +164,16 @@ let droidsViewFlag: boolean | undefined;
  */
 export function latchDroidsViewFlag(): void {
   droidsViewFlag ??= getFlag(FactoryFeatureFlags.DroidsView);
+  droidsViewFlagLatched.resolve();
+}
+
+/**
+ * Resolves once `droids_view` is latched. Routing a session to another
+ * machine reads the flag, so it waits for this: routed before the latch, a
+ * session would miss the Droids view the flag turns on.
+ */
+export function whenDroidsViewFlagLatched(): Promise<void> {
+  return droidsViewFlagLatched.promise;
 }
 
 export function isDroidsViewEnabled(): boolean {
@@ -167,6 +212,71 @@ export function getDroidEligibility(session: {
 }
 
 /**
+ * Whether a session matches a filter's search of older droids: its title
+ * contains `query`, ignoring case, or its id starts with it, as the list
+ * filter matches an id.
+ */
+export function matchesDroidSearch(
+  session: { id: string; title?: string | null },
+  query: string
+): boolean {
+  const needle = query.toLowerCase();
+  return (
+    session.id.toLowerCase().startsWith(needle) ||
+    (session.title ?? '').toLowerCase().includes(needle)
+  );
+}
+
+/**
+ * The sessions in this machine's index that match a filter's search of
+ * older droids, as idle droids on this machine, kept by the rules that
+ * list a droid. The index keeps tag names without their metadata, so a
+ * Missions 2.0 lead can't be told from its agents and is left out.
+ */
+export function findLocalDroidMatches(
+  sessions: readonly SessionMetadata[],
+  query: string
+): Droid[] {
+  return sessions.flatMap((session) => {
+    if (
+      getDroidEligibility({
+        tags: session.tags?.map((name) => ({ name })),
+        decompSessionType: session.decompSessionType,
+      }) !== DroidEligibility.Droid ||
+      !matchesDroidSearch(session, query)
+    ) {
+      return [];
+    }
+    return [
+      {
+        sessionId: session.id,
+        parentSessionId: null,
+        machineId: LOCAL_MACHINE_ID,
+        // Opening it resumes it in this TUI, as picking it in /sessions does.
+        source: DroidSource.ThisTui,
+        joinOrdinal: session.createdTime.getTime(),
+        title: session.title,
+        cwd: session.cwd ?? '',
+        worktree: null,
+        workingState: DroidWorkingState.Idle,
+        queuedCount: 0,
+        prompt: null,
+        preview: EMPTY_PREVIEW,
+        stopping: false,
+        starting: false,
+        startFailure: null,
+        lastActivityAt: session.modifiedTime.getTime(),
+        titlePending: false,
+        firstMessage: '',
+        subagentType: null,
+        mission: null,
+        pullRequest: null,
+      },
+    ];
+  });
+}
+
+/**
  * A subagent row's type, shown in a column of its own, and its task title.
  * Until the subagent's session has a title, the title is its Task call's
  * description.
@@ -183,6 +293,19 @@ export function getSubagentRowLabel(
 }
 
 /**
+ * The requests the sessions acted on that the CLI can name. It names one by
+ * its URL alone, which cannot say which provider a self-hosted instance
+ * runs, so those are left out.
+ */
+function getNamedActedOnPullRequests(
+  artifactLists: SessionArtifactLists
+): ActedOnPullRequest[] {
+  return getActedOnPullRequests(artifactLists).filter(
+    ({ url }) => parseSupportedPullRequest(url) !== null
+  );
+}
+
+/**
  * The droid's pull or merge request: the newest open one it created or
  * updated, else the newest it acted on at all (created, updated, closed or
  * merged). Droids often work in a worktree they made under their folder, so
@@ -194,7 +317,9 @@ export function getDroidPullRequest(
 ): DroidPullRequest | null {
   let newest: ActedOnPullRequest | null = null;
   let newestOpen: ActedOnPullRequest | null = null;
-  for (const pullRequest of getActedOnPullRequests([artifacts ?? undefined])) {
+  for (const pullRequest of getNamedActedOnPullRequests([
+    artifacts ?? undefined,
+  ])) {
     const at = pullRequest.recordedAtMs;
     if (Number.isNaN(at)) continue;
     // Requests recorded at the same time keep the order they first appeared
@@ -222,19 +347,19 @@ export function getDroidPullRequest(
  * PRs pane folds them. Each shows under the first session, in the order
  * given, that acted on it.
  */
-export function collectSessionPullRequests(
-  sessions: readonly PullRequestSession[]
-): SessionPullRequest[] {
-  const owners = new Map<string, PullRequestSession>();
+export function collectSessionPullRequests<S extends PullRequestSession>(
+  sessions: readonly S[]
+): SessionPullRequest<S>[] {
+  const owners = new Map<string, S>();
   for (const session of sessions) {
-    for (const { url } of getActedOnPullRequests([
+    for (const { url } of getNamedActedOnPullRequests([
       session.pullRequestArtifacts,
     ])) {
       if (!owners.has(url)) owners.set(url, session);
     }
   }
   // Every folded URL came from some session's own fold above.
-  return getActedOnPullRequests(
+  return getNamedActedOnPullRequests(
     sessions.map(({ pullRequestArtifacts }) => pullRequestArtifacts)
   ).flatMap((pullRequest) => {
     const session = owners.get(pullRequest.url);
@@ -279,7 +404,8 @@ export function samePrompt(
   return (
     left?.kind === right?.kind &&
     left?.text === right?.text &&
-    left?.sessionId === right?.sessionId
+    left?.sessionId === right?.sessionId &&
+    left?.toolCallId === right?.toolCallId
   );
 }
 
@@ -314,6 +440,7 @@ export function sameDroid(left: Droid, right: Droid): boolean {
     left.titlePending === right.titlePending &&
     left.firstMessage === right.firstMessage &&
     left.subagentType === right.subagentType &&
+    left.archived === right.archived &&
     // Parsed from tags on each read, so compared by value.
     isDeepStrictEqual(left.mission, right.mission) &&
     samePullRequest(left.pullRequest, right.pullRequest) &&
@@ -348,7 +475,7 @@ export function scopedToOwner<Owner, Service extends { dispose(): void }>(
 
 /** A droid works, or waits on the user. */
 export function isDroidActive(
-  workingState: DroidWorkingState,
+  workingState: DroidDisplayState,
   prompt: DroidPrompt | null
 ): boolean {
   return workingState !== DroidWorkingState.Idle || prompt !== null;
@@ -370,12 +497,65 @@ export function ranSince(
   );
 }
 
-export function isDroidBusy(droid: Droid): boolean {
+/**
+ * A remote droid's last activity once the activity store wrote `next` for it
+ * from `machineId`, or undefined when that machine's report is gone. A
+ * daemon's notification is dated `now`, since a repeat is activity the
+ * store's change time doesn't show; any other write keeps the store's change
+ * time, so a disconnect or an unload that leaves a report in place is no
+ * activity. A listing or a report that is not current replaces the machine's
+ * report, and an Idle never counts, however it displays: a closing worker and
+ * a reconnect send one.
+ */
+export function nextHeardActivity({
+  heard,
+  machineId,
+  next,
+  source,
+  now,
+}: {
+  heard: HeardActivity | undefined;
+  machineId: string;
+  next: ActivitySnapshot | undefined;
+  source: ActivitySource;
+  now: number;
+}): HeardActivity | undefined {
+  const own = heard?.machineId === machineId ? heard : undefined;
+  if (
+    next === undefined ||
+    next.source === ActivitySource.Listing ||
+    !next.current
+  ) {
+    return own === undefined ? heard : undefined;
+  }
+  if (toTurnState(next.state) === DroidWorkingState.Idle) return heard;
+  if (
+    source === ActivitySource.Notification &&
+    next.source === ActivitySource.Notification
+  ) {
+    return { machineId, at: now };
+  }
+  return { machineId, at: Math.max(own?.at ?? 0, next.changedAtMs) };
+}
+
+/**
+ * Whether a droid runs a turn, or is about to. Waiting on background work
+ * runs none, so it has no turn to steer or stop.
+ */
+export function isDroidInTurn(droid: Droid): boolean {
   return (
     droid.stopping ||
     droid.starting ||
     droid.queuedCount > 0 ||
-    droid.workingState !== DroidWorkingState.Idle
+    toTurnState(droid.workingState) !== DroidWorkingState.Idle
+  );
+}
+
+/** A droid in a turn, or waiting on background work it started. */
+export function isDroidBusy(droid: Droid): boolean {
+  return (
+    isDroidInTurn(droid) ||
+    droid.workingState === DroidIdleActivity.AwaitingBackgroundWork
   );
 }
 
@@ -397,26 +577,30 @@ export function hasConversation(
 const LINE_MARKDOWN_PREFIX = /^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)+/;
 const INLINE_MARKDOWN = /\*\*|__|`/g;
 
-/** What a content block says to a reader: its text, or a sent message. */
+/**
+ * What a content block says to a reader: its text, or a sent message. A
+ * MessageUser post whose call failed reached no one.
+ */
 function blockResponseText(
-  block: FactoryDroidMessage['content'][number]
+  block: FactoryDroidMessage['content'][number],
+  failedCalls: ReadonlySet<string>
 ): string {
   if (block.type === MessageContentBlockType.Text) return block.text;
-  if (
-    block.type === MessageContentBlockType.ToolUse &&
-    block.name === TOOL_LLM_ID_SEND_MESSAGE &&
-    typeof block.input.message === 'string'
-  ) {
-    return block.input.message;
-  }
-  return '';
+  if (block.type !== MessageContentBlockType.ToolUse) return '';
+  const sent =
+    block.name === TOOL_LLM_ID_SEND_MESSAGE
+      ? block.input.message
+      : block.name === TOOL_LLM_ID_MESSAGE_USER && !failedCalls.has(block.id)
+        ? block.input.text
+        : undefined;
+  return typeof sent === 'string' ? sent : '';
 }
 
 /**
  * Reply text as a preview shows it, from its beginning: on one line, lines
  * joined with spaces, without markdown markers.
  */
-export function toPreviewText(text: string): string {
+function toPreviewText(text: string): string {
   return text
     .split('\n')
     .map((line) =>
@@ -430,11 +614,14 @@ export function toPreviewText(text: string): string {
 }
 
 /** The latest text block or sent message of a message, as preview text. */
-function latestResponseText(message: Readonly<FactoryDroidMessage>): string {
+function latestResponseText(
+  message: Readonly<FactoryDroidMessage>,
+  failedCalls: ReadonlySet<string>
+): string {
   for (let index = message.content.length - 1; index >= 0; index -= 1) {
     const block = message.content[index];
     if (!block) continue;
-    const text = toPreviewText(blockResponseText(block));
+    const text = toPreviewText(blockResponseText(block, failedCalls));
     if (text) return text;
   }
   return '';
@@ -534,6 +721,7 @@ export function previewFromMessages(
   // A Script's calls come after it, one message each as it makes them, so
   // the walk reads them before the step that started the Script.
   const scriptsWithCalls = new Set<string>();
+  const failedCalls = new Set<string>();
   const recent: Readonly<FactoryDroidMessage>[] = [];
   const messages = newestFirst[Symbol.iterator]();
   let prompts = 0;
@@ -568,10 +756,19 @@ export function previewFromMessages(
     }
     if (message.role !== MessageRole.Assistant) {
       afterInput ||= isInput(message);
+      // Newest first: a call's result is read before the step that made it.
+      for (const block of message.content) {
+        if (
+          block.type === MessageContentBlockType.ToolResult &&
+          block.isError
+        ) {
+          failedCalls.add(block.toolUseId);
+        }
+      }
       continue;
     }
     if (!shouldBeVisibleToUI(message)) continue;
-    const text = latestResponseText(message);
+    const text = latestResponseText(message, failedCalls);
     if (!text && drawsNoCall(message, isDrawn)) {
       // A hidden Script whose calls the walk already read is still a step of
       // the turn those calls belong to.
@@ -652,16 +849,7 @@ function pendingQuestion(
       block.name === TOOL_LLM_ID_ASK_USER
   );
   if (call?.type !== MessageContentBlockType.ToolUse) return '';
-  const questionnaire: unknown = Reflect.get(call.input, 'questionnaire');
-  if (typeof questionnaire !== 'string') return '';
-  try {
-    return (
-      parseAskUserQuestionnaire(questionnaire).questions[0]?.question ?? ''
-    );
-  } catch {
-    // An invalid questionnaire fails the call, so the droid asks nothing.
-    return '';
-  }
+  return readSavedAskUserQuestions(call.input)[0]?.question ?? '';
 }
 
 /**
@@ -724,12 +912,14 @@ export function permissionPrompt(permission: PendingPermission): DroidPrompt {
 
 function askUserPrompt(request: {
   sessionId: string;
+  toolCallId: string;
   questions: readonly AskUserQuestion[];
 }): DroidPrompt {
   return {
     kind: DroidPromptKind.AskUser,
     text: request.questions[0]?.question ?? '',
     sessionId: request.sessionId,
+    toolCallId: request.toolCallId,
   };
 }
 
@@ -778,26 +968,101 @@ const compareNewestByGroup = compareDroidsByGroup();
 
 /**
  * The prompt a session waits on, in the order the user answers them: a
- * permission, then a question, then a picker.
+ * permission, then a question, then a picker. A queued question set waits on
+ * the user only once the agent is idle, as the daemon counts it.
  */
 export function getPendingDroidPrompt(
   ssm: Pick<
     MultiSessionStateManager,
     | 'getPendingPermissionsForSession'
     | 'getPendingAskUserRequestsForSession'
+    | 'getSessionManager'
     | 'pickOptionsRequests'
   >,
   sessionId: string
 ): DroidPrompt | null {
   const permission = ssm.getPendingPermissionsForSession(sessionId)[0];
   if (permission) return permissionPrompt(permission);
-  const question = ssm.getPendingAskUserRequestsForSession(sessionId)[0];
+  const idle =
+    (ssm.getSessionManager(sessionId)?.getDroidWorkingState() ??
+      DroidWorkingState.Idle) === DroidWorkingState.Idle;
+  const question = ssm
+    .getPendingAskUserRequestsForSession(sessionId)
+    .find((request) => request.blocking !== false || idle);
   if (question) return askUserPrompt(question);
   const picker =
     ssm.pickOptionsRequests.getPendingPickOptionsRequestsForSession(
       sessionId
     )[0];
   return picker ? pickerPrompt(picker) : null;
+}
+
+type PendingPromptReader = Pick<
+  MultiSessionStateManager,
+  'getPendingPermissionsForSession' | 'getPendingAskUserRequestsForSession'
+> & {
+  pickOptionsRequests: Pick<
+    MultiSessionStateManager['pickOptionsRequests'],
+    'getPendingPickOptionsRequestsForSession'
+  >;
+};
+
+/**
+ * The prompts a session waits on, in the order the user answers them:
+ * permissions, then questions, queued sets included, then pickers.
+ */
+export function getPendingDroidPrompts(
+  ssm: PendingPromptReader,
+  sessionId: string
+): PendingDroidPrompt[] {
+  return [
+    ...ssm
+      .getPendingPermissionsForSession(sessionId)
+      .map((request): PendingDroidPrompt => ({
+        kind: PendingDroidPromptKind.Permission,
+        request,
+      })),
+    ...ssm
+      .getPendingAskUserRequestsForSession(sessionId)
+      .map((request): PendingDroidPrompt => ({
+        kind: PendingDroidPromptKind.AskUser,
+        request,
+      })),
+    ...ssm.pickOptionsRequests
+      .getPendingPickOptionsRequestsForSession(sessionId)
+      .map((request): PendingDroidPrompt => ({
+        kind: PendingDroidPromptKind.Picker,
+        request,
+      })),
+  ];
+}
+
+type PendingPromptLookup = {
+  permissionRequests: Pick<
+    MultiSessionStateManager['permissionRequests'],
+    'getPendingPermission'
+  >;
+  askUserRequests: Pick<
+    MultiSessionStateManager['askUserRequests'],
+    'getPendingAskUserRequest'
+  >;
+  pickOptionsRequests: Pick<
+    MultiSessionStateManager['pickOptionsRequests'],
+    'getPendingPickOptionsRequest'
+  >;
+};
+
+/** Whether the daemon still holds a prompt, whichever session it is for. */
+export function isDroidPromptPending(
+  ssm: PendingPromptLookup,
+  requestId: string
+): boolean {
+  return (
+    ssm.permissionRequests.getPendingPermission(requestId) !== undefined ||
+    ssm.askUserRequests.getPendingAskUserRequest(requestId) !== undefined ||
+    ssm.pickOptionsRequests.getPendingPickOptionsRequest(requestId) !==
+      undefined
+  );
 }
 
 interface DroidTreeContext {
@@ -832,10 +1097,11 @@ function buildNode(droid: Droid, context: DroidTreeContext): DroidNode {
     ? undefined
     : children.find((child) => child.prompt !== null);
   const prompt = self.prompt ?? promptChild?.prompt ?? null;
-  // An unreachable droid's last prompt or status can't be acted on.
-  const group =
-    droid.startFailure ||
-    (context.unreachableMachines.has(droid.machineId) && !droid.starting)
+  // An archived or unreachable droid's last prompt or status can't be acted on.
+  const group = droid.archived
+    ? DroidGroup.Archived
+    : droid.startFailure ||
+        (context.unreachableMachines.has(droid.machineId) && !droid.starting)
       ? DroidGroup.Unavailable
       : prompt
         ? DroidGroup.NeedsAttention
@@ -869,9 +1135,9 @@ const byJoinOrdinal = (left: Droid, right: Droid): number =>
  * up: a waiting subagent puts its parent in Needs attention, a working one
  * keeps its parent in Working. Subagents list in group order, most recent
  * activity first within each. Subagents whose parent is not listed are
- * dropped. Droids that didn't start or run on `unreachableMachines` are
- * Unavailable; those on `pausedMachines` are idle until their machine wakes,
- * unless they wait on the user.
+ * dropped. Archived mission agents are Archived; droids that didn't start and
+ * droids on `unreachableMachines` are Unavailable; those on `pausedMachines`
+ * are idle until their machine wakes, unless they wait on the user.
  */
 export function buildDroidTree(
   droids: readonly Droid[],
@@ -960,6 +1226,7 @@ export function countDroidGroups(
     [DroidGroup.Working]: 0,
     [DroidGroup.Ready]: 0,
     [DroidGroup.Unavailable]: 0,
+    [DroidGroup.Archived]: 0,
   };
   for (const node of nodes) counts[node.group] += 1;
   return counts;
@@ -1033,7 +1300,7 @@ export function getRemoteDaemonMachineId(
     : machineId;
 }
 
-/** The kind of machine a call goes to, for {@link logRemoteCall}. */
+/** The kind of machine `machineId` names; an unlisted one, such as a template computer, is a Droid computer. */
 export function getRemoteCallMachineKind(
   machineId: string,
   machines: readonly MachineEntry[]
@@ -1091,7 +1358,7 @@ export function getListedPromptKind({
 }: {
   pendingPermissions: number | undefined;
   pendingQuestions: number | undefined;
-  workingState: DroidWorkingState;
+  workingState: DroidDisplayState;
 }): DroidPromptKind | null {
   if ((pendingPermissions ?? 0) > 0) return DroidPromptKind.Permission;
   if ((pendingQuestions ?? 0) > 0) return DroidPromptKind.AskUser;

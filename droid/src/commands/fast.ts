@@ -1,7 +1,9 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { getBaseVariant, getFastVariant, getModel } from '@factory/utils/llm';
+import { resolveHardDeprecatedModelFallbackCore } from '@factory/utils/models';
 
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { SlashCommand, CommandContext, CommandResult } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import {
@@ -10,7 +12,6 @@ import {
 } from '@/models/availability';
 import { getTuiModelConfig } from '@/models/config';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 
 function notify(
@@ -23,21 +24,43 @@ function notify(
   });
 }
 
-function getRetiredFastModeMessage(modelId: string): string | undefined {
+async function getRetiredFastModeMessage(
+  modelId: string
+): Promise<string | undefined> {
   try {
-    const config = getModel(modelId);
-    const hardDeprecation = config.deprecation?.hard;
-    if (
-      !hardDeprecation ||
-      (hardDeprecation.featureFlag && !getFlag(hardDeprecation.featureFlag))
-    ) {
+    const resolution = resolveHardDeprecatedModelFallbackCore(modelId, {
+      getFlag,
+      isCandidateAllowed: isModelAllowed,
+    });
+    if (!resolution) {
       return undefined;
     }
+
+    const config = getModel(modelId);
     if (!config.baseVariant) {
       return undefined;
     }
 
     const baseConfig = getModel(config.baseVariant);
+    const fallbackModelId = resolution.fallbackModelId;
+    const fallbackConfig = fallbackModelId
+      ? getModel(fallbackModelId)
+      : undefined;
+    const fastFallbackName =
+      fallbackModelId &&
+      fallbackConfig?.baseVariant &&
+      (await isModelFeatureFlagEnabled(fallbackModelId))
+        ? fallbackConfig.shortName
+        : undefined;
+
+    if (fastFallbackName) {
+      return [
+        `${config.shortName} has been retired.`,
+        `${baseConfig.shortName} remains available.`,
+        `Use /model to switch to ${fastFallbackName}.`,
+      ].join(' ');
+    }
+
     return [
       `${config.shortName} has been retired.`,
       `${baseConfig.shortName} remains available; use a newer fast mode model if you need fast mode.`,
@@ -67,8 +90,7 @@ export const fastCommand: SlashCommand = {
     }
 
     // Read current model from SSM/SessionStore (source of truth in daemon mode)
-    const sessionService = getSessionService();
-    const sessionId = sessionService.getCurrentSessionId();
+    const sessionId = getCommandSessionId(context);
     const adapter = getTuiDaemonAdapter();
     const ssm = adapter.getSessionStateManager();
     const defaultStore = ssm.getDefaultSettingsStore();
@@ -121,7 +143,7 @@ export const fastCommand: SlashCommand = {
     }
 
     const retiredFastModeMessage = isOn
-      ? getRetiredFastModeMessage(targetModel)
+      ? await getRetiredFastModeMessage(targetModel)
       : undefined;
     if (retiredFastModeMessage) {
       notify(addEphemeralSystemMessage, retiredFastModeMessage);
@@ -149,14 +171,9 @@ export const fastCommand: SlashCommand = {
       return { handled: true };
     }
 
-    try {
-      // Propagate model change to daemon and await completion
-      // This updates SSM/SessionStore, which is the source of truth
-      await context.updateSettings?.({ modelId: targetModel });
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : 'Failed to switch model';
-      notify(addEphemeralSystemMessage, message);
+    // Propagate model change to daemon and await completion
+    // This updates SSM/SessionStore, which is the source of truth
+    if ((await context.updateSettings?.({ modelId: targetModel })) === false) {
       return { handled: true };
     }
 

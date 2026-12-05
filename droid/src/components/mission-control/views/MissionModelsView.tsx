@@ -3,7 +3,7 @@
  */
 
 import { Box, Text } from 'ink';
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useMenuListSelection } from '@/components/common/menuListSelection';
@@ -23,6 +23,7 @@ import {
   getReasoningEffortDisplayName,
   getTuiModelConfig,
 } from '@/models/config';
+import { getSettingsUpdateErrorMessage } from '@/services/daemon/daemonErrorMessages';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { resolveMissionSettingsSnapshot } from '@/services/mission/missionSettingsSnapshot';
 import { getSessionService } from '@/services/SessionService';
@@ -119,6 +120,7 @@ export function MissionModelsView({
       item.type === 'model' ? `model:${item.id}` : `toggle:${item.id}`,
   });
   const missionDefaults = useMissionDefaultModelSettings();
+  const [saveError, setSaveError] = useState<string>();
 
   const effectiveMissionSettings = resolveMissionSettingsSnapshot(
     missionDefaults,
@@ -144,13 +146,20 @@ export function MissionModelsView({
     const activeSessionId = getSessionService().getCurrentSessionId();
     if (!activeSessionId) return;
 
-    void getTuiDaemonAdapter().updateSessionSettings({
-      sessionId: activeSessionId,
-      missionSettings:
-        item.id === 'skipScrutiny'
-          ? { skipScrutiny: !skipScrutiny }
-          : { skipUserTesting: !skipUserTesting },
-    });
+    setSaveError(undefined);
+    void (async () => {
+      try {
+        await getTuiDaemonAdapter().updateSessionSettings({
+          sessionId: activeSessionId,
+          missionSettings:
+            item.id === 'skipScrutiny'
+              ? { skipScrutiny: !skipScrutiny }
+              : { skipUserTesting: !skipUserTesting },
+        });
+      } catch (error) {
+        setSaveError(getSettingsUpdateErrorMessage(error));
+      }
+    })();
   }, [onNavigate, items, selectedIndex, skipScrutiny, skipUserTesting]);
 
   // Arrows drive the canonical selection via handleArrow (guarded against
@@ -283,6 +292,7 @@ export function MissionModelsView({
           );
         })}
       </Box>
+      {saveError && <Text color={MC_COLORS.fail}>{saveError}</Text>}
     </Box>
   );
 }

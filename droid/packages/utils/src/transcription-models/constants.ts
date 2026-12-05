@@ -18,6 +18,32 @@ import type { InferenceRegion } from '@factory/common/shared';
 export const DEFAULT_TRANSCRIPTION_MODEL_ID: TranscriptionModelId =
   TranscriptionModelId.GptTranscribe;
 
+export const SUPPORTED_AUDIO_MIME_TYPES: ReadonlySet<string> = new Set([
+  'audio/flac',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mpga',
+  'audio/m4a',
+  'audio/ogg',
+  'audio/wav',
+  'audio/webm',
+  'video/mp4',
+  'video/webm',
+]);
+
+export const SUPPORTED_AUDIO_EXTENSIONS: readonly string[] = [
+  '.flac',
+  '.mp3',
+  '.mp4',
+  '.mpeg',
+  '.mpga',
+  '.m4a',
+  '.ogg',
+  '.wav',
+  '.webm',
+];
+
 /**
  * Inference regions each provider may serve. OpenAI transcription goes through
  * the same regional OpenAI hosts as chat, so it follows the chat OpenAI regions.

@@ -1,10 +1,12 @@
 import { ToolExecutionErrorType } from '@factory/common/session';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import { validateToolParameters } from '@factory/droid-core/tools/utils';
+import { UPDATE_SANDBOX_ENVIRONMENT_OPERATION_ID } from '@factory/droid-sdk-core/protocol/tools';
 import { ToolAbortError } from '@factory/logging/errors';
 
 import { getI18n } from '@/i18n';
-import { chatSettingsCatalogService } from '@/services/ChatSettingsCatalogService';
+import { getChatSettingsCatalogService } from '@/services/ChatSettingsCatalogService';
+import { SETTINGS_UNAVAILABLE_LLM_ERROR } from '@/services/constants';
 import type {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -33,14 +35,13 @@ export class StageSettingsChangesCliExecutor implements ClientToolExecutor<
       throw new ToolAbortError();
     }
 
-    const catalog = chatSettingsCatalogService.get();
+    const catalog = getChatSettingsCatalogService().get();
     if (catalog.length === 0) {
       yield {
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError:
-          'Desktop settings operations are not available for this turn.',
+        llmError: SETTINGS_UNAVAILABLE_LLM_ERROR,
         userError: getI18n().t(
           'errors:stageSettingsChanges.unavailableForTurn',
           {
@@ -53,6 +54,9 @@ export class StageSettingsChangesCliExecutor implements ClientToolExecutor<
 
     const accepted: StageSettingsChangesToolResult['accepted'] = [];
     const rejected: StageSettingsChangesToolResult['rejected'] = [];
+    const sandboxEnvironmentUpdateCount = parameters.changes.filter(
+      (change) => change.operationId === UPDATE_SANDBOX_ENVIRONMENT_OPERATION_ID
+    ).length;
 
     for (const [index, change] of parameters.changes.entries()) {
       const operation = catalog.find(
@@ -66,9 +70,22 @@ export class StageSettingsChangesCliExecutor implements ClientToolExecutor<
             'errors:stageSettingsChanges.operationUnavailable',
             {
               defaultValue:
-                'This operation is not available for the current user.',
+                'This operation is not available. Call ListSettings for the available operations.',
             }
           ),
+        });
+        continue;
+      }
+
+      if (
+        change.operationId === UPDATE_SANDBOX_ENVIRONMENT_OPERATION_ID &&
+        sandboxEnvironmentUpdateCount > 1
+      ) {
+        rejected.push({
+          index,
+          operationId: change.operationId,
+          reason:
+            'Combine all Environment setup script updates into a single change entry.',
         });
         continue;
       }
@@ -94,14 +111,33 @@ export class StageSettingsChangesCliExecutor implements ClientToolExecutor<
       accepted.push({ index, operationId: change.operationId });
     }
 
-    yield {
-      type: DraftToolFeedbackType.Result,
-      isError: false,
-      value: {
-        status: 'staged',
-        accepted,
-        rejected,
-      },
+    const value: StageSettingsChangesToolResult = {
+      status: 'staged',
+      accepted,
+      rejected,
     };
+    if (accepted.length === 0) {
+      yield {
+        type: DraftToolFeedbackType.Result,
+        isError: true,
+        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+        // ToolExecutor drops an object `value` from error results, so the
+        // reasons must be in the text for the model to correct the call.
+        llmError: [
+          'No settings changes were staged; every change was rejected:',
+          ...rejected.map(
+            ({ index, operationId, reason }) =>
+              `- changes[${index}] ${operationId}: ${reason}`
+          ),
+        ].join('\n'),
+        userError: getI18n().t('errors:stageSettingsChanges.allRejected', {
+          defaultValue: 'No settings changes could be staged.',
+        }),
+        value,
+      };
+      return;
+    }
+
+    yield { type: DraftToolFeedbackType.Result, isError: false, value };
   }
 }

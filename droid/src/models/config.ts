@@ -1,11 +1,16 @@
 import { TuiModelConfig } from '@factory/common/cli';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
-import { isCliModelDisplayName } from '@factory/utils/llm';
+import {
+  isCliModelDisplayName,
+  predictSelectionSwitchEffects,
+} from '@factory/utils/llm';
 
 import { getI18n } from '@/i18n';
 import { getDefaultModelId } from '@/models/availability';
 import { resolveTuiModelConfig } from '@/models/tuiModelConfig';
 import { getSettingsService } from '@/services/SettingsService';
+
+import type { ReasoningEffortRules } from '@factory/utils/models/policy';
 
 const REASONING_EFFORT_DISPLAY_NAME_KEYS: Record<ReasoningEffort, string> = {
   [ReasoningEffort.None]: 'common:reasoningEffort.dynamic',
@@ -19,6 +24,20 @@ const REASONING_EFFORT_DISPLAY_NAME_KEYS: Record<ReasoningEffort, string> = {
   [ReasoningEffort.Max]: 'common:reasoningEffort.max',
 };
 
+function resolveTuiModelForSettings(
+  model: string,
+  getPolicy: (() => ReasoningEffortRules) | undefined
+): TuiModelConfig {
+  return resolveTuiModelConfig(model, {
+    getCustomModels: () => getSettingsService().getCustomModels(),
+    // Arrow-wrapped so the availability binding is only *accessed* on the
+    // unknown-model path — matching the historical lazy read and keeping
+    // partial `@/models/availability` test mocks safe.
+    getDefaultModelId: () => getDefaultModelId(),
+    getPolicy,
+  });
+}
+
 /**
  * Get the configuration for a TUI model.
  *
@@ -29,17 +48,41 @@ const REASONING_EFFORT_DISPLAY_NAME_KEYS: Record<ReasoningEffort, string> = {
  * (alias canonicalization, registry-only shield/image models, and the
  * `isUnknownFallback` default; FAC-16834, FAC-19043, FAC-19594).
  *
+ * Reasoning levels the organization disabled for the model are listed in
+ * `disabledReasoningEfforts`, and `defaultReasoningEffort` is then a level
+ * that is still allowed.
+ *
  * @param model The model option to get configuration for
  * @returns The model configuration object
  */
 export function getTuiModelConfig(model: string): TuiModelConfig {
-  return resolveTuiModelConfig(model, {
-    getCustomModels: () => getSettingsService().getCustomModels(),
-    // Arrow-wrapped so the availability binding is only *accessed* on the
-    // unknown-model path — matching the historical lazy read and keeping
-    // partial `@/models/availability` test mocks safe.
-    getDefaultModelId: () => getDefaultModelId(),
-  });
+  return resolveTuiModelForSettings(model, () =>
+    getSettingsService().getModelPolicy()
+  );
+}
+
+/**
+ * {@link getTuiModelConfig} without the organization's disabled reasoning
+ * levels marked: for a capability-only clamp, or a row another machine's
+ * daemon did not report, to which this machine's policy does not apply.
+ */
+export function getTuiModelCapabilityConfig(model: string): TuiModelConfig {
+  return resolveTuiModelForSettings(model, undefined);
+}
+
+/**
+ * {@link predictSelectionSwitchEffects} for a switch in this CLI, where the
+ * settings name the API each custom model is configured with.
+ */
+export function predictModelSwitchEffects(
+  currentModelId: string,
+  newModelId: string
+): ReturnType<typeof predictSelectionSwitchEffects> {
+  return predictSelectionSwitchEffects(
+    currentModelId,
+    newModelId,
+    (modelId) => getTuiModelConfig(modelId).modelProvider
+  );
 }
 
 export function getTuiModelDisplayInfo(model: string) {

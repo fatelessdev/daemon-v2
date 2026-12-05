@@ -10,6 +10,7 @@ import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
   getSessionController,
   resetSessionController,
+  type CreateSessionParams,
   type SessionSettings,
   type ModelSwitchResult,
   type McpOperationResult,
@@ -19,10 +20,17 @@ import {
   subscribeToMultipleAgentEvents,
 } from '@/events/AgentEventBus';
 
+import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+
 // eslint-disable-next-line factory/types-file-organization -- PLT-76: migrated from file-level disable
 export interface UseAgentSessionOptions {
   /** If true, resets the SessionController singleton */
   reset?: boolean;
+  /**
+   * Hears each session id in the tick that publishes it, before the render
+   * that shows it.
+   */
+  onSessionId?: (sessionId: string) => void;
 }
 
 // eslint-disable-next-line factory/types-file-organization -- PLT-76: migrated from file-level disable
@@ -35,9 +43,8 @@ export interface UseAgentSessionReturn {
 
   // Session actions
   createSession: (
-    params?: Parameters<
-      ReturnType<typeof getSessionController>['createSession']
-    >[0]
+    params: CreateSessionParams &
+      Required<Pick<CreateSessionParams, 'startCause'>>
   ) => Promise<string>;
   loadSession: (
     params: Parameters<
@@ -62,6 +69,11 @@ export interface UseAgentSessionReturn {
       ReturnType<typeof getSessionController>['switchSpecModeModel']
     >[1]
   ) => Promise<ModelSwitchResult>;
+  /** Enter Fusion; throws when the session cannot use it. */
+  applyFusionSelection: (
+    reasoningEffort?: ReasoningEffort
+  ) => Promise<ModelSwitchResult>;
+  leaveFusion: () => void;
 
   // State actions
   setWorkingState: (state: DroidWorkingState) => void;
@@ -96,6 +108,8 @@ export function useAgentSession(
   options: UseAgentSessionOptions = {}
 ): UseAgentSessionReturn {
   const { reset = false } = options;
+  const onSessionIdRef = useRef(options.onSessionId);
+  onSessionIdRef.current = options.onSessionId;
 
   // Get or create the singleton controller
   const controllerRef = useRef<ReturnType<typeof getSessionController> | null>(
@@ -120,6 +134,14 @@ export function useAgentSession(
     controller.getSettings()
   );
 
+  // The controller emits SessionCreated or SessionLoaded before a call that
+  // changes the session returns, so the two handlers below are the only
+  // places that publish its id.
+  const publishSessionId = useCallback((id: string) => {
+    onSessionIdRef.current?.(id);
+    setSessionId(id);
+  }, []);
+
   // Subscribe to session controller events via AgentEventBus
   useEffect(() => {
     const unsubscribe = subscribeToMultipleAgentEvents({
@@ -130,23 +152,22 @@ export function useAgentSession(
         setWorkingStateLocal(payload.state);
       },
       [AgentEvent.SessionCreated]: (payload) => {
-        setSessionId(payload.sessionId);
+        publishSessionId(payload.sessionId);
         setSettings(controller.getSettings());
       },
       [AgentEvent.SessionLoaded]: (payload) => {
-        setSessionId(payload.sessionId);
+        publishSessionId(payload.sessionId);
         setSettings(payload.settings);
       },
     });
 
     return unsubscribe;
-  }, [controller]);
+  }, [controller, publishSessionId]);
 
   // Session actions
   const createSession = useCallback(
-    async (params?: Parameters<typeof controller.createSession>[0]) => {
+    async (params: Parameters<UseAgentSessionReturn['createSession']>[0]) => {
       const newSessionId = await controller.createSession(params);
-      setSessionId(newSessionId);
       setSettings(controller.getSettings());
       setWorkingStateLocal(controller.getWorkingState());
       return newSessionId;
@@ -157,7 +178,6 @@ export function useAgentSession(
   const loadSession = useCallback(
     async (params: Parameters<typeof controller.loadSession>[0]) => {
       const result = await controller.loadSession(params);
-      setSessionId(result.sessionId);
       setSettings(controller.getSettings());
       setWorkingStateLocal(controller.getWorkingState());
       return result;
@@ -169,7 +189,6 @@ export function useAgentSession(
     (...args: Parameters<typeof controller.reloadRemoteSession>) => {
       const result = controller.reloadRemoteSession(...args);
       if (result) {
-        setSessionId(result.sessionId);
         setSettings(controller.getSettings());
         setWorkingStateLocal(controller.getWorkingState());
       }
@@ -217,6 +236,22 @@ export function useAgentSession(
     [controller]
   );
 
+  const applyFusionSelection = useCallback(
+    async (reasoningEffort?: ReasoningEffort) => {
+      const result = await controller.applyFusionSelection(reasoningEffort);
+      if (result.success) {
+        setSettings(controller.getSettings());
+      }
+      return result;
+    },
+    [controller]
+  );
+
+  const leaveFusion = useCallback(() => {
+    controller.leaveFusion();
+    setSettings(controller.getSettings());
+  }, [controller]);
+
   // State actions
   const setWorkingState = useCallback(
     (state: DroidWorkingState) => {
@@ -261,6 +296,8 @@ export function useAgentSession(
       applySettings,
       switchModel,
       switchSpecModeModel,
+      applyFusionSelection,
+      leaveFusion,
 
       // State actions
       setWorkingState,
@@ -281,6 +318,8 @@ export function useAgentSession(
       applySettings,
       switchModel,
       switchSpecModeModel,
+      applyFusionSelection,
+      leaveFusion,
       setWorkingState,
       toggleMcpServer,
       authenticateMcpServer,

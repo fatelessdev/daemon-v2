@@ -1,58 +1,300 @@
 import {
+  MISSION_AGENT_COMPUTER_NAME_PREFIX,
+  MissionV2SessionKind,
+  MissionV2SessionTagMetadataSchema,
+} from '@factory/common/session';
+import {
   MISSION_MACHINE_DESCRIPTION_MAX_LENGTH,
   MISSION_MACHINE_LABEL_MAX_LENGTH,
   MISSION_ORCHESTRATOR_MACHINE_LABEL,
+  MissionMachineRemovalMode,
   MissionMachineTargetKind,
-} from '@factory/common/session';
+  MissionRemoteMachineTargetInputSchema,
+  missionMachineListingKey,
+  missionMachineTargetKey,
+  normalizeMissionMachineLabel,
+  parseMissionV2SessionTag,
+  withMissionMachineSize,
+} from '@factory/droid-sdk-core/protocol/session';
 
+import { CONNECTED_MODEL_PROVIDERS } from '../models/connectedProviders';
+import { getCustomModelProviderId } from '../models/customModels';
 import {
   EMPTY_MISSION_MACHINE_SNAPSHOT,
   ORCHESTRATOR_TEMPLATE_NOTE,
 } from './constants';
-import { MissionAgentMachinesKind, MissionMachinesPhrase } from './enums';
-import { assertNever } from '../errors';
+import {
+  MissionAgentMachinesKind,
+  MissionMachineDescriptionIssue,
+  MissionMachineRemovalStanding,
+  MissionMachinesPhrase,
+} from './enums';
 
 import type {
   MissionAgentMachinesSummary,
   MissionMachineOption,
+  MissionMachineRemovalStatus,
   MissionMachineSnapshot,
   MissionMachinesDescription,
   MissionMachinesPhraser,
 } from './types';
-import type { UserMissionDefaultSettings } from '@factory/common/api/user';
 import type {
   MissionMachine,
+  MissionMachineComputerSize,
   MissionMachineTarget,
-} from '@factory/common/session';
+  MissionRemoteMachineTarget,
+  SessionTag,
+} from '@factory/droid-sdk-core/protocol/session';
+import type { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 
-/** Labels are derived from machine names and model-typed at spawn; compare loosely. */
-export function normalizeMissionMachineLabel(label: string): string {
-  return label.trim().toLowerCase();
+/**
+ * SpawnAgent records template provenance on the agent, so it survives a
+ * renamed or unavailable Computer. Pointer-only registrations use the legacy
+ * agent-owned computer name; a shared template-created computer is not enough.
+ */
+export function getMissionAgentTemplateId({
+  sessionId,
+  tags,
+  computer,
+}: {
+  sessionId: string;
+  tags?: readonly SessionTag[];
+  computer?: { name: string; templateId?: string | null } | null;
+}): string | undefined {
+  const identity = parseMissionV2SessionTag(
+    tags,
+    MissionV2SessionTagMetadataSchema
+  );
+  const taggedTemplateId =
+    identity?.kind === MissionV2SessionKind.Agent
+      ? identity.templateId
+      : undefined;
+  return (
+    taggedTemplateId ??
+    (computer?.name === `${MISSION_AGENT_COMPUTER_NAME_PREFIX}${sessionId}`
+      ? (computer.templateId ?? undefined)
+      : undefined)
+  );
+}
+
+/** The label of the machine SpawnAgent stamped on the agent's tag, if any. */
+export function getMissionAgentMachineLabel(
+  tags: readonly SessionTag[] | undefined
+): string | undefined {
+  const identity = parseMissionV2SessionTag(
+    tags,
+    MissionV2SessionTagMetadataSchema
+  );
+  return identity?.kind === MissionV2SessionKind.Agent
+    ? identity.machineLabel
+    : undefined;
 }
 
 /** The mission machine `label` names, matched the way labels are compared everywhere else. */
-export function findMissionMachine(
-  machines: readonly MissionMachine[],
+export function findMissionMachine<T extends Pick<MissionMachine, 'label'>>(
+  machines: readonly T[],
   label: string
-): MissionMachine | undefined {
+): T | undefined {
   const wanted = normalizeMissionMachineLabel(label);
   return machines.find(
     (machine) => normalizeMissionMachineLabel(machine.label) === wanted
   );
 }
 
-/** Stable identity of a target, for dedupe and picker item ids. */
-export function missionMachineTargetKey(target: MissionMachineTarget): string {
-  switch (target.kind) {
-    case MissionMachineTargetKind.Local:
-      return 'local';
-    case MissionMachineTargetKind.Computer:
-      return `computer:${target.computerId}`;
-    case MissionMachineTargetKind.Template:
-      return `template:${target.templateId}`;
-    default:
-      return assertNever(target);
+/**
+ * Whether a lead's active machine list offers SpawnAgent a machine other than
+ * this one. Removed machines don't count: an agent can't be placed on them.
+ */
+export function hasSelectableMissionMachines(
+  machines: readonly { target: { kind: string } }[] | undefined
+): boolean {
+  return (machines ?? []).some(
+    (machine) => machine.target.kind !== MissionMachineTargetKind.Local
+  );
+}
+
+/** Whether `machine` is a template, which starts a fresh computer for each agent. */
+export function isMissionTemplateMachine(
+  machine: Pick<MissionMachine, 'target'>
+): boolean {
+  return machine.target.kind === MissionMachineTargetKind.Template;
+}
+
+/**
+ * Whether `target` is a machine other than the orchestrator's: a template
+ * provisions a fresh computer, and any computer but the one the orchestrator
+ * runs on is another machine.
+ */
+export function isMissionMachineElsewhere(
+  target: MissionMachineTarget,
+  orchestratorComputerId: string | undefined
+): boolean {
+  return (
+    target.kind === MissionMachineTargetKind.Template ||
+    (target.kind === MissionMachineTargetKind.Computer &&
+      target.computerId !== orchestratorComputerId)
+  );
+}
+
+/**
+ * Whether a custom model resolves on every machine of the user: connection
+ * sync writes each connected account's provider under its canonical id, so
+ * only that id's rows exist on a fresh machine. A provider entry the user
+ * wrote under another id leases the same credential but exists only where
+ * that entry does.
+ */
+function isPortableConnectedModel(model: {
+  id: string;
+  credentialSource?: CustomModelCredentialSource;
+}): boolean {
+  if (model.credentialSource === undefined) return false;
+  const providerId = getCustomModelProviderId(model.id);
+  return CONNECTED_MODEL_PROVIDERS.some(
+    (provider) =>
+      provider.credentialSource === model.credentialSource &&
+      provider.providerType === providerId
+  );
+}
+
+/**
+ * Whether a workstream's agents may be offered a custom model from the
+ * orchestrator's catalog. An organization's model and one leased from an
+ * account the user connected resolve on every machine the user's agents run
+ * on. Any other custom model is configured in the orchestrator machine's own
+ * settings, so it is offered only while no agent can start elsewhere: another
+ * machine lacks its configuration and would fail the agent's first model call.
+ */
+export function isCustomModelOfferedToMissionAgents({
+  model,
+  isOrganizationModel,
+  machines,
+  orchestratorComputerId,
+}: {
+  model: { id: string; credentialSource?: CustomModelCredentialSource };
+  isOrganizationModel: boolean;
+  machines: readonly MissionMachine[];
+  /** Absent when the orchestrator runs on a device with no computer record. */
+  orchestratorComputerId: string | undefined;
+}): boolean {
+  return (
+    isOrganizationModel ||
+    isPortableConnectedModel(model) ||
+    !machines.some(({ target }) =>
+      isMissionMachineElsewhere(target, orchestratorComputerId)
+    )
+  );
+}
+
+/** A listed or removed machine's target as this version reads it, with its keys. */
+function readMissionRemoteMachineTarget(
+  target: unknown
+):
+  | { key: string; targetKey: string; target: MissionRemoteMachineTarget }
+  | undefined {
+  const parsed = MissionRemoteMachineTargetInputSchema.safeParse(target);
+  if (!parsed.success) return undefined;
+  return {
+    key: missionMachineListingKey(parsed.data),
+    targetKey: missionMachineTargetKey(parsed.data),
+    target: parsed.data,
+  };
+}
+
+/** Whether this version enforces a removal recorded with `mode`; others stay inert. */
+export function isEnforceableMissionMachineRemovalMode(
+  mode: string
+): mode is MissionMachineRemovalMode {
+  return (
+    mode === MissionMachineRemovalMode.StopNow ||
+    mode === MissionMachineRemovalMode.WindDown
+  );
+}
+
+/** A label for a target, matched as SpawnAgent stamps it on agents. */
+function labelKeyOf(label: unknown, targetKey: string): string | undefined {
+  return typeof label === 'string'
+    ? `${normalizeMissionMachineLabel(label)}\0${targetKey}`
+    : undefined;
+}
+
+/**
+ * Each removal record, in order, with where it stands. A machine is a target
+ * at an exact size: an environment unsized and the same environment at a
+ * size are two machines. A machine listed again, at its size or under its
+ * label for its target, cancels all its removals. Otherwise removals are
+ * recorded in order, so a machine's latest one governs it, whatever its
+ * mode, and earlier ones are superseded. Enforcement, the machines notice,
+ * the removal wake and taking a label back all read records through this.
+ *
+ * `byTarget` reads as versions before labels were stamped on agents did,
+ * for an agent that can't tell two sizes of its environment apart: a
+ * target's latest removal governs it until any machine lists the target.
+ */
+export function getMissionMachineRemovalStandings<
+  Removal extends { target?: unknown; label?: unknown },
+>(
+  state: {
+    machines?: readonly { label: string; target: unknown }[];
+    removedMachines?: readonly Removal[];
+  },
+  { byTarget = false }: { byTarget?: boolean } = {}
+): MissionMachineRemovalStatus<Removal>[] {
+  const listed = new Map<string, string>();
+  for (const machine of state.machines ?? []) {
+    const read = readMissionRemoteMachineTarget(machine.target);
+    if (!read) continue;
+    listed.set(byTarget ? read.targetKey : read.key, machine.label);
+    const labelKey = labelKeyOf(machine.label, read.targetKey);
+    if (!byTarget && labelKey) listed.set(labelKey, machine.label);
   }
+  const removals = state.removedMachines ?? [];
+  const reads = removals.map((removal) =>
+    readMissionRemoteMachineTarget(removal.target)
+  );
+  const keyOf = (read: NonNullable<(typeof reads)[number]>) =>
+    byTarget ? read.targetKey : read.key;
+  const latestIndex = new Map<string, number>();
+  reads.forEach((read, index) => {
+    if (read) latestIndex.set(keyOf(read), index);
+  });
+  return removals.map(
+    (removal, index): MissionMachineRemovalStatus<Removal> => {
+      const read = reads[index];
+      if (!read) {
+        return { standing: MissionMachineRemovalStanding.Unreadable, removal };
+      }
+      const key = keyOf(read);
+      const labelKey = byTarget
+        ? undefined
+        : labelKeyOf(removal.label, read.targetKey);
+      const listedAs =
+        listed.get(key) ??
+        (labelKey === undefined ? undefined : listed.get(labelKey));
+      const found = { removal, key, target: read.target };
+      if (listedAs !== undefined) {
+        return {
+          standing: MissionMachineRemovalStanding.Relisted,
+          ...found,
+          listedAs,
+        };
+      }
+      return {
+        standing:
+          latestIndex.get(key) === index
+            ? MissionMachineRemovalStanding.InForce
+            : MissionMachineRemovalStanding.Superseded,
+        ...found,
+      };
+    }
+  );
+}
+/** The stored size of an environment machine; undefined for any other target. */
+export function missionMachineSize(
+  target: MissionMachineTarget
+): MissionMachineComputerSize | undefined {
+  return target.kind === MissionMachineTargetKind.Template
+    ? target.size
+    : undefined;
 }
 
 /**
@@ -85,18 +327,35 @@ export function newMissionMachineLabel(
 }
 
 /** A machine the user's Mission Defaults name, before availability is checked. */
-interface MissionMachineEntry {
+interface MissionDefaultsMachineEntry {
   target: MissionMachineTarget;
   description: string;
+  /** Environment machines only; absent: the environment's default size. */
+  size?: MissionMachineComputerSize;
+}
+
+interface MissionMachineEntry extends MissionDefaultsMachineEntry {
   isDefault?: boolean;
 }
 
 /** The optional description as the tag stores it: trimmed, and absent when blank. */
-function missionMachineDescription(
+export function missionMachineDescription(
   description: string
 ): Pick<MissionMachine, 'description'> {
   const trimmed = description.trim();
   return trimmed ? { description: trimmed } : {};
+}
+
+/** Why a user-entered machine description cannot be saved; undefined when it can. */
+export function missionMachineDescriptionIssue(
+  description: string
+): MissionMachineDescriptionIssue | undefined {
+  const trimmed = description.trim();
+  if (!trimmed) return MissionMachineDescriptionIssue.Required;
+  if (trimmed.length > MISSION_MACHINE_DESCRIPTION_MAX_LENGTH) {
+    return MissionMachineDescriptionIssue.TooLong;
+  }
+  return undefined;
 }
 
 /** The user's description of the orchestrator's template, followed by the note, within the tag's limit. */
@@ -114,13 +373,16 @@ function orchestratorTemplateDescription(userDescription = ''): string {
 /**
  * The machine list a mission starts with, minus anything the orchestrator
  * cannot use. Agents may always run on the orchestrator's own machine. The
- * user's default template comes first and stays the default; a template
- * orchestrator's template follows, and becomes the default only when the
- * user's default is unset or unavailable; then their additional machines. A
- * computer or local orchestrator adds nothing beyond itself. Labels are
- * derived from the current machine names, so a rename shows up on the next
- * start. The result is a snapshot; later settings changes leave a running
- * mission alone. Unavailable machines are skipped quietly.
+ * user's default machine comes first and stays the default, unless it is
+ * the orchestrator's own computer, which agents already default to; a
+ * template orchestrator's template follows, and becomes the default only
+ * when the user's default is unset or unavailable; then their additional
+ * machines. A computer or local orchestrator adds nothing beyond itself.
+ * Labels are derived from the current machine names, so a rename shows up on
+ * the next start. The result is a snapshot; later settings changes leave a
+ * running mission alone. Unavailable machines are skipped quietly. An
+ * environment may appear once per computer size, and a sized machine keeps
+ * its size as `target.size`.
  */
 export function buildMissionMachineSnapshot({
   orchestratorTarget,
@@ -133,7 +395,13 @@ export function buildMissionMachineSnapshot({
   /** This device's registered computer, which a local orchestrator also occupies. */
   localComputerId: string | undefined;
   /** The user's Mission Defaults; absent until loaded. */
-  userDefaults: UserMissionDefaultSettings | undefined;
+  userDefaults:
+    | {
+        remoteDelegationEnabled: boolean;
+        defaultMachine?: MissionDefaultsMachineEntry;
+        machines: readonly MissionDefaultsMachineEntry[];
+      }
+    | undefined;
   options: readonly MissionMachineOption[];
 }): MissionMachineSnapshot {
   if (!userDefaults?.remoteDelegationEnabled) {
@@ -170,36 +438,41 @@ export function buildMissionMachineSnapshot({
     );
   };
 
-  const { defaultTemplate } = userDefaults;
-  const defaultEntry: MissionMachineEntry | undefined = defaultTemplate && {
-    target: {
-      kind: MissionMachineTargetKind.Template,
-      templateId: defaultTemplate.templateId,
-    },
-    description: defaultTemplate.description,
+  const { defaultMachine } = userDefaults;
+  const defaultEntry: MissionMachineEntry | undefined = defaultMachine && {
+    ...defaultMachine,
     isDefault: true,
   };
+  const userMachines: readonly MissionMachineEntry[] = userDefaults.machines;
+  const orchestratorTemplateSource =
+    orchestratorTarget?.kind === MissionMachineTargetKind.Template
+      ? [...(defaultEntry ? [defaultEntry] : []), ...userMachines].find(
+          ({ target }) =>
+            missionMachineTargetKey(target) ===
+            missionMachineTargetKey(orchestratorTarget)
+        )
+      : undefined;
+  // A size on the orchestrator's own target, such as an agent profile's,
+  // is the one its computer starts at, so its agents get it too.
+  const orchestratorTemplateSize =
+    orchestratorTarget?.kind === MissionMachineTargetKind.Template
+      ? (orchestratorTarget.size ?? orchestratorTemplateSource?.size)
+      : undefined;
   const orchestratorTemplateEntry: MissionMachineEntry | undefined =
     orchestratorTarget?.kind === MissionMachineTargetKind.Template
       ? {
           target: orchestratorTarget,
           description: orchestratorTemplateDescription(
-            [
-              ...(defaultEntry ? [defaultEntry] : []),
-              ...userDefaults.machines,
-            ].find(
-              ({ target }) =>
-                missionMachineTargetKey(target) ===
-                missionMachineTargetKey(orchestratorTarget)
-            )?.description
+            orchestratorTemplateSource?.description
           ),
+          ...(orchestratorTemplateSize && { size: orchestratorTemplateSize }),
           isDefault: true,
         }
       : undefined;
-  // When the default template is the orchestrator's, the orchestrator's
+  // When the default is the orchestrator's template, the orchestrator's
   // entry stands in for it so the machine is listed once and keeps the note.
-  // Later duplicates are dropped by target below, and only the first
-  // available default wins.
+  // Later duplicates are dropped below (an environment by its size, any
+  // other target by itself), and only the first available default wins.
   const defaultIsOrchestratorTemplate =
     defaultEntry !== undefined &&
     orchestratorTemplateEntry !== undefined &&
@@ -208,15 +481,17 @@ export function buildMissionMachineSnapshot({
   const entries: MissionMachineEntry[] = [
     ...(defaultEntry && !defaultIsOrchestratorTemplate ? [defaultEntry] : []),
     ...(orchestratorTemplateEntry ? [orchestratorTemplateEntry] : []),
-    ...userDefaults.machines,
+    ...userMachines,
   ];
 
   // Without a default, an omitted SpawnAgent target means the orchestrator
   // machine, so the label stays undefined.
   let defaultMachineLabel: string | undefined;
-  for (const { target, description, isDefault } of entries) {
-    const key = missionMachineTargetKey(target);
-    if (orchestratorKeys.has(key) || takenKeys.has(key)) continue;
+  for (const { target, description, size, isDefault } of entries) {
+    const targetKey = missionMachineTargetKey(target);
+    const sized = withMissionMachineSize(target, size);
+    const key = missionMachineListingKey(sized);
+    if (orchestratorKeys.has(targetKey) || takenKeys.has(key)) continue;
     const option = findOption(target);
     if (!option || option.unavailableReason !== undefined) continue;
     const label = newMissionMachineLabel(option.name, takenLabels);
@@ -227,7 +502,7 @@ export function buildMissionMachineSnapshot({
     }
     machines.push({
       label,
-      target,
+      target: sized,
       ...missionMachineDescription(description),
     });
   }
@@ -237,7 +512,7 @@ export function buildMissionMachineSnapshot({
 
 /**
  * Which machines a new mission's agents may use besides the orchestrator's:
- * the user's default template, their other machines, or both. Undefined when
+ * the user's default machine, their other machines, or both. Undefined when
  * the snapshot lists none.
  */
 export function summarizeMissionAgentMachines({

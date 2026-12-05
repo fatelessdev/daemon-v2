@@ -1,6 +1,7 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException } from '@factory/logging';
 
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { defineCommand } from '@/commands/defineCommand';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import type { SessionTreePanePayload } from '@/components/panes/types';
@@ -32,7 +33,7 @@ export const treeCommand: SlashCommand = defineCommand({
     }
 
     const sessionService = getSessionService();
-    const currentSessionId = sessionService.getCurrentSessionId();
+    const currentSessionId = getCommandSessionId(context);
     if (!currentSessionId) {
       addEphemeralSystemMessage(
         getI18n().t('commands:slashMessages.tree.empty'),
@@ -52,7 +53,7 @@ export const treeCommand: SlashCommand = defineCommand({
       const tree = buildSessionTree({ members, currentSessionId });
       if (
         tree.roots.length === 0 ||
-        sessionService.getCurrentSessionId() !== currentSessionId
+        getCommandSessionId(context) !== currentSessionId
       ) {
         addEphemeralSystemMessage(
           getI18n().t('commands:slashMessages.tree.empty'),

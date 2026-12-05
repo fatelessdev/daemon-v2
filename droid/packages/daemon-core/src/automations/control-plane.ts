@@ -145,6 +145,7 @@ export async function createAutomation(
     paused,
     workstreamId,
     creationSource,
+    creationSessionId,
     skills,
     sessionPrivacy,
     tags,
@@ -199,6 +200,7 @@ export async function createAutomation(
       paused,
       workstreamId,
       creationSource,
+      creationSessionId,
       skills,
       sessionPrivacy,
       tags,
@@ -815,10 +817,8 @@ export async function recordInterruptedRun(
   existingRuns.unshift(interruptedRecord);
   skeletonState.runHistory.set(automationId, existingRuns);
 
-  // Clear any "running" state for this automation
-  if (skeletonState.currentRuns.get(automationId) === runId) {
-    skeletonState.currentRuns.delete(automationId);
-  }
+  // Clear any "running" state for this run
+  skeletonState.currentRuns.delete(runId);
 }
 
 // =============================================================================

@@ -50,6 +50,13 @@ export const GRACE_FRAME_BUFFER_MAX_FRAMES = 512;
 export const RELAY_MAX_WS_PAYLOAD_BYTES = 128 * 1024 * 1024;
 
 /**
+ * Bytes a relay socket may hold unsent before Bun drops what is sent to it
+ * (Bun's own default). The relay ends a tunnel whose frame was dropped, so a
+ * reader too slow for its stream sees the tunnel fail instead of losing bytes.
+ */
+export const RELAY_WS_BACKPRESSURE_LIMIT_BYTES = 16 * 1024 * 1024;
+
+/**
  * Backend-side "skip resume" gate. Deliberately tighter than
  * {@link COMPUTER_STALE_MS} so we resume ~2s before the relay would
  * refuse to forward, avoiding a TOCTOU race where the daemon dies
@@ -60,11 +67,28 @@ export const RELAY_MAX_WS_PAYLOAD_BYTES = 128 * 1024 * 1024;
  */
 export const COMPUTER_FRESH_MS = 3_000;
 
+/**
+ * Longest the relay holds a `waitMs` status request open waiting for a
+ * qualifying daemon frame before it answers with the current status. The
+ * caller asks again at once after an empty answer, so a longer hold saves
+ * little, while the caller cannot tell a held request from a stalled one
+ * until the hold is over. Stays well under Bun's default 10 s HTTP idle
+ * timeout, which would otherwise cut a held request off.
+ */
+export const RELAY_STATUS_MAX_WAIT_MS = 3_000;
+
+/**
+ * Longest the relay holds an authorized client connection that asked, with
+ * `awaitComputerMs`, to wait for its computer's daemon to come online. Covers
+ * a typical wake and stays well under the relay's 60 s WebSocket idle timeout.
+ */
+export const RELAY_AUTH_MAX_AWAIT_COMPUTER_MS = 15_000;
+
 /** Subprotocol prefix for relay<->daemon version negotiation (`factory-relay.N`). */
 export const RELAY_SUBPROTOCOL_PREFIX = 'factory-relay';
 
 /** Current subprotocol version. Increment for each new capability. */
-export const RELAY_PROTOCOL_VERSION = 1;
+export const RELAY_PROTOCOL_VERSION = 2;
 
 /**
  * Subprotocol version at which the relay begins initiating ping/pong
@@ -73,6 +97,15 @@ export const RELAY_PROTOCOL_VERSION = 1;
  * daemons stay on the passive {@link COMPUTER_STALE_MS} path.
  */
 export const RELAY_PROTOCOL_VERSION_INITIATE_PING = 1;
+
+/**
+ * Subprotocol version from which a daemon accepts `TunnelStreamAborted` on a
+ * `TunnelClientDisconnected` the relay sends on its own account, after it
+ * dropped one of the tunnel's frames. Below it are daemons whose envelope
+ * schema rejects the code, so they would never close the tunnel's target;
+ * they are sent no code, which closes the target as any other departure does.
+ */
+export const RELAY_PROTOCOL_VERSION_TUNNEL_ABORT = 2;
 
 /**
  * Ping interval shared by both liveness directions: relay->daemon

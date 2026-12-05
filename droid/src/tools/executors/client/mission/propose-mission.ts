@@ -176,6 +176,7 @@ export class ProposeMissionExecutor implements ClientToolExecutor<
           toolName: 'ProposeMission',
           toolInput: { title },
           requestPermissionFn: dependencies.requestPermissionFn,
+          abortSignal: dependencies.abortSignal,
         }
       );
       if (sandboxDenial) {
@@ -215,20 +216,6 @@ export class ProposeMissionExecutor implements ClientToolExecutor<
         }
       }
 
-      await missionFileService.initializeMissionDir();
-
-      // Save the working directory for this mission (workers will spawn here)
-      await missionFileService.writeWorkingDirectory(missionWorkingDirectory);
-
-      if (await missionFileService.readState()) {
-        await missionFileService.updateState({
-          workingDirectory: missionWorkingDirectory,
-        });
-      }
-
-      // Save the proposal to missionDir as mission.md for workers to reference
-      await missionFileService.writeMissionMd(title, proposal);
-
       const missionSettings = sessionService.getMissionSettings();
       const savedMissionSettings = settingsService.getMissionModelSettings();
       const missionSettingsSnapshot = buildMissionSettingsSnapshot({
@@ -245,14 +232,41 @@ export class ProposeMissionExecutor implements ClientToolExecutor<
           ).missionModelSettings,
         },
       });
+      // Resolving the snapshot can wait on an organization refresh, so it
+      // runs ahead of the first write: a Stop that lands meanwhile cancels a
+      // call that has stored nothing.
+      const storeMissionSettings = await sessionService.prepareMissionSettings(
+        missionSessionId,
+        missionSettingsSnapshot
+      );
+      if (dependencies.abortSignal?.aborted) {
+        throw new ToolAbortError();
+      }
+      // No await sits between the check above and this mark, and nothing
+      // below stops for a Stop or waits on the network: a Stop either cancels
+      // a call that has written nothing, or waits for the call's own result,
+      // accepted or failed.
+      dependencies.onSideEffectCommitted?.();
+
+      await missionFileService.initializeMissionDir();
+
+      // Save the working directory for this mission (workers will spawn here)
+      await missionFileService.writeWorkingDirectory(missionWorkingDirectory);
+
+      if (await missionFileService.readState()) {
+        await missionFileService.updateState({
+          workingDirectory: missionWorkingDirectory,
+        });
+      }
+
+      // Save the proposal to missionDir as mission.md for workers to reference
+      await missionFileService.writeMissionMd(title, proposal);
+
       // Always persist the full snapshot at launch so later changes to global
       // mission model defaults do not propagate into this running mission.
       // SessionService also publishes the effective snapshot to the live
       // daemon session so connected clients render the same models immediately.
-      await sessionService.updateMissionSettings(
-        missionSessionId,
-        missionSettingsSnapshot
-      );
+      await storeMissionSettings();
 
       logInfo('[ProposeMission] Mission accepted, directory created', {
         sessionId,
@@ -289,6 +303,7 @@ export class ProposeMissionExecutor implements ClientToolExecutor<
         },
       };
     } catch (error) {
+      if (error instanceof ToolAbortError) throw error;
       logInfo('[ProposeMission] Failed to initialize mission directory', {
         errorMessage: error instanceof Error ? error.message : String(error),
       });

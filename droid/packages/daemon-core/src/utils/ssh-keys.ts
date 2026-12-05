@@ -7,6 +7,8 @@ import sshpk from 'sshpk';
 
 import { MetaError, logWarn } from '@factory/logging';
 
+import { INVALID_SSH_PUBLIC_KEY_MESSAGE } from './constants';
+
 interface AppendSshKeyParams {
   authorizedKeysPath: string;
   publicKey: string;
@@ -111,7 +113,7 @@ export function installSshKey(publicKey: string): void {
     sshpk.parseKey(trimmed, 'ssh');
   } catch (err) {
     logWarn('[Daemon] Failed to parse SSH public key', { cause: err });
-    throw new MetaError('Invalid SSH public key');
+    throw new MetaError(INVALID_SSH_PUBLIC_KEY_MESSAGE);
   }
 
   const sshDir = path.join(os.homedir(), '.ssh');

@@ -18,6 +18,8 @@ import {
   isRouterModel,
   resolveDefaultFactoryModel,
 } from '@factory/utils/llm';
+import { clampReasoningEffortForConfig } from '@factory/utils/models/policy';
+import { SUBAGENT_INHERIT_MODEL } from '@factory/utils/settings';
 
 import { formatLimit } from '@/components/CompactionLimitSelector';
 import { safeDroidText } from '@/components/droids-view/utils';
@@ -29,14 +31,18 @@ import {
   PREFERENCES_UNAVAILABLE_ROWS_MIDDLE,
   PREFERENCES_UNAVAILABLE_ROWS_TOP,
   SOUNDS_UNAVAILABLE_ROWS,
+  SUBAGENT_INHERIT_OPTION_ID,
+  SUBAGENT_ORG_DEFAULT_OPTION_ID,
   SUBAGENT_TIER_ROWS,
 } from '@/components/remote-settings/constants';
 import { RemoteSettingUnavailableReason } from '@/components/remote-settings/enums';
 import type { RemoteSettingRow } from '@/components/remote-settings/types';
 import {
+  formatAnthropicConversationCacheMode,
   formatDiffMode,
   formatLogoAnimation,
-  formatToolResultDisplay,
+  formatToolOutputDisplay,
+  formatTuiDisplay,
 } from '@/components/SettingsList';
 import { OutputStyleSourceKind } from '@/hooks/enums';
 import { getBuiltInOutputStyleOptions } from '@/hooks/outputStyles';
@@ -44,6 +50,7 @@ import type { OutputStyleOption } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import {
   getReasoningEffortDisplayName,
+  getTuiModelCapabilityConfig,
   getTuiModelConfig,
 } from '@/models/config';
 import { DEFAULT_COMPACTION_TOKEN_LIMIT } from '@/services/constants';
@@ -55,6 +62,7 @@ import {
   getSoundFocusModeDisplayName,
 } from '@/utils/soundPlayer';
 
+import type { TuiDisplay } from '@factory/common/cli';
 import type {
   DaemonGetDefaultSettingsResult,
   DaemonUpdateSessionDefaultsRequestParams,
@@ -163,23 +171,52 @@ export function getRemoteModelName(
   return safeDroidText(config.isUnknownFallback ? modelId : config.displayName);
 }
 
+// Only the remote daemon knows its organization's reasoning policy, so a
+// model it does not list falls back to this machine's capabilities alone.
+function getRemoteModelReasoning(
+  defaults: DaemonGetDefaultSettingsResult,
+  modelId: string
+) {
+  return (
+    defaults.availableModels?.find((model) => model.id === modelId) ??
+    getTuiModelCapabilityConfig(modelId)
+  );
+}
+
 export function getRemoteSupportedEfforts(
   defaults: DaemonGetDefaultSettingsResult,
   modelId: string
 ): ReasoningEffort[] {
-  return (
-    findRemoteModel(defaults, modelId)?.supportedReasoningEfforts ??
-    getTuiModelConfig(modelId).supportedReasoningEfforts
-  );
+  return getRemoteModelReasoning(defaults, modelId).supportedReasoningEfforts;
+}
+
+export function getRemoteDisabledEfforts(
+  defaults: DaemonGetDefaultSettingsResult,
+  modelId: string
+): ReasoningEffort[] | undefined {
+  return getRemoteModelReasoning(defaults, modelId).disabledReasoningEfforts;
 }
 
 export function getRemoteDefaultEffort(
   defaults: DaemonGetDefaultSettingsResult,
   modelId: string
 ): ReasoningEffort {
-  return (
-    findRemoteModel(defaults, modelId)?.defaultReasoningEffort ??
-    getTuiModelConfig(modelId).defaultReasoningEffort
+  return getRemoteModelReasoning(defaults, modelId).defaultReasoningEffort;
+}
+
+/**
+ * The level a remote picker opens on: `current` when the remote model allows
+ * it, stepped down when its organization disabled it, and the model's
+ * allowed default when it is unset or unsupported.
+ */
+export function getRemoteEffortFor(
+  defaults: DaemonGetDefaultSettingsResult,
+  modelId: string,
+  current: ReasoningEffort | undefined
+): ReasoningEffort {
+  return clampReasoningEffortForConfig(
+    getRemoteModelReasoning(defaults, modelId),
+    current
   );
 }
 
@@ -352,8 +389,9 @@ export function getRemoteSubagentModel(
   tier: ComplexityTier
 ): { model?: string; effort?: ReasoningEffort } {
   const settings = defaults.subagentModelSettings;
+  const model = settings?.[`${tier}Model`];
   return {
-    model: settings?.[`${tier}Model`],
+    model: model === SUBAGENT_INHERIT_MODEL ? undefined : model,
     effort: settings?.[`${tier}ReasoningEffort`],
   };
 }
@@ -392,6 +430,23 @@ export function getSubagentModelParams(
   }
 }
 
+/**
+ * The save for a subagent tier picker's extra option. Inherit is saved even
+ * without an org tier default, so one an admin sets later does not take over.
+ */
+export function getSubagentOptionParams(
+  tier: ComplexityTier,
+  optionId: string
+): DaemonUpdateSessionDefaultsRequestParams | undefined {
+  if (optionId === SUBAGENT_ORG_DEFAULT_OPTION_ID) {
+    return { subagentInheritTiers: [tier] };
+  }
+  if (optionId === SUBAGENT_INHERIT_OPTION_ID) {
+    return getSubagentModelParams(tier, SUBAGENT_INHERIT_MODEL, undefined);
+  }
+  return undefined;
+}
+
 function managed(
   info: ManagementInfo | undefined
 ): Pick<RemoteSettingRow, 'disabled' | 'managedBy' | 'orgDefault'> {
@@ -408,7 +463,9 @@ type ThisComputerValues = Partial<Record<SettingsRowId, string>>;
  * droid's settings show what actually applies to it here.
  */
 export function getThisComputerValues(
-  activeOrganization: string | undefined
+  activeOrganization: string | undefined,
+  /** The display this terminal is in, which a launch flag can make differ from the saved one. */
+  tuiDisplay: TuiDisplay | undefined
 ): ThisComputerValues {
   const { t } = getI18n();
   const settings = getSettingsService();
@@ -418,8 +475,8 @@ export function getThisComputerValues(
       settings.getSettings().general?.theme ??
       getThemeEngine().getActiveThemeName(),
     [SettingsRowId.ActiveOrganization]: activeOrganization,
-    [SettingsRowId.ToolResultDisplay]: formatToolResultDisplay(
-      settings.getToolResultDisplay(),
+    [SettingsRowId.ToolResultDisplay]: formatToolOutputDisplay(
+      settings.getToolOutputDisplay(),
       t
     ),
     [SettingsRowId.RoutedModelVisibility]: formatOnOff(
@@ -434,6 +491,8 @@ export function getThisComputerValues(
     [SettingsRowId.ShowThinking]: formatOnOff(
       settings.getShowThinkingInMainView()
     ),
+    [SettingsRowId.InlineImages]: formatOnOff(settings.getInlineImages()),
+    [SettingsRowId.TuiDisplay]: tuiDisplay && formatTuiDisplay(tuiDisplay, t),
     [SettingsRowId.StreamAssistantResponses]: formatOnOff(
       settings.getStreamAssistantResponses()
     ),
@@ -468,6 +527,8 @@ interface BuildRemoteSettingsRowsInput {
     outputStyle: boolean;
     /** Missions 2.0's Mission Defaults, which this computer's `/settings` edits. */
     missionV2Defaults: boolean;
+    /** This computer's `/settings` shows its display row. */
+    tuiFullscreen: boolean;
   };
 }
 
@@ -732,12 +793,16 @@ export function buildRemoteSettingsRows({
     ...managed(management?.compactionModel),
   });
   if (flags.oneHourCaching) {
-    add({
-      id: SettingsRowId.OneHourAnthropicCaching,
-      label: t('common:settings.enableOneHourAnthropicCaching'),
-      value: formatOnOff(defaults.enableOneHourAnthropicCaching),
+    const cacheMode = defaults.anthropicConversationCacheMode;
+    addIfSupported(cacheMode !== undefined, {
+      id: SettingsRowId.AnthropicConversationCacheMode,
+      label: t('common:settings.anthropicConversationCacheMode'),
+      value:
+        cacheMode === undefined
+          ? unavailableValue
+          : formatAnthropicConversationCacheMode(cacheMode, t),
       tab: SettingsTab.Session,
-      ...managed(management?.enableOneHourAnthropicCaching),
+      ...managed(management?.anthropicConversationCacheMode),
     });
   }
 
@@ -853,8 +918,8 @@ export function isUpdateReflected(
   );
   expect(params.compactionModel, defaults.compactionModel);
   expect(
-    params.enableOneHourAnthropicCaching,
-    defaults.enableOneHourAnthropicCaching
+    params.anthropicConversationCacheMode,
+    defaults.anthropicConversationCacheMode
   );
   expect(params.cloudSessionSync, defaults.cloudSessionSync);
   expect(params.includeCoAuthoredByDroid, defaults.includeCoAuthoredByDroid);

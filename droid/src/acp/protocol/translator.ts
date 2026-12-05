@@ -2,12 +2,7 @@
 import { isUtf8 } from 'node:buffer';
 import path from 'node:path';
 import { z } from 'zod';
-import type {
-  PromptRequest,
-  ToolCall,
-  ToolCallContent,
-  ToolCallLocation,
-} from '@agentclientprotocol/sdk';
+import type { PromptRequest } from '@agentclientprotocol/sdk/unstable';
 import {
   Base64ImageSourceSchema,
   type Base64ImageSource,
@@ -21,6 +16,7 @@ import {
   executeCliWithBackgroundSchema,
 } from '@factory/droid-core/tools/definitions/cli/schema';
 import {
+  isDroidCommandTool,
   skillTool,
   taskOutputCliTool,
   toolSearchCliTool,
@@ -46,21 +42,25 @@ import { buildSubagentSessionTitle } from '@factory/utils/session';
 import { todoWriteInputSchema } from '@factory/utils/todo';
 import { getConnectorToolCallSummary } from '@factory/utils/toolCallSummary';
 import { logWarn } from '@factory/logging';
-import type { SessionUpdateMetadataSchema } from '@/acp/protocol/schemas';
+import type {
+  AcpToolCallContentItem,
+  AcpToolCallDescriptor,
+  AcpToolCallLocation,
+} from '@/acp/protocol/types';
 import { getToolKind } from '@/acp/tools/utils';
 import {
   getFileChangeToolLabel,
   getPatchHunks,
 } from '@/components/tools/file-change/utils';
-import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
-import { MCP_TOOL_NAME_SEPARATOR } from '@/tools/executors/client/connectors/constants';
 import { parseToolSearchSelectNames } from '@/tools/executors/client/tool-search-cli';
+import { getTUIToolRegistry } from '@/tools/registry';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import { parseTodosInput } from '@/utils/todo-utils';
 import {
   getBuiltInNetworkToolInputPreview,
   getDisplayNameForTool,
+  getExternalToolName,
 } from '@/utils/tool-display';
 /* eslint-enable import/order */
 
@@ -218,38 +218,33 @@ export function extractImagesFromPrompt(
   return images;
 }
 
-function buildFilePathContentBlock(input: ToolDisplayInput): ToolCallContent {
-  const filePath = input.file_path ?? 'unknown';
+function buildFilePathContentItem(
+  input: ToolDisplayInput
+): AcpToolCallContentItem {
   return {
-    type: 'content',
-    content: {
-      type: 'text',
-      text: filePath,
-    },
+    type: 'text',
+    text: input.file_path ?? 'unknown',
   };
 }
 
-function buildDirectoryContentBlock(input: ToolDisplayInput): ToolCallContent {
+function buildDirectoryContentItem(
+  input: ToolDisplayInput
+): AcpToolCallContentItem {
   const dirPath = input.directory_path ?? input.path ?? 'current directory';
   return {
-    type: 'content',
-    content: {
-      type: 'text',
-      text: dirPath === '.' ? 'current directory' : dirPath,
-    },
+    type: 'text',
+    text: dirPath === '.' ? 'current directory' : dirPath,
   };
 }
 
-function buildPatternContentBlock(input: ToolDisplayInput): ToolCallContent {
+function buildPatternContentItem(
+  input: ToolDisplayInput
+): AcpToolCallContentItem {
   const pattern = input.pattern ?? '';
   const searchPath = input.path;
-  const text = searchPath ? `${pattern} in ${searchPath}` : pattern;
   return {
-    type: 'content',
-    content: {
-      type: 'text',
-      text,
-    },
+    type: 'text',
+    text: searchPath ? `${pattern} in ${searchPath}` : pattern,
   };
 }
 
@@ -287,10 +282,10 @@ export function mapTodoStatus(
   return 'pending';
 }
 
-export function buildToolInputContent(
+export function buildToolInputItems(
   name: string,
   input: Record<string, unknown>
-): ToolCallContent[] | undefined {
+): AcpToolCallContentItem[] | undefined {
   if (!input || Object.keys(input).length === 0) {
     return undefined;
   }
@@ -300,15 +295,7 @@ export function buildToolInputContent(
   if (name === 'ExitSpecMode') {
     const plan = display.plan;
     if (plan) {
-      return [
-        {
-          type: 'content',
-          content: {
-            type: 'text',
-            text: plan,
-          },
-        },
-      ];
+      return [{ type: 'text', text: plan }];
     }
     return undefined;
   }
@@ -322,21 +309,13 @@ export function buildToolInputContent(
           (todo) => `${todo.status === 'completed' ? '✓' : '○'} ${todo.content}`
         )
         .join('\n');
-      return [
-        {
-          type: 'content',
-          content: {
-            type: 'text',
-            text: summary,
-          },
-        },
-      ];
+      return [{ type: 'text', text: summary }];
     }
     return undefined;
   }
 
   if (name === 'Read') {
-    return [buildFilePathContentBlock(display)];
+    return [buildFilePathContentItem(display)];
   }
 
   if (name === 'Create') {
@@ -377,26 +356,18 @@ export function buildToolInputContent(
   }
 
   if (name === 'LS') {
-    return [buildDirectoryContentBlock(display)];
+    return [buildDirectoryContentItem(display)];
   }
 
   if (name === 'Grep') {
-    return [buildPatternContentBlock(display)];
+    return [buildPatternContentItem(display)];
   }
 
   if (name === 'Execute') {
     // Show command description if provided, otherwise show nothing
     // (the command itself will be in the title)
     if (display.description) {
-      return [
-        {
-          type: 'content',
-          content: {
-            type: 'text',
-            text: display.description,
-          },
-        },
-      ];
+      return [{ type: 'text', text: display.description }];
     }
     return undefined; // Don't show raw input JSON
   }
@@ -405,10 +376,10 @@ export function buildToolInputContent(
   return undefined;
 }
 
-export function buildToolResultContent(
+export function buildToolResultItems(
   name: string | undefined,
   text?: string
-): ToolCallContent[] | undefined {
+): AcpToolCallContentItem[] | undefined {
   if (!text) {
     return undefined;
   }
@@ -419,27 +390,7 @@ export function buildToolResultContent(
     return undefined;
   }
 
-  if (name === 'TodoWrite') {
-    return [
-      {
-        type: 'content',
-        content: {
-          type: 'text',
-          text,
-        },
-      },
-    ];
-  }
-
-  return [
-    {
-      type: 'content',
-      content: {
-        type: 'text',
-        text,
-      },
-    },
-  ];
+  return [{ type: 'text', text }];
 }
 
 /** Plain text on one line: clients render only a tool title's first line. */
@@ -532,25 +483,6 @@ function readRange(display: ToolDisplayInput): string {
     : ` (L${start}–L${start + limit - 1})`;
 }
 
-/** The MCP server or connected app that provides a tool, if not built in. */
-function parseToolSource(
-  toolName: string
-): z.infer<typeof SessionUpdateMetadataSchema>['factory'] {
-  const separator = toolName.indexOf(MCP_TOOL_NAME_SEPARATOR);
-  const toolStart = separator + MCP_TOOL_NAME_SEPARATOR.length;
-  if (separator > 0 && toolName.length > toolStart) {
-    return {
-      source: 'mcp',
-      server: toolName.slice(0, separator),
-      tool: toolName.slice(toolStart),
-    };
-  }
-  const connector = parseConnectorToolName(toolName);
-  return connector
-    ? { source: 'connector', server: connector.app, tool: connector.capability }
-    : undefined;
-}
-
 /**
  * TaskOutput waits for a background Task unless block is false, when it only
  * checks progress. The task title names the subagent it reads, when known.
@@ -641,13 +573,19 @@ function describeTool(
       break;
   }
 
-  const source = parseToolSource(toolName);
+  const source = getExternalToolName(toolName);
   if (source?.source === 'mcp') {
     return `${source.server}: ${humanizeToolName(source.tool)}`;
   }
   if (source?.source === 'connector') {
     const summary = getConnectorToolCallSummary(input);
     return `${connectorDisplayName(source.server)}: ${summary ?? humanizeToolName(source.tool)}`;
+  }
+  // A droid command keeps the command line it stands for; the
+  // "namespace -> capability" shape belongs to the TUI.
+  const tool = getTUIToolRegistry().getToolByLlmId(toolName);
+  if (isDroidCommandTool(tool)) {
+    return tool.displayName;
   }
   return undefined;
 }
@@ -664,7 +602,7 @@ export function generateToolTitle(
   const title = describeTool(toolName, input ?? {}, cwd);
   return (
     (title && toTitleText(title)) ||
-    (parseToolSource(toolName) ? toolName : getDisplayNameForTool(toolName))
+    (getExternalToolName(toolName) ? toolName : getDisplayNameForTool(toolName))
   );
 }
 
@@ -672,7 +610,7 @@ export function buildToolLocations(
   name: string,
   input: Record<string, unknown>,
   cwd?: string
-): ToolCallLocation[] | undefined {
+): AcpToolCallLocation[] | undefined {
   const display = ToolDisplayInputSchema.parse(input);
   let paths: string[] = [];
   switch (name) {
@@ -727,20 +665,18 @@ export function buildToolLocations(
 }
 
 /**
- * Tool card fields shared by tool_call updates and permission requests, so a
- * permission prompt matches the row it refers to. MCP and connector tools
- * carry their provider in _meta instead of a title prefix.
+ * Protocol-neutral tool card fields shared by tool_call updates and permission
+ * requests, so a permission prompt matches the row it refers to.
  */
-export function buildToolCallFields(
+export function buildToolCallDescriptor(
   name: string,
   input: Record<string, unknown>,
   cwd?: string
-): Pick<ToolCall, 'title' | 'kind' | 'locations' | '_meta'> {
-  const source = parseToolSource(name);
+): AcpToolCallDescriptor {
   return {
     title: generateToolTitle(name, input, cwd),
     kind: getToolKind(name),
     locations: buildToolLocations(name, input, cwd),
-    ...(source && { _meta: { factory: source } }),
+    source: getExternalToolName(name),
   };
 }

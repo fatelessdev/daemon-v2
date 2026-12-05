@@ -1,5 +1,3 @@
-import { z, type ZodType } from 'zod';
-
 import {
   EvidenceConfidence,
   EvidenceConfidenceSchema,
@@ -30,6 +28,7 @@ import {
   WorkedOnDocumentKindSchema,
 } from '@factory/common/api/v0/local-signals';
 import { logWarn } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 import {
   asPositiveIntegerOrNull,
   coerceAdditionalArtifacts,
@@ -47,6 +46,7 @@ import type {
   SubIntent,
   WorkedOnDocumentKind,
 } from '@factory/common/api/v0/local-signals';
+import type { ZodType } from 'zod';
 
 interface RawClassification {
   primaryIntent?: string;
@@ -178,33 +178,32 @@ function coerceOtherArtifacts(
   return artifacts.length > 0 ? artifacts : null;
 }
 
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end === -1 || end < start) return null;
+  try {
+    return JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    // JSON parser errors can contain classifier text. Keep the existing
+    // fallback, but never send the error or its message to telemetry.
+    return null;
+  }
+}
+
 /**
- * Best-effort extraction of the classifier's JSON object. Returns `null`
- * (rather than throwing) when the response contains no parseable object so the
- * caller can degrade gracefully instead of failing — the model occasionally
- * returns prose-only or truncated output.
+ * Extracts the classifier's JSON object. Throws when the reply has no object
+ * with its rubric's defining field (the model occasionally returns prose-only
+ * or truncated output), so the pass fails and persists nothing instead of
+ * storing default labels that read as a real classification.
  */
 function extractJson(
   text: string,
-  input?: ClassificationBuildInput
-): Record<string, unknown> | null {
-  let parsed: Record<string, unknown> | null = null;
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start !== -1 && end !== -1 && end >= start) {
-    try {
-      parsed = JSON.parse(text.slice(start, end + 1)) as Record<
-        string,
-        unknown
-      >;
-    } catch {
-      // JSON parser errors can contain classifier text. Keep the existing
-      // fallback, but never send the error or its message to telemetry.
-    }
-  }
-  // A reply without its rubric's defining field graded nothing; the builders
-  // still fall back to defaults, but the diagnostic must not call it healthy.
-  if (input && (!parsed || !hasRubricResultShape(input.rubricId, parsed))) {
+  input: ClassificationBuildInput
+): Record<string, unknown> {
+  const parsed = parseJsonObject(text);
+  // A reply without its rubric's defining field graded nothing.
+  if (!parsed || !hasRubricResultShape(input.rubricId, parsed)) {
     logWarn(
       '[LocalSignals] parse result',
       {
@@ -219,59 +218,22 @@ function extractJson(
       },
       { skipDiskLogging: true }
     );
+    throw new MetaError('Classifier reply has no rubric result');
   }
   return parsed;
 }
 
-const PairedFrictionResultSchema = LocalSignalsFrictionResultSchema.omit({
-  rubricId: true,
-  rubricVersion: true,
-  model: true,
-  variant: true,
-});
-
-const PairedExpertiseResultSchema = LocalSignalsExpertiseResultSchema.omit({
-  rubricId: true,
-  rubricVersion: true,
-  model: true,
-  variant: true,
-});
-
-const PairedClassificationOutputSchema = z.object({
-  frictionResult: PairedFrictionResultSchema,
-  expertiseResult: PairedExpertiseResultSchema,
-});
-
-/**
- * Validates both members of a paired classifier response before either
- * production builder can apply its standalone malformed-output defaults.
- */
-export function parsePairedClassificationOutput(text: string):
-  | {
-      frictionText: string;
-      expertiseText: string;
-    }
-  | undefined {
-  const parsed = extractJson(text);
-  const result = PairedClassificationOutputSchema.safeParse(parsed);
-  if (!result.success) return undefined;
-  return {
-    frictionText: JSON.stringify(result.data.frictionResult),
-    expertiseText: JSON.stringify(result.data.expertiseResult),
-  };
-}
-
 /**
  * Parses the classifier's raw JSON text, coerces each field to a schema-valid
- * value, stamps rubric provenance (`rubricId`/`version`/`model`/`variant`) from
- * the active rubric set, then validates against the shared contract schema.
+ * value, stamps rubric provenance (`rubricId`/`version`/`model`) from the
+ * active rubric, then validates against the shared contract schema.
  */
 export function buildClassificationFromModelOutput(
   input: ClassificationBuildInput
 ): LocalSignalsClassification {
-  const { text, model, variant, rubricId, rubricVersion, options } = input;
+  const { text, model, rubricId, rubricVersion, options } = input;
   const parsed = extractJson(text, input);
-  const raw = (parsed ?? {}) as RawClassification;
+  const raw = parsed as RawClassification;
 
   const primaryIntent = coerceEnum(
     SessionIntentSchema,
@@ -280,7 +242,7 @@ export function buildClassificationFromModelOutput(
   );
 
   const { additionalPrs, additionalTickets } = coerceAdditionalArtifacts(
-    parsed ?? {},
+    parsed,
     options
   );
 
@@ -288,7 +250,6 @@ export function buildClassificationFromModelOutput(
     rubricId,
     rubricVersion,
     model,
-    variant,
     primaryIntent,
     subIntent: coerceSubIntent(raw.subIntent, primaryIntent),
     specificIntent: asStringOrNull(raw.specificIntent),
@@ -354,15 +315,14 @@ interface RawFrictionFinding {
  * schema-valid values (like the intent builder) so a single near-miss field
  * can't discard the whole result, stamps each categorized finding's owner,
  * drops findings with no description or no cited message, and bounds the
- * finding count. Degrades to an empty result when the model returns
- * no parseable object.
+ * finding count.
  */
 export function buildFrictionResultFromModelOutput(
   input: ClassificationBuildInput
 ): LocalSignalsFrictionResult {
-  const { text, model, variant, rubricId, rubricVersion } = input;
+  const { text, model, rubricId, rubricVersion } = input;
   const parsed = extractJson(text, input);
-  const rawFindings = Array.isArray(parsed?.friction) ? parsed.friction : [];
+  const rawFindings = Array.isArray(parsed.friction) ? parsed.friction : [];
 
   const friction = rawFindings
     .slice(0, LOCAL_SIGNALS_LIST_MAX_ITEMS)
@@ -404,7 +364,6 @@ export function buildFrictionResultFromModelOutput(
     rubricId,
     rubricVersion,
     model,
-    variant,
     friction,
   };
 
@@ -441,23 +400,20 @@ function coerceBoundedInt(raw: unknown, max: number, fallback: number): number {
 /**
  * Parses the expertise rubric's raw JSON output into a provenance-stamped,
  * contract-valid expertise result. Coerces each axis to a schema-valid value
- * so one near-miss field never discards the whole result. Degraded defaults
- * are deliberately neutral and self-flagging: mid-scale expertise and shares,
- * zero signal strengths (0 = "no signal", the honest reading of unparseable
- * output), and Low evidence confidence so consumers can filter them out.
+ * so one near-miss field never discards the whole result. A field's fallback
+ * is deliberately neutral: mid-scale expertise and shares, zero signal
+ * strengths (0 = "no signal"), and Low evidence confidence.
  */
 export function buildExpertiseResultFromModelOutput(
   input: ClassificationBuildInput
 ): LocalSignalsExpertiseResult {
-  const { text, model, variant, rubricId, rubricVersion } = input;
-  const parsed = extractJson(text, input);
-  const raw = (parsed ?? {}) as RawExpertiseResult;
+  const { text, model, rubricId, rubricVersion } = input;
+  const raw = extractJson(text, input) as RawExpertiseResult;
 
   const candidate = {
     rubricId,
     rubricVersion,
     model,
-    variant,
     expertiseLevel: coerceEnum(
       ExpertiseLevelSchema,
       raw.expertiseLevel,

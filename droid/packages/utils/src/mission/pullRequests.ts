@@ -5,11 +5,11 @@ import { MISSION_V2_PULL_REQUEST_GROUP_ORDER } from './constants';
 import { MissionV2PullRequestGroupKind } from './enums';
 import { getMissionMetadataTimestampMs } from './missionMetadataTimestamps';
 
+import type { ActedOnPullRequest } from '../sessionArtifacts';
 import type {
   MissionV2PullRequestGroup,
   MissionV2PullRequestPlacement,
 } from './types';
-import type { ActedOnPullRequest } from '../sessionArtifacts';
 import type { PullRequestMetadata } from '@factory/common/api/pull-requests';
 
 /**

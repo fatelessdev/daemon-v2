@@ -2,7 +2,18 @@
  * Shared utilities for authentication.
  */
 
+import { createHash } from 'node:crypto';
+
 import { logWarn } from '@factory/logging';
+
+/**
+ * Non-secret identity of a credential (sha256 hex). Prefix comparison is not
+ * an option: JWTs share their base64 header, so the first N characters are
+ * identical for every token from one issuer.
+ */
+export function hashCredential(credential: string): string {
+  return createHash('sha256').update(credential).digest('hex');
+}
 
 /**
  * Decode the expiry timestamp from a JWT access token.

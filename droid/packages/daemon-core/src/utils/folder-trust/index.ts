@@ -10,31 +10,33 @@
  *   confirmation before a session may start there.
  * - `trustFolder` persists a user's trust decision.
  * - `trustRepositoryRoots` trusts the repos provisioned onto a managed
- *   computer. The `droid computer trust-repos` clone step
- *   (`trustProvisionedRepos`) and the daemon's one-time catch-up record it
- *   in a shared marker, so the repos are trusted once per computer.
+ *   computer, for the `droid computer trust-repos` clone step.
  * - `trustCreatedCheckout` carries a trusted folder's trust to the managed
  *   checkout a new session is created in; `forgetRemovedCheckout` drops that
  *   entry once the worktree lifecycle has removed the checkout.
  *
- * SECURITY: trust state is read exclusively from USER-level settings
- * (~/.factory/settings.json), mirroring the CLI's FolderTrustService
- * (CLI-897). It must never be read from resolved/merged settings, because
- * project-level settings.json is attacker-controlled in this threat model (a
- * cloned repository must not be able to self-trust).
+ * SECURITY: trust comes from two inputs only, mirroring the CLI's
+ * FolderTrustService (CLI-897). Persisted trust is read exclusively from
+ * USER-level settings (~/.factory/settings.json), never from resolved/merged
+ * settings, because project-level settings.json is attacker-controlled in
+ * this threat model (a cloned repository must not be able to self-trust).
+ * The process environment classifies the machine (`isAgentMachine`), and an
+ * agent machine trusts every folder, so anything that can set the daemon's
+ * environment can trust every folder.
  */
-import { mkdir, writeFile } from 'fs/promises';
-import { dirname, join } from 'path';
+import { dirname } from 'path';
 
-import { PROVISIONED_REPO_TRUST_MARKER_FILENAME } from '@factory/common/api/v0/computers';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
-import { logException, logInfo, logWarn } from '@factory/logging';
-import { getFactoryHome } from '@factory/runtime/cli';
+import { logInfo, logWarn } from '@factory/logging';
+import { getProcessEnvironment } from '@factory/runtime/environment';
 import { resolveRepoRoot } from '@factory/runtime/git';
-import { resolveSandboxPath, SettingsManager } from '@factory/runtime/settings';
+import {
+  isAgentMachine,
+  isFolderTrustGranted,
+  resolveSandboxPath,
+  SettingsManager,
+} from '@factory/runtime/settings';
 import { discoverSettingsPathsSync } from '@factory/runtime/settings/paths';
-import { isPathEqualOrDescendant } from '@factory/runtime/shell/path-comparison';
-import { getFactoryDirName } from '@factory/utils/environment';
 
 import type {
   TrustedFolderEntry,
@@ -68,6 +70,8 @@ interface FolderTrustDeps {
   ) => Promise<TrustedFolderPatch>;
   /** Main repository root for a linked worktree (or null when none). */
   resolveRepoRootForPath: (dir: string) => string | null;
+  /** Whether the daemon runs on an agent machine, where every folder is trusted. */
+  isAgentMachine: () => boolean;
 }
 
 /**
@@ -127,15 +131,6 @@ function canonicalizeTrustPath(dir: string): string {
   }
 }
 
-function isRootTrusted(
-  trustRoot: string,
-  trustedFolders: TrustedFolders
-): boolean {
-  return Object.keys(trustedFolders).some((trustedPath) =>
-    isPathEqualOrDescendant(trustRoot, trustedPath)
-  );
-}
-
 /**
  * The trust root the CLI's FolderTrustService resolves for `dir`: the parent
  * of the project settings folder settings discovery finds for it, else `dir`
@@ -153,6 +148,7 @@ function defaultDeps(): FolderTrustDeps {
     readUserTrustSettings,
     patchUserTrustedFolders,
     resolveRepoRootForPath: (dir) => resolveRepoRoot(dir) ?? null,
+    isAgentMachine: () => isAgentMachine(getProcessEnvironment()),
   };
 }
 
@@ -171,7 +167,9 @@ export class DaemonFolderTrust {
   async checkFolderTrust(dir: string): Promise<DaemonCheckFolderTrustResult> {
     const trustRootPath = this.getTrustRootForPath(dir);
     const { trustedFolders } = await this.deps.readUserTrustSettings();
-    const isTrusted = isRootTrusted(trustRootPath, trustedFolders);
+    const isTrusted =
+      this.deps.isAgentMachine() ||
+      isFolderTrustGranted({ trustRoot: trustRootPath, trustedFolders });
     return {
       isTrusted,
       trustRootPath,
@@ -193,9 +191,11 @@ export class DaemonFolderTrust {
    * Persist trust for each of `dirs` that is itself the root of a git
    * checkout (in one write). Anything else is skipped: missing paths, plain
    * folders, subdirectories of a repo, and linked worktrees, so a caller can
-   * never widen trust beyond the exact repositories it names. A root that is
-   * already trusted, directly or through a trusted parent folder, is left as
-   * it is.
+   * never widen trust beyond the exact repositories it names. A root that
+   * already has an entry, directly or through a trusted parent folder, is
+   * left as it is. The entries are written on agent machines too, where
+   * every folder passes the gate anyway, so a CLI rolled back to one without
+   * the agent-machine rule still trusts the provisioned repos.
    *
    * Returns the trust roots that are trusted after the call.
    */
@@ -215,7 +215,7 @@ export class DaemonFolderTrust {
         const trustedAt = new Date().toISOString();
         const entries: TrustedFolders = {};
         for (const root of repoRoots) {
-          if (!isRootTrusted(root, trustedFolders)) {
+          if (!isFolderTrustGranted({ trustRoot: root, trustedFolders })) {
             entries[root] = { trustedAt };
           }
         }
@@ -247,7 +247,9 @@ export class DaemonFolderTrust {
    * untrusted checkout is neither, so it grants nothing, like any untrusted
    * source. The source is judged by the effective user level, the view
    * `checkFolderTrust` admitted it on; the grant is written to the shared
-   * file alone.
+   * file alone. Only an explicit trust entry counts: on an agent machine
+   * every folder passes `checkFolderTrust`, and a grant derived from that
+   * would outlive the agent session for a plain local CLI on a BYOM host.
    */
   async trustCreatedCheckout({
     sourceCwd,
@@ -262,7 +264,9 @@ export class DaemonFolderTrust {
     ];
     const checkoutRoot = this.checkoutTrustRoot(checkoutPath);
     const patch = await this.deps.patchUserTrustedFolders((_, effective) =>
-      sourceRoots.some((root) => isRootTrusted(root, effective))
+      sourceRoots.some((root) =>
+        isFolderTrustGranted({ trustRoot: root, trustedFolders: effective })
+      )
         ? { [checkoutRoot]: { trustedAt: new Date().toISOString() } }
         : {}
     );
@@ -294,49 +298,4 @@ export function getDaemonFolderTrust(): DaemonFolderTrust {
     instance = new DaemonFolderTrust();
   }
   return instance;
-}
-
-/**
- * Marker recording that a managed computer's provisioned repos have been
- * trusted once, by the clone step or the daemon's catch-up. Once it exists,
- * those trust entries are the user's to keep or remove.
- */
-export function getProvisionedRepoTrustMarkerPath(): string {
-  return join(
-    getFactoryHome(),
-    getFactoryDirName(),
-    PROVISIONED_REPO_TRUST_MARKER_FILENAME
-  );
-}
-
-export async function recordProvisionedRepoTrust(
-  markerPath: string
-): Promise<void> {
-  await mkdir(dirname(markerPath), { recursive: true });
-  await writeFile(
-    markerPath,
-    JSON.stringify({ schemaVersion: 1, writtenAt: Date.now() }, null, 2)
-  );
-}
-
-/**
- * Trust a managed computer's provisioned repos from its clone step, then
- * record it so the daemon's catch-up does not trust them again after the
- * user has changed them. Nothing is recorded when trusting fails, which
- * leaves the repos to the catch-up.
- */
-export async function trustProvisionedRepos(
-  dirs: readonly string[],
-  {
-    folderTrust = getDaemonFolderTrust(),
-    markerPath = getProvisionedRepoTrustMarkerPath(),
-  }: { folderTrust?: DaemonFolderTrust; markerPath?: string } = {}
-): Promise<string[]> {
-  const trustedRoots = await folderTrust.trustRepositoryRoots(dirs);
-  try {
-    await recordProvisionedRepoTrust(markerPath);
-  } catch (error) {
-    logException(error, 'Failed to record clone-step provisioned repo trust');
-  }
-  return trustedRoots;
 }

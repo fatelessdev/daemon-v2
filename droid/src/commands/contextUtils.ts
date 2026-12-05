@@ -1,24 +1,30 @@
 import {
+  ContextMapBlockKind,
   SYSTEM_REMINDER_START,
   SYSTEM_REMINDER_END,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { splitSystemReminders as splitReminderBlocks } from '@factory/utils/messages';
 
+import { isToolCatalogReminder } from '@/agent/deferredTools';
 import {
   SKILLS_DELTA_REMINDER_HEADER_PREFIX,
   SKILLS_REMINDER_HEADER_PREFIX,
+  SKILLS_REMOVED_REMINDER_HEADER,
 } from '@/skills/constants';
-import { DYNAMIC_SKILLS_HEADER } from '@/utils/constants';
+import { isAvailableSubagentsReminder } from '@/tools/descriptions/taskToolDescription';
+import {
+  DYNAMIC_GUIDELINES_HEADER,
+  DYNAMIC_SKILLS_HEADER,
+} from '@/utils/constants';
+import type { SystemReminder, SystemReminderKind } from '@/utils/types';
 
-// Every CLI-rendered skills catalog opens with its header line. Matching the
-// header structurally (rather than anywhere in the body) is what lets the
-// skills branch run before every body-text branch (deferred tools and
-// instruction files alike): skill triggers routinely name AGENTS.md,
-// CLAUDE.md, or deferred tools, while a mixed discovery block (guidelines
-// followed by skills) opens with the guidelines header and must keep counting
-// as instruction-file text.
+// Every CLI-rendered skills catalog opens with its header line. A mixed
+// discovery block (guidelines followed by skills) opens with the guidelines
+// header instead and keeps counting as instruction-file text.
 const SKILLS_CATALOG_HEADERS = [
   SKILLS_REMINDER_HEADER_PREFIX,
   SKILLS_DELTA_REMINDER_HEADER_PREFIX,
+  SKILLS_REMOVED_REMINDER_HEADER,
   DYNAMIC_SKILLS_HEADER,
   'Available skills for the Skill tool',
 ];
@@ -34,74 +40,44 @@ export function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function extractSystemReminderBlocks(
-  conversationHistory: { role: string; content: unknown[] }[]
-): {
-  userInfoChars: number;
-  agentsMdChars: number;
-  skillsChars: number;
-  deferredToolsChars: number;
+/** Splits a text block into its system reminders and the text around them. */
+export function splitSystemReminders(text: string): {
+  reminders: SystemReminder[];
+  rest: string;
 } {
-  let userInfoChars = 0;
-  let agentsMdChars = 0;
-  let skillsChars = 0;
-  let deferredToolsChars = 0;
+  const { text: rest, bodies } = splitReminderBlocks(text);
+  return {
+    rest,
+    reminders: bodies.map((body) => ({
+      body,
+      text: `${SYSTEM_REMINDER_START}${body}${SYSTEM_REMINDER_END}`,
+    })),
+  };
+}
 
-  for (const msg of conversationHistory) {
-    if (msg.role !== 'user') continue;
-    const content = Array.isArray(msg.content) ? msg.content : [];
-    for (const block of content) {
-      if (
-        typeof block === 'object' &&
-        block !== null &&
-        'type' in block &&
-        (block as { type: string }).type === 'text' &&
-        'text' in block
-      ) {
-        const text = (block as { text: string }).text;
-        if (typeof text !== 'string' || !text.includes(SYSTEM_REMINDER_START))
-          continue;
-
-        const regex = new RegExp(
-          `${escapeRegex(SYSTEM_REMINDER_START)}([\\s\\S]*?)${escapeRegex(SYSTEM_REMINDER_END)}`,
-          'g'
-        );
-        let match = regex.exec(text);
-        while (match !== null) {
-          const reminderContent = match[1];
-          const reminderBody = reminderContent.trimStart();
-          if (
-            SKILLS_CATALOG_HEADERS.some((header) =>
-              reminderBody.startsWith(header)
-            )
-          ) {
-            skillsChars += match[0].length;
-          } else if (
-            reminderContent.includes('Deferred tools:') ||
-            reminderContent.includes(
-              'schemas may be omitted from the current tool list'
-            )
-          ) {
-            deferredToolsChars += match[0].length;
-          } else if (
-            reminderContent.includes('coding_guidelines') ||
-            reminderContent.includes('design_guidelines') ||
-            reminderContent.includes('Project Instructions') ||
-            reminderContent.includes('Personal Global Instructions') ||
-            reminderContent.includes('AGENTS.md') ||
-            reminderContent.includes('CLAUDE.md') ||
-            reminderContent.includes('DESIGN.md') ||
-            reminderContent.includes('design.md')
-          ) {
-            agentsMdChars += match[0].length;
-          } else {
-            userInfoChars += match[0].length;
-          }
-          match = regex.exec(text);
-        }
-      }
-    }
+/**
+ * The context-map block a system reminder belongs to, read from its opening
+ * header. Undefined for deferred-tool listings, which count with the tool
+ * schemas they stand in for. The map carves the instruction files out of any
+ * reminder that carries them, so only a discovery reminder, whose header just
+ * frames its files, opens as instructions.
+ */
+export function classifySystemReminder(
+  body: string
+): SystemReminderKind | undefined {
+  const trimmed = body.trimStart();
+  const text = `${SYSTEM_REMINDER_START}${body}${SYSTEM_REMINDER_END}`;
+  if (SKILLS_CATALOG_HEADERS.some((header) => trimmed.startsWith(header))) {
+    return ContextMapBlockKind.Skills;
   }
-
-  return { userInfoChars, agentsMdChars, skillsChars, deferredToolsChars };
+  if (isAvailableSubagentsReminder(text)) {
+    return ContextMapBlockKind.Agents;
+  }
+  if (isToolCatalogReminder(text)) {
+    return undefined;
+  }
+  if (trimmed.startsWith(DYNAMIC_GUIDELINES_HEADER)) {
+    return ContextMapBlockKind.Instructions;
+  }
+  return ContextMapBlockKind.Environment;
 }

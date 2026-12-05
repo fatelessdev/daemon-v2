@@ -24,8 +24,9 @@ import { getFactoryHome } from '@factory/runtime/cli';
 import { getFactoryDirName } from '@factory/utils/environment';
 
 import embeddedKeytarPath from '@/generated/bin/keytar' with { type: 'file' };
-import { NpmDepKind } from '@/utils/enums';
-import { resolveNpmDep } from '@/utils/npmDepResolver';
+import { BundledBinaryState, NpmDepKind } from '@/utils/enums';
+import { inspectNpmDep, resolveNpmDep } from '@/utils/npmDepResolver';
+import type { BundledBinaryInspection } from '@/utils/types';
 
 // Static import from generated location - exists after prepare-keytar.ts runs
 
@@ -38,29 +39,70 @@ function computeSha256(filePath: string): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
+function extractedKeytarPaths() {
+  const binDir = path.join(getFactoryHome(), getFactoryDirName(), 'bin');
+  return {
+    binDir,
+    targetPath: path.join(binDir, 'keytar.node'),
+    shaPath: path.join(binDir, SHA_FILE_NAME),
+  };
+}
+
+/** Whether the extracted copy is stamped with this build's digest. */
+function isExtractedKeytarCurrent(
+  { targetPath, shaPath }: ReturnType<typeof extractedKeytarPaths>,
+  embeddedSha: string
+): boolean {
+  return (
+    existsSync(targetPath) &&
+    existsSync(shaPath) &&
+    readFileSync(shaPath, 'utf8').trim() === embeddedSha
+  );
+}
+
+/**
+ * The keytar.node {@link getEmbeddedKeytar} would load, and whether it would
+ * extract a copy first. Never extracts or loads anything.
+ */
+export function inspectKeytarBinary(): BundledBinaryInspection {
+  const override = inspectNpmDep(NpmDepKind.Keytar);
+  if (override && 'path' in override) {
+    return { state: BundledBinaryState.Override, path: override.path };
+  }
+  if (override) {
+    return { state: BundledBinaryState.OverrideIgnored, ...override.ignored };
+  }
+  const paths = extractedKeytarPaths();
+  const { targetPath, shaPath } = paths;
+  if (!existsSync(targetPath)) {
+    return {
+      state: existsSync(shaPath)
+        ? BundledBinaryState.Removed
+        : BundledBinaryState.Missing,
+      path: targetPath,
+    };
+  }
+  return {
+    state: isExtractedKeytarCurrent(paths, computeSha256(embeddedKeytarPath))
+      ? BundledBinaryState.Current
+      : BundledBinaryState.Stale,
+    path: targetPath,
+  };
+}
+
 /**
  * Extracts the embedded keytar.node to ~/.factory/bin/ and returns the path.
  * Uses SHA verification to only re-extract when the embedded binary changes.
  */
 function extractKeytarBinary(): string {
-  const binDir = path.join(getFactoryHome(), getFactoryDirName(), 'bin');
-  const targetPath = path.join(binDir, 'keytar.node');
-  const shaPath = path.join(binDir, SHA_FILE_NAME);
+  const paths = extractedKeytarPaths();
+  const { binDir, targetPath, shaPath } = paths;
 
   const embeddedSha = computeSha256(embeddedKeytarPath);
-  let needsExtraction = !existsSync(targetPath);
-
-  if (!needsExtraction && existsSync(shaPath)) {
-    const existingSha = readFileSync(shaPath, 'utf8').trim();
-    needsExtraction = existingSha !== embeddedSha;
-    if (needsExtraction) {
+  if (!isExtractedKeytarCurrent(paths, embeddedSha)) {
+    if (existsSync(targetPath)) {
       logInfo('Keytar binary SHA mismatch, updating');
     }
-  } else if (!needsExtraction) {
-    needsExtraction = true;
-  }
-
-  if (needsExtraction) {
     try {
       mkdirSync(binDir, { recursive: true });
 
@@ -85,12 +127,21 @@ function extractKeytarBinary(): string {
   return targetPath;
 }
 
+/** Loads the native module at `keytarPath`; throws when it cannot load. */
+export function loadKeytarModule(keytarPath: string): KeytarModule {
+  // SAFETY: dlopen replaces `exports` with keytar.node's bindings or throws, and
+  // callers check for getPassword before using the result.
+  const keytarModule = { exports: {} as KeytarModule };
+  // SAFETY: process.dlopen exists in Node and Bun but is missing from the
+  // process typings this package uses.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (process as any).dlopen(keytarModule, keytarPath);
+  return keytarModule.exports;
+}
+
 function loadKeytarFromPath(keytarPath: string): KeytarModule | null {
   try {
-    const keytarModule = { exports: {} as KeytarModule };
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (process as any).dlopen(keytarModule, keytarPath);
-    return keytarModule.exports;
+    return loadKeytarModule(keytarPath);
   } catch (error) {
     logWarn('Failed to load keytar native module via dlopen', {
       cause: error,

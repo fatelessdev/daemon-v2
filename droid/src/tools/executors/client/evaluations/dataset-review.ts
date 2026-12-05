@@ -1,29 +1,26 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream, existsSync } from 'node:fs';
-import { appendFile, mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
-import { gzip } from 'node:zlib';
-
-import { parse as parseToml } from 'smol-toml';
 
 import {
   CreateDatasetUploadRequestSchema,
   DATASET_BUNDLE_MAX_BYTES,
   DATASET_FORMAT,
   DATASET_GIT_COMMIT_SHA1_PATTERN,
-  DatasetTaskMetadataSchema,
 } from '@factory/common/api/datasets';
+import { parseTaskConfig } from '@factory/utils/evaluations';
 
+import { DroidCommandFailureCode } from '@/droid-commands/enums';
+import { DroidCommandError } from '@/droid-commands/errors';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
 import { readGitBlobs } from '@/services/git-operations';
 import {
   PUBLISHED_REF,
   TASK_MARKER,
 } from '@/tools/executors/client/evaluations/constants';
-import { EvaluationToolError } from '@/tools/executors/client/evaluations/errors';
 import type {
   DatasetReview,
   FrozenArtifact,
@@ -34,20 +31,18 @@ import type {
   DatasetVisibility,
 } from '@factory/common/api/datasets';
 
-const gzipAsync = promisify(gzip);
 /** The datasets backend serves a bundle from this ref only. */
 const SERVED_REF = 'refs/heads/main';
 const GITLINK_MODE = '160000';
-const ARCHIVE_CONCURRENCY = 8;
 
 interface DatasetReviewInput {
   repo: string;
   commit: string;
   name: string;
-  version: string;
   description: string;
   visibility: DatasetVisibility;
   tasksDir: string;
+  tags: string[];
 }
 
 interface DatasetTask {
@@ -63,11 +58,12 @@ interface GitResult {
 }
 
 function reviewFailed(problems: string[]): never {
-  throw new EvaluationToolError({
-    llmError: `Review failed and nothing was uploaded:\n${problems
+  throw new DroidCommandError(
+    DroidCommandFailureCode.InvalidInput,
+    `Review failed and nothing was uploaded:\n${problems
       .map((problem) => `- ${problem}`)
-      .join('\n')}\nFix the repository, commit, and run review again.`,
-  });
+      .join('\n')}\nFix the repository, commit, and run review again.`
+  );
 }
 
 function runGit(
@@ -88,10 +84,10 @@ function runGit(
     child.on('error', (error: NodeJS.ErrnoException) =>
       reject(
         error.code === 'ENOENT'
-          ? new EvaluationToolError({
-              llmError:
-                'Git is required to review a dataset but was not found on PATH.',
-            })
+          ? new DroidCommandError(
+              DroidCommandFailureCode.InvalidInput,
+              'Git is required to review a dataset but was not found on PATH.'
+            )
           : error
       )
     );
@@ -123,9 +119,10 @@ export async function gitOutput(
 ): Promise<string> {
   const result = await runGit(repo, args, signal, options);
   if (!result.ok)
-    throw new EvaluationToolError({
-      llmError: `git ${args[0]} failed: ${result.stderr}`,
-    });
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      `git ${args[0]} failed: ${result.stderr}`
+    );
   return result.stdout.toString('utf8').trim();
 }
 
@@ -169,76 +166,6 @@ function discoverTasks(
   return tasks;
 }
 
-function isTable(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function compact(value: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      ([, entry]) => entry !== undefined && entry !== ''
-    )
-  );
-}
-
-/** Projects the display fields of a Harbor task.toml onto the publisher metadata schema. */
-function projectTaskMetadata(
-  config: Record<string, unknown>
-): Record<string, unknown> {
-  const table = (key: string) => {
-    const value = config[key];
-    return isTable(value) ? value : {};
-  };
-  const metadata = table('metadata');
-  const environment = table('environment');
-  const source =
-    typeof config.source === 'string' && /^https?:\/\//.test(config.source)
-      ? config.source
-      : undefined;
-  const limits = compact({
-    agentTimeoutSeconds: table('agent').timeout_sec,
-    verifierTimeoutSeconds: table('verifier').timeout_sec,
-    buildTimeoutSeconds: environment.build_timeout_sec,
-    cpus: environment.cpus,
-    memoryMb: environment.memory_mb,
-    storageMb: environment.storage_mb,
-    gpus: environment.gpus,
-  });
-  return compact({
-    title: metadata.title,
-    category: metadata.category,
-    difficulty: metadata.difficulty,
-    tags: metadata.tags,
-    sourceUrl: metadata.source_url ?? source,
-    limits: Object.keys(limits).length ? limits : undefined,
-  });
-}
-
-/** Parses a task.toml the way publishing reads it, reporting the first problem against `label`. */
-export function parseTaskConfig(
-  text: string,
-  label: string
-): { metadata?: DatasetTaskMetadata } | { problem: string } {
-  let config: Record<string, unknown>;
-  try {
-    config = parseToml(text);
-  } catch (error) {
-    return {
-      problem: `${label} is not valid TOML: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-  const metadata = DatasetTaskMetadataSchema.safeParse(
-    projectTaskMetadata(config)
-  );
-  if (!metadata.success)
-    return {
-      problem: `${label} has invalid display metadata: ${metadata.error.issues
-        .map((issue) => `${issue.path.join('.')} ${issue.message}`)
-        .join('; ')}`,
-    };
-  return Object.keys(metadata.data).length ? { metadata: metadata.data } : {};
-}
-
 async function readTaskMetadata(
   repo: string,
   commit: string,
@@ -272,9 +199,10 @@ function findBenchmarkWorkspace(dir: string): string | undefined {
 export function requireBenchmarkWorkspace(dir: string): string {
   const workspace = findBenchmarkWorkspace(dir);
   if (workspace) return workspace;
-  throw new EvaluationToolError({
-    llmError: `${path.resolve(dir)} is not inside a workspace from mktemp -d /tmp/factory-cli-benchmark-XXXXXX.`,
-  });
+  throw new DroidCommandError(
+    DroidCommandFailureCode.InvalidInput,
+    `${path.resolve(dir)} is not inside a workspace from mktemp -d /tmp/factory-cli-benchmark-XXXXXX.`
+  );
 }
 
 /** Outside the repository, so never published; keyed by tree id, so any edit invalidates it. */
@@ -382,49 +310,6 @@ export async function createBundle(
   return bundle;
 }
 
-/**
- * One gzip member per task, in task order, each a tar of the task directory,
- * so the backend can serve one task's files with a byte-range read.
- */
-async function createTaskArchive(
-  repo: string,
-  commit: string,
-  tasks: DatasetTask[],
-  dir: string,
-  signal: AbortSignal | undefined
-): Promise<FrozenArtifact & { lengths: number[] }> {
-  const archivePath = path.join(dir, 'tasks.tar.gz');
-  const commitTime = await gitText(
-    repo,
-    ['show', '-s', '--format=%ct', commit],
-    signal
-  );
-  const lengths: number[] = [];
-  for (let start = 0; start < tasks.length; start += ARCHIVE_CONCURRENCY) {
-    const batch = tasks.slice(start, start + ARCHIVE_CONCURRENCY);
-    const members = await Promise.all(
-      batch.map(async (task) => {
-        const tar = await runGit(
-          repo,
-          [
-            'archive',
-            '--format=tar',
-            `--mtime=@${commitTime}`,
-            `${commit}:${task.path}`,
-          ],
-          signal
-        );
-        if (!tar.ok)
-          reviewFailed([`git archive failed for ${task.path}: ${tar.stderr}`]);
-        return gzipAsync(tar.stdout);
-      })
-    );
-    await appendFile(archivePath, Buffer.concat(members));
-    lengths.push(...members.map((member) => member.length));
-  }
-  return { ...(await freezeArtifact(archivePath)), lengths };
-}
-
 async function readHistory(
   repo: string,
   commit: string,
@@ -481,9 +366,9 @@ async function resolvePinnedCommit(
 }
 
 /**
- * Validates the tasks committed at `input.commit` and freezes the bundle and
- * task archive with their publication identity for the user to approve. The
- * working tree is never read or changed.
+ * Validates the tasks committed at `input.commit` and freezes the bundle with
+ * its publication identity for the user to approve. The working tree is never
+ * read or changed.
  */
 export async function reviewDataset(
   input: DatasetReviewInput,
@@ -523,13 +408,6 @@ export async function reviewDataset(
       reviewFailed([
         `${SERVED_REF} moved while the bundle was created; review again.`,
       ]);
-    const { lengths, ...taskArchive } = await createTaskArchive(
-      repo,
-      commit,
-      tasks,
-      dir,
-      signal
-    );
     const [unverifiedTasks, uncommitted, history] = await Promise.all([
       findUnverifiedTasks(repo, commit, tasks, signal),
       gitText(repo, ['status', '--porcelain'], signal),
@@ -552,15 +430,14 @@ export async function reviewDataset(
     const request = CreateDatasetUploadRequestSchema.safeParse({
       format: DATASET_FORMAT,
       name: input.name,
-      version: input.version,
       description: input.description,
       git_commit_id: commit,
       bundle_digest: bundle.digest,
       bundle_size: bundle.size,
       tasks,
-      task_archive: { digest: taskArchive.digest, lengths },
       metrics: [],
       visibility: input.visibility,
+      tags: input.tags,
     });
     if (!request.success)
       reviewFailed(
@@ -572,7 +449,6 @@ export async function reviewDataset(
       dir,
       request: request.data,
       bundle,
-      taskArchive,
       history,
       warnings,
       unverifiedTasks,

@@ -1,6 +1,5 @@
 import z from 'zod';
 
-import { DaemonDroidMethod } from './enums';
 import {
   EditableSkillSettingsLevelSchema,
   ListSkillsRequestParamsSchema,
@@ -8,6 +7,7 @@ import {
 } from '../../droid';
 import { JsonRpcBaseRequestSchema } from '../../shared';
 import { filterInvalidArrayEntries } from '../../shared/schemas';
+import { DaemonDroidMethod } from './enums';
 
 // LIST_SKILLS - get all available skills for a session
 const DaemonListSkillsRequestParamsSchema =

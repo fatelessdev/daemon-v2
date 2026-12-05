@@ -4,7 +4,7 @@ import { logException } from '@factory/logging';
 
 import { DroidModelFallbackPicker } from '@/components/droids/DroidModelFallbackPicker';
 import { useMountEffect } from '@/hooks/useMountEffect';
-import { getAllowedModelIds } from '@/models/availability';
+import { getRunnableModelIds } from '@/models/availability';
 import { getDroidLoaderSingleton } from '@/services/droids/CustomDroidRegistry';
 import { DroidValidator } from '@/services/droids/DroidValidator';
 import { getSettingsService } from '@/services/SettingsService';
@@ -36,7 +36,7 @@ export function PluginDroidModelFixFlow({
       try {
         const settings = getSettingsService();
         const allDroids = await getDroidLoaderSingleton().loadAllDroids();
-        const allowedModels = [...getAllowedModelIds()];
+        const allowedModels = getRunnableModelIds();
         // Deduplicate by (location, originalModelId): collect all affected droid
         // names per key so the picker can show the full list in one prompt.
         const needsFix = new Map<string, string[]>();

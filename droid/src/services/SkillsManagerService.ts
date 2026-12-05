@@ -57,6 +57,12 @@ export function getToggleEligibility(
     };
   }
 
+  // An invalid record does not report its ledger state, so a disable written
+  // now could not be undone from this row and would outlive the repair.
+  if (record.status === SkillStatus.Invalid) {
+    return { kind: 'invalid', filePath: record.skill.filePath };
+  }
+
   if (scope === SettingsLevel.Project && !projectAvailable) {
     return { kind: 'no-project' };
   }

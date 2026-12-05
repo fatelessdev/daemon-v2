@@ -8,26 +8,35 @@
  * Keep `model-registry` as the source of truth for model availability and
  * capabilities, including per-model provider config consumed by this file.
  */
-import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import {
+  ApiProvider,
+  ReasoningEffort,
+} from '@factory/droid-sdk-core/protocol/llm';
 
 import { PROVIDER_PUBLIC_BASE_URLS } from '../constants';
-import { INFERENCE_PROVIDER_CONFIGS } from './constants';
+import {
+  CUSTOM_ENDPOINT_PROMPT_CACHE,
+  INFERENCE_PROVIDER_CONFIGS,
+} from './constants';
 
 import type {
-  InferenceProviderConfig,
-  ProviderChatCompletionsConfig,
-  ProviderThinkingOptInParam,
-} from './types';
-import type {
+  ByokModelProfile,
   ChatCompletionRequestConfig,
   LLMModelConfig,
   ProviderPublicBaseUrls,
   ResponsesWebSocketApiProvider,
+  ProviderRegionalPricing,
 } from '../types';
 import type {
-  ApiProvider,
-  ModelProvider,
-} from '@factory/droid-sdk-core/protocol/llm';
+  InferenceProviderConfig,
+  ProviderChatCompletionsConfig,
+  ProviderPromptCacheConfig,
+  ProviderThinkingBudget,
+  ProviderThinkingOptInParam,
+  PromptCacheTtl,
+} from './types';
+import type { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
+import type { CacheLabel } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 /**
  * The public base URL `apiProvider` serves `wireProvider` from, or undefined
@@ -51,6 +60,30 @@ function getInferenceProviderConfig(
 }
 
 /**
+ * The provider serving a custom model's `baseUrl`: a host under one of its
+ * `customEndpointDomains`.
+ */
+export function resolveCustomEndpointApiProvider(
+  baseUrl: string | undefined
+): ApiProvider | undefined {
+  if (!baseUrl || !URL.canParse(baseUrl)) return undefined;
+  // An absolute DNS name (`api.fireworks.ai.`) names the same host.
+  const hostname = new URL(baseUrl).hostname.replace(/\.+$/, '');
+  return Object.values(ApiProvider).find((apiProvider) =>
+    getInferenceProviderConfig(apiProvider)?.customEndpointDomains?.some(
+      (domain) => hostname === domain || hostname.endsWith(`.${domain}`)
+    )
+  );
+}
+
+/** Verified geography prices, not routing availability or residency policy. */
+export function getProviderRegionalPricing(
+  apiProvider: ApiProvider
+): ProviderRegionalPricing | undefined {
+  return getInferenceProviderConfig(apiProvider)?.regionalPricing;
+}
+
+/**
  * Whether freeform tools go to this provider as Responses custom tools. The
  * default OpenAI/BYOK route (`undefined`) supports them.
  */
@@ -63,16 +96,36 @@ export function supportsResponsesCustomTools(
   );
 }
 
+/** `undefined` is a custom model's own endpoint, which has no ApiProvider. */
+function getPromptCacheConfig(
+  apiProvider: ApiProvider | undefined,
+  wireProvider: ModelProvider
+): ProviderPromptCacheConfig | undefined {
+  const routes =
+    apiProvider === undefined
+      ? CUSTOM_ENDPOINT_PROMPT_CACHE
+      : getInferenceProviderConfig(apiProvider)?.promptCache;
+  return routes?.[wireProvider];
+}
+
+/** Unknown TTLs use the route's standard TTL. */
+function resolvePromptCacheTtl(
+  config: ProviderPromptCacheConfig,
+  selectedTtl: string | undefined
+): PromptCacheTtl {
+  if (selectedTtl !== undefined) {
+    const ms = config.ttlOverrides?.[selectedTtl];
+    if (typeof ms === 'number') return { ttl: selectedTtl, ms };
+  }
+  return config.defaultTtl;
+}
+
 /** Whether sessions can reuse prompt prefixes on this provider/protocol route. */
 export function providerSupportsCrossSessionPromptCache(
   apiProvider: ApiProvider,
   wireProvider: ModelProvider
 ): boolean {
-  return (
-    getInferenceProviderConfig(apiProvider)?.crossSessionPromptCache?.includes(
-      wireProvider
-    ) ?? false
-  );
+  return getPromptCacheConfig(apiProvider, wireProvider)?.crossSession === true;
 }
 
 /** Whether the provider supports the OpenAI Responses WebSocket transport. */
@@ -110,6 +163,42 @@ export function shouldFallbackProviderResponsesWebSocketToHttp({
   );
 }
 
+/**
+ * Routing affinity lifetime for an already successful cache-producing request.
+ * This is not permission to send a TTL: model/API support still belongs to the
+ * request shaper. Routes without cross-session reuse get no hold.
+ */
+export function getCrossSessionPromptCacheTtl(
+  apiProvider: ApiProvider,
+  wireProvider: ModelProvider,
+  selectedTtl?: string
+): PromptCacheTtl | undefined {
+  const config = getPromptCacheConfig(apiProvider, wireProvider);
+  return config?.crossSession
+    ? resolvePromptCacheTtl(config, selectedTtl)
+    : undefined;
+}
+
+/**
+ * How long the route keeps a request's prefix: the longest lifetime its
+ * blocks' breakpoints select. `apiProvider` is undefined for a custom model's
+ * own endpoint. A route with no documented lifetime returns undefined.
+ */
+export function getRequestPromptCacheTtl(
+  apiProvider: ApiProvider | undefined,
+  wireProvider: ModelProvider,
+  blocks: readonly CacheLabel[]
+): PromptCacheTtl | undefined {
+  const config = getPromptCacheConfig(apiProvider, wireProvider);
+  if (!config) return undefined;
+  let selected = config.defaultTtl;
+  for (const block of blocks) {
+    const candidate = resolvePromptCacheTtl(config, block.cache_control?.ttl);
+    if (candidate.ms > selected.ms) selected = candidate;
+  }
+  return selected;
+}
+
 /** Removes request fields unsupported by an OpenAI-compatible provider. */
 export function stripUnsupportedResponsesRequestFields(
   apiProvider: ApiProvider,
@@ -132,6 +221,15 @@ function getProviderChatCompletionsConfig(
   return getInferenceProviderConfig(apiProvider)?.chatCompletions;
 }
 
+/** How a custom model's endpoint takes a thinking budget. */
+export function getCustomEndpointThinkingBudget(
+  baseUrl: string | undefined
+): ProviderThinkingBudget | undefined {
+  return getProviderChatCompletionsConfig(
+    resolveCustomEndpointApiProvider(baseUrl)
+  )?.supports?.thinkingBudget;
+}
+
 export function providerUsesRegistryModelIds(
   apiProvider: ApiProvider
 ): boolean {
@@ -151,25 +249,30 @@ export function providerRequiresModelFixturesByRegion(
 export function resolveChatCompletionsRequestConfig({
   apiProvider,
   modelConfig,
+  byokProfile,
 }: {
-  apiProvider: ApiProvider | null | undefined;
+  /** Omitted for provider-neutral config, such as message conversion. */
+  apiProvider?: ApiProvider | null;
   modelConfig?: Pick<
     LLMModelConfig,
     'apiProviderConfig' | 'chatCompletionRequest'
   >;
+  /** A matched custom-endpoint profile, which overrides every other layer. */
+  byokProfile?: Pick<ByokModelProfile, 'chatCompletionRequest'>;
 }): ChatCompletionRequestConfig | undefined {
   const providerRequest =
     getProviderChatCompletionsConfig(apiProvider)?.request;
   const modelProviderRequest = apiProvider
     ? modelConfig?.apiProviderConfig?.[apiProvider]?.chatCompletions?.request
     : undefined;
-  if (!providerRequest && !modelProviderRequest) {
+  if (!providerRequest && !modelProviderRequest && !byokProfile) {
     return modelConfig?.chatCompletionRequest;
   }
   return {
     ...modelConfig?.chatCompletionRequest,
     ...providerRequest,
     ...modelProviderRequest,
+    ...byokProfile?.chatCompletionRequest,
   };
 }
 

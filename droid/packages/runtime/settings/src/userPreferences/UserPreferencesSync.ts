@@ -10,8 +10,18 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { assertNever, getErrorCode } from '@factory/utils/errors';
 
+import { getCachedPremBaseHost } from '../../../auth/src';
+import {
+  getFlag,
+  subscribeFeatureFlagChanges,
+} from '../../../feature-flags/src';
+import { FileLockTimeoutError, withFileLock } from '../../../file-lock/src';
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import { isInvalidSettingsFileError } from '../FactorySettingsFolder';
-import { isCloudConfigSyncEnabled } from '../SettingsResolver';
+import {
+  isCloudConfigSyncEnabled,
+  shouldSyncCloudConfig,
+} from '../SettingsResolver';
 import {
   CloudUserPreferencesPullOutcome,
   PublicationIntentKind,
@@ -26,14 +36,6 @@ import {
   getPullMarkerPath,
   readPullRelevantSettings,
 } from './UserPreferencesStore';
-import { getCachedPremBaseHost } from '../../../auth/src';
-import { FileLockTimeoutError } from '../../../auth/src/storage/common/errors';
-import { withFileLock } from '../../../auth/src/storage/common/fileLock';
-import {
-  getFlag,
-  subscribeFeatureFlagChanges,
-} from '../../../feature-flags/src';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 
 import type { SettingsManager } from '../SettingsManager';
 import type { SettingsChangedEvent } from '../types';
@@ -45,11 +47,18 @@ import type {
   UserPreferencesSyncHandle,
   UserPreferencesSyncOptions,
   UserPreferencesSyncOwner,
+  UserPreferencesSyncReconciliation,
   UserPreferencesSyncReport,
   UserPreferencesSyncSnapshot,
 } from './types';
 import type { Settings } from '@factory/common/settings';
 import type { DaemonGetUserPreferencesStateResult } from '@factory/droid-sdk-core/protocol/daemon';
+
+/** Mutable state one automatic cycle shares with its synchronize leg. */
+interface AutomaticCycle {
+  pulled: boolean;
+  reconciliation?: UserPreferencesSyncReconciliation;
+}
 
 const owners = new WeakMap<SettingsManager, UserPreferencesSyncOwner>();
 const ownerWaiters = new WeakMap<
@@ -154,7 +163,7 @@ function reportForPull(
     : { pulled: false, status: statusWithoutAnswer(result.outcome) };
 }
 
-/** Await the existing startup owner and a new, pull-only reconciliation pass. */
+/** Await the startup owner and join a current reconciliation or pull anew. */
 async function refreshUserPreferences(
   ownerManager: SettingsManager,
   params: UserPreferencesRequestOptions
@@ -168,8 +177,9 @@ async function refreshUserPreferences(
       return { status: DaemonUserPreferencesStateStatus.Failed };
     let owner = owners.get(ownerManager);
     if (!owner) {
-      // SettingsService can stop its owner after an opt-out. Only a
-      // confirmed permission veto, never the missing owner itself, disables.
+      // No owner is registered before its startup finishes or after its
+      // service ends. Only a confirmed permission veto, never the missing
+      // owner itself, disables.
       const raw = await waitForCloudOperation(
         params.settingsManager.readUserSettingsJsonRaw(),
         controller.signal
@@ -251,7 +261,8 @@ function getUserPreferencesSyncSnapshot(
 
 /**
  * Read preference state for a request, reusing the owner cache only for the same
- * settings manager. Explicit refresh always reconciles anew before attaching progress.
+ * settings manager. Refresh joins an overlapping sync or reconciles anew, then
+ * validates the requesting folder before attaching progress.
  */
 export async function readUserPreferencesState({
   ownerManager,
@@ -299,17 +310,32 @@ export function startUserPreferencesSync(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cycleController: AbortController | undefined;
   let refreshController = new AbortController();
-  let inFlight: Promise<void> | undefined;
+  let inFlight:
+    | Promise<UserPreferencesSyncReconciliation | undefined>
+    | undefined;
   let queued = false;
   let eventVersion = 0;
   let failures = 0;
   let status: DaemonUserPreferencesSyncStatus =
     DaemonUserPreferencesSyncStatus.Pending;
   let observed: Record<string, unknown> | undefined;
+  // Consent as this owner last read it for its own manager. The status cannot
+  // stand in for it: a scope's refresh settles that synced while this manager
+  // has no consent.
+  let consented = false;
   let activePrincipal: UserPreferencesAccessOptions['principal'] | undefined;
   let activePremHost: string | undefined;
   let latestState: DaemonGetUserPreferencesStateResult | undefined;
-  let run: () => Promise<void>;
+  let run: () => Promise<UserPreferencesSyncReconciliation | undefined>;
+  const sessionDefaults = Promise.withResolvers<boolean>();
+  // Work outside a cycle that can still end in one: settings reads that may
+  // schedule a cycle, and explicit refreshes that report like one.
+  let pendingWork = 0;
+  const idleWaiters: Array<() => void> = [];
+  const releaseIfIdle = () => {
+    if (active && (inFlight || timer || pendingWork > 0)) return;
+    for (const release of idleWaiters.splice(0)) release();
+  };
 
   const observe = (raw: Record<string, unknown>): boolean => {
     const next = readPullRelevantSettings(raw);
@@ -403,7 +429,7 @@ export function startUserPreferencesSync(
   // outlives its cycle may still write it after a later cycle has started.
   const synchronize = async (
     signal: AbortSignal,
-    cycle: { pulled: boolean }
+    cycle: AutomaticCycle
   ): Promise<UserPreferencesSyncReport> => {
     // A refresh that held the lock while this cycle waited for it wrote the
     // status it derived; the cycle is in flight again from here.
@@ -429,17 +455,17 @@ export function startUserPreferencesSync(
     );
     observe(raw);
     if (interrupted()) return disabled;
-    if (!isCloudConfigSyncEnabled(raw.cloudConfigSync)) return disabled;
+    if (!isCloudConfigSyncEnabled(raw.cloudConfigSync)) {
+      consented = false;
+      return disabled;
+    }
     manager.invalidateResolvedCache();
     const settings = await waitForCloudOperation(
       manager.getResolvedSettings(),
       signal
     );
-    if (
-      interrupted() ||
-      !isCloudConfigSyncEnabled(settings.general?.cloudConfigSync)
-    )
-      return disabled;
+    consented = isCloudConfigSyncEnabled(settings.general?.cloudConfigSync);
+    if (interrupted() || !consented) return disabled;
     const runtimeAuthConfig = options.getAuthConfig();
     const principal = await waitForCloudOperation(
       getUserPreferencesPrincipal(runtimeAuthConfig),
@@ -452,7 +478,8 @@ export function startUserPreferencesSync(
         status: DaemonUserPreferencesSyncStatus.Unauthenticated,
       };
     activePrincipal = principal;
-    activePremHost = getCachedPremBaseHost();
+    const premHost = getCachedPremBaseHost();
+    activePremHost = premHost;
     const access = bind({
       settingsManager: manager,
       runtimeAuthConfig,
@@ -473,11 +500,31 @@ export function startUserPreferencesSync(
     } as const;
     if (interrupted()) return disabledAfterPull;
     await settlePull(pullResult, manager, signal);
+    // What the answered pull installed is now what this device runs on; the
+    // state read and automatic publication below change cloud, not local
+    // defaults. A Computer owner's first-use reconciliation (the Conflict
+    // branch of the publication) can still replace them, so it releases with
+    // the cycle.
+    if (pullResult.answered && options.getComputerIdentity === undefined)
+      sessionDefaults.resolve(true);
     if (interrupted()) return disabledAfterPull;
     const fixed = terminalStatusForPull(pullResult);
     if (fixed !== undefined) return reportForPull(pullResult, fixed);
-    const afterPull = (terminal: DaemonUserPreferencesSyncStatus) =>
-      ({ pulled: true, status: terminal }) as const;
+    const afterPull = (terminal: DaemonUserPreferencesSyncStatus) => {
+      if (
+        terminal === DaemonUserPreferencesSyncStatus.Synced &&
+        observed !== undefined &&
+        premHost !== undefined
+      ) {
+        cycle.reconciliation = {
+          principal,
+          premHost,
+          settings: observed,
+          eventVersion,
+        };
+      }
+      return { pulled: true, status: terminal } as const;
+    };
     const stateVersion = eventVersion;
     const state = await waitForCloudOperation(
       getUserPreferencesState(access),
@@ -485,10 +532,8 @@ export function startUserPreferencesSync(
     );
     if (interrupted())
       return afterPull(DaemonUserPreferencesSyncStatus.Disabled);
-    if (stateVersion !== eventVersion) {
-      queued = true;
+    if (stateVersion !== eventVersion)
       return afterPull(DaemonUserPreferencesSyncStatus.Pending);
-    }
     latestState = state;
     if (
       state.status !== DaemonUserPreferencesStateStatus.Ready ||
@@ -554,13 +599,14 @@ export function startUserPreferencesSync(
     }
   };
 
-  run = (): Promise<void> => {
-    if (!active) return Promise.resolve();
+  run = () => {
+    if (!active) return Promise.resolve(undefined);
     if (inFlight) {
       queued = true;
       return inFlight;
     }
     clearTimeout(timer);
+    timer = undefined;
     queued = false;
     const controller = new AbortController();
     cycleController = controller;
@@ -570,7 +616,7 @@ export function startUserPreferencesSync(
       () => backstop.abort(),
       CYCLE_TIMEOUT_MS + CYCLE_SETTLE_GRACE_MS
     );
-    const cycle = { pulled: false };
+    const cycle: AutomaticCycle = { pulled: false };
     inFlight = Promise.resolve().then(async () => {
       let report: UserPreferencesSyncReport | undefined;
       try {
@@ -595,40 +641,12 @@ export function startUserPreferencesSync(
           ),
           backstop.signal
         );
-        // An edit queued during the cycle is confirmed against the raw file
-        // before the cycle settles synced. That read is the cycle's own: a
-        // file it finds malformed settles this cycle and releases the queued
-        // edit (unless a newer one landed during the read), where a
-        // transient failure keeps the edit queued for the retry.
-        if (
-          queued &&
-          report.status === DaemonUserPreferencesSyncStatus.Synced &&
-          !controller.signal.aborted
-        ) {
-          const version = eventVersion;
-          try {
-            const raw = await waitForCloudOperation(
-              manager.readUserSettingsJsonRaw(),
-              controller.signal
-            );
-            queued = observe(raw) || version !== eventVersion;
-          } catch (error) {
-            if (isInvalidSettingsFileError(error)) {
-              queued = version !== eventVersion;
-              throw error;
-            }
-            logWarn(
-              'Automatic preference sync could not confirm queued local changes',
-              {
-                code: getErrorCode(error) ?? 'unknown',
-              }
-            );
-          }
-        }
         status = report.status;
         if (status === DaemonUserPreferencesSyncStatus.Unavailable)
           failures += 1;
         else failures = 0;
+        if (!controller.signal.aborted && isCurrent())
+          return cycle.reconciliation;
       } catch (error) {
         if (active) {
           status = !isCurrent()
@@ -657,12 +675,10 @@ export function startUserPreferencesSync(
         controller.abort();
         cycleController = undefined;
         inFlight = undefined;
+        sessionDefaults.resolve(cycle.pulled);
         if (
           active &&
-          (queued || status === DaemonUserPreferencesSyncStatus.Unavailable) &&
-          (status !== DaemonUserPreferencesSyncStatus.Disabled ||
-            isCloudConfigSyncEnabled(observed?.cloudConfigSync) ||
-            options.areWritesDisabled())
+          (queued || status === DaemonUserPreferencesSyncStatus.Unavailable)
         ) {
           const retryMs = Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6));
           schedule(
@@ -672,21 +688,22 @@ export function startUserPreferencesSync(
           );
         }
         // Last, so a throwing listener cannot leave the cycle in flight.
-        if (active && report) options.onSyncSettled?.(report);
+        try {
+          if (active && report) options.onSyncSettled?.(report);
+        } finally {
+          releaseIfIdle();
+        }
       }
     });
     return inFlight;
   };
 
-  const onSettingsChanged = async () => {
-    if (!active) return;
-    if (inFlight) {
-      queued = true;
-      return;
-    }
+  const scheduleForSettingsChange = async () => {
     let raw: Record<string, unknown>;
+    let settings: Settings;
     try {
       raw = await manager.readUserSettingsJsonRaw();
+      settings = await manager.getResolvedSettings();
     } catch (error) {
       if (warnIfMalformedSettings(error)) {
         if (active) status = DaemonUserPreferencesSyncStatus.InvalidSettings;
@@ -700,12 +717,39 @@ export function startUserPreferencesSync(
       return;
     }
     if (!active) return;
-    if (!observe(raw) && status === DaemonUserPreferencesSyncStatus.Synced)
+    // A project or policy setting can withdraw or restore consent while the
+    // raw projection stays the same, so a synced owner has nothing to do only
+    // while its own consent holds.
+    const wasConsented = consented;
+    consented = shouldSyncCloudConfig(
+      raw.cloudConfigSync,
+      settings.general?.cloudConfigSync
+    );
+    if (
+      !observe(raw) &&
+      wasConsented &&
+      consented &&
+      status === DaemonUserPreferencesSyncStatus.Synced
+    )
       return;
-    status = isCloudConfigSyncEnabled(raw.cloudConfigSync)
+    status = consented
       ? DaemonUserPreferencesSyncStatus.Pending
       : DaemonUserPreferencesSyncStatus.Disabled;
     schedule(EDIT_DEBOUNCE_MS);
+  };
+  const onSettingsChanged = async () => {
+    if (!active) return;
+    if (inFlight) {
+      queued = true;
+      return;
+    }
+    pendingWork += 1;
+    try {
+      await scheduleForSettingsChange();
+    } finally {
+      pendingWork -= 1;
+      releaseIfIdle();
+    }
   };
   const onSettingsEvent = (event: SettingsChangedEvent) => {
     eventVersion += 1;
@@ -728,6 +772,241 @@ export function startUserPreferencesSync(
     }
     schedule(0);
   });
+  async function runRefresh({
+    signal: deadline,
+    expiresAt,
+    ...params
+  }: Parameters<
+    UserPreferencesSyncOwner['refresh']
+  >[0]): Promise<DaemonGetUserPreferencesStateResult> {
+    const signal = AbortSignal.any([deadline, refreshController.signal]);
+    // Capture only a cycle that overlaps this request, never an older cached
+    // success. A failed cycle supplies no evidence and the refresh pulls anew.
+    const reconciliation = inFlight
+      ? await waitForCloudOperation(inFlight, signal)
+      : undefined;
+    let premHost: string | undefined;
+    const current = () =>
+      isCurrent() &&
+      params.isCurrent() &&
+      !signal.aborted &&
+      getCachedPremBaseHost() === premHost;
+    // One report per refresh. The lock callback can outlive the request on
+    // a leg that cannot observe the signal (the pull's history-lock
+    // release), so whichever of the callback and the request's deadline
+    // settles first reports the answer already recorded, and the other
+    // neither reports again nor writes a status a later attempt may own.
+    const attempt = { answered: false, reported: false };
+    const reportOnce = (report: UserPreferencesSyncReport) => {
+      attempt.reported = true;
+      options.onSyncSettled?.(report);
+    };
+    // The same lock covers the full automatic GET -> PUT cycle. Its
+    // callback cannot start until an earlier GET and any publication settle.
+    // Reuse that work only after validating this request's own scope.
+    return await waitForCloudOperation(
+      withFileLock(
+        `${getPullMarkerPath()}.sync.lock`,
+        async (): Promise<DaemonGetUserPreferencesStateResult> => {
+          if (!active || !params.isCurrent() || signal.aborted) {
+            throw new MetaError('Preference refresh was superseded');
+          }
+          if (!isCurrent()) {
+            return { status: DaemonUserPreferencesStateStatus.Disabled };
+          }
+          const access = { ...params, isCurrent: current };
+          const principal = await waitForCloudOperation(
+            getUserPreferencesPrincipal(access.runtimeAuthConfig),
+            signal
+          );
+          if (
+            principal?.userId !== params.principal.userId ||
+            principal.orgId !== params.principal.orgId
+          ) {
+            return {
+              status: DaemonUserPreferencesStateStatus.Unauthenticated,
+            };
+          }
+          premHost = getCachedPremBaseHost();
+          await waitForCloudOperation(
+            params.settingsManager.waitForOrgSettingsHydration(),
+            signal
+          );
+          params.settingsManager.invalidateResolvedCache();
+          const settings = await waitForCloudOperation(
+            params.settingsManager.getResolvedSettings(),
+            signal
+          );
+          const matchesReconciliation = async () => {
+            const raw = await waitForCloudOperation(
+              params.settingsManager.readUserSettingsJsonRaw(),
+              signal
+            );
+            return (
+              reconciliation?.eventVersion === eventVersion &&
+              shouldSyncCloudConfig(
+                raw.cloudConfigSync,
+                settings.general?.cloudConfigSync
+              ) &&
+              isDeepStrictEqual(
+                readPullRelevantSettings(raw),
+                reconciliation.settings
+              )
+            );
+          };
+          if (
+            reconciliation &&
+            reconciliation.principal.userId === principal.userId &&
+            reconciliation.principal.orgId === principal.orgId &&
+            reconciliation.premHost === premHost &&
+            params.settingsManager.isOrgPolicyAuthoritative() &&
+            (await matchesReconciliation())
+          ) {
+            // RPCs use a distinct manager for the launch folder. Re-read its
+            // consent, identity and persisted conflicts, not the automatic
+            // owner's cached resolved state.
+            const state = await waitForCloudOperation(
+              getUserPreferencesState(access),
+              signal
+            );
+            if (!current())
+              throw new MetaError('Preference refresh was superseded');
+            // The state read takes its own raw snapshot, and watcher events
+            // lag edits (including the joined cycle's own write). Reuse the
+            // verdict only when the file still matches afterwards; any change
+            // in between gets the fresh pull below, which can see a conflict
+            // the joined cycle could not.
+            if (await matchesReconciliation()) return state;
+            if (!current())
+              throw new MetaError('Preference refresh was superseded');
+          }
+          latestState = undefined;
+          const result = await pull({
+            access,
+            settings,
+            signal,
+            onAnswered: () => {
+              attempt.answered = true;
+            },
+          });
+          // SettingsService learns of the pull only through onSyncSettled,
+          // so every exit after the pull reports it while the owner is
+          // current, including a request that lost its deadline during the
+          // GET. The one exception, on the success and the error path
+          // alike: a Disabled answer for another folder says nothing about
+          // the owner's cwd, so it neither reports nor writes the status.
+          try {
+            if (!current())
+              throw new MetaError('Preference refresh was superseded');
+            await settlePull(result, params.settingsManager, signal);
+            if (!current())
+              throw new MetaError('Preference refresh was superseded');
+            const stateVersion = eventVersion;
+            let state: DaemonGetUserPreferencesStateResult;
+            switch (result.outcome) {
+              case CloudUserPreferencesPullOutcome.Disabled:
+                state = { status: DaemonUserPreferencesStateStatus.Disabled };
+                break;
+              case CloudUserPreferencesPullOutcome.Unauthenticated:
+                state = {
+                  status: DaemonUserPreferencesStateStatus.Unauthenticated,
+                };
+                break;
+              case CloudUserPreferencesPullOutcome.Failed:
+              case CloudUserPreferencesPullOutcome.PolicyUnavailable:
+                state = { status: DaemonUserPreferencesStateStatus.Failed };
+                break;
+              case CloudUserPreferencesPullOutcome.InvalidSettings:
+                state = {
+                  status: DaemonUserPreferencesStateStatus.InvalidSettings,
+                };
+                break;
+              default:
+                state = await waitForCloudOperation(
+                  getUserPreferencesState(access),
+                  signal
+                );
+            }
+            if (!current())
+              throw new MetaError('Preference refresh was superseded');
+            // A malformed file is settled as found; a further read of it
+            // could only fail, and a transient failure there must not
+            // replace that verdict.
+            if (
+              state.status !== DaemonUserPreferencesStateStatus.InvalidSettings
+            ) {
+              observe(
+                await waitForCloudOperation(
+                  params.settingsManager.readUserSettingsJsonRaw(),
+                  signal
+                )
+              );
+              if (!current())
+                throw new MetaError('Preference refresh was superseded');
+            }
+            // A local edit that landed during the state read owns the
+            // owner's status from here: its handler reads the status to
+            // decide whether to schedule the push, and a stale Synced would
+            // strand the edit. The attempt above still finished and is
+            // reported with the status it settled at; the caller re-reads.
+            const superseded = stateVersion !== eventVersion;
+            if (
+              state.status !== DaemonUserPreferencesStateStatus.Disabled ||
+              params.settingsManager === manager
+            ) {
+              const settledStatus = syncStatusForState(state);
+              if (!superseded) status = settledStatus;
+              reportOnce(reportForPull(result, settledStatus));
+            }
+            if (superseded) {
+              return { status: DaemonUserPreferencesStateStatus.Failed };
+            }
+            // Folder consent is not interchangeable with the owner's cwd.
+            if (params.settingsManager === manager) {
+              activePrincipal = params.principal;
+              activePremHost = getCachedPremBaseHost();
+              latestState = state;
+            }
+            return state;
+          } catch (error) {
+            if (
+              !attempt.reported &&
+              active &&
+              isCurrent() &&
+              (result.outcome !== CloudUserPreferencesPullOutcome.Disabled ||
+                params.settingsManager === manager)
+            ) {
+              // A malformed file found after the pull outranks whatever the
+              // unanswered pull fixed: it stays so until the user edits it.
+              const report: UserPreferencesSyncReport =
+                isInvalidSettingsFileError(error)
+                  ? {
+                      pulled: result.answered,
+                      status: DaemonUserPreferencesSyncStatus.InvalidSettings,
+                    }
+                  : reportForPull(
+                      result,
+                      DaemonUserPreferencesSyncStatus.Unavailable
+                    );
+              status = report.status;
+              reportOnce(report);
+            }
+            throw error;
+          }
+        },
+        { waitMs: Math.max(0, expiresAt - Date.now()), signal }
+      ),
+      signal
+    ).catch((error: unknown) => {
+      // An answered pull is never a Disabled answer, so the folder
+      // exception above cannot apply here.
+      if (!attempt.reported && attempt.answered && active && isCurrent()) {
+        status = DaemonUserPreferencesSyncStatus.Unavailable;
+        reportOnce({ pulled: true, status });
+      }
+      throw error;
+    });
+  }
   const handle: UserPreferencesSyncOwner = {
     bind,
     getStatus: () => status,
@@ -747,202 +1026,38 @@ export function startUserPreferencesSync(
       latestState?.status === DaemonUserPreferencesStateStatus.Ready
         ? latestState
         : undefined,
-    requestSync: () => {
-      if (active) schedule(0);
+    requestSync: async () => {
+      await run();
     },
-    waitForSettled: () => inFlight ?? Promise.resolve(),
-    refresh: async ({ signal: deadline, expiresAt, ...params }) => {
-      const signal = AbortSignal.any([deadline, refreshController.signal]);
-      if (inFlight) await waitForCloudOperation(inFlight, signal);
-      let premHost: string | undefined;
-      const current = () =>
-        isCurrent() &&
-        params.isCurrent() &&
-        !signal.aborted &&
-        getCachedPremBaseHost() === premHost;
-      // One report per refresh. The lock callback can outlive the request on
-      // a leg that cannot observe the signal (the pull's history-lock
-      // release), so whichever of the callback and the request's deadline
-      // settles first reports the answer already recorded, and the other
-      // neither reports again nor writes a status a later attempt may own.
-      const attempt = { answered: false, reported: false };
-      const reportOnce = (report: UserPreferencesSyncReport) => {
-        attempt.reported = true;
-        options.onSyncSettled?.(report);
-      };
-      // The same lock covers the full automatic GET -> PUT cycle. Its
-      // callback cannot start until an earlier GET has settled, so every
-      // explicit request starts a new GET rather than joining old evidence.
-      return await waitForCloudOperation(
-        withFileLock(
-          `${getPullMarkerPath()}.sync.lock`,
-          async (): Promise<DaemonGetUserPreferencesStateResult> => {
-            if (!active || !params.isCurrent() || signal.aborted) {
-              throw new MetaError('Preference refresh was superseded');
-            }
-            if (!isCurrent()) {
-              return { status: DaemonUserPreferencesStateStatus.Disabled };
-            }
-            const access = { ...params, isCurrent: current };
-            const principal = await waitForCloudOperation(
-              getUserPreferencesPrincipal(access.runtimeAuthConfig),
-              signal
-            );
-            if (
-              principal?.userId !== params.principal.userId ||
-              principal.orgId !== params.principal.orgId
-            ) {
-              return {
-                status: DaemonUserPreferencesStateStatus.Unauthenticated,
-              };
-            }
-            premHost = getCachedPremBaseHost();
-            latestState = undefined;
-            await waitForCloudOperation(
-              params.settingsManager.waitForOrgSettingsHydration(),
-              signal
-            );
-            params.settingsManager.invalidateResolvedCache();
-            const settings = await waitForCloudOperation(
-              params.settingsManager.getResolvedSettings(),
-              signal
-            );
-            const result = await pull({
-              access,
-              settings,
-              signal,
-              onAnswered: () => {
-                attempt.answered = true;
-              },
-            });
-            // SettingsService learns of the pull only through onSyncSettled,
-            // so every exit after the pull reports it while the owner is
-            // current, including a request that lost its deadline during the
-            // GET. The one exception, on the success and the error path
-            // alike: a Disabled answer for another folder says nothing about
-            // the owner's cwd, so it neither reports nor writes the status.
-            try {
-              if (!current())
-                throw new MetaError('Preference refresh was superseded');
-              await settlePull(result, params.settingsManager, signal);
-              if (!current())
-                throw new MetaError('Preference refresh was superseded');
-              const stateVersion = eventVersion;
-              let state: DaemonGetUserPreferencesStateResult;
-              switch (result.outcome) {
-                case CloudUserPreferencesPullOutcome.Disabled:
-                  state = { status: DaemonUserPreferencesStateStatus.Disabled };
-                  break;
-                case CloudUserPreferencesPullOutcome.Unauthenticated:
-                  state = {
-                    status: DaemonUserPreferencesStateStatus.Unauthenticated,
-                  };
-                  break;
-                case CloudUserPreferencesPullOutcome.Failed:
-                case CloudUserPreferencesPullOutcome.PolicyUnavailable:
-                  state = { status: DaemonUserPreferencesStateStatus.Failed };
-                  break;
-                case CloudUserPreferencesPullOutcome.InvalidSettings:
-                  state = {
-                    status: DaemonUserPreferencesStateStatus.InvalidSettings,
-                  };
-                  break;
-                default:
-                  state = await waitForCloudOperation(
-                    getUserPreferencesState(access),
-                    signal
-                  );
-              }
-              if (!current())
-                throw new MetaError('Preference refresh was superseded');
-              // A malformed file is settled as found; a further read of it
-              // could only fail, and a transient failure there must not
-              // replace that verdict.
-              if (
-                state.status !==
-                DaemonUserPreferencesStateStatus.InvalidSettings
-              ) {
-                observe(
-                  await waitForCloudOperation(
-                    params.settingsManager.readUserSettingsJsonRaw(),
-                    signal
-                  )
-                );
-                if (!current())
-                  throw new MetaError('Preference refresh was superseded');
-              }
-              // A local edit that landed during the state read owns the
-              // owner's status from here: its handler reads the status to
-              // decide whether to schedule the push, and a stale Synced would
-              // strand the edit. The attempt above still finished and is
-              // reported with the status it settled at; the caller re-reads.
-              const superseded = stateVersion !== eventVersion;
-              if (
-                state.status !== DaemonUserPreferencesStateStatus.Disabled ||
-                params.settingsManager === manager
-              ) {
-                const settledStatus = syncStatusForState(state);
-                if (!superseded) status = settledStatus;
-                reportOnce(reportForPull(result, settledStatus));
-              }
-              if (superseded) {
-                return { status: DaemonUserPreferencesStateStatus.Failed };
-              }
-              // Folder consent is not interchangeable with the owner's cwd.
-              if (params.settingsManager === manager) {
-                activePrincipal = params.principal;
-                activePremHost = getCachedPremBaseHost();
-                latestState = state;
-              }
-              return state;
-            } catch (error) {
-              if (
-                !attempt.reported &&
-                active &&
-                isCurrent() &&
-                (result.outcome !== CloudUserPreferencesPullOutcome.Disabled ||
-                  params.settingsManager === manager)
-              ) {
-                // A malformed file found after the pull outranks whatever the
-                // unanswered pull fixed: it stays so until the user edits it.
-                const report: UserPreferencesSyncReport =
-                  isInvalidSettingsFileError(error)
-                    ? {
-                        pulled: result.answered,
-                        status: DaemonUserPreferencesSyncStatus.InvalidSettings,
-                      }
-                    : reportForPull(
-                        result,
-                        DaemonUserPreferencesSyncStatus.Unavailable
-                      );
-                status = report.status;
-                reportOnce(report);
-              }
-              throw error;
-            }
-          },
-          { waitMs: Math.max(0, expiresAt - Date.now()), signal }
-        ),
-        signal
-      ).catch((error: unknown) => {
-        // An answered pull is never a Disabled answer, so the folder
-        // exception above cannot apply here.
-        if (!attempt.reported && attempt.answered && active && isCurrent()) {
-          status = DaemonUserPreferencesSyncStatus.Unavailable;
-          reportOnce({ pulled: true, status });
-        }
-        throw error;
+    waitForSessionDefaults: () => sessionDefaults.promise,
+    waitForIdle: () => {
+      const idle = new Promise<void>((resolve) => {
+        idleWaiters.push(resolve);
       });
+      releaseIfIdle();
+      return idle;
+    },
+    refresh: async (params) => {
+      pendingWork += 1;
+      try {
+        return await runRefresh(params);
+      } finally {
+        pendingWork -= 1;
+        releaseIfIdle();
+      }
     },
     stop: () => {
       if (!active) return;
       active = false;
       clearTimeout(timer);
+      timer = undefined;
       cycleController?.abort();
       refreshController.abort();
+      sessionDefaults.resolve(false);
       manager.off('settings-changed', onSettingsEvent);
       unsubscribeFlags();
       if (owners.get(manager) === handle) owners.delete(manager);
+      releaseIfIdle();
     },
   };
   owners.set(manager, handle);

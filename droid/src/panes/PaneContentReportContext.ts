@@ -10,7 +10,7 @@ import {
 /**
  * Setter a pane calls to report its natural row count up to PaneHost, so the
  * height budget can content-size it. Self-loading info panes
- * (ContextPane/StatsPane, via useAsyncPaneLines) report `undefined` while
+ * (StatsPane/ExperimentsPane, via useAsyncPaneLines) report `undefined` while
  * loading (the pane keeps its fixed loading height) and the settled line count
  * afterward; self-measuring panes report through
  * {@link useMeasuredPaneContent}. Null when no PaneHost provides it (e.g. panes

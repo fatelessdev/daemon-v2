@@ -21,6 +21,29 @@ const TERMINAL_SUPPORTED: ReadonlySet<DetectedMermaidType> = new Set([
   DetectedMermaidType.XyChart,
 ]);
 
+// Checked in order; the first matching prefix wins.
+const DIAGRAM_TYPE_PREFIXES: ReadonlyArray<
+  readonly [DetectedMermaidType, readonly string[]]
+> = [
+  [DetectedMermaidType.Flowchart, ['flowchart', 'graph']],
+  [DetectedMermaidType.StateDiagram, ['statediagram']],
+  [DetectedMermaidType.SequenceDiagram, ['sequencediagram']],
+  [DetectedMermaidType.ClassDiagram, ['classdiagram']],
+  [DetectedMermaidType.ErDiagram, ['erdiagram']],
+  [DetectedMermaidType.XyChart, ['xychart']],
+  [DetectedMermaidType.Gantt, ['gantt']],
+  [DetectedMermaidType.Pie, ['pie']],
+  [DetectedMermaidType.GitGraph, ['gitgraph']],
+  [DetectedMermaidType.Mindmap, ['mindmap']],
+  [DetectedMermaidType.Timeline, ['timeline']],
+  [DetectedMermaidType.Journey, ['journey']],
+  [DetectedMermaidType.RequirementDiagram, ['requirementdiagram']],
+  [DetectedMermaidType.C4, ['c4context', 'c4container']],
+  [DetectedMermaidType.QuadrantChart, ['quadrantchart']],
+  [DetectedMermaidType.Sankey, ['sankey']],
+  [DetectedMermaidType.Block, ['block-beta', 'block']],
+];
+
 const YAML_FRONTMATTER_REGEX = /^---\s*\n([\s\S]*?)\n---\s*\n?/;
 
 /**
@@ -53,38 +76,10 @@ export function detectMermaidDiagramType(source: string): DetectedMermaidType {
   if (!line) return DetectedMermaidType.Unknown;
 
   const head = line.toLowerCase();
-
-  if (head.startsWith('flowchart') || head.startsWith('graph')) {
-    return DetectedMermaidType.Flowchart;
-  }
-  if (head.startsWith('statediagram')) return DetectedMermaidType.StateDiagram;
-  if (head.startsWith('sequencediagram')) {
-    return DetectedMermaidType.SequenceDiagram;
-  }
-  if (head.startsWith('classdiagram')) return DetectedMermaidType.ClassDiagram;
-  if (head.startsWith('erdiagram')) return DetectedMermaidType.ErDiagram;
-  if (head.startsWith('xychart')) return DetectedMermaidType.XyChart;
-  if (head.startsWith('gantt')) return DetectedMermaidType.Gantt;
-  if (head.startsWith('pie')) return DetectedMermaidType.Pie;
-  if (head.startsWith('gitgraph')) return DetectedMermaidType.GitGraph;
-  if (head.startsWith('mindmap')) return DetectedMermaidType.Mindmap;
-  if (head.startsWith('timeline')) return DetectedMermaidType.Timeline;
-  if (head.startsWith('journey')) return DetectedMermaidType.Journey;
-  if (head.startsWith('requirementdiagram')) {
-    return DetectedMermaidType.RequirementDiagram;
-  }
-  if (head.startsWith('c4context') || head.startsWith('c4container')) {
-    return DetectedMermaidType.C4;
-  }
-  if (head.startsWith('quadrantchart')) {
-    return DetectedMermaidType.QuadrantChart;
-  }
-  if (head.startsWith('sankey')) return DetectedMermaidType.Sankey;
-  if (head.startsWith('block-beta') || head.startsWith('block')) {
-    return DetectedMermaidType.Block;
-  }
-
-  return DetectedMermaidType.Unknown;
+  const match = DIAGRAM_TYPE_PREFIXES.find(([, prefixes]) =>
+    prefixes.some((prefix) => head.startsWith(prefix))
+  );
+  return match?.[0] ?? DetectedMermaidType.Unknown;
 }
 
 /**

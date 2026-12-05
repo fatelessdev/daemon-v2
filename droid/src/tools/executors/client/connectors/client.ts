@@ -13,7 +13,6 @@ import { fetch } from '@factory/droid-core/api/fetch';
 import { Metric, Metrics } from '@factory/logging';
 
 import { getConnectorApiConfig } from '@/api/config';
-import { resolveConnectorRequestSessionId } from '@/tools/executors/client/connectors/connector-session';
 import { JSON_HEADERS } from '@/tools/executors/client/connectors/constants';
 import { ConnectorToolsResponseError } from '@/tools/executors/client/connectors/errors';
 import type { FetchConnectorToolsOptions } from '@/tools/executors/client/connectors/types';
@@ -66,10 +65,7 @@ export async function fetchConnectorToolsCatalog(
   const startedAt = performance.now();
   let outcome = 'error';
   const { signal, timeoutMs, discoveryOnly } = options ?? {};
-  const { api, sessionId } = options?.scope ?? {
-    api: getConnectorApiConfig(),
-    sessionId: resolveConnectorRequestSessionId(),
-  };
+  const api = options?.scope?.api ?? getConnectorApiConfig();
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   let requestSignal = signal;
   if (timeoutMs != null) {
@@ -93,7 +89,6 @@ export async function fetchConnectorToolsCatalog(
     const body: ListConnectorToolsRequest = {
       authenticatedOnly,
       ...(discoveryOnly ? { discoveryOnly } : {}),
-      ...(sessionId ? { sessionId } : {}),
     };
     const catalog = await requestConnectorToolsCatalog(
       body,

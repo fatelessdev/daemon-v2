@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 
 import {
+  AUTOMATION_RUN_FILE_TOOL_RULE,
   AUTOMATION_RUN_HEARTBEAT_RULE,
   AUTOMATION_RUN_OUTCOME_RULE,
   AUTOMATION_VISUAL_FILE,
@@ -20,11 +21,11 @@ import {
 } from '@factory/utils/automations';
 import { isErrnoException } from '@factory/utils/errors';
 
-import { readAutomationState } from './automation-state';
 import {
   sanitizeReminderInline,
   sanitizeUntrustedReminderBlob,
 } from '../server/handlers/reminderSanitization';
+import { readAutomationState } from './automation-state';
 
 import type { ValidAutomationDescriptor } from '@factory/common/automations';
 
@@ -34,6 +35,7 @@ export function buildAutomationRunReminderLines({
   triggerPhrase,
   sourceAutomationName,
   outcomeRuleEnabled,
+  memoryToolsEnabled,
   workstreamId,
 }: {
   automationName: string;
@@ -41,6 +43,8 @@ export function buildAutomationRunReminderLines({
   /** For a chained run: the automation whose run ending started this one. */
   sourceAutomationName?: string;
   outcomeRuleEnabled: boolean;
+  /** Set while the AutomationMemoryTools flag registers the automation file tools. */
+  memoryToolsEnabled: boolean;
   workstreamId?: string;
 }): string[] {
   const criticalSteps = `CRITICAL: Execute every step in the prompt below to completion in a single assistant turn. Do NOT stop, pause, summarize, or wait for confirmation between steps. Keep calling tools until every step is done (read state, run the work, update memory files, write the report${workstreamId ? '' : ', and regenerate VISUAL.html from scratch'}). Only end your turn after the final step is complete.`;
@@ -62,6 +66,7 @@ export function buildAutomationRunReminderLines({
         ]),
     '`state.json` is daemon-managed (the daemon writes `runCount` and `lastRunStatus`) — do NOT write to it.',
     AUTOMATION_RUN_HEARTBEAT_RULE,
+    ...(memoryToolsEnabled ? [AUTOMATION_RUN_FILE_TOOL_RULE] : []),
     ...(outcomeRuleEnabled ? [AUTOMATION_RUN_OUTCOME_RULE] : []),
   ];
 }

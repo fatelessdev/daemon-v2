@@ -32,6 +32,27 @@ export const SOURCE_TOOL_CALL_ID_HEADER = 'x-source-tool-call-id';
 export const SOURCE_TOOL_CALL_ID_MAX_LENGTH = 512;
 
 /**
+ * Analytics-only facts about the turn an LLM request belongs to, reported by
+ * the client and recorded on the usage event: the id of the message that
+ * started the turn, a `TurnTrigger` naming what started it, and, for a
+ * sub-agent session, the id of the turn outside any sub-agent whose work
+ * launched it. Unverified hints validated for shape only: never an input to
+ * billing, authorization or routing.
+ */
+export const TURN_ID_HEADER = 'x-factory-turn-id';
+export const TURN_TRIGGER_HEADER = 'x-factory-turn-trigger';
+export const ROOT_TURN_ID_HEADER = 'x-factory-root-turn-id';
+
+/**
+ * Names the workstream a managed LLM request spends from: its orchestrator's
+ * session id. Every session in a workstream sends it, Task subagents included.
+ */
+export const WORKSTREAM_ID_HEADER = 'x-factory-workstream-id';
+/** Workstream ids are session ids, which are UUIDs; the proxy ignores any other value. */
+export const WORKSTREAM_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
  * Factory's OpenAI Platform organization id. Attached to every request that
  * hits OpenAI so OpenAI can attribute that traffic to Factory.
  */

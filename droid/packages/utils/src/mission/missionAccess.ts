@@ -1,8 +1,8 @@
+import { MISSIONS_RESTRICTED_ACCESS_MESSAGE } from './constants';
+
 import type { MissionAccess, OveragePreferenceStatus } from './types';
 import type { MissionPolicy } from '@factory/common/settings';
 
-const MISSIONS_RESTRICTED_ACCESS_MESSAGE =
-  'Missions have been restricted by your organization admin. Contact your admin to request access.';
 const MISSIONS_REQUIRE_OVERAGE_PREFERENCE_MESSAGE =
   'Missions cannot be used until you select an overage preference in billing settings, accessible via `/limits`';
 const MISSIONS_OVERAGE_PROBE_FAILED_MESSAGE =

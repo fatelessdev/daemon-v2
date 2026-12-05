@@ -1,7 +1,7 @@
 import { DaemonRelayMethod } from '@factory/droid-sdk-core/protocol/daemon';
 
-import type { RelayCapabilityDeps, RelayCapabilityHostDeps } from './types';
 import type { DaemonCapability } from '../../server/core/types';
+import type { RelayCapabilityDeps, RelayCapabilityHostDeps } from './types';
 
 export function createRelayCapability(
   host: RelayCapabilityHostDeps

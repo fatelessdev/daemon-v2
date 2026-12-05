@@ -82,13 +82,19 @@ function isClosedFence(source: string, value: string): boolean {
   if (lines.length < 2) return false;
   const lastLine = lines.at(-1);
   if (lastLine === undefined) return false;
-  const closing = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lastLine);
+  // A fence inside a blockquote closes behind the quote's markers.
+  const closing = /^(?:[ \t]*>)*[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(lastLine);
   return (
     closing?.[1] !== undefined &&
     closing[1][0] === marker[0] &&
     closing[1].length >= marker.length &&
     lines.length - (value ? value.split('\n').length : 0) >= 2
   );
+}
+
+/** The source of a fenced code block whose closing fence has not arrived. */
+export function isUnclosedFence(source: string, value: string): boolean {
+  return OPENING_FENCE.test(source) && !isClosedFence(source, value);
 }
 
 interface MaskedMarkdown {

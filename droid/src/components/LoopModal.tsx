@@ -33,6 +33,7 @@ import { useCountdownTick } from '@/hooks/useCountdownTick';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey, plainChar } from '@/keyboard/keyEventMatcher';
+import type { KeyPress } from '@/keyboard/types';
 import { LOOP_LIST_CHROME_ROWS } from '@/panes/constants';
 import {
   DEFAULT_CADENCE_CHIPS,
@@ -47,14 +48,15 @@ import {
 } from '@/services/crons/cronActions';
 import {
   formatCronStatusBadge,
-  formatPromptExcerpt,
+  formatLoopActionError,
+  previewPrompt,
+  sanitizeDetailValue,
+  shortId,
 } from '@/services/crons/format';
 import type { CronRecipe } from '@/services/crons/types';
-import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
 type Focus = 'list' | 'chips' | 'custom' | 'prompt';
 type FormMode = { kind: 'create' } | { kind: 'edit'; cronId: string };
-type Confirm = null | { kind: 'one'; id: string } | { kind: 'all' };
 
 interface LoopModalProps {
   width: number;
@@ -69,8 +71,6 @@ interface LoopModalProps {
   onCreated?: (cron: CronRecord) => void;
 }
 
-const ID_DISPLAY_LENGTH = 8;
-const PROMPT_PREVIEW_LENGTH = 40;
 const PROMPT_MARKER_WIDTH = '> '.length;
 const PROMPT_MAX_VISIBLE_ROWS = 3;
 const MAX_RECENT_TEMPLATES = 3;
@@ -84,22 +84,6 @@ const CUSTOM_CHIP_INDEX = DEFAULT_CADENCE_CHIPS.findIndex(
 const LOOP_LIST_FALLBACK_ROWS = 6;
 const LOOP_LIST_MIN_ROWS = 2;
 const LOOP_LIST_ANCHOR_ROW = 2;
-
-function formatLoopActionError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function shortId(id: string): string {
-  return id.slice(0, ID_DISPLAY_LENGTH);
-}
-
-function previewPrompt(cron: CronRecord): string {
-  return formatPromptExcerpt(cron.payload.prompt, PROMPT_PREVIEW_LENGTH);
-}
-
-function sanitizeDetailValue(value: string): string {
-  return sanitizeTerminalDisplayText(value, { stripSgr: true });
-}
 
 function parseCustomCadence(raw: string): {
   intervalMs: number | null;
@@ -123,9 +107,7 @@ function sessionTasks(
 ): CronRecord[] {
   return tasks.filter(
     (task) =>
-      isUserVisibleCron(task) &&
-      task.scope.type === 'session' &&
-      task.scope.sessionId === currentSessionId
+      isUserVisibleCron(task) && task.scope.sessionId === currentSessionId
   );
 }
 
@@ -141,11 +123,7 @@ function getRecentTemplates(
   const selectedKeys = new Set<string>();
 
   return history
-    .filter(
-      (cron) =>
-        ['paused', 'cancelled', 'expired'].includes(cron.status) &&
-        cron.payload.target.type === 'same_session'
-    )
+    .filter((cron) => ['paused', 'cancelled', 'expired'].includes(cron.status))
     .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))
     .filter((cron) => {
       const key = recentTemplateKey(cron);
@@ -198,11 +176,12 @@ interface LoopRowProps {
   isFocused: boolean;
   isExpanded: boolean;
   isConfirming: boolean;
-  confirmPrompt: string;
+  /** Drawn in place of the loop's own stop question. */
+  confirmPrompt?: string;
   now: number;
 }
 
-function LoopRow({
+export function LoopRow({
   task,
   isSelected,
   isFocused,
@@ -262,7 +241,10 @@ function LoopRow({
         ))}
       {isConfirming && (
         <Box marginLeft={2}>
-          <Text color={COLORS.error}>{confirmPrompt}</Text>
+          <Text color={COLORS.error}>
+            {confirmPrompt ??
+              t('loop.modal.stopConfirm', { id: shortId(task.id) })}
+          </Text>
         </Box>
       )}
     </Box>
@@ -326,6 +308,112 @@ function RecentTemplatePicker({
   );
 }
 
+interface LoopControlsOptions {
+  /** The loops the host's keys can be for. */
+  loops: readonly CronRecord[];
+  /** The host's own lines: its error, its notice, its request that is out. */
+  setError: (error: string | null) => void;
+  setNotice: (notice: string | null) => void;
+  setIsSubmitting: (isSubmitting: boolean) => void;
+  /**
+   * A request was answered: a pause or resume with the loop as the daemon now
+   * has it, or null where it has none, and a stop with 'stopped'.
+   */
+  onChanged?: (answer: CronRecord | null | 'stopped') => void;
+}
+
+/**
+ * A loop's keys wherever a LoopRow is drawn: p pauses or resumes it, d asks
+ * whether to stop it, and y, n and Esc answer.
+ */
+export function useLoopControls({
+  loops,
+  setError,
+  setNotice,
+  setIsSubmitting,
+  onChanged,
+}: LoopControlsOptions) {
+  const { t } = useTranslation('commands');
+  const [stopId, setStopId] = useState<string | null>(null);
+  // The question is the loop's it was asked of while the host lists that
+  // loop: once it does not, the question is dropped, so it never comes back
+  // with the loop.
+  const asked = loops.find((loop) => loop.id === stopId);
+  if (stopId !== null && !asked) setStopId(null);
+
+  const togglePause = async (task: CronRecord) => {
+    const isPaused = task.status === 'paused';
+    const action = isPaused ? resumeCron : pauseCron;
+    setError(null);
+    setNotice(null);
+    setIsSubmitting(true);
+    try {
+      const updated = await action(task.id, task.scope.sessionId);
+      if (isPaused) {
+        const nextRun = formatCronTime(updated?.schedule.nextRunAt);
+        setNotice(
+          nextRun
+            ? t('loop.modal.resumedAtBoundary', { time: nextRun })
+            : t('loop.modal.resumedBoundary')
+        );
+      }
+      onChanged?.(updated);
+    } catch (caughtError) {
+      setError(formatLoopActionError(caughtError));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const stop = async (task: CronRecord) => {
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      await deleteCronAction(task.id, task.scope.sessionId);
+      onChanged?.('stopped');
+    } catch (caughtError) {
+      setError(formatLoopActionError(caughtError));
+    } finally {
+      setIsSubmitting(false);
+      setStopId(null);
+    }
+  };
+
+  return {
+    /** The id of the loop whose stop question is out. */
+    stopId: asked?.id ?? null,
+    /**
+     * Takes a key press, and says whether it was a loop's: an answer to the
+     * question that is out, or else p or d for `loop`.
+     */
+    handleKey(event: KeyPress, loop: CronRecord | null): boolean {
+      const char = plainChar(event);
+      if (asked) {
+        if (char === 'y' || char === 'Y') {
+          void stop(asked);
+        } else if (
+          char === 'n' ||
+          char === 'N' ||
+          isKey(event, NamedKey.Escape)
+        ) {
+          setStopId(null);
+        }
+        return true;
+      }
+      if (!loop) return false;
+      if (char === 'd') {
+        setStopId(loop.id);
+        return true;
+      }
+      if (char === 'p') {
+        void togglePause(loop);
+        return true;
+      }
+      return false;
+    },
+  };
+}
+
 // oxlint-disable-next-line react/no-giant-component, react/prefer-useReducer
 export function LoopModal({
   width,
@@ -364,7 +452,7 @@ export function LoopModal({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [confirm, setConfirm] = useState<Confirm>(null);
+  const [isStopAllAsked, setIsStopAllAsked] = useState(false);
   const [mode, setMode] = useState<FormMode>({ kind: 'create' });
   const [showRecent, setShowRecent] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -394,11 +482,14 @@ export function LoopModal({
     rows: sortedTasks,
     rowKey: (task) => task.id,
   });
-  const effectiveConfirm =
-    confirm?.kind === 'one' &&
-    !sortedTasks.some((task) => task.id === confirm.id)
-      ? null
-      : confirm;
+  const loopControls = useLoopControls({
+    loops: sortedTasks,
+    setError,
+    setNotice,
+    setIsSubmitting,
+    onChanged,
+  });
+  const isStopAsked = isStopAllAsked || loopControls.stopId !== null;
   const effectiveExpandedId =
     expandedId && sortedTasks.some((task) => task.id === expandedId)
       ? expandedId
@@ -602,63 +693,13 @@ export function LoopModal({
     t,
   ]);
 
-  const handleTogglePause = useCallback(
-    async (task: CronRecord) => {
-      const isPaused = task.status === 'paused';
-      const action = isPaused ? resumeCron : pauseCron;
-      setError(null);
-      setNotice(null);
-      setIsSubmitting(true);
-      try {
-        const updated = await action(task.id, currentSessionId);
-        if (isPaused) {
-          const nextRun = formatCronTime(updated?.schedule.nextRunAt);
-          setNotice(
-            nextRun
-              ? t('loop.modal.resumedAtBoundary', { time: nextRun })
-              : t('loop.modal.resumedBoundary')
-          );
-        }
-        onChanged?.();
-      } catch (caughtError) {
-        setError(formatLoopActionError(caughtError));
-      } finally {
-        setIsSubmitting(false);
-      }
-    },
-    [currentSessionId, onChanged, t]
-  );
-
-  const handleStopOne = useCallback(
-    async (task: CronRecord) => {
-      setError(null);
-      setIsSubmitting(true);
-      try {
-        await deleteCronAction(
-          task.id,
-          task.scope.type === 'session' ? task.scope.sessionId : undefined
-        );
-        onChanged?.();
-      } catch (caughtError) {
-        setError(formatLoopActionError(caughtError));
-      } finally {
-        setIsSubmitting(false);
-        setConfirm(null);
-      }
-    },
-    [onChanged]
-  );
-
   const handleStopAll = useCallback(async () => {
     setError(null);
     setIsSubmitting(true);
     try {
       await Promise.all(
         sortedTasks.map((task) =>
-          deleteCronAction(
-            task.id,
-            task.scope.type === 'session' ? task.scope.sessionId : undefined
-          )
+          deleteCronAction(task.id, task.scope.sessionId)
         )
       );
       onChanged?.();
@@ -666,16 +707,19 @@ export function LoopModal({
       setError(formatLoopActionError(caughtError));
     } finally {
       setIsSubmitting(false);
-      setConfirm(null);
+      setIsStopAllAsked(false);
     }
   }, [onChanged, sortedTasks]);
 
   useKeypressHandler(
     (event) => {
       const char = plainChar(event);
+      const keyedLoop = effectiveFocus === 'list' ? selectedTask : null;
+      // The question about all of them stands before any one loop's keys.
+      if (!isStopAllAsked && loopControls.handleKey(event, keyedLoop)) return;
       if (isKey(event, NamedKey.Escape)) {
-        if (effectiveConfirm) {
-          setConfirm(null);
+        if (isStopAllAsked) {
+          setIsStopAllAsked(false);
           return;
         }
         if (mode.kind === 'edit') {
@@ -691,20 +735,13 @@ export function LoopModal({
         return;
       }
 
-      if (effectiveConfirm) {
+      if (isStopAllAsked) {
         if (char === 'y' || char === 'Y') {
-          if (effectiveConfirm.kind === 'one') {
-            const task = sortedTasks.find(
-              (candidate) => candidate.id === effectiveConfirm.id
-            );
-            if (task) void handleStopOne(task);
-          } else {
-            void handleStopAll();
-          }
+          void handleStopAll();
           return;
         }
         if (char === 'n' || char === 'N') {
-          setConfirm(null);
+          setIsStopAllAsked(false);
         }
         return;
       }
@@ -786,20 +823,12 @@ export function LoopModal({
           setExpandedId(isOpening ? selectedTask.id : null);
           return;
         }
-        if (char === 'd' && selectedTask) {
-          setConfirm({ kind: 'one', id: selectedTask.id });
-          return;
-        }
         if (char === 'D' && sortedTasks.length > 0) {
-          setConfirm({ kind: 'all' });
+          setIsStopAllAsked(true);
           return;
         }
         if (char === 'e' && selectedTask) {
           enterEditMode(selectedTask);
-          return;
-        }
-        if (char === 'p' && selectedTask) {
-          void handleTogglePause(selectedTask);
           return;
         }
         return;
@@ -822,7 +851,7 @@ export function LoopModal({
     { isActive: true }
   );
 
-  const helpText = effectiveConfirm
+  const helpText = isStopAsked
     ? t('loop.modal.helpConfirm')
     : effectiveFocus === 'list'
       ? t('loop.modal.helpList')
@@ -855,18 +884,14 @@ export function LoopModal({
                     isFocused={effectiveFocus === 'list'}
                     isExpanded={effectiveExpandedId === task.id}
                     isConfirming={
-                      effectiveConfirm?.kind === 'one' &&
-                      effectiveConfirm.id === task.id
-                        ? true
-                        : effectiveConfirm?.kind === 'all'
+                      isStopAllAsked || loopControls.stopId === task.id
                     }
                     confirmPrompt={
-                      effectiveConfirm?.kind === 'one' &&
-                      effectiveConfirm.id === task.id
-                        ? t('loop.modal.stopConfirm', { id: shortId(task.id) })
+                      !isStopAllAsked
+                        ? undefined
                         : // Anchor the "stop all" confirm to the first VISIBLE
                           // row so it still shows when row 0 is scrolled out.
-                          effectiveConfirm?.kind === 'all' && i === 0
+                          i === 0
                           ? t('loop.modal.stopAllConfirm')
                           : ''
                     }
@@ -955,7 +980,7 @@ export function LoopModal({
                       if (error) setError(null);
                     }}
                     placeholder={t('loop.modal.customCadencePlaceholder')}
-                    focus={effectiveFocus === 'custom' && !effectiveConfirm}
+                    focus={effectiveFocus === 'custom' && !isStopAsked}
                   />
                 </Box>
                 {customError && <Text color={COLORS.error}>{customError}</Text>}
@@ -996,7 +1021,7 @@ export function LoopModal({
                     if (effectiveFocus === 'prompt') void handleSubmit();
                   }}
                   placeholder={t('loop.modal.promptPlaceholder')}
-                  focus={effectiveFocus === 'prompt' && !effectiveConfirm}
+                  focus={effectiveFocus === 'prompt' && !isStopAsked}
                   maxVisibleRows={PROMPT_MAX_VISIBLE_ROWS}
                   onVisibleRowCountChange={setPromptRows}
                   onUpArrowAtTop={() => cycleFocus(-1)}

@@ -24,8 +24,8 @@ function isTelemetryGranularity(value: string): value is TelemetryGranularity {
  * Attribute keys removed from every metric datapoint in aggregate mode.
  *
  * Covers direct identifiers (`user.id`, `user.email`) and indirect ones: a
- * commit hash or pull-request reference resolves to its author in the
- * customer's git hosting. Classification is per attribute KEY at the export
+ * commit hash, branch name, or pull-request reference resolves to its author in
+ * the customer's git hosting. Classification is per attribute KEY at the export
  * choke point, so a metric added later is born clean unless it deliberately
  * reuses one of these keys.
  *
@@ -34,7 +34,14 @@ function isTelemetryGranularity(value: string): value is TelemetryGranularity {
  * session-scoped and not linkable back to an individual across sessions.
  */
 export const AGGREGATE_MODE_STRIPPED_ATTRIBUTE_KEYS: ReadonlySet<string> =
-  new Set(['user.id', 'user.email', 'commit.hash', 'pr.number', 'pr.url']);
+  new Set([
+    'user.id',
+    'user.email',
+    'commit.hash',
+    'git.branch',
+    'pr.number',
+    'pr.url',
+  ]);
 
 /**
  * Remove {@link AGGREGATE_MODE_STRIPPED_ATTRIBUTE_KEYS} from a datapoint's

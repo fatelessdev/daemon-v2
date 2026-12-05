@@ -1,14 +1,33 @@
 import { Box } from 'ink';
 import React from 'react';
 
+import { ToolOutputDisplay } from '@factory/common/cli';
+import { ToolExecutionLifecyclePhase } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  TOOL_LLM_ID_ASK_USER,
+  TOOL_LLM_ID_CONNECT_APP,
+} from '@factory/droid-sdk-core/protocol/tools';
+import { readSavedAskUserQuestions } from '@factory/utils/askUser';
+import { getCompactionNoticeKey } from '@factory/utils/messages';
+import {
+  isConnectableSignInWall,
+  USER_FACING_TOOL_NAMES,
+} from '@factory/utils/toolCallGrouping';
+
+import {
+  AskUserContextMessage,
+  claimAskUserContextImages,
+} from '@/components/askUser/AskUserContext';
 import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
 import { Header } from '@/components/Header';
 import {
+  drawsHookSummary,
   getToolHookPlacement,
   shouldHideHookMessageFromChatView,
   shouldHideHookMessageFromUserViews,
 } from '@/components/hookDisplayUtils';
 import { ProposalDisplay } from '@/components/tools/special/ProposalDisplay';
+import { RunLineRow, ToolSummaryRow } from '@/components/ToolSummaryRow';
 import {
   HookEventName,
   HookExecutionStatus,
@@ -16,7 +35,10 @@ import {
   MessageType,
 } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
-import { areSearchToolsRolledIntoExecute } from '@/services/ExecRuntimeConfigService';
+import {
+  areSearchToolsRolledIntoExecute,
+  getExecuteShellSearchDialect,
+} from '@/services/ExecRuntimeConfigService';
 import type {
   AssociatedHookExecution,
   AssociatedHooksByPlacement,
@@ -24,36 +46,70 @@ import type {
   ToolExecution,
 } from '@/types/types';
 import {
+  MAX_HELD_GROWING_UNITS,
+  TOOL_SUMMARY_RUN_MAX_ITEMS,
+} from '@/utils/constants';
+import { isScriptOutputImagesMessage } from '@/utils/deriveCliMessages';
+import { ToolSummaryMergeClass } from '@/utils/enums';
+import { isInlineImagesEnabled } from '@/utils/inlineImageTransport';
+import {
+  assistantMarkdownText,
+  claimMentionedImageKeys,
+  mentionedImageKeys,
+} from '@/utils/mentionedImages';
+import {
   isEmptyAssistantMessage,
   isHiddenThinkingMessage,
   renderGroupedItem,
   renderMessageItem,
+  renderTaskLaunchRow,
 } from '@/utils/messageRenderers';
+import {
+  getHistoryMessageSourceId,
+  getSystemNoticeKey,
+} from '@/utils/messageUtils';
 import { splitStreamingText } from '@/utils/streamingSegments';
 import {
   groupConsecutiveReadTools,
   isCollapsedGroup,
 } from '@/utils/toolGrouping';
 import {
+  buildToolRunRows,
+  buildToolSummaryRows,
+  getDisplayedToolRowCallIds,
+  isToolSummaryRowEmpty,
+  isToolSummaryThinking,
+  mergeStepRows,
+  ownRows,
+  subtractPaidFromToolRow,
+  subtractPaidFromToolRunRows,
+} from '@/utils/toolOutputGrouping';
+import {
+  drawsNoTranscriptRow,
   isExitSpecModeProposalTool,
   isHiddenScriptLifecycleWrapperItem,
   isLiveHistoryMessageForTranscript,
   isLiveToolExecutionForTranscript,
+  isLiveTranscriptItem,
+  isToolExecution,
 } from '@/utils/transcriptLiveness';
 import type {
+  ImageScope,
+  MentionClaims,
+  TranscriptAskUserContextUnit,
   TranscriptCommitState,
   TranscriptHeaderUnit,
   TranscriptItemUnit,
   TranscriptProposalBodyUnit,
   TranscriptRenderContext,
   TranscriptRenderUnit,
+  ToolSummaryMergedRow,
+  ToolSummaryRowSource,
 } from '@/utils/types';
 
-type ConversationUiItem = HistoryMessage | ToolExecution;
+import type { ShellSearchDialect } from '@factory/utils/shell';
 
-function isToolExecution(item: ConversationUiItem): item is ToolExecution {
-  return 'toolName' in item && 'status' in item;
-}
+type ConversationUiItem = HistoryMessage | ToolExecution;
 
 function isHiddenHookMessageFromUserViews(item: ConversationUiItem): boolean {
   return (
@@ -83,10 +139,10 @@ function getHiddenScriptWrapperIds(
   );
 }
 
-function filterTranscriptItems(
-  items: ConversationUiItem[],
-  isVisible: (item: ConversationUiItem) => boolean
-): ConversationUiItem[] {
+function filterTranscriptItems<T extends ConversationUiItem>(
+  items: T[],
+  isVisible: (item: T) => boolean
+): T[] {
   const hiddenWrapperIds = getHiddenScriptWrapperIds(items);
   return items.filter(
     (item) =>
@@ -100,9 +156,9 @@ function filterTranscriptItems(
  * Drops internal display-only transcript items before building user-facing
  * render units or cache keys.
  */
-export function filterUserVisibleTranscriptItems(
-  items: ConversationUiItem[]
-): ConversationUiItem[] {
+export function filterUserVisibleTranscriptItems<T extends ConversationUiItem>(
+  items: T[]
+): T[] {
   return filterTranscriptItems(
     items,
     (item) => !isHiddenHookMessageFromUserViews(item)
@@ -282,8 +338,8 @@ function getHookPlacement(
  * execution present in `items`. Hooks whose parent is missing fall back
  * to standalone rendering so the user still sees them.
  */
-function collectAssociatedHooks(
-  items: ConversationUiItem[]
+export function collectAssociatedHooks(
+  items: readonly ConversationUiItem[]
 ): AssociatedHookCollection {
   const toolsById = new Map<string, ToolExecution>();
   const itemOrder = new Map<string, number>();
@@ -341,18 +397,19 @@ function getHooksForGroup(
 }
 
 function buildAssociatedHooksUnit(
-  hooks: AssociatedHookExecution[] | undefined
+  hooks: AssociatedHookExecution[] | undefined,
+  sourceIds?: string[]
 ): TranscriptRenderUnit | undefined {
   if (!hooks || hooks.length === 0) {
     return undefined;
   }
 
-  const sourceIds = hooks.map((hook) => hook.id);
+  const hookIds = hooks.map((hook) => hook.id).join(',');
   return {
     kind: 'associated-hooks',
-    unitId: `associated-hooks:${sourceIds.join(',')}`,
-    sourceIds,
-    signature: `associated-hooks:${sourceIds.join(',')}`,
+    unitId: `associated-hooks:${hookIds}`,
+    sourceIds: sourceIds ?? hooks.map((hook) => hook.id),
+    signature: `associated-hooks:${hookIds}`,
     associatedHooks: hooks,
   };
 }
@@ -365,7 +422,18 @@ const HEADER_UNIT: TranscriptHeaderUnit = {
 };
 
 function isRenderableConversationUiItem(item: ConversationUiItem): boolean {
-  return isToolExecution(item) || !isEmptyAssistantMessage(item);
+  if (isToolExecution(item)) return true;
+  if (isScriptOutputImagesMessage(item)) return isInlineImagesEnabled();
+  return !isEmptyAssistantMessage(item);
+}
+
+/** A remote image `claims` holds has not settled. */
+export function awaitsMentionedImages(
+  claims: MentionClaims | undefined
+): boolean {
+  if (!claims || claims.scope.kind !== 'remote') return false;
+  const { scope } = claims;
+  return claims.keys.some((key) => scope.read(key) === undefined);
 }
 
 function buildItemUnit(
@@ -400,7 +468,97 @@ function buildItemUnit(
     item,
     suppressProposalBody: options?.suppressProposalBody,
     associatedHooks,
+    ...(awaitsMentionedImages(
+      isToolExecution(item) ? undefined : item.mentionClaims
+    ) && { awaitsImages: true }),
   };
+}
+
+/**
+ * The contexts of an AskUser call's questions, one unit per question that has
+ * one, in question order, as Droid's message right above the call's row; the
+ * first opens it. Nothing prints while the input streams, so no question
+ * still arriving is missed.
+ */
+export function buildAskUserContextUnits(
+  call: ToolExecution,
+  images: ImageScope | undefined
+): TranscriptAskUserContextUnit[] {
+  if (
+    call.toolName !== TOOL_LLM_ID_ASK_USER ||
+    call.executionPhase === ToolExecutionLifecyclePhase.StreamingInput
+  ) {
+    return [];
+  }
+  const questions = readSavedAskUserQuestions(call.toolInput);
+  const opening = questions.findIndex((question) => question.context);
+  // An image draws under the first question of its call that names it.
+  const claimed = new Set<string>();
+  return questions.flatMap((question, questionIndex) => {
+    const unitId = `ask-user-context:${call.id}:${questionIndex}`;
+    const mentionClaims = claimAskUserContextImages(
+      question,
+      images,
+      claimed,
+      unitId
+    );
+    if (!question.context) return [];
+    return {
+      kind: 'ask-user-context',
+      unitId,
+      sourceIds: [unitId],
+      signature: unitId,
+      item: call,
+      question,
+      opensMessage: questionIndex === opening,
+      ...(mentionClaims && { mentionClaims }),
+      ...(awaitsMentionedImages(mentionClaims) && { awaitsImages: true }),
+    };
+  });
+}
+
+/** Image keys already claimed, by the message whose rows share them. */
+type MentionLedger = Map<string, Set<string>>;
+
+/**
+ * Stamps the image keys this row draws: those its text names that no earlier
+ * row of the same message named, so a path named in several streamed
+ * segments, or in text rows split by tool calls, draws once.
+ */
+function claimMentionedImages(
+  ledger: MentionLedger,
+  scope: ImageScope,
+  owner: string,
+  message: HistoryMessage
+): HistoryMessage {
+  const text = assistantMarkdownText(message);
+  if (text === undefined) return message;
+  const named = mentionedImageKeys(text, message.isStreaming === true, scope);
+  if (named.length === 0) return message;
+  const claimed = ledger.get(owner) ?? new Set<string>();
+  ledger.set(owner, claimed);
+  const mentionClaims = claimMentionedImageKeys(named, claimed, scope, owner);
+  return mentionClaims ? { ...message, mentionClaims } : message;
+}
+
+/** The images `unit` draws from the files its text names. */
+export function getUnitMentionClaims(
+  unit: TranscriptRenderUnit
+): MentionClaims | undefined {
+  return unit.kind === 'ask-user-context'
+    ? unit.mentionClaims
+    : unit.kind === 'item' && !isToolExecution(unit.item)
+      ? unit.item.mentionClaims
+      : undefined;
+}
+
+/** Starts reading the remote images that `claims` hold. */
+export function requestMentionedImages(
+  claims: readonly (MentionClaims | undefined)[]
+): void {
+  for (const claim of claims) {
+    if (claim?.scope.kind === 'remote') claim.scope.request(claim.keys);
+  }
 }
 
 function buildSegmentMessage(
@@ -437,19 +595,22 @@ function buildSegmentMessage(
  */
 function buildStreamingSegmentUnits(
   item: HistoryMessage,
-  cuts: readonly number[]
+  cuts: readonly number[],
+  claim: (message: HistoryMessage) => HistoryMessage
 ): TranscriptItemUnit[] {
   const { segments, remainder } = splitStreamingText(item.content, cuts);
   const units: TranscriptItemUnit[] = [];
   segments.forEach((text, index) => {
     const segmentId = `${item.id}#seg${index}`;
     const unit = buildItemUnit(
-      buildSegmentMessage(
-        item,
-        text,
-        index === 0 ? 'first' : 'continuation',
-        `#seg${index}`,
-        false
+      claim(
+        buildSegmentMessage(
+          item,
+          text,
+          index === 0 ? 'first' : 'continuation',
+          `#seg${index}`,
+          false
+        )
       ),
       {
         unitId: `item:${segmentId}`,
@@ -462,12 +623,14 @@ function buildStreamingSegmentUnits(
     }
   });
   const tail = buildItemUnit(
-    buildSegmentMessage(
-      item,
-      remainder,
-      segments.length === 0 ? 'first' : 'continuation',
-      '#tail',
-      item.isStreaming === true
+    claim(
+      buildSegmentMessage(
+        item,
+        remainder,
+        segments.length === 0 ? 'first' : 'continuation',
+        '#tail',
+        item.isStreaming === true
+      )
     ),
     {
       unitId: `item:${item.id}#tail`,
@@ -561,10 +724,19 @@ function unitIsSameBatchNonProposalToolRun(
       isSameDefinedBatch(proposal, unit.item)
     );
   }
+  // A context is drawn above its own call's row, so it moves with the call.
+  if (unit.kind === 'ask-user-context') {
+    return isSameDefinedBatch(proposal, unit.item);
+  }
   if (unit.kind === 'collapsed-group') {
     // Grouping is by tool type + adjacency, not batch; only a homogeneous
     // same-batch group is provably gated by this proposal's approval.
     return unit.group.tools.every((tool) => isSameDefinedBatch(proposal, tool));
+  }
+  if (unit.kind === 'summary-group' || unit.kind === 'run-line') {
+    return unit.items.every(
+      (item) => isToolExecution(item) && isSameDefinedBatch(proposal, item)
+    );
   }
   return false;
 }
@@ -624,9 +796,316 @@ function hoistProposalUnitsBeforeSameBatchSiblings(
   return units;
 }
 
+/**
+ * A ConnectApp call with no `app` only lists connectable apps. Its full row
+ * names none of them, so it folds to a row that opens to the listing.
+ */
+function isConnectAppListing(tool: ToolExecution): boolean {
+  const { app } = tool.toolInput;
+  return (
+    tool.toolName === TOOL_LLM_ID_CONNECT_APP &&
+    (typeof app !== 'string' || app.trim() === '')
+  );
+}
+
+/**
+ * Calls the user acts on or receives output from keep their full rows in
+ * every tool output mode, as on desktop.
+ */
+export function keepsFullTranscriptRow(tool: ToolExecution): boolean {
+  return (
+    (USER_FACING_TOOL_NAMES.has(tool.toolName) && !isConnectAppListing(tool)) ||
+    isConnectableSignInWall({
+      name: tool.toolName,
+      isError: tool.isError,
+      result: tool.result,
+    })
+  );
+}
+
+/**
+ * Whether an item folds into Concise or Minimal tool rows. Tools pinned for
+ * approval keep their full rows too, as {@link keepsFullTranscriptRow} do.
+ */
+function isSummaryRunItem(
+  item: ConversationUiItem,
+  staticToolIds: ReadonlySet<string> | undefined
+): boolean {
+  if (!isToolExecution(item)) {
+    return isToolSummaryThinking(item);
+  }
+  return !keepsFullTranscriptRow(item) && staticToolIds?.has(item.id) !== true;
+}
+
+function buildGrowingRowStateKey(
+  items: readonly ConversationUiItem[],
+  hooks: readonly AssociatedHookExecution[]
+): string {
+  const states = items.map((item) =>
+    isToolExecution(item)
+      ? `${item.id}=${item.status}${item.isError ? ':error' : ''}`
+      : item.id
+  );
+  const hookIds = hooks.map((hook) => hook.id).join(',');
+  return `${states.join(',')}${hookIds ? `|hooks:${hookIds}` : ''}`;
+}
+
+/** The ids, hooks and state a growing row is matched and committed by. */
+function collectGrowingRowSources(
+  items: readonly ConversationUiItem[],
+  hooksByToolId: Map<string, AssociatedHooksByPlacement>
+): {
+  sourceIds: string[];
+  hooks: AssociatedHookExecution[];
+  stateKey: string;
+} {
+  const sourceIds: string[] = [];
+  const hooks: AssociatedHookExecution[] = [];
+  for (const item of items) {
+    if (!isToolExecution(item)) {
+      sourceIds.push(item.id);
+      continue;
+    }
+    const itemHooks = getHooksForTool(item.id, hooksByToolId);
+    sourceIds.push(...getSourceIdsForAssociatedTool(item.id, itemHooks));
+    // Like the full view, a failed call that draws no row shows no hooks.
+    if (!item.isError || !drawsNoTranscriptRow(item.toolName)) {
+      hooks.push(...flattenAssociatedHooks(itemHooks));
+    }
+  }
+  return {
+    sourceIds,
+    hooks,
+    stateKey: buildGrowingRowStateKey(items, hooks),
+  };
+}
+
+/** The id of the row the folds by kind make of the items `first` leads. */
+const summaryUnitId = (first: { id: string }) => `summary:${first.id}`;
+
+function buildSummaryGroupUnit(
+  source: ToolSummaryRowSource,
+  hooksByToolId: Map<string, AssociatedHooksByPlacement>,
+  previousUnit: TranscriptRenderUnit | undefined
+): TranscriptRenderUnit | undefined {
+  const firstItem = source.items[0];
+  if (!firstItem) {
+    return undefined;
+  }
+  const { sourceIds, hooks, stateKey } = collectGrowingRowSources(
+    source.items,
+    hooksByToolId
+  );
+  const joinsPreviousRow =
+    previousUnit?.kind === 'summary-group' &&
+    !isToolSummaryRowEmpty(previousUnit.row);
+  return {
+    kind: 'summary-group',
+    unitId: summaryUnitId(firstItem),
+    sourceIds,
+    signature: `summary-group:${source.row.kind}${
+      joinsPreviousRow ? ':joined' : ''
+    }:${stateKey}`,
+    items: source.items,
+    associatedHooks: hooks,
+    mergedRows: source.mergedRows,
+    row: source.row,
+    ...(joinsPreviousRow && { joinsPreviousRow: true }),
+  };
+}
+
+/**
+ * Whether a growing row waits with the one after it: a later call can still
+ * fold across their boundary when every row the second stands for is of the
+ * class the first ends with.
+ */
+function waitsWithNextRow(
+  mergedRows: readonly ToolSummaryMergedRow[],
+  nextMergedRows: readonly ToolSummaryMergedRow[]
+): boolean {
+  const boundaryClass = mergedRows.at(-1)?.mergeClass;
+  return nextMergedRows.every(({ mergeClass }) => mergeClass === boundaryClass);
+}
+
+/**
+ * The hook summaries of Concise run calls that draw no row (TodoWrite), keyed
+ * by where the row each goes before starts, or by undefined in a run that
+ * draws no row. The rows are those `sources` stand for, before any Script
+ * step merges them. A summary goes before the latest that starts at or
+ * before its call and before those of its class above it, so it never
+ * splits rows that are held live together. A call a hook ran on has a place
+ * whether or not chat draws that hook.
+ */
+function placeRowlessCallHooks(
+  run: readonly ConversationUiItem[],
+  sources: readonly ToolSummaryRowSource[],
+  hookedToolIds: ReadonlySet<string>,
+  hooksByToolId: Map<string, AssociatedHooksByPlacement>
+): Map<string | undefined, TranscriptRenderUnit[]> {
+  const placed = new Map<string | undefined, TranscriptRenderUnit[]>();
+  if (
+    !run.some(
+      (item) => isToolExecution(item) && drawsNoTranscriptRow(item.toolName)
+    )
+  ) {
+    return placed;
+  }
+  const runIndexById = new Map(run.map((item, index) => [item.id, index]));
+  const rows = sources.flatMap((source) =>
+    source.mergedRows.map(({ mergeClass, startId }) => ({
+      mergeClass,
+      startId,
+      start: runIndexById.get(startId) ?? 0,
+    }))
+  );
+  const rowItemIds = new Set(
+    sources.flatMap((source) => source.items.map((item) => item.id))
+  );
+  run.forEach((item, index) => {
+    if (
+      !isToolExecution(item) ||
+      rowItemIds.has(item.id) ||
+      !drawsNoTranscriptRow(item.toolName)
+    ) {
+      return;
+    }
+    if (!hookedToolIds.has(item.id)) {
+      return;
+    }
+    let row = Math.max(
+      0,
+      rows.findLastIndex(({ start }) => start <= index)
+    );
+    while (row > 0 && rows[row - 1]!.mergeClass === rows[row]!.mergeClass) {
+      row -= 1;
+    }
+    const startId = rows[row]?.startId;
+    const atRow = placed.get(startId) ?? [];
+    placed.set(startId, atRow);
+    // Like the full view, a failed call shows no hooks. It keeps its place:
+    // the rows around it may have printed apart while it ran.
+    if (item.isError) {
+      return;
+    }
+    const itemHooks = getHooksForTool(item.id, hooksByToolId);
+    // The call is a source too: its failure drops this unit, so the unit must
+    // not commit while the call runs (a PreToolUse row settles first).
+    const unit = buildAssociatedHooksUnit(
+      flattenAssociatedHooks(itemHooks),
+      getSourceIdsForAssociatedTool(item.id, itemHooks)
+    );
+    if (unit) {
+      atRow.push(unit);
+    }
+  });
+  return placed;
+}
+
+/** One Minimal line for a run of tool calls (and shown thinking). */
+function buildRunLineUnit(
+  run: ConversationUiItem[],
+  hooksByToolId: Map<string, AssociatedHooksByPlacement>,
+  searchToolsInExecute: boolean,
+  shellSearchDialect: ShellSearchDialect
+): TranscriptRenderUnit | undefined {
+  const firstItem = run[0];
+  if (!firstItem) {
+    return undefined;
+  }
+  const { sourceIds, hooks, stateKey } = collectGrowingRowSources(
+    run,
+    hooksByToolId
+  );
+  return {
+    kind: 'run-line',
+    unitId: `run:${firstItem.id}`,
+    sourceIds,
+    signature: `run-line:${stateKey}`,
+    items: run,
+    associatedHooks: hooks,
+    mergedRows: [
+      { mergeClass: ToolSummaryMergeClass.Run, startId: firstItem.id },
+    ],
+    runRows: buildToolRunRows(run, searchToolsInExecute, shellSearchDialect),
+  };
+}
+
+/** The hook rows a unit draws. */
+function getDrawnHookIds(unit: TranscriptRenderUnit): string[] {
+  switch (unit.kind) {
+    case 'item':
+      if (isToolExecution(unit.item)) {
+        return flattenAssociatedHooks(unit.associatedHooks).map(
+          (hook) => hook.id
+        );
+      }
+      return unit.item.messageType === MessageType.HookExecution
+        ? [unit.item.id]
+        : [];
+    case 'collapsed-group':
+      return flattenAssociatedHooks(unit.group.associatedHooks).map(
+        (hook) => hook.id
+      );
+    case 'associated-hooks':
+    case 'summary-group':
+    case 'run-line':
+      return unit.associatedHooks.map((hook) => hook.id);
+    default:
+      return [];
+  }
+}
+
+/** Leaves out each notice that repeats the error of a hook row the plan draws. */
+function withoutHookErrorRepeats(
+  units: TranscriptRenderUnit[]
+): TranscriptRenderUnit[] {
+  const linkedHookRowId = (unit: TranscriptRenderUnit) =>
+    unit.kind === 'item' && !isToolExecution(unit.item)
+      ? unit.item.hookRowId
+      : undefined;
+  if (!units.some((unit) => linkedHookRowId(unit) !== undefined)) {
+    return units;
+  }
+  const drawnIds = new Set(units.flatMap(getDrawnHookIds));
+  return units.filter((unit) => {
+    const hookRowId = linkedHookRowId(unit);
+    return hookRowId === undefined || !drawnIds.has(hookRowId);
+  });
+}
+
+function getVisibleTranscriptItems(
+  items: ConversationUiItem[],
+  view: TranscriptRenderContext['view']
+): ConversationUiItem[] {
+  return view.kind === 'chat'
+    ? filterChatVisibleTranscriptItems(items, view.showThinking)
+    : filterUserVisibleTranscriptItems(items);
+}
+
+function buildMessageRenderUnits(
+  message: HistoryMessage,
+  context: Pick<TranscriptRenderContext, 'images' | 'streamingCuts'>,
+  mentionLedger?: MentionLedger
+): TranscriptRenderUnit[] {
+  // Taken before the streaming split: segments get ids of their own.
+  const owner = getHistoryMessageSourceId(message);
+  const claim = (claimed: HistoryMessage) =>
+    context.images && mentionLedger
+      ? claimMentionedImages(mentionLedger, context.images, owner, claimed)
+      : claimed;
+  const cuts = context.streamingCuts?.get(message.id);
+  if (cuts && cuts.length > 0) {
+    return buildStreamingSegmentUnits(message, cuts, claim);
+  }
+  const itemUnit = buildItemUnit(claim(message));
+  return itemUnit ? [itemUnit] : [];
+}
+
 function buildVisibleTranscriptRenderUnits(
   userVisibleItems: ConversationUiItem[],
-  context: TranscriptRenderContext
+  hookedToolIds: ReadonlySet<string>,
+  context: TranscriptRenderContext & { shellSearchDialect: ShellSearchDialect },
+  printedUnits: readonly TranscriptRenderUnit[]
 ): TranscriptRenderUnit[] {
   // Absorb tool-scoped hook rows into their parent tool unit before grouping.
   // Removing them up front lets consecutive Reads/Globs/etc. collapse even
@@ -639,20 +1118,115 @@ function buildVisibleTranscriptRenderUnits(
       isRenderableConversationUiItem(item)
   );
 
-  const groupedItems = context.reskin
-    ? groupConsecutiveReadTools(renderedItems, false, {
-        collapseSingletonGroups: context.reskin,
-        normalizeExecuteSearches:
-          context.view.kind === 'chat' && areSearchToolsRolledIntoExecute(),
-      })
-    : renderedItems;
+  const concise =
+    context.toolOutputMode === ToolOutputDisplay.Concise &&
+    context.view.kind === 'chat';
+  const minimal =
+    context.toolOutputMode === ToolOutputDisplay.Minimal &&
+    context.view.kind === 'chat';
+  const scriptRows = context.scriptRows !== false;
+  // What mergeStepRows keeps apart; only Concise with Script rows runs it.
+  const apartToolIds =
+    concise && scriptRows
+      ? new Set([
+          ...hookedToolIds,
+          ...printedUnits.flatMap((unit) => unit.sourceIds),
+        ])
+      : undefined;
+  const searchToolsInExecute =
+    context.view.kind === 'chat' &&
+    (concise || minimal || context.reskin) &&
+    areSearchToolsRolledIntoExecute();
+  const groupedItems =
+    concise || minimal
+      ? renderedItems
+      : context.reskin
+        ? groupConsecutiveReadTools(renderedItems, false, {
+            collapseSingletonGroups: context.reskin,
+            normalizeExecuteSearches: searchToolsInExecute,
+            shellSearchDialect: context.shellSearchDialect,
+          })
+        : renderedItems;
   const units: TranscriptRenderUnit[] = [];
+  const mentionLedger: MentionLedger = new Map();
 
   if (context.includeHeader !== false) {
     units.push(HEADER_UNIT);
   }
 
+  const pushMessageUnits = (message: HistoryMessage): void => {
+    units.push(...buildMessageRenderUnits(message, context, mentionLedger));
+  };
+
+  let summaryRun: ConversationUiItem[] = [];
+  const pushSummaryRun = (run: ConversationUiItem[]): void => {
+    if (minimal) {
+      const unit = buildRunLineUnit(
+        run,
+        associatedHooks.byToolId,
+        searchToolsInExecute,
+        context.shellSearchDialect
+      );
+      if (unit) {
+        units.push(unit);
+      }
+      return;
+    }
+    const rows = buildToolSummaryRows(run, searchToolsInExecute, {
+      scriptSites: scriptRows,
+      shellSearchDialect: context.shellSearchDialect,
+    });
+    const rowlessCallHooks = placeRowlessCallHooks(
+      run,
+      rows,
+      hookedToolIds,
+      associatedHooks.byToolId
+    );
+    for (const source of apartToolIds
+      ? mergeStepRows(rows, apartToolIds, rowlessCallHooks)
+      : rows) {
+      for (const { startId } of source.mergedRows) {
+        units.push(...(rowlessCallHooks.get(startId) ?? []));
+      }
+      if (source.row.kind === 'thinking') {
+        source.row.messages.forEach(pushMessageUnits);
+        continue;
+      }
+      const unit = buildSummaryGroupUnit(
+        source,
+        associatedHooks.byToolId,
+        units.at(-1)
+      );
+      if (unit) {
+        units.push(unit);
+      }
+    }
+    units.push(...(rowlessCallHooks.get(undefined) ?? []));
+  };
+  const flushSummaryRun = (): void => {
+    for (
+      let start = 0;
+      start < summaryRun.length;
+      start += TOOL_SUMMARY_RUN_MAX_ITEMS
+    ) {
+      pushSummaryRun(
+        summaryRun.slice(start, start + TOOL_SUMMARY_RUN_MAX_ITEMS)
+      );
+    }
+    summaryRun = [];
+  };
+
   for (const groupedItem of groupedItems) {
+    if (
+      (concise || minimal) &&
+      !isCollapsedGroup(groupedItem) &&
+      isSummaryRunItem(groupedItem, context.staticToolIds)
+    ) {
+      summaryRun.push(groupedItem);
+      continue;
+    }
+    flushSummaryRun();
+
     if (isCollapsedGroup(groupedItem)) {
       const toolIds = groupedItem.tools.map((tool) => tool.id);
       const groupHooks = getHooksForGroup(
@@ -682,6 +1256,7 @@ function buildVisibleTranscriptRenderUnits(
         groupedItem,
         context.staticToolIds
       );
+      units.push(...buildAskUserContextUnits(groupedItem, context.images));
       const proposalBodyUnit = buildProposalBodyUnit(groupedItem);
       if (proposalBodyUnit) {
         units.push(
@@ -698,10 +1273,14 @@ function buildVisibleTranscriptRenderUnits(
       const toolItemUnit = buildItemUnit(groupedItem, {
         suppressProposalBody: proposalBodyUnit ? true : undefined,
         ...staticPermissionToolUnitOptions,
-        associatedHooks: getHooksForTool(
-          groupedItem.id,
-          associatedHooks.byToolId
-        ),
+        // Like the summary views, a failed call that draws no chat row shows
+        // none of its hooks; the detailed view draws every call.
+        associatedHooks:
+          context.view.kind === 'chat' &&
+          groupedItem.isError &&
+          drawsNoTranscriptRow(groupedItem.toolName)
+            ? undefined
+            : getHooksForTool(groupedItem.id, associatedHooks.byToolId),
       });
       if (toolItemUnit) {
         units.push(
@@ -713,34 +1292,53 @@ function buildVisibleTranscriptRenderUnits(
       continue;
     }
 
-    const cuts = context.streamingCuts?.get(groupedItem.id);
-    if (cuts && cuts.length > 0) {
-      units.push(...buildStreamingSegmentUnits(groupedItem, cuts));
-      continue;
-    }
-
-    const itemUnit = buildItemUnit(groupedItem);
-    if (itemUnit) {
-      units.push(itemUnit);
-    }
+    pushMessageUnits(groupedItem);
   }
+  flushSummaryRun();
 
-  return hoistProposalUnitsBeforeSameBatchSiblings(units);
+  const planned = hoistProposalUnitsBeforeSameBatchSiblings(units);
+  return context.hookRowsShown ? withoutHookErrorRepeats(planned) : planned;
 }
 
+/**
+ * The rows `items` draw. `printedUnits` are the rows the screen this plan is
+ * drawn on holds: a call in one joins no step's or call site's row, so the
+ * rows drawn after it leave it as it printed.
+ */
 export function buildTranscriptRenderUnits(
   items: ConversationUiItem[],
-  context: TranscriptRenderContext
+  context: TranscriptRenderContext,
+  printedUnits: readonly TranscriptRenderUnit[] = []
 ): TranscriptRenderUnit[] {
-  const userVisibleItems =
-    context.view.kind === 'chat'
-      ? filterChatVisibleTranscriptItems(items, context.view.showThinking)
-      : filterUserVisibleTranscriptItems(items);
-  return buildVisibleTranscriptRenderUnits(userVisibleItems, context);
+  const userVisibleItems = getVisibleTranscriptItems(items, context.view);
+  // Read before the chat view hides a hook that suppressed its output: a
+  // call a hook ran on is one from that hook's start, whatever it draws.
+  const hookedToolIds = new Set(
+    items
+      .filter(isToolAssociatedHook)
+      .map((hook) => hook.hookToolCallId as string)
+  );
+  return buildVisibleTranscriptRenderUnits(
+    userVisibleItems,
+    hookedToolIds,
+    {
+      ...context,
+      shellSearchDialect:
+        context.shellSearchDialect ?? getExecuteShellSearchDialect(),
+    },
+    printedUnits
+  );
 }
 
 function getUnitMatchKey(unit: TranscriptRenderUnit): string {
   return `${unit.unitId}::${unit.signature}`;
+}
+
+function getUnitCompactionKey(unit: TranscriptRenderUnit): string | undefined {
+  // Read from the message: every row of a notice marks its one compaction.
+  return unit.kind === 'item' && !isToolExecution(unit.item)
+    ? getCompactionNoticeKey(getHistoryMessageSourceId(unit.item))
+    : undefined;
 }
 
 function getUnitDisplayFingerprint(
@@ -751,6 +1349,20 @@ function getUnitDisplayFingerprint(
   }
 
   if (unit.kind === 'item' && !isToolExecution(unit.item)) {
+    // Every compaction notice has the same text, so only its compaction tells
+    // one apart from an earlier notice the cutoff has since hidden.
+    const compactionNoticeKey = getUnitCompactionKey(unit);
+    if (compactionNoticeKey) {
+      return `compaction:${compactionNoticeKey}`;
+    }
+    // A notice is told apart by its kind, so a later one whose wording
+    // matches one that left the transcript still shows.
+    const systemNoticeKey = getSystemNoticeKey(
+      getHistoryMessageSourceId(unit.item)
+    );
+    if (systemNoticeKey) {
+      return `notice:${systemNoticeKey}`;
+    }
     return [
       'message',
       unit.item.role,
@@ -820,6 +1432,15 @@ function consumeFingerprint(
   return true;
 }
 
+export function isGrowingGroupUnit(
+  unit: TranscriptRenderUnit
+): unit is Extract<
+  TranscriptRenderUnit,
+  { kind: 'summary-group' | 'run-line' }
+> {
+  return unit.kind === 'summary-group' || unit.kind === 'run-line';
+}
+
 function removeCommittedSourceIds(
   unit: TranscriptRenderUnit,
   committedSourceIds: Set<string>
@@ -835,7 +1456,11 @@ function removeCommittedSourceIds(
     return undefined;
   }
 
-  if (unit.kind === 'proposal-body') {
+  if (
+    unit.kind === 'proposal-body' ||
+    unit.kind === 'ask-user-context' ||
+    unit.kind === 'task-launch'
+  ) {
     return unit;
   }
 
@@ -887,6 +1512,23 @@ function removeCommittedSourceIds(
       remainingHookIds.has(hook.id)
     );
     return buildAssociatedHooksUnit(remainingHooks);
+  }
+
+  if (isGrowingGroupUnit(unit)) {
+    if (remainingSourceIds.length === unit.sourceIds.length) {
+      return unit;
+    }
+    // Hooks that arrive after the whole row printed (a background Task's
+    // SubagentStop) print on their own, as an item's late hooks do.
+    if (unit.items.every((item) => committedSourceIds.has(item.id))) {
+      return buildAssociatedHooksUnit(
+        unit.associatedHooks.filter((hook) => !committedSourceIds.has(hook.id))
+      );
+    }
+    // A growing row prints whole or not at all: printing only its new calls
+    // would split one row in two. A committed row that grew replays instead
+    // (see shouldResetForGrownGroup).
+    return undefined;
   }
 
   const remainingToolIds = new Set(
@@ -1017,6 +1659,249 @@ function filterAlreadyCommittedUnits(
   return filteredLiveUnits;
 }
 
+/**
+ * Reduces a partly-committed growing unit to its unpaid calls and hooks after
+ * full-plan grouping, adjacency, proposal hoisting, and hook-error
+ * deduplication have already been decided.
+ */
+function trimCommittedGrowingUnit(
+  unit: TranscriptRenderUnit,
+  committedSourceIds: ReadonlySet<string>,
+  context: TranscriptRenderContext
+): TranscriptRenderUnit[] {
+  if (
+    !isGrowingGroupUnit(unit) ||
+    !unit.sourceIds.some((sourceId) => committedSourceIds.has(sourceId))
+  ) {
+    return [unit];
+  }
+
+  const remainingHooks = unit.associatedHooks.filter(
+    (hook) => !committedSourceIds.has(hook.id)
+  );
+
+  if (unit.kind === 'run-line') {
+    const remainingRunRows = subtractPaidFromToolRunRows(
+      unit.runRows,
+      committedSourceIds
+    );
+    const drawsRun = remainingRunRows.some(
+      (row) => row.kind !== 'thinking' && !isToolSummaryRowEmpty(row)
+    );
+    if (!drawsRun) {
+      const hooksUnit = drawsHookSummary(remainingHooks, context.hookRowsShown)
+        ? buildAssociatedHooksUnit(remainingHooks)
+        : undefined;
+      return hooksUnit ? [hooksUnit] : [];
+    }
+    const remainingItems = unit.items.filter(
+      (item) => !committedSourceIds.has(item.id)
+    );
+    const firstItem = remainingItems[0];
+    if (!firstItem) {
+      return [];
+    }
+    return [
+      {
+        kind: 'run-line',
+        unitId: `run:${firstItem.id}`,
+        sourceIds: [
+          ...remainingItems.map((item) => item.id),
+          ...remainingHooks.map((hook) => hook.id),
+        ],
+        signature: `run-line:${buildGrowingRowStateKey(remainingItems, remainingHooks)}`,
+        items: remainingItems,
+        associatedHooks: remainingHooks,
+        mergedRows: [
+          { mergeClass: ToolSummaryMergeClass.Run, startId: firstItem.id },
+        ],
+        runRows: remainingRunRows,
+      },
+    ];
+  }
+
+  const residualSources = subtractPaidFromToolRow(
+    unit.row,
+    unit.items,
+    committedSourceIds
+  );
+  const ownerByToolId = new Map<string, number>();
+  let firstSummaryIndex = -1;
+  residualSources.forEach((source, index) => {
+    if (source.row.kind === 'thinking') {
+      return;
+    }
+    if (firstSummaryIndex < 0) {
+      firstSummaryIndex = index;
+    }
+    for (const item of source.items) {
+      if (isToolExecution(item)) {
+        ownerByToolId.set(item.id, index);
+      }
+    }
+  });
+
+  const hooksByRow = new Map<number, AssociatedHookExecution[]>();
+  const standaloneHooks: AssociatedHookExecution[] = [];
+  for (const hook of remainingHooks) {
+    const target = ownerByToolId.get(hook.hookToolCallId) ?? firstSummaryIndex;
+    if (target >= 0) {
+      const list = hooksByRow.get(target) ?? [];
+      list.push(hook);
+      hooksByRow.set(target, list);
+    } else {
+      standaloneHooks.push(hook);
+    }
+  }
+
+  const residualUnits: TranscriptRenderUnit[] = [];
+  if (drawsHookSummary(standaloneHooks, context.hookRowsShown)) {
+    const hooksUnit = buildAssociatedHooksUnit(standaloneHooks);
+    if (hooksUnit) {
+      residualUnits.push(hooksUnit);
+    }
+  }
+
+  residualSources.forEach((source, index) => {
+    if (source.row.kind === 'thinking') {
+      for (const message of source.row.messages) {
+        residualUnits.push(...buildMessageRenderUnits(message, context));
+      }
+      return;
+    }
+    const rowHooks = hooksByRow.get(index) ?? [];
+    if (
+      isToolSummaryRowEmpty(source.row) &&
+      !drawsHookSummary(rowHooks, context.hookRowsShown)
+    ) {
+      return;
+    }
+    const firstItem = source.items[0];
+    if (!firstItem) {
+      return;
+    }
+    const previous = residualUnits.at(-1);
+    const joinsPreviousRow =
+      previous === undefined
+        ? unit.joinsPreviousRow === true
+        : previous.kind === 'summary-group' &&
+          !isToolSummaryRowEmpty(previous.row);
+    residualUnits.push({
+      kind: 'summary-group',
+      unitId: summaryUnitId(firstItem),
+      sourceIds: [
+        ...source.items.map((item) => item.id),
+        ...rowHooks.map((hook) => hook.id),
+      ],
+      signature: `summary-group:${source.row.kind}${
+        joinsPreviousRow ? ':joined' : ''
+      }:${buildGrowingRowStateKey(source.items, rowHooks)}`,
+      items: source.items,
+      associatedHooks: rowHooks,
+      mergedRows: source.mergedRows,
+      row: source.row,
+      ...(joinsPreviousRow && { joinsPreviousRow: true }),
+    });
+  });
+
+  return residualUnits;
+}
+
+/**
+ * The rows of `items` a transcript that `committed` rows to the main screen
+ * doesn't hold there yet, planned through the full builder first (so spacing,
+ * proposal hoisting, and hook-error deduplication see the complete history),
+ * then reduced to unprinted calls and hooks for partly-committed growing rows.
+ */
+export function buildUncommittedTranscriptRenderUnits(
+  items: ConversationUiItem[],
+  context: TranscriptRenderContext,
+  committed: readonly TranscriptRenderUnit[]
+): TranscriptRenderUnit[] {
+  const fullUnits = buildTranscriptRenderUnits(items, context);
+  if (committed.length === 0) {
+    return fullUnits;
+  }
+  const visibleItems = getVisibleTranscriptItems(items, context.view);
+  const committedSourceIds = getCommittedSourceIds([...committed]);
+  const paidSourceIds = new Set(committedSourceIds);
+  if (context.streamingCuts && context.streamingCuts.size > 0) {
+    for (const item of visibleItems) {
+      if (
+        !isToolExecution(item) &&
+        !paidSourceIds.has(item.id) &&
+        (context.streamingCuts.get(item.id)?.length ?? 0) > 0
+      ) {
+        const messageUnits = buildMessageRenderUnits(item, context);
+        if (
+          messageUnits.length > 0 &&
+          messageUnits.every(
+            (unit) =>
+              unit.sourceIds.length > 0 &&
+              unit.sourceIds.every((id) => committedSourceIds.has(id))
+          )
+        ) {
+          paidSourceIds.add(item.id);
+        }
+      }
+    }
+  }
+  const units = fullUnits.flatMap((unit) =>
+    trimCommittedGrowingUnit(unit, paidSourceIds, context)
+  );
+
+  const currentUnitMatchKeys = new Set(fullUnits.map(getUnitMatchKey));
+  const presentSourceIds = new Set([
+    ...visibleItems.map((item) => item.id),
+    ...fullUnits.flatMap((unit) => unit.sourceIds),
+  ]);
+  const isSourceIdStillPresent = (id: string): boolean => {
+    if (presentSourceIds.has(id)) {
+      return true;
+    }
+    const match = /^(.+)#(seg(\d+)|tail)$/.exec(id);
+    if (!match) {
+      return false;
+    }
+    const baseId = match[1]!;
+    const cutCount = context.streamingCuts?.get(baseId)?.length ?? 0;
+    const segIndex = match[3] !== undefined ? Number(match[3]) : 0;
+    return presentSourceIds.has(baseId) && cutCount > segIndex;
+  };
+  // A held unit whose source items are still present in the current transcript
+  // (e.g. a thought printed in Expanded and folded into a Concise run, or a
+  // streamed segment whose cut still survives) did not undergo ID churn and
+  // must not alias a later identical unit.
+  for (const unit of committed) {
+    if (
+      unit.sourceIds.length > 0 &&
+      unit.sourceIds.every(isSourceIdStillPresent)
+    ) {
+      currentUnitMatchKeys.add(getUnitMatchKey(unit));
+    }
+  }
+  // Held rows that left the units changed IDs, unless a compaction since
+  // took them away; then a row repeating one's text is new, so none of them
+  // stands in for a current row.
+  const heldCompactions = new Set(committed.map(getUnitCompactionKey));
+  if (
+    fullUnits.some((unit) => {
+      const key = getUnitCompactionKey(unit);
+      return key !== undefined && !heldCompactions.has(key);
+    })
+  ) {
+    for (const unit of committed) {
+      currentUnitMatchKeys.add(getUnitMatchKey(unit));
+    }
+  }
+
+  return filterAlreadyCommittedUnits(
+    units,
+    [...committed],
+    currentUnitMatchKeys
+  );
+}
+
 function getItemToolId(unit: TranscriptRenderUnit): string | undefined {
   if (unit.kind !== 'item' || !isToolExecution(unit.item)) {
     return undefined;
@@ -1106,6 +1991,30 @@ function shouldResetForLateBeforeHook(
   });
 }
 
+/** The id of the row sealed at the call of a Script Task the conversation has passed. */
+function getTaskLaunchId(taskId: string): string {
+  return `task-launch:${taskId}`;
+}
+
+/**
+ * The rows a unit stands for, as the units the folds by kind make
+ * of them: each one's id and the ids of its items. A step's or call site's
+ * row stands for the rows it merged; any other growing row for itself.
+ */
+function getStoodForRows(unit: TranscriptRenderUnit): [string, string[]][] {
+  if (!isGrowingGroupUnit(unit)) {
+    return [];
+  }
+  const own = unit.kind === 'summary-group' ? ownRows(unit.row) : [];
+  if (own.length === 0) {
+    return [[unit.unitId, unit.items.map((item) => item.id)]];
+  }
+  return own.map(({ items }) => [
+    summaryUnitId(items[0]!),
+    items.map((item) => item.id),
+  ]);
+}
+
 /**
  * Detects candidate committed orders that an append-only ledger cannot
  * represent: a not-yet-committed unit positioned BEFORE an already-committed
@@ -1125,9 +2034,16 @@ function shouldResetForInsertedCommittedUnit(
   // mutates for benign reasons (a late associated hook, status text) that the
   // delta path in appendNewCommittedUnits already surfaces without reprinting.
   // Treating a signature change as "new" here would fire a full epoch reset
-  // where an append-only delta suffices.
+  // where an append-only delta suffices. A printed step's or call site's row
+  // also answers, in their order, for the rows it merged: its calls draw as
+  // those rows now.
   const previousIndexByUnitId = new Map(
-    previousCommittedUnits.map((unit, index) => [unit.unitId, index])
+    previousCommittedUnits
+      .flatMap((unit) => [
+        unit.unitId,
+        ...getStoodForRows(unit).map(([rowId]) => rowId),
+      ])
+      .map((id, index) => [id, index] as const)
   );
   // unitIds themselves churn when optimistic message IDs are replaced by
   // server IDs (committed streamed-text units are keyed `${msg.id}-text-N`).
@@ -1141,6 +2057,16 @@ function shouldResetForInsertedCommittedUnit(
   let lastSeenPreviousIndex = -1;
   for (const unit of nextCommittedUnits) {
     const previousIndex = previousIndexByUnitId.get(unit.unitId);
+    // A sealed Task's card lands where the ledger ends, and the ledger is
+    // the only record of that place: the plan keeps the card at its call,
+    // where a redraw draws it. Its launch row in the ledger says it was sealed.
+    if (
+      previousIndex !== undefined &&
+      unit.kind === 'item' &&
+      previousIndexByUnitId.has(getTaskLaunchId(unit.item.id))
+    ) {
+      continue;
+    }
     if (previousIndex === undefined) {
       if (!consumeFingerprint(unmatchedCommittedFingerprints, unit)) {
         sawNewUnit = true;
@@ -1154,6 +2080,82 @@ function shouldResetForInsertedCommittedUnit(
     lastSeenPreviousIndex = previousIndex;
   }
   return false;
+}
+
+/**
+ * A tool call that has not printed above an item in a growing row that has
+ * (whether committed or held live). Appending would print the call under the
+ * other or, where the two fold into one growing row, drop it altogether, so
+ * the ledger replays instead.
+ */
+function shouldResetForCallAbovePrintedCall(
+  previousCommittedUnits: TranscriptRenderUnit[],
+  settledUnits: readonly TranscriptRenderUnit[],
+  hookRowsShown: boolean
+): boolean {
+  const printedIds = getCommittedSourceIds(previousCommittedUnits);
+  let sawUnprinted = false;
+  for (const unit of settledUnits) {
+    if (!isGrowingGroupUnit(unit)) {
+      continue;
+    }
+    const displayedToolIds = new Set(
+      unit.kind === 'run-line'
+        ? unit.runRows.flatMap(getDisplayedToolRowCallIds)
+        : getDisplayedToolRowCallIds(unit.row)
+    );
+    const unprintedHooksByToolId = new Map<string, AssociatedHookExecution[]>();
+    for (const hook of unit.associatedHooks) {
+      if (!printedIds.has(hook.id)) {
+        const list = unprintedHooksByToolId.get(hook.hookToolCallId) ?? [];
+        list.push(hook);
+        unprintedHooksByToolId.set(hook.hookToolCallId, list);
+      }
+    }
+    for (const item of unit.items) {
+      if (printedIds.has(item.id)) {
+        if (sawUnprinted) {
+          return true;
+        }
+      } else if (
+        isToolExecution(item) &&
+        (displayedToolIds.has(item.id) ||
+          drawsHookSummary(unprintedHooksByToolId.get(item.id), hookRowsShown))
+      ) {
+        sawUnprinted = true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * A growing row commits only once it cannot grow, so a committed one that
+ * gains a call means the commit rule missed a case. Static rows never
+ * re-render, and printing only the new calls would split the row, so the
+ * ledger replays with the whole row instead. The live tail is checked too: a row the hold cap committed can regroup into the held row (a
+ * thinking block joining two groups), which then must not stay hidden until
+ * it commits.
+ */
+function shouldResetForGrownGroup(
+  previousCommittedUnits: TranscriptRenderUnit[],
+  nextCommittedUnits: readonly TranscriptRenderUnit[],
+  nextLiveUnits: readonly TranscriptRenderUnit[]
+): boolean {
+  const printedItemIds = new Map(
+    previousCommittedUnits
+      .flatMap(getStoodForRows)
+      .map(([rowId, itemIds]) => [rowId, new Set(itemIds)] as const)
+  );
+  if (printedItemIds.size === 0) {
+    return false;
+  }
+  const hasGrown = (unit: TranscriptRenderUnit): boolean =>
+    getStoodForRows(unit).some(([rowId, itemIds]) => {
+      const printed = printedItemIds.get(rowId);
+      return printed !== undefined && itemIds.some((id) => !printed.has(id));
+    });
+  return nextCommittedUnits.some(hasGrown) || nextLiveUnits.some(hasGrown);
 }
 
 /**
@@ -1174,6 +2176,39 @@ function shouldResetForRetractedSegment(
       !isToolExecution(unit.item) &&
       unit.item.streamingSegment !== undefined &&
       !currentUnitMatchKeys.has(getUnitMatchKey(unit))
+  );
+}
+
+function getHiddenThroughMessageId(
+  unit: TranscriptRenderUnit | undefined
+): string | undefined {
+  return unit?.kind === 'item' && !isToolExecution(unit.item)
+    ? unit.item.hiddenThroughMessageId
+    : undefined;
+}
+
+/**
+ * The hidden-history row stands for everything above its session's boundary
+ * and reads the same wherever that boundary is. The ledger shows the incoming
+ * transcript only while it holds that row at the transcript's index and for
+ * the transcript's boundary. At another index, the rows printed above it are
+ * not the transcript's (a first row appended under the turn it hides); for
+ * another boundary, the rows printed below it are not, even while a pending
+ * call holds every later row in Dynamic. Static can remove neither.
+ * `appendedUnits` is the ledger as appending would leave it. Both rows are
+ * one session's (see `deriveTranscriptCommitState`).
+ */
+function shouldResetForHiddenBoundary(
+  appendedUnits: TranscriptRenderUnit[],
+  nextCommittedUnits: TranscriptRenderUnit[]
+): boolean {
+  const index = nextCommittedUnits.findIndex(
+    (unit) => getHiddenThroughMessageId(unit) !== undefined
+  );
+  return (
+    index !== -1 &&
+    getHiddenThroughMessageId(appendedUnits[index]) !==
+      getHiddenThroughMessageId(nextCommittedUnits[index])
   );
 }
 
@@ -1199,6 +2234,7 @@ function unitHasLiveState(unit: TranscriptRenderUnit): boolean {
       return false;
 
     case 'proposal-body':
+    case 'ask-user-context':
       return false;
 
     case 'item': {
@@ -1230,23 +2266,129 @@ function unitHasLiveState(unit: TranscriptRenderUnit): boolean {
         ) || hasExecutingAssociatedHook(unit.group.associatedHooks)
       );
 
-    default:
+    case 'summary-group':
+    case 'run-line':
+      return (
+        unit.items.some(isLiveTranscriptItem) ||
+        hasExecutingAssociatedHook(unit.associatedHooks)
+      );
+
+    case 'task-launch':
       return false;
+
+    default: {
+      const _exhaustive: never = unit;
+      return false;
+    }
   }
 }
 
+function unitAwaitsImages(unit: TranscriptRenderUnit): boolean {
+  return (
+    (unit.kind === 'item' || unit.kind === 'ask-user-context') &&
+    unit.awaitsImages === true
+  );
+}
+
 /**
- * Hidden streaming text/thinking rows are omitted from the projection until
- * the stream completes and then materialize BEFORE rows the projection flags
- * with `sourceMessageStreaming`: a tool from the same assistant message, or a
- * standalone hook placed after it. Committing such a unit (notably a pinned
- * proposal or a turn-root Notification) would print it ahead of those rows
- * and force an order-violation reset — it waits in Dynamic instead.
+ * Seals the Script Tasks `sealedToolIds` names (see
+ * `findSealedScriptTaskIds`): a launch row stands at the Task's call and
+ * commits like any settled row, and the Task's card is withheld from the
+ * transcript, drawn nowhere, until the frame it has settled, when it lands
+ * where scrollback ends (see `deriveTranscriptCommitState`). A card
+ * `printed` holds is never withheld; one it does not hold is withheld once
+ * `printed` holds its launch row, or while its Task runs past the live
+ * boundary (its id is not among `activeItemIds`): a boundary at or before
+ * the card lets no row after it commit, so it stays at its call. With no
+ * `printed`, as on a redraw or a reset, only the card of a Task that runs
+ * past the boundary is withheld: any other draws at its call.
+ *
+ * The hook rows the card draws above its call stay at the call: the launch
+ * row draws them, and the card lands without them. A Task is not sealed
+ * while one of them executes (see `findSealedScriptTaskIds`), so none does
+ * when its launch row first prints. A hook that comes after the launch row
+ * printed stays with the card, as the hooks that run when the Task ends
+ * do: scrollback cannot repaint the launch row.
+ */
+function sealTaskCards(
+  units: TranscriptRenderUnit[],
+  sealedToolIds: ReadonlySet<string> | undefined,
+  printed: readonly TranscriptRenderUnit[] | undefined,
+  activeItemIds: ReadonlySet<string>
+): { units: TranscriptRenderUnit[]; cards: TranscriptRenderUnit[] } {
+  if (!sealedToolIds?.size) {
+    return { units, cards: [] };
+  }
+  const printedIds = new Set(printed?.flatMap((unit) => unit.sourceIds));
+  const printedLaunches = new Map(
+    printed?.flatMap((unit) =>
+      unit.kind === 'task-launch' ? [[unit.task.id, unit] as const] : []
+    )
+  );
+  const kept: TranscriptRenderUnit[] = [];
+  const cards: TranscriptRenderUnit[] = [];
+  for (const unit of units) {
+    if (
+      unit.kind !== 'item' ||
+      !isToolExecution(unit.item) ||
+      !sealedToolIds.has(unit.item.id)
+    ) {
+      kept.push(unit);
+      continue;
+    }
+    const task = unit.item;
+    const printedLaunch = printedLaunches.get(task.id);
+    const landed = printedIds.has(task.id);
+    if (
+      !printedLaunch &&
+      (landed ||
+        !isLiveToolExecutionForTranscript(task) ||
+        activeItemIds.has(task.id))
+    ) {
+      kept.push(unit);
+      continue;
+    }
+    const launchId = getTaskLaunchId(task.id);
+    const startHooks = unit.associatedHooks?.before ?? [];
+    const hooksAtCall =
+      startHooks.length > 0 ? { before: startHooks, after: [] } : undefined;
+    const launch: TranscriptRenderUnit = printedLaunch ?? {
+      kind: 'task-launch',
+      unitId: launchId,
+      sourceIds: getSourceIdsForAssociatedTool(launchId, hooksAtCall),
+      signature: `task-launch${buildHookSignature(hooksAtCall)}`,
+      task,
+      associatedHooks: hooksAtCall,
+    };
+    const card =
+      removeCommittedSourceIds(unit, new Set(launch.sourceIds)) ?? unit;
+    if (landed) {
+      kept.push(card);
+      continue;
+    }
+    cards.push(card);
+    kept.push(launch);
+  }
+  return { units: kept, cards };
+}
+
+/**
+ * Rows the projection flags with `awaitsEarlierRows` still have rows to
+ * materialize BEFORE them: hidden streaming text/thinking ahead of a tool from
+ * the same assistant message or a standalone hook placed after it, or the
+ * rows the daemon saves before echoing a prompt. Committing such a unit
+ * (notably a pinned proposal or a turn-root Notification) would print it
+ * ahead of those rows and force an order-violation reset — it waits in
+ * Dynamic instead. So does a row whose remote images have not settled, which
+ * would grow once printed.
  */
 function unitAwaitsEarlierRows(unit: TranscriptRenderUnit): boolean {
   return (
-    (unit.kind === 'item' || unit.kind === 'proposal-body') &&
-    unit.item.sourceMessageStreaming === true
+    unitAwaitsImages(unit) ||
+    ((unit.kind === 'item' ||
+      unit.kind === 'proposal-body' ||
+      unit.kind === 'ask-user-context') &&
+      unit.item.awaitsEarlierRows === true)
   );
 }
 
@@ -1282,6 +2424,10 @@ function canCommitPastActiveTail(
   // This is the only bypass around the chronological active tail. Keep it
   // allow-list based because tools, hooks, and groups can still change shape.
   if (unitHasLiveState(unit)) {
+    return false;
+  }
+
+  if (unitAwaitsImages(unit)) {
     return false;
   }
 
@@ -1331,8 +2477,11 @@ function findActiveTailStartIndex(
     // A unit awaiting earlier rows is active without any of its sourceIds
     // ranking in `activeItemIds`, so the tail must open at or before it
     // (CLI-1433 — committing a hoisted streaming proposal forces a
-    // committed-insert reset later).
-    if (unitAwaitsEarlierRows(unit)) {
+    // committed-insert reset later). A rowless call's hooks (the only
+    // standalone associated-hooks unit here, see placeRowlessCallHooks) are
+    // hoisted ahead of rows that started earlier, so their rank would open
+    // the tail after them and print a hook that is still running.
+    if (unitAwaitsEarlierRows(unit) || unit.kind === 'associated-hooks') {
       if (firstStreamingStartIndex === -1) {
         firstStreamingStartIndex = unitIndex;
       }
@@ -1360,26 +2509,125 @@ function findActiveTailStartIndex(
 }
 
 /**
+ * While the turn runs, the last growing row can still take the next call,
+ * so the tail opens at it even when every call in it has finished. Any unit
+ * after it (assistant text, a row of another kind) ends it, and so does the
+ * end of the turn. Because the tail opens there, nothing after the row can
+ * commit ahead of it.
+ */
+function holdTrailingGrowingGroup(
+  units: TranscriptRenderUnit[],
+  activeTailStartIndex: number,
+  turnActive: boolean
+): number {
+  const lastIndex = units.length - 1;
+  const last = units[lastIndex];
+  if (!turnActive || !last || !isGrowingGroupUnit(last)) {
+    return activeTailStartIndex;
+  }
+  // Rows of the merge class the last row has can still fold into it (single
+  // commands into a repeated-command row), so they wait with it. The cap
+  // counts the rows each unit stands for, and a unit waits whole.
+  let start = lastIndex;
+  let held = last;
+  let heldRows = last.mergedRows.length;
+  while (start > 0 && heldRows < MAX_HELD_GROWING_UNITS) {
+    const previous = units[start - 1];
+    if (
+      !isGrowingGroupUnit(previous) ||
+      !waitsWithNextRow(previous.mergedRows, held.mergedRows)
+    ) {
+      break;
+    }
+    held = previous;
+    start -= 1;
+    heldRows += previous.mergedRows.length;
+  }
+  return activeTailStartIndex === -1
+    ? start
+    : Math.min(activeTailStartIndex, start);
+}
+
+/**
+ * The live row that can still take the next call while the turn runs: it
+ * reads in the present tense even when every call in it has finished.
+ */
+export function getGrowingUnitId(
+  liveUnits: readonly TranscriptRenderUnit[],
+  turnActive: boolean
+): string | undefined {
+  const last = liveUnits.at(-1);
+  return turnActive && last && isGrowingGroupUnit(last)
+    ? last.unitId
+    : undefined;
+}
+
+/**
+ * The live collapsed row that carries the Ctrl+O hint: the last Concise group
+ * or Minimal line in the live tail. A single Concise call already reads in
+ * full, so it never carries it.
+ */
+export function getLiveHintUnitId(
+  liveUnits: readonly TranscriptRenderUnit[]
+): string | undefined {
+  return liveUnits.findLast(
+    (unit) =>
+      unit.kind === 'run-line' ||
+      (unit.kind === 'summary-group' &&
+        !isToolSummaryRowEmpty(unit.row) &&
+        unit.row.kind !== 'call' &&
+        unit.row.kind !== 'thinking')
+  )?.unitId;
+}
+
+/**
  * Splits transcript units into append-only Static history and Dynamic live tail.
  * `activeItemIds` is the complete live boundary from `findLogicalBoundaryIndex`.
+ * `turnActive` says the agent may still add calls to the last growing row.
+ * `baseStaticKey` names one session's ledger: a caller that supplies another
+ * session's rows must change it, or the switch reads as a hidden-history
+ * boundary that moved. `sealedToolIds` names the Script Tasks
+ * `sealTaskCards` may seal: a withheld card that has settled lands
+ * after every other row the frame commits.
  */
 export function deriveTranscriptCommitState({
   previousState,
-  units,
+  units: transcriptUnits,
   activeItemIds,
   baseStaticKey,
+  turnActive = false,
+  hookRowsShown = true,
+  sealedToolIds,
 }: {
   previousState: TranscriptCommitState | undefined;
   units: TranscriptRenderUnit[];
   activeItemIds: string[];
   baseStaticKey: number | string;
+  turnActive?: boolean;
+  hookRowsShown?: boolean;
+  sealedToolIds?: ReadonlySet<string>;
 }): TranscriptCommitState {
   const activeItemIdSet = new Set(activeItemIds);
+  // This session's ledger as of the frame before says which launch rows and
+  // cards printed; a redraw starts with none.
+  const { units, cards } = sealTaskCards(
+    transcriptUnits,
+    sealedToolIds,
+    previousState?.baseStaticKey === baseStaticKey
+      ? previousState.committedUnits
+      : undefined,
+    activeItemIdSet
+  );
   const currentUnitMatchKeys = new Set(units.map(getUnitMatchKey));
-  const activeTailStartIndex = findActiveTailStartIndex(
+  const rawActiveTailStartIndex = findActiveTailStartIndex(
     units,
     activeItemIds,
     activeItemIdSet
+  );
+  const activeTailStartIndex = holdTrailingGrowingGroup(
+    units,
+    rawActiveTailStartIndex,
+    turnActive
   );
   // `activeItemIds` opens the chronological Dynamic tail. The bypass below is
   // only for completed immutable units that happen to sit after that boundary.
@@ -1399,9 +2647,12 @@ export function deriveTranscriptCommitState({
     }
     activeTailBypassUnits.push(unit);
   }
+  // A withheld card lands in the frame its Task has settled, after every
+  // row that frame commits; one that is still live stays out.
+  const landedUnits = cards.filter((unit) => !unitHasLiveState(unit));
   const committedUnits =
-    activeTailBypassUnits.length > 0
-      ? [...committedPrefixUnits, ...activeTailBypassUnits]
+    activeTailBypassUnits.length > 0 || landedUnits.length > 0
+      ? [...committedPrefixUnits, ...activeTailBypassUnits, ...landedUnits]
       : committedPrefixUnits;
 
   if (!previousState || previousState.baseStaticKey !== baseStaticKey) {
@@ -1423,12 +2674,18 @@ export function deriveTranscriptCommitState({
     };
   }
 
+  const appendedUnits = appendNewCommittedUnits(
+    previousState.committedUnits,
+    committedUnits
+  );
+
   // Ink <Static> is append-only: benign late units (a late after-hook, ID
-  // churn) reach it as deltas. A candidate order the ledger cannot express (a
-  // retracted segment, a unit landing before an already-printed one) remounts
-  // instead of appending out of order; the owner clears the previous
-  // transcript and replays on that notification. Rows that can still move
-  // wait in Dynamic (see unitAwaitsEarlierRows) so this stays a safety net.
+  // churn) reach it as deltas. A candidate the ledger cannot reach by
+  // appending (a retracted segment, a unit landing before an already-printed
+  // one, a hidden-history row at another index or boundary) remounts
+  // instead; the owner clears the previous transcript and replays on that
+  // notification. Rows that can still move wait in Dynamic (see
+  // unitAwaitsEarlierRows), so the order cases stay a safety net.
   const epochResetReason = shouldResetForRetractedSegment(
     previousState.committedUnits,
     currentUnitMatchKeys
@@ -1436,43 +2693,60 @@ export function deriveTranscriptCommitState({
     ? ('retracted-segment' as const)
     : shouldResetForLateBeforeHook(previousState.committedUnits, committedUnits)
       ? ('late-before-hook' as const)
-      : shouldResetForInsertedCommittedUnit(
+      : shouldResetForGrownGroup(
             previousState.committedUnits,
-            committedUnits
+            committedUnits,
+            liveUnits
           )
-        ? ('committed-insert' as const)
-        : undefined;
+        ? ('grown-group' as const)
+        : shouldResetForInsertedCommittedUnit(
+              previousState.committedUnits,
+              committedUnits
+            ) ||
+            shouldResetForCallAbovePrintedCall(
+              previousState.committedUnits,
+              rawActiveTailStartIndex >= 0
+                ? units.slice(0, rawActiveTailStartIndex)
+                : units,
+              hookRowsShown
+            )
+          ? ('committed-insert' as const)
+          : shouldResetForHiddenBoundary(appendedUnits, committedUnits)
+            ? ('hidden-boundary' as const)
+            : undefined;
   if (epochResetReason) {
     const nextEpoch = previousState.epoch + 1;
-    const filteredLiveUnits = filterAlreadyCommittedUnits(
-      liveUnits,
-      committedUnits,
-      currentUnitMatchKeys
-    );
+    // A reset replaces the ledger, so its frame is planned as a redraw's is:
+    // with no ledger to say what printed.
+    const redrawn = deriveTranscriptCommitState({
+      previousState: undefined,
+      units: transcriptUnits,
+      activeItemIds,
+      baseStaticKey,
+      turnActive,
+      hookRowsShown,
+      sealedToolIds,
+    });
     return {
       ...previousState,
       epoch: nextEpoch,
       fullRerenderCount: previousState.fullRerenderCount + 1,
-      committedUnits,
-      liveUnits: filteredLiveUnits,
+      committedUnits: redrawn.committedUnits,
+      liveUnits: redrawn.liveUnits,
       staticRenderKey: `${baseStaticKey}:${nextEpoch}`,
       resetReason: epochResetReason,
     };
   }
 
-  const nextCommittedUnits = appendNewCommittedUnits(
-    previousState.committedUnits,
-    committedUnits
-  );
   const filteredLiveUnits = filterAlreadyCommittedUnits(
     liveUnits,
-    nextCommittedUnits,
+    appendedUnits,
     currentUnitMatchKeys
   );
 
   return {
     ...previousState,
-    committedUnits: nextCommittedUnits,
+    committedUnits: appendedUnits,
     liveUnits: filteredLiveUnits,
     staticRenderKey: `${baseStaticKey}:${previousState.epoch}`,
     resetReason: undefined,
@@ -1489,6 +2763,10 @@ export function renderTranscriptUnit(
     permissionToolIds,
     pendingPermissionToolIds,
     renderRegion,
+    drawProposalBodies = false,
+    growingUnitId,
+    liveHintUnitId,
+    printed = renderRegion !== 'dynamic',
   }: {
     contentWidth: number;
     headerWidth?: number;
@@ -1497,8 +2775,23 @@ export function renderTranscriptUnit(
     permissionToolIds?: ReadonlySet<string>;
     pendingPermissionToolIds?: ReadonlySet<string>;
     renderRegion?: 'static' | 'dynamic';
+    /**
+     * Draws proposal bodies in the dynamic region too: a display that clips
+     * the region to its viewport can't trip the repaint scrollback avoids.
+     */
+    drawProposalBodies?: boolean;
+    /** See getGrowingUnitId. */
+    growingUnitId?: string;
+    /** See getLiveHintUnitId; drawn in the live region only. */
+    liveHintUnitId?: string;
+    /**
+     * The units are in scrollback or redrawn from it. Only a dynamic region
+     * that repaints printed rows (the history panel) has to say so.
+     */
+    printed?: boolean;
   }
 ): React.JSX.Element | null {
+  const liveHint = renderRegion === 'dynamic' && unit.unitId === liveHintUnitId;
   switch (unit.kind) {
     case 'header':
       return (
@@ -1514,6 +2807,7 @@ export function renderTranscriptUnit(
         permissionToolIds,
         pendingPermissionToolIds,
         renderRegion,
+        lane: unit.lane,
       });
 
     case 'associated-hooks':
@@ -1536,7 +2830,62 @@ export function renderTranscriptUnit(
           permissionToolIds,
           pendingPermissionToolIds,
           renderRegion,
+          drawProposalBody: drawProposalBodies,
+          lane: unit.lane,
         }
+      );
+
+    case 'summary-group':
+      return (
+        <ToolSummaryRow
+          key={unit.unitId}
+          row={unit.row}
+          items={unit.items}
+          associatedHooks={unit.associatedHooks}
+          contentWidth={contentWidth}
+          live={renderRegion === 'dynamic'}
+          printed={printed}
+          growing={unit.unitId === growingUnitId}
+          joinsPreviousRow={unit.joinsPreviousRow}
+          pendingPermissionToolIds={pendingPermissionToolIds}
+          liveHint={liveHint}
+        />
+      );
+
+    case 'run-line':
+      return (
+        <RunLineRow
+          key={unit.unitId}
+          rows={unit.runRows}
+          items={unit.items}
+          associatedHooks={unit.associatedHooks}
+          contentWidth={contentWidth}
+          live={renderRegion === 'dynamic'}
+          growing={unit.unitId === growingUnitId}
+          pendingPermissionToolIds={pendingPermissionToolIds}
+          liveHint={liveHint}
+        />
+      );
+
+    case 'ask-user-context':
+      return (
+        <Box key={unit.unitId} marginTop={1}>
+          <AskUserContextMessage
+            question={unit.question}
+            opensMessage={unit.opensMessage}
+            contentWidth={contentWidth}
+            claims={unit.mentionClaims}
+          />
+        </Box>
+      );
+
+    case 'task-launch':
+      return renderTaskLaunchRow(
+        unit.task,
+        contentWidth,
+        unit.unitId,
+        unit.lane,
+        unit.associatedHooks
       );
 
     case 'proposal-body':
@@ -1545,7 +2894,7 @@ export function renderTranscriptUnit(
       // render there: taller-than-viewport dynamic output makes Ink clear and
       // repaint the whole terminal every frame. The proposal's item unit still
       // renders its header/title row in Dynamic.
-      if (renderRegion === 'dynamic') {
+      if (renderRegion === 'dynamic' && !drawProposalBodies) {
         return null;
       }
       return (
@@ -1558,7 +2907,9 @@ export function renderTranscriptUnit(
         </Box>
       );
 
-    default:
+    default: {
+      const _exhaustive: never = unit;
       return null;
+    }
   }
 }

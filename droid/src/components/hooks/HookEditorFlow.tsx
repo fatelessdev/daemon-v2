@@ -2,7 +2,11 @@ import { Box, Text } from 'ink';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { logException } from '@factory/logging';
+import {
+  HOOK_EVENT_MATCHING,
+  HOOK_TIMEOUT_MAX_SECONDS,
+} from '@factory/common/settings';
+import { TOOL_LLM_ID_EXECUTE } from '@factory/droid-sdk-core/protocol/tools';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { STANDARD_FILTERABLE_MENU_CONTENT_HEIGHT } from '@/components/common/constants';
@@ -15,14 +19,25 @@ import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey } from '@/keyboard/keyEventMatcher';
 import { HOOK_MANAGER_EVENTS } from '@/services/constants';
-import { matchesHookMatcher } from '@/services/hook-matching';
-import { getHooksManagerService } from '@/services/HooksManagerService';
-import type { EditableHooksScope, HookCommandRecord } from '@/services/types';
+import {
+  getHookToolAliases,
+  matchesHookMatcher,
+} from '@/services/hook-matching';
+import {
+  describeHooksSaveError,
+  getHooksManagerService,
+} from '@/services/HooksManagerService';
+import type {
+  EditableHookCommandRecord,
+  EditableHooksScope,
+} from '@/services/types';
+
+import type { HookSettings } from '@factory/common/settings';
 
 interface HookEditorFlowProps {
   scope: EditableHooksScope;
-  existingRecord: HookCommandRecord | null;
-  onComplete: () => void;
+  existingRecord: EditableHookCommandRecord | null;
+  onComplete: (copies: HookSettings) => void;
   onCancel: () => void;
 }
 
@@ -33,16 +48,7 @@ type Row =
   | { id: EditField; label: string }
   | { id: 'save'; label: string };
 
-const MATCHER_EVENTS = new Set([
-  HookEventName.PreToolUse,
-  HookEventName.PostToolUse,
-  HookEventName.PreCompact,
-  HookEventName.SessionStart,
-]);
-const COMMAND_FILTER_EVENTS = new Set([
-  HookEventName.PreToolUse,
-  HookEventName.PostToolUse,
-]);
+const EXECUTE_ALIASES = getHookToolAliases(TOOL_LLM_ID_EXECUTE);
 
 export function HookEditorFlow({
   scope,
@@ -69,17 +75,21 @@ export function HookEditorFlow({
   const preservesExistingMatcher =
     eventName === existingRecord?.eventName &&
     existingRecord.matcher !== undefined;
-  const showMatcher = MATCHER_EVENTS.has(eventName) || preservesExistingMatcher;
+  const matcherField = HOOK_EVENT_MATCHING[eventName].matcherField;
+  const showMatcher = matcherField !== undefined || preservesExistingMatcher;
   const preservesExistingFilter =
     eventName === existingRecord?.eventName &&
     matcher === (existingRecord.matcher ?? '') &&
     existingRecord.commandRegex !== undefined;
   const showCommandRegex =
     preservesExistingFilter ||
-    (COMMAND_FILTER_EVENTS.has(eventName) &&
-      matchesHookMatcher(matcher.trim() || undefined, 'Execute', {
-        logInvalidRegex: false,
-      }));
+    (matcherField === 'tool_name' &&
+      matchesHookMatcher(
+        matcher.trim() || undefined,
+        TOOL_LLM_ID_EXECUTE,
+        EXECUTE_ALIASES,
+        { logInvalidRegex: false }
+      ));
   const rows = useMemo<Row[]>(() => {
     const result: Row[] = [
       { id: 'event', label: t('common:hooksManager.eventLabel') },
@@ -115,33 +125,55 @@ export function HookEditorFlow({
     if (
       parsedTimeout !== undefined &&
       (!/^[1-9]\d*$/.test(trimmedTimeout) ||
-        !Number.isSafeInteger(parsedTimeout))
+        parsedTimeout > HOOK_TIMEOUT_MAX_SECONDS)
     ) {
-      setError(t('common:hooksManager.invalidTimeout'));
+      setError(
+        t('common:hooksManager.invalidTimeout', {
+          max: HOOK_TIMEOUT_MAX_SECONDS,
+        })
+      );
+      return;
+    }
+    const input = {
+      eventName,
+      matcher: showMatcher && matcher.trim() ? matcher.trim() : undefined,
+      commandRegex:
+        showCommandRegex && commandRegex.trim()
+          ? commandRegex.trim()
+          : undefined,
+      command: command.trim(),
+      timeout: parsedTimeout,
+    };
+    // The loader's own rules, so a saved pattern never loads as an issue.
+    const patternIssue = HOOK_EVENT_MATCHING[eventName].configSchema.safeParse({
+      matcher: input.matcher,
+      commandRegex: input.commandRegex,
+      hooks: [],
+    }).error?.issues[0];
+    if (patternIssue) {
+      setError(
+        t('common:hooksManager.invalidPattern', {
+          label: t(
+            patternIssue.path[0] === 'commandRegex'
+              ? 'common:hooksManager.commandFilterLabel'
+              : 'common:hooksManager.matcherLabel'
+          ),
+        })
+      );
       return;
     }
     try {
       setSaving(true);
       setError(null);
-      const input = {
-        eventName,
-        matcher: showMatcher && matcher.trim() ? matcher.trim() : undefined,
-        commandRegex:
-          showCommandRegex && commandRegex.trim()
-            ? commandRegex.trim()
-            : undefined,
-        command: command.trim(),
-        timeout: parsedTimeout,
-      };
-      if (existingRecord) {
-        await getHooksManagerService().updateHook(scope, existingRecord, input);
-      } else {
-        await getHooksManagerService().addHook(scope, input);
-      }
-      onComplete();
+      onComplete(
+        existingRecord
+          ? await getHooksManagerService().updateHook(existingRecord, input)
+          : await getHooksManagerService().addHook(scope, input)
+      );
     } catch (saveError) {
-      logException(saveError, 'Failed to save hook command');
-      setError(t('common:hooksManager.failedToSave'));
+      setError(
+        describeHooksSaveError(saveError, t, 'Failed to save hook command')
+      );
     } finally {
       setSaving(false);
     }
@@ -170,7 +202,8 @@ export function HookEditorFlow({
       ] ?? null,
     onSelect: (event) => {
       setEventName(event);
-      if (!MATCHER_EVENTS.has(event)) {
+      // A matcher written for one input field can never match another.
+      if (HOOK_EVENT_MATCHING[event].matcherField !== matcherField) {
         setMatcher('');
         setCommandRegex('');
       }

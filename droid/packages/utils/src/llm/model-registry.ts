@@ -31,7 +31,11 @@ import {
   MODEL_TIER_ALIASES,
   ROUTING_CONFIG_KEYS,
 } from './constants';
-import { ModelApiEndpoint, ModelSystemPromptReminder } from './enums';
+import {
+  ModelApiEndpoint,
+  ModelSystemPromptReminder,
+  PromptCacheRetention,
+} from './enums';
 import { configureModelRegistryAccessors } from './model-registry-accessor';
 import {
   claudeAlwaysOnAdaptiveThinking,
@@ -73,9 +77,108 @@ import {
   type LegacyModelStatus,
   type LLMModelConfig,
   type ModelPromotion,
+  type ProviderModelPricing,
   type RegionOverridableModelConfig,
   type ThinkingFn,
 } from './types';
+
+const CLAUDE_PRICING_SOURCE =
+  'https://platform.claude.com/docs/en/about-claude/pricing';
+const CLAUDE_OPUS_STANDARD_PRICING: ProviderModelPricing = {
+  source: CLAUDE_PRICING_SOURCE,
+  rates: {
+    input: '2',
+    output: '10',
+    cacheRead: '0.2',
+    cacheWrite: {
+      [PromptCacheRetention.FiveMinutes]: '2.5',
+      [PromptCacheRetention.OneHour]: '4',
+    },
+  },
+};
+const CLAUDE_OPUS_FAST_PRICING: ProviderModelPricing = {
+  source: CLAUDE_PRICING_SOURCE,
+  rates: {
+    input: '4',
+    output: '20',
+    cacheRead: '0.4',
+    cacheWrite: {
+      [PromptCacheRetention.FiveMinutes]: '5',
+      [PromptCacheRetention.OneHour]: '8',
+    },
+  },
+};
+const CLAUDE_SONNET_5_PRICING: ProviderModelPricing = {
+  source: CLAUDE_PRICING_SOURCE,
+  rates: {
+    input: '0.8',
+    output: '4',
+    cacheRead: '0.08',
+    cacheWrite: {
+      [PromptCacheRetention.FiveMinutes]: '1',
+      [PromptCacheRetention.OneHour]: '1.6',
+    },
+  },
+};
+const CLAUDE_SONNET_55_PRICING: ProviderModelPricing = {
+  ...CLAUDE_SONNET_5_PRICING,
+  rates: { ...CLAUDE_SONNET_5_PRICING.rates, cacheRead: '0.04' },
+};
+const CLAUDE_OPUS_55_PRICING: ProviderModelPricing = {
+  source: CLAUDE_PRICING_SOURCE,
+  rates: {
+    input: '1.6',
+    output: '8',
+    cacheRead: '0.08',
+    cacheWrite: {
+      [PromptCacheRetention.FiveMinutes]: '2',
+      [PromptCacheRetention.OneHour]: '3.2',
+    },
+  },
+};
+const CLAUDE_HAIKU_55_PRICING: ProviderModelPricing = {
+  source: CLAUDE_PRICING_SOURCE,
+  rates: {
+    input: '0.04',
+    output: '0.2',
+    cacheRead: '0.004',
+    cacheWrite: {
+      [PromptCacheRetention.FiveMinutes]: '0.05',
+      [PromptCacheRetention.OneHour]: '0.08',
+    },
+  },
+  longContext: {
+    inputTokenThreshold: 100_000,
+    rates: {
+      input: '0.2',
+      output: '1',
+      cacheRead: '0.02',
+      cacheWrite: {
+        [PromptCacheRetention.FiveMinutes]: '0.25',
+        [PromptCacheRetention.OneHour]: '0.4',
+      },
+    },
+  },
+};
+
+const FIREWORKS_PRICING_SOURCE = 'https://docs.fireworks.ai/serverless/pricing';
+const BASETEN_PRICING_SOURCE = 'https://www.baseten.co/pricing';
+const MISTRAL_PRICING_SOURCE = 'https://docs.mistral.ai/inference/pricing';
+// These rates describe the served checkpoints, including explicitly retargeted
+// legacy Factory IDs. They are not the historical prices of those older models.
+const FIREWORKS_DEEPSEEK_FLASH_PRICING: ProviderModelPricing = {
+  source: FIREWORKS_PRICING_SOURCE,
+  rates: { input: '0.12', output: '0.48', cacheRead: '0.0024' },
+  regionalMultipliers: { [InferenceRegion.Us]: '1.5' },
+};
+const BASETEN_DEEPSEEK_FLASH_PRICING: ProviderModelPricing = {
+  source: BASETEN_PRICING_SOURCE,
+  rates: { input: '0.12', output: '0.48', cacheRead: '0.0028' },
+};
+const FIREWORKS_MINIMAX_M3_PRICING: ProviderModelPricing = {
+  source: FIREWORKS_PRICING_SOURCE,
+  rates: { input: '0.12', output: '0.48', cacheRead: '0.024' },
+};
 
 const GEMINI_SYSTEM_PROMPT_REMINDERS = [
   ModelSystemPromptReminder.GeminiRiskLevel,
@@ -262,6 +365,10 @@ const GLM_TOGETHER_REASONING_PARAMS: ApiProviderModelConfig = {
   },
 };
 const DATABRICKS_GLM_REASONING_PARAMS: ApiProviderModelConfig = {
+  // Pay-per-token GLM endpoints reserve max_tokens against a default 40,000
+  // output-tokens-per-minute quota and reject a larger request with 429
+  // (https://docs.databricks.com/aws/en/machine-learning/foundation-model-apis/limits).
+  customEndpointMaxOutputTokens: 32_000,
   chatCompletions: {
     buildRequestParams: glmReasoningBodyParams(),
     reasoningEffort: {
@@ -410,6 +517,19 @@ function withChatModelDefaults(
   ) as Record<ModelID, LLMModelConfig>;
 }
 
+/** The retired original Flash route, distinct from Flash 1017 on Databricks. */
+export function isRetiredDatabricksFlashRoute(
+  modelId: string,
+  apiProvider: ApiProvider,
+  inferenceRegion: InferenceRegion
+): boolean {
+  return (
+    modelId === ModelID.DEEPSEEK_V4_1_FLASH &&
+    apiProvider === ApiProvider.DATABRICKS &&
+    inferenceRegion === InferenceRegion.Global
+  );
+}
+
 export const MODEL_REGISTRY = withChatModelDefaults({
   // ============ ANTHROPIC - CLAUDE ============
 
@@ -553,6 +673,13 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [InferenceRegion.Us]: ANTHROPIC_US_CLOUD_PARTNERS_ONLY,
     },
     matchPatterns: [/sonnet[^a-z0-9]*4\.?5/i, /claude-sonnet-4-5/i],
+    deprecation: {
+      date: '2026-11-30',
+      hard: {
+        featureFlag: FactoryFeatureFlags.DeprecateClaudeSonnet45,
+        fallbackModelId: ModelID.CLAUDE_SONNET_5_5,
+      },
+    },
   },
 
   [ModelID.CLAUDE_OPUS_4_5]: {
@@ -595,6 +722,20 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_BASE_PROVIDERS,
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: {
+        pricing: {
+          source: CLAUDE_PRICING_SOURCE,
+          rates: {
+            input: '1.2',
+            output: '6',
+            cacheRead: '0.12',
+            cacheWrite: {
+              [PromptCacheRetention.FiveMinutes]: '1.5',
+              [PromptCacheRetention.OneHour]: '2.4',
+            },
+          },
+        },
+      },
       [ApiProvider.VERTEX_ANTHROPIC]: {
         modelId: 'claude-sonnet-4-6',
         locations: { [InferenceRegion.Eu]: 'europe-west1' },
@@ -626,9 +767,13 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_ALL_PROVIDERS,
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_SONNET_5_PRICING },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-sonnet-5' },
       [ApiProvider.BEDROCK_ANTHROPIC]: { modelId: 'anthropic.claude-sonnet-5' },
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-sonnet-5' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-sonnet-5',
+        pricing: CLAUDE_SONNET_5_PRICING,
+      },
     },
     routingConfig: ROUTING_CONFIG_KEYS.SONNET_5,
     reasoningEffort: {
@@ -661,12 +806,18 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_ALL_PROVIDERS,
     apiProviderConfig: {
-      [ApiProvider.ANTHROPIC]: { modelId: 'claude-sonnet-5-5' },
+      [ApiProvider.ANTHROPIC]: {
+        modelId: 'claude-sonnet-5-5',
+        pricing: CLAUDE_SONNET_55_PRICING,
+      },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-sonnet-5-5' },
       [ApiProvider.BEDROCK_ANTHROPIC]: {
         modelId: 'anthropic.claude-sonnet-5-5',
       },
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-sonnet-5-5' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-sonnet-5-5',
+        pricing: CLAUDE_SONNET_55_PRICING,
+      },
     },
     routingConfig: ROUTING_CONFIG_KEYS.SONNET_5_5,
     featureFlag: FactoryFeatureFlags.ClaudeSonnet55,
@@ -681,7 +832,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     thinking: claudeBetweenToolsAdaptiveThinkingSummarized,
     compactThroughLatestSignedThinking: true,
     supportsMidConversationToolChanges: true,
-    supportsMidConversationEffortChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: {
       tokenMultiplier: 0.8,
@@ -701,6 +852,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [...ANTHROPIC_ALL_PROVIDERS, ApiProvider.SNOWFLAKE],
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_STANDARD_PRICING },
       [ApiProvider.VERTEX_ANTHROPIC]: {
         modelId: 'claude-opus-4-6',
         locations: { [InferenceRegion.Eu]: 'europe-west1' },
@@ -709,7 +861,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
         modelId: 'anthropic.claude-opus-4-6-v1',
       },
       [ApiProvider.SNOWFLAKE]: { modelId: 'claude-opus-4-6' },
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-opus-4-6' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-opus-4-6',
+        pricing: CLAUDE_OPUS_STANDARD_PRICING,
+      },
     },
     routingConfig: ROUTING_CONFIG_KEYS.OPUS_46,
     reasoningEffort: {
@@ -766,6 +921,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_BASE_PROVIDERS,
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_STANDARD_PRICING },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-opus-4-7' },
       [ApiProvider.BEDROCK_ANTHROPIC]: { modelId: 'anthropic.claude-opus-4-7' },
     },
@@ -845,9 +1001,13 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [...ANTHROPIC_ALL_PROVIDERS, ApiProvider.SNOWFLAKE],
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_STANDARD_PRICING },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-opus-4-8' },
       [ApiProvider.BEDROCK_ANTHROPIC]: { modelId: 'anthropic.claude-opus-4-8' },
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-opus-4-8' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-opus-4-8',
+        pricing: CLAUDE_OPUS_STANDARD_PRICING,
+      },
       [ApiProvider.SNOWFLAKE]: { modelId: 'claude-opus-4-8' },
     },
     routingConfig: ROUTING_CONFIG_KEYS.OPUS_48,
@@ -861,6 +1021,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     contextLimits: CLAUDE_OPUS_LIMITS_867K_128K,
     thinking: (effort) => claudeAdaptiveThinkingSummarized(effort, true),
     supportsMidConversationToolChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: { tokenMultiplier: 2.0 },
     regionOverrides: {
@@ -882,6 +1043,9 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     baseVariant: ModelID.CLAUDE_OPUS_4_8,
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [ApiProvider.ANTHROPIC],
+    apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_FAST_PRICING },
+    },
     reasoningEffort: {
       supported: [RE.Off, RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
       default: RE.High,
@@ -892,6 +1056,13 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     contextLimits: CLAUDE_OPUS_LIMITS_867K_128K,
     thinking: (effort) => claudeAdaptiveThinkingSummarized(effort, true),
     anthropicFastMode: true,
+    deprecation: {
+      date: '2026-11-30',
+      hard: {
+        featureFlag: FactoryFeatureFlags.DeprecateClaudeOpus48Fast,
+        fallbackModelId: ModelID.CLAUDE_OPUS_5_5_FAST,
+      },
+    },
     supportsMidConversationToolChanges: true,
     disabledForPilots: false,
     cost: { tokenMultiplier: 4.0 },
@@ -908,11 +1079,15 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [...ANTHROPIC_ALL_PROVIDERS, ApiProvider.SNOWFLAKE],
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_STANDARD_PRICING },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-opus-5' },
       [ApiProvider.BEDROCK_ANTHROPIC]: { modelId: 'anthropic.claude-opus-5' },
       // Azure serves a curated subset, so it is not a registry-ID provider;
       // each model it serves declares its identifier here.
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-opus-5' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-opus-5',
+        pricing: CLAUDE_OPUS_STANDARD_PRICING,
+      },
       [ApiProvider.SNOWFLAKE]: { modelId: 'claude-opus-5' },
     },
     routingConfig: ROUTING_CONFIG_KEYS.OPUS_5,
@@ -929,6 +1104,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     contextLimits: CLAUDE_OPUS_LIMITS_867K_128K,
     thinking: (effort) => claudeAdaptiveThinkingSummarized(effort, true),
     supportsMidConversationToolChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: { tokenMultiplier: 2.0 },
     regionOverrides: {
@@ -952,6 +1128,9 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     baseVariant: ModelID.CLAUDE_OPUS_5,
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [ApiProvider.ANTHROPIC],
+    apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_FAST_PRICING },
+    },
     reasoningEffort: {
       supported: [RE.Off, RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
       default: RE.High,
@@ -980,11 +1159,15 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [...ANTHROPIC_ALL_PROVIDERS, ApiProvider.SNOWFLAKE],
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: { pricing: CLAUDE_OPUS_55_PRICING },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-opus-5-5' },
       [ApiProvider.BEDROCK_ANTHROPIC]: {
         modelId: 'anthropic.claude-opus-5-5',
       },
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-opus-5-5' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-opus-5-5',
+        pricing: CLAUDE_OPUS_55_PRICING,
+      },
       [ApiProvider.SNOWFLAKE]: { modelId: 'claude-opus-5-5' },
     },
     routingConfig: ROUTING_CONFIG_KEYS.OPUS_5_5,
@@ -1003,6 +1186,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compactThroughLatestSignedThinking: true,
     refusalFallbackModels: [ModelID.CLAUDE_OPUS_5],
     supportsMidConversationToolChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: {
       tokenMultiplier: 1.6,
@@ -1021,6 +1205,22 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     baseVariant: ModelID.CLAUDE_OPUS_5_5,
     provider: ModelProvider.ANTHROPIC,
     apiProviders: [ApiProvider.ANTHROPIC],
+    apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: {
+        pricing: {
+          source: CLAUDE_PRICING_SOURCE,
+          rates: {
+            input: '3.2',
+            output: '16',
+            cacheRead: '0.16',
+            cacheWrite: {
+              [PromptCacheRetention.FiveMinutes]: '4',
+              [PromptCacheRetention.OneHour]: '6.4',
+            },
+          },
+        },
+      },
+    },
     reasoningEffort: {
       supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
       default: RE.Medium,
@@ -1057,6 +1257,20 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_BASE_PROVIDERS,
     apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: {
+        pricing: {
+          source: CLAUDE_PRICING_SOURCE,
+          rates: {
+            input: '4',
+            output: '20',
+            cacheRead: '0.4',
+            cacheWrite: {
+              [PromptCacheRetention.FiveMinutes]: '5',
+              [PromptCacheRetention.OneHour]: '8',
+            },
+          },
+        },
+      },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-fable-5' },
       [ApiProvider.BEDROCK_ANTHROPIC]: {
         modelId: 'anthropic.claude-fable-5',
@@ -1080,6 +1294,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     neutralTranscriptSerialization: true,
     refusalFallbackModels: [ModelID.CLAUDE_OPUS_5],
     supportsMidConversationToolChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: { tokenMultiplier: 4.0, outputTokenMultiplier: 5.0 },
     regionOverrides: {
@@ -1095,6 +1310,67 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     newUntil: new Date('2026-07-05T00:00:00Z'),
   },
 
+  [ModelID.CLAUDE_FABLE_5_2]: {
+    id: ModelID.CLAUDE_FABLE_5_2,
+    name: 'Fable 5.2',
+    shortName: 'Fable 5.2',
+    provider: ModelProvider.ANTHROPIC,
+    // Day 0 starts with the earliest ready provider; add cloud routes when ready.
+    apiProviders: [ApiProvider.ANTHROPIC],
+    apiProviderConfig: {
+      [ApiProvider.ANTHROPIC]: {
+        modelId: 'claude-fable-5-2',
+        pricing: {
+          // Direct Anthropic input/output quote. Cache rates use Fable 5.1's
+          // input-price ratios (2.5% / 125% / 200%) per user direction.
+          // TODO: Replace this placeholder with the official Fable 5.2
+          // pricing documentation URL when published.
+          source: 'pending-official-pricing-docs',
+          rates: {
+            input: '3.2',
+            output: '16',
+            cacheRead: '0.08',
+            cacheWrite: {
+              [PromptCacheRetention.FiveMinutes]: '4',
+              [PromptCacheRetention.OneHour]: '6.4',
+            },
+          },
+        },
+      },
+    },
+    routingConfig: ROUTING_CONFIG_KEYS.FABLE_5_2,
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.High,
+    },
+    tier: LLMModelTier.Premium,
+    featureFlag: FactoryFeatureFlags.ClaudeFable52,
+    explicitOptInRequirement: FABLE_DATA_RETENTION_OPT_IN_REQUIREMENT,
+    zdrApiProviders: [ApiProvider.ANTHROPIC],
+    pdf: true,
+    systemPromptReminders: [
+      ModelSystemPromptReminder.NoComments,
+      ModelSystemPromptReminder.ParallelToolCalls,
+      ModelSystemPromptReminder.PlainProse,
+    ],
+    // Conservative Fable 5.1 limits pending the exact launch contract.
+    contextLimits: CLAUDE_OPUS_LIMITS_867K_128K,
+    thinking: claudeAlwaysOnAdaptiveThinkingSummarized,
+    neutralTranscriptSerialization: true,
+    compactThroughLatestSignedThinking: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationSystemMessages: true,
+    disabledForPilots: false,
+    // $8/$40 per million; cache pricing must be confirmed before rollout.
+    cost: { tokenMultiplier: 3.2, outputTokenMultiplier: 5.0 },
+    matchPatterns: [
+      /fable[^a-z0-9]*5[.-]?2(?![.\d])/i,
+      /claude-fable-5[.-]?2(?![.\d])/i,
+    ],
+    // Planned launch 2026-11-09, date-only announcement interpreted as UTC.
+    newUntil: new Date('2026-11-14T00:00:00Z'),
+  },
+
   [ModelID.CLAUDE_FABLE_5_1]: {
     id: ModelID.CLAUDE_FABLE_5_1,
     name: 'Fable 5.1',
@@ -1102,7 +1378,21 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_BASE_PROVIDERS,
     apiProviderConfig: {
-      [ApiProvider.ANTHROPIC]: { modelId: 'claude-fable-5-1' },
+      [ApiProvider.ANTHROPIC]: {
+        modelId: 'claude-fable-5-1',
+        pricing: {
+          source: CLAUDE_PRICING_SOURCE,
+          rates: {
+            input: '4',
+            output: '20',
+            cacheRead: '0.1',
+            cacheWrite: {
+              [PromptCacheRetention.FiveMinutes]: '5',
+              [PromptCacheRetention.OneHour]: '8',
+            },
+          },
+        },
+      },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-fable-5-1' },
       [ApiProvider.BEDROCK_ANTHROPIC]: {
         modelId: 'anthropic.claude-fable-5-1',
@@ -1130,7 +1420,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compactThroughLatestSignedThinking: true,
     refusalFallbackModels: [ModelID.CLAUDE_OPUS_5],
     supportsMidConversationToolChanges: true,
-    supportsMidConversationEffortChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: {
       tokenMultiplier: 4.0,
@@ -1176,12 +1466,18 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.ANTHROPIC,
     apiProviders: ANTHROPIC_ALL_PROVIDERS,
     apiProviderConfig: {
-      [ApiProvider.ANTHROPIC]: { modelId: 'claude-haiku-5-5' },
+      [ApiProvider.ANTHROPIC]: {
+        modelId: 'claude-haiku-5-5',
+        pricing: CLAUDE_HAIKU_55_PRICING,
+      },
       [ApiProvider.VERTEX_ANTHROPIC]: { modelId: 'claude-haiku-5-5' },
       [ApiProvider.BEDROCK_ANTHROPIC]: {
         modelId: 'anthropic.claude-haiku-5-5',
       },
-      [ApiProvider.AZURE_ANTHROPIC]: { modelId: 'claude-haiku-5-5' },
+      [ApiProvider.AZURE_ANTHROPIC]: {
+        modelId: 'claude-haiku-5-5',
+        pricing: CLAUDE_HAIKU_55_PRICING,
+      },
     },
     routingConfig: ROUTING_CONFIG_KEYS.HAIKU_5_5,
     featureFlag: FactoryFeatureFlags.ClaudeHaiku55,
@@ -1195,7 +1491,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     thinking: (effort) => claudeAdaptiveThinkingSummarized(effort, true),
     compactThroughLatestSignedThinking: true,
     supportsMidConversationToolChanges: true,
-    supportsMidConversationEffortChanges: true,
+    supportsMidConversationSystemMessages: true,
     disabledForPilots: false,
     cost: { tokenMultiplier: 0.04, outputTokenMultiplier: 5.0 },
     matchPatterns: [/haiku[^a-z0-9]*5[.-]?5/i, /claude-haiku-5-5/i],
@@ -1540,6 +1836,18 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     shortName: 'GPT-5.3-Codex',
     provider: ModelProvider.OPENAI,
     apiProviders: [ApiProvider.OPENAI, ApiProvider.AZURE_OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'https://developers.openai.com/api/docs/pricing',
+          rates: { input: '0.7', output: '5.6', cacheRead: '0.07' },
+          regionalMultipliers: {
+            [InferenceRegion.Eu]: '1',
+            [InferenceRegion.Us]: '1',
+          },
+        },
+      },
+    },
     routingConfig: ROUTING_CONFIG_KEYS.GPT53_CODEX,
     reasoningEffort: {
       supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh],
@@ -1575,6 +1883,18 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     baseVariant: ModelID.GPT_5_3_CODEX,
     provider: ModelProvider.OPENAI,
     apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'https://developers.openai.com/api/docs/pricing',
+          rates: { input: '1.4', output: '11.2', cacheRead: '0.14' },
+          regionalMultipliers: {
+            [InferenceRegion.Eu]: '1',
+            [InferenceRegion.Us]: '1',
+          },
+        },
+      },
+    },
     reasoningEffort: {
       supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh],
       default: RE.Medium,
@@ -1849,6 +2169,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     bedrockOpenAIRegion: 'us-east-2',
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
@@ -1883,6 +2204,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     unreleased: true,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_PRIORITY,
@@ -1919,6 +2241,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     bedrockOpenAIRegion: 'us-east-2',
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
@@ -1972,6 +2295,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     availableInCLI: false,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_FLEX,
@@ -2005,6 +2329,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     bedrockOpenAIRegion: 'us-east-2',
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
@@ -2048,6 +2373,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     availableInCLI: false,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_FLEX,
@@ -2058,6 +2384,409 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 6.0,
     },
     matchPatterns: [/gpt[^a-z0-9]*5[.-]?6[^a-z0-9]*luna[^a-z0-9]*flex/i],
+  },
+
+  // GA identity with capabilities inherited from GPT-6 Astra.
+  // Confirm the serving contract before enabling access.
+  [ModelID.GPT_6_2_ASTRA]: {
+    id: ModelID.GPT_6_2_ASTRA,
+    name: 'GPT-6.2 Astra',
+    shortName: 'GPT-6.2 Astra',
+    provider: ModelProvider.OPENAI,
+    systemPromptReminders: [ModelSystemPromptReminder.AstraAutonomy],
+    apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          // FSC per 1M tokens, converted from USD at $2.50 per FSC.
+          rates: {
+            input: '3.2',
+            output: '16',
+            cacheRead: '0.16',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '4',
+              [PromptCacheRetention.TwelveHours]: '8',
+            },
+          },
+          longContext: {
+            inputTokenThreshold: 272_000,
+            rates: {
+              input: '6.4',
+              output: '24',
+              cacheRead: '0.32',
+              cacheWrite: {
+                [PromptCacheRetention.ThirtyMinutes]: '8',
+                [PromptCacheRetention.TwelveHours]: '16',
+              },
+            },
+          },
+        },
+      },
+    },
+    featureFlag: FactoryFeatureFlags.Gpt62Astra,
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Premium,
+    pdf: true,
+    supportsVerbosity: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    compactThroughLatestSignedThinking: true,
+    contextLimits: OPENAI_1050K_128K_LIMITS,
+    apiRequest: OPENAI_PARALLEL_CACHED_LOW,
+    disabledForPilots: false,
+    // Standard: $8/M input, $0.40/M cached input, $40/M output.
+    // Long-context rates above are provider metadata, not legacy billing weights.
+    // The predecessor's expired launch promotion does not carry forward.
+    cost: {
+      tokenMultiplier: 3.2,
+      cacheReadTokenMultiplier: 0.05,
+      outputTokenMultiplier: 5.0,
+    },
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [] },
+    },
+    matchPatterns: [
+      /gpt[^a-z0-9]*6[.-]?2[^a-z0-9]*astra(?![^a-z0-9]*(?:flex|(?:ultra[^a-z0-9]*)?fast))/i,
+    ],
+    // Launched 2026-11-17.
+    newUntil: new Date('2026-11-22T00:00:00Z'),
+  },
+
+  // GA identity with capabilities inherited from GPT-6.1 Sol.
+  [ModelID.GPT_6_2_SOL]: {
+    id: ModelID.GPT_6_2_SOL,
+    name: 'GPT-6.2 Sol',
+    shortName: 'GPT-6.2 Sol',
+    provider: ModelProvider.OPENAI,
+    apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          // FSC per 1M tokens, converted from USD at $2.50 per FSC.
+          rates: {
+            input: '0.8',
+            output: '4',
+            cacheRead: '0.04',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '1',
+              [PromptCacheRetention.TwelveHours]: '2',
+            },
+          },
+          longContext: {
+            inputTokenThreshold: 272_000,
+            rates: {
+              input: '1.6',
+              output: '6',
+              cacheRead: '0.08',
+              cacheWrite: {
+                [PromptCacheRetention.ThirtyMinutes]: '2',
+                [PromptCacheRetention.TwelveHours]: '4',
+              },
+            },
+          },
+        },
+      },
+    },
+    featureFlag: FactoryFeatureFlags.Gpt62Sol,
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Premium,
+    pdf: true,
+    compatibilityGroup: 'gpt5-family',
+    supportsVerbosity: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    compactThroughLatestSignedThinking: true,
+    systemPromptReminders: [ModelSystemPromptReminder.SolTask],
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
+    },
+    contextLimits: OPENAI_1050K_128K_LIMITS,
+    apiRequest: OPENAI_PARALLEL_CACHED_LOW,
+    disabledForPilots: false,
+    // Standard: $2/M input, $0.10/M cached input, $10/M output.
+    // Long-context rates above are provider metadata, not legacy billing weights.
+    cost: {
+      tokenMultiplier: 0.8,
+      cacheReadTokenMultiplier: 0.05,
+      outputTokenMultiplier: 5.0,
+    },
+    matchPatterns: [
+      /gpt[^a-z0-9]*6[.-]?2[^a-z0-9]*sol(?![^a-z0-9]*(?:flex|(?:ultra[^a-z0-9]*)?fast))/i,
+    ],
+    // Launched 2026-11-17.
+    newUntil: new Date('2026-11-22T00:00:00Z'),
+  },
+
+  [ModelID.GPT_6_2_ASTRA_FAST]: {
+    id: ModelID.GPT_6_2_ASTRA_FAST,
+    name: 'GPT-6.2 Astra Fast Mode',
+    shortName: 'GPT-6.2 Astra Fast Mode',
+    baseVariant: ModelID.GPT_6_2_ASTRA,
+    provider: ModelProvider.OPENAI,
+    systemPromptReminders: [ModelSystemPromptReminder.AstraAutonomy],
+    apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          rates: {
+            input: '6.4',
+            output: '32',
+            cacheRead: '0.32',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '8',
+              [PromptCacheRetention.TwelveHours]: '16',
+            },
+          },
+          longContext: {
+            inputTokenThreshold: 272_000,
+            rates: {
+              input: '12.8',
+              output: '48',
+              cacheRead: '0.64',
+              cacheWrite: {
+                [PromptCacheRetention.ThirtyMinutes]: '16',
+                [PromptCacheRetention.TwelveHours]: '32',
+              },
+            },
+          },
+        },
+      },
+    },
+    featureFlag: FactoryFeatureFlags.Gpt62AstraFast,
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Premium,
+    pdf: true,
+    supportsVerbosity: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    compactThroughLatestSignedThinking: true,
+    contextLimits: OPENAI_1050K_128K_LIMITS,
+    apiRequest: OPENAI_PARALLEL_CACHED_LOW_PRIORITY,
+    disabledForPilots: false,
+    cost: {
+      tokenMultiplier: 6.4,
+      cacheReadTokenMultiplier: 0.05,
+      outputTokenMultiplier: 5.0,
+    },
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [] },
+    },
+    matchPatterns: [/gpt[^a-z0-9]*6[.-]?2[^a-z0-9]*astra[^a-z0-9]*fast/i],
+    // Launched 2026-11-17.
+    newUntil: new Date('2026-11-22T00:00:00Z'),
+  },
+
+  [ModelID.GPT_6_2_ASTRA_ULTRAFAST]: {
+    id: ModelID.GPT_6_2_ASTRA_ULTRAFAST,
+    name: 'GPT-6.2 Astra Ultra Fast',
+    shortName: 'GPT-6.2 Astra Ultra Fast',
+    baseVariant: ModelID.GPT_6_2_ASTRA,
+    provider: ModelProvider.OPENAI,
+    systemPromptReminders: [ModelSystemPromptReminder.AstraAutonomy],
+    apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          rates: {
+            input: '9.6',
+            output: '48',
+            cacheRead: '0.48',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '12',
+              [PromptCacheRetention.TwelveHours]: '24',
+            },
+          },
+          longContext: {
+            inputTokenThreshold: 272_000,
+            rates: {
+              input: '19.2',
+              output: '72',
+              cacheRead: '0.96',
+              cacheWrite: {
+                [PromptCacheRetention.ThirtyMinutes]: '24',
+                [PromptCacheRetention.TwelveHours]: '48',
+              },
+            },
+          },
+        },
+      },
+    },
+    featureFlag: FactoryFeatureFlags.Gpt62AstraUltrafast,
+    explicitOptInRequirement: {
+      kind: ModelExplicitOptInRequirementKind.HighCost,
+      modelFamily: ModelID.GPT_6_2_ASTRA_ULTRAFAST,
+      tosVersion: MODEL_HIGH_COST_OPT_IN_TOS_VERSION,
+    },
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Premium,
+    pdf: true,
+    supportsVerbosity: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    compactThroughLatestSignedThinking: true,
+    contextLimits: OPENAI_1050K_128K_LIMITS,
+    apiRequest: OPENAI_PARALLEL_CACHED_LOW_ULTRAFAST,
+    disabledForPilots: true,
+    cost: {
+      tokenMultiplier: 9.6,
+      cacheReadTokenMultiplier: 0.05,
+      outputTokenMultiplier: 5.0,
+    },
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [] },
+    },
+    matchPatterns: [
+      /gpt[^a-z0-9]*6[.-]?2[^a-z0-9]*astra[^a-z0-9]*ultra[^a-z0-9]*fast/i,
+    ],
+    // Launched 2026-11-17.
+    newUntil: new Date('2026-11-22T00:00:00Z'),
+  },
+
+  [ModelID.GPT_6_2_SOL_FAST]: {
+    id: ModelID.GPT_6_2_SOL_FAST,
+    name: 'GPT-6.2 Sol Fast Mode',
+    shortName: 'GPT-6.2 Sol Fast Mode',
+    baseVariant: ModelID.GPT_6_2_SOL,
+    provider: ModelProvider.OPENAI,
+    compatibilityGroup: 'gpt5-family',
+    apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          rates: {
+            input: '1.6',
+            output: '8',
+            cacheRead: '0.08',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '2',
+              [PromptCacheRetention.TwelveHours]: '4',
+            },
+          },
+          longContext: {
+            inputTokenThreshold: 272_000,
+            rates: {
+              input: '3.2',
+              output: '12',
+              cacheRead: '0.16',
+              cacheWrite: {
+                [PromptCacheRetention.ThirtyMinutes]: '4',
+                [PromptCacheRetention.TwelveHours]: '8',
+              },
+            },
+          },
+        },
+      },
+    },
+    featureFlag: FactoryFeatureFlags.Gpt62SolFast,
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Premium,
+    pdf: true,
+    supportsVerbosity: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    compactThroughLatestSignedThinking: true,
+    systemPromptReminders: [ModelSystemPromptReminder.SolTask],
+    contextLimits: OPENAI_1050K_128K_LIMITS,
+    apiRequest: OPENAI_PARALLEL_CACHED_LOW_PRIORITY,
+    disabledForPilots: false,
+    cost: {
+      tokenMultiplier: 1.6,
+      cacheReadTokenMultiplier: 0.05,
+      outputTokenMultiplier: 5.0,
+    },
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
+    },
+    matchPatterns: [/gpt[^a-z0-9]*6[.-]?2[^a-z0-9]*sol[^a-z0-9]*fast/i],
+    // Launched 2026-11-17.
+    newUntil: new Date('2026-11-22T00:00:00Z'),
+  },
+
+  [ModelID.GPT_6_2_SOL_ULTRAFAST]: {
+    id: ModelID.GPT_6_2_SOL_ULTRAFAST,
+    name: 'GPT-6.2 Sol Ultra Fast',
+    shortName: 'GPT-6.2 Sol Ultra Fast',
+    baseVariant: ModelID.GPT_6_2_SOL,
+    provider: ModelProvider.OPENAI,
+    compatibilityGroup: 'gpt5-family',
+    apiProviders: [ApiProvider.OPENAI],
+    apiProviderConfig: {
+      [ApiProvider.OPENAI]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          rates: {
+            input: '2.4',
+            output: '12',
+            cacheRead: '0.12',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '3',
+              [PromptCacheRetention.TwelveHours]: '6',
+            },
+          },
+          longContext: {
+            inputTokenThreshold: 272_000,
+            rates: {
+              input: '4.8',
+              output: '18',
+              cacheRead: '0.24',
+              cacheWrite: {
+                [PromptCacheRetention.ThirtyMinutes]: '6',
+                [PromptCacheRetention.TwelveHours]: '12',
+              },
+            },
+          },
+        },
+      },
+    },
+    featureFlag: FactoryFeatureFlags.Gpt62SolUltrafast,
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Premium,
+    pdf: true,
+    supportsVerbosity: true,
+    supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    compactThroughLatestSignedThinking: true,
+    systemPromptReminders: [ModelSystemPromptReminder.SolTask],
+    contextLimits: OPENAI_1050K_128K_LIMITS,
+    apiRequest: OPENAI_PARALLEL_CACHED_LOW_ULTRAFAST,
+    disabledForPilots: true,
+    cost: {
+      tokenMultiplier: 2.4,
+      cacheReadTokenMultiplier: 0.05,
+      outputTokenMultiplier: 5.0,
+    },
+    // GPT-6.2 Sol Ultrafast does not support EU data residency.
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [] },
+    },
+    matchPatterns: [
+      /gpt[^a-z0-9]*6[.-]?2[^a-z0-9]*sol[^a-z0-9]*ultra[^a-z0-9]*fast/i,
+    ],
+    // Launched 2026-11-17.
+    newUntil: new Date('2026-11-22T00:00:00Z'),
   },
 
   [ModelID.GPT_6_ASTRA]: {
@@ -2085,6 +2814,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     pdf: true,
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     bedrockOpenAIRegion: 'us-east-2',
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW,
@@ -2132,6 +2862,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     pdf: true,
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_ULTRAFAST,
     disabledForPilots: true,
@@ -2172,6 +2903,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     pdf: true,
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     availableInCLI: false,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_FLEX,
@@ -2196,6 +2928,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       ApiProvider.OPENAI,
       ApiProvider.BEDROCK_OPENAI,
       ApiProvider.DATABRICKS,
+      ApiProvider.AZURE_OPENAI,
     ],
     apiProviderConfig: {
       [ApiProvider.BEDROCK_OPENAI]: { modelId: 'openai.gpt-6.1-sol' },
@@ -2211,6 +2944,8 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    systemPromptReminders: [ModelSystemPromptReminder.SolTask],
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
     },
@@ -2248,6 +2983,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW,
     disabledForPilots: false,
@@ -2268,9 +3004,14 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     shortName: 'GPT-6.1 Sol Ultra Fast',
     baseVariant: ModelID.GPT_6_1_SOL,
     provider: ModelProvider.OPENAI,
-    apiProviders: [ApiProvider.OPENAI],
+    apiProviders: [ApiProvider.OPENAI, ApiProvider.BEDROCK_OPENAI],
     apiProviderConfig: {
       [ApiProvider.OPENAI]: { modelId: 'gpt-6.1-sol' },
+      [ApiProvider.BEDROCK_OPENAI]: { modelId: 'openai.gpt-6.1-sol' },
+    },
+    bedrockOpenAIRegion: 'us-east-1',
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
     },
     reasoningEffort: {
       supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
@@ -2286,6 +3027,8 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
+    systemPromptReminders: [ModelSystemPromptReminder.SolTask],
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_ULTRAFAST,
     disabledForPilots: true,
@@ -2327,6 +3070,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
     },
@@ -2363,6 +3107,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_PRIORITY,
     disabledForPilots: false,
@@ -2373,6 +3118,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     cost: {
       tokenMultiplier: 1.6,
       outputTokenMultiplier: 5.0,
+    },
+    // GPT-6 Sol Standard supports EU data residency, but Fast does not.
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [] },
     },
     matchPatterns: [/gpt[^a-z0-9]*6[^a-z0-9]*sol[^a-z0-9]*fast/i],
     newUntil: new Date('2026-10-18T00:00:00Z'),
@@ -2398,6 +3147,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     availableInCLI: false,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_FLEX,
@@ -2436,6 +3186,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.OPENAI] },
     },
@@ -2472,6 +3223,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_PRIORITY,
     disabledForPilots: false,
@@ -2507,6 +3259,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     compatibilityGroup: 'gpt5-family',
     supportsVerbosity: true,
     supportsMidConversationToolChanges: true,
+    supportsMidConversationEffortChanges: true,
     availableInCLI: false,
     contextLimits: OPENAI_1050K_128K_LIMITS,
     apiRequest: OPENAI_PARALLEL_CACHED_LOW_FLEX,
@@ -2604,6 +3357,24 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.GOOGLE,
     systemPromptReminders: GEMINI_SYSTEM_PROMPT_REMINDERS,
     apiProviders: [ApiProvider.GOOGLE],
+    apiProviderConfig: {
+      [ApiProvider.GOOGLE]: {
+        pricing: {
+          source: 'https://cloud.google.com/model-garden/pricing',
+          rates: { input: '0.8', output: '4.8', cacheRead: '0.08' },
+          // The preview's published table lists global prices only.
+          regionalMultipliers: {
+            [InferenceRegion.Eu]: undefined,
+            [InferenceRegion.Us]: undefined,
+            [InferenceRegion.In]: undefined,
+          },
+          longContext: {
+            inputTokenThreshold: 200_000,
+            rates: { input: '1.6', output: '7.2', cacheRead: '0.16' },
+          },
+        },
+      },
+    },
     reasoningEffort: {
       supported: [RE.Low, RE.Medium, RE.High],
       default: RE.High,
@@ -2656,6 +3427,14 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     provider: ModelProvider.GOOGLE,
     systemPromptReminders: GEMINI_SYSTEM_PROMPT_REMINDERS,
     apiProviders: [ApiProvider.GOOGLE],
+    apiProviderConfig: {
+      [ApiProvider.GOOGLE]: {
+        pricing: {
+          source: 'https://cloud.google.com/model-garden/pricing',
+          rates: { input: '0.6', output: '3.6', cacheRead: '0.06' },
+        },
+      },
+    },
     regionOverrides: {
       [InferenceRegion.Eu]: { apiProviders: [ApiProvider.GOOGLE] },
     },
@@ -2699,6 +3478,14 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     matchPatterns: [/gemini[^a-z0-9]*3[.-]?6[^a-z0-9]*flash/i],
     // Launched 2026-07-24.
     newUntil: new Date('2026-07-29T00:00:00Z'),
+    deprecation: {
+      // Vertex AI retirement date for the Factory-managed route.
+      date: '2026-11-19',
+      hard: {
+        featureFlag: FactoryFeatureFlags.DeprecateGemini36Flash,
+        fallbackModelId: ModelID.GEMINI_3_8_FLASH,
+      },
+    },
   },
 
   [ModelID.GEMINI_3_7_FLASH]: {
@@ -2731,6 +3518,117 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     newUntil: new Date('2026-08-18T00:00:00Z'),
   },
 
+  [ModelID.GEMINI_4_NEON]: {
+    id: ModelID.GEMINI_4_NEON,
+    name: 'Gemini 4 Neon',
+    shortName: 'Gemini 4 Neon',
+    provider: ModelProvider.GOOGLE,
+    featureFlag: FactoryFeatureFlags.Gemini4Neon,
+    systemPromptReminders: GEMINI_SYSTEM_PROMPT_REMINDERS,
+    apiProviders: [ApiProvider.GOOGLE],
+    apiProviderConfig: {
+      [ApiProvider.GOOGLE]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          // $3/$15/$0.15 per million tokens, divided by $2.50 per FSC.
+          rates: { input: '1.2', output: '6', cacheRead: '0.06' },
+          regionalMultipliers: {
+            [InferenceRegion.Eu]: undefined,
+            [InferenceRegion.Us]: undefined,
+            [InferenceRegion.In]: undefined,
+          },
+        },
+      },
+    },
+    // The Global route does not establish regional availability.
+    regionOverrides: { [InferenceRegion.Us]: UNAVAILABLE_IN_US },
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh],
+      default: RE.High,
+    },
+    tier: LLMModelTier.Standard,
+    images: true,
+    pdf: true,
+    // Foreground GenerateContent uses one segment within the unified window.
+    contextLimits: combinedWindowLimits(1_048_576, 65_536),
+    thinking: geminiThinking(),
+    apiRequest: geminiRequest({
+      supportsMedium: true,
+      supportsExtraHigh: true,
+      omitSamplingParameters: true,
+      maxOutputTokens: 65_536,
+      preserveNativeContent: true,
+    }),
+    disabledForPilots: false,
+    cost: {
+      tokenMultiplier: 1.2,
+      outputTokenMultiplier: 5,
+      cacheReadTokenMultiplier: 0.05,
+      promotions: [
+        {
+          discount: 0.3,
+          // Through Sunday, December 6, 2026, Pacific time (midnight PST).
+          startsAt: new Date('2026-11-30T23:00:00Z'),
+          expiresAt: new Date('2026-12-07T08:00:00Z'),
+          label: '30% off',
+        },
+      ],
+    },
+    matchPatterns: [/gemini[^a-z0-9]*4[^a-z0-9]*neon/i],
+    // Scheduled launch: 2026-11-18 13:00 Pacific.
+    newUntil: new Date('2026-11-23T21:00:00Z'),
+  },
+
+  [ModelID.GEMINI_4_HYDROGEN]: {
+    id: ModelID.GEMINI_4_HYDROGEN,
+    name: 'Gemini 4 Hydrogen',
+    shortName: 'Gemini 4 Hydrogen',
+    provider: ModelProvider.GOOGLE,
+    systemPromptReminders: GEMINI_SYSTEM_PROMPT_REMINDERS,
+    apiProviders: [ApiProvider.GOOGLE],
+    apiProviderConfig: {
+      [ApiProvider.GOOGLE]: {
+        pricing: {
+          source: 'pending-official-pricing-docs',
+          // $1.50/$7.50/$0.075 per million tokens, divided by $2.50 per FSC.
+          rates: { input: '0.6', output: '3', cacheRead: '0.03' },
+          regionalMultipliers: {
+            [InferenceRegion.Eu]: undefined,
+            [InferenceRegion.Us]: undefined,
+            [InferenceRegion.In]: undefined,
+          },
+        },
+      },
+    },
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [ApiProvider.GOOGLE] },
+    },
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh],
+      default: RE.High,
+    },
+    tier: LLMModelTier.Standard,
+    featureFlag: FactoryFeatureFlags.Gemini4Hydrogen,
+    pdf: true,
+    // Provisional GA contract follows 3.8 Flash; verify before opening the gate.
+    contextLimits: geminiLimits(1000000, 65536),
+    thinking: geminiThinking(),
+    apiRequest: geminiRequest({
+      supportsMedium: true,
+      supportsExtraHigh: true,
+    }),
+    disabledForPilots: false,
+    cost: {
+      // RSI-2614 partner quote: $1.50/M input, $7.50/M output; $2.50/M baseline.
+      tokenMultiplier: 0.6,
+      outputTokenMultiplier: 5.0,
+      cacheReadTokenMultiplier: 0.05,
+    },
+    matchPatterns: [/gemini[^a-z0-9]*4[^a-z0-9]*hydrogen/i],
+    // Announced launch date: 2026-11-12; date-only UTC convention, plus five days.
+    newUntil: new Date('2026-11-17T00:00:00Z'),
+  },
+
   [ModelID.GEMINI_3_8_FLASH]: {
     id: ModelID.GEMINI_3_8_FLASH,
     name: 'Gemini 3.8 Flash',
@@ -2760,6 +3658,64 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     matchPatterns: [/gemini[^a-z0-9]*3[.-]?8[^a-z0-9]*flash/i],
     // Launched 2026-09-02.
     newUntil: new Date('2026-09-07T00:00:00Z'),
+  },
+
+  [ModelID.GEMINI_4_CARBON]: {
+    id: ModelID.GEMINI_4_CARBON,
+    name: 'Gemini 4 Carbon',
+    shortName: 'Gemini 4 Carbon',
+    provider: ModelProvider.GOOGLE,
+    systemPromptReminders: GEMINI_SYSTEM_PROMPT_REMINDERS,
+    apiProviders: [ApiProvider.GOOGLE],
+    apiProviderConfig: {
+      [ApiProvider.GOOGLE]: {
+        pricing: {
+          // Google email quote: $4 input / $20 output / $0.20 cached input per million.
+          // TODO: Replace this placeholder with the official Carbon pricing URL when published.
+          source: 'pending-official-pricing-docs',
+          rates: { input: '1.6', output: '8', cacheRead: '0.08' },
+        },
+      },
+    },
+    regionOverrides: {
+      [InferenceRegion.Us]: UNAVAILABLE_IN_US,
+    },
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Standard,
+    featureFlag: FactoryFeatureFlags.Gemini4Carbon,
+    unreleased: true,
+    images: true,
+    pdf: true,
+    // Thinking and output share the 1M window with input.
+    contextLimits: combinedWindowLimits(1000000, 65536),
+    thinking: geminiThinking(),
+    apiRequest: geminiRequest({
+      supportsMedium: true,
+      omitSamplingParameters: true,
+      maxOutputTokens: 65536,
+      preserveNativeContent: true,
+    }),
+    disabledForPilots: false,
+    cost: {
+      // Legacy billing weights; provider list prices are recorded separately above.
+      tokenMultiplier: 1.6,
+      outputTokenMultiplier: 5,
+      cacheReadTokenMultiplier: 0.05,
+      promotions: [
+        {
+          discount: 0.5,
+          startsAt: new Date('2026-11-10T16:00:00Z'),
+          // Through November 30, 2026, Pacific time (Google Cloud billing).
+          expiresAt: new Date('2026-12-01T08:00:00Z'),
+          label: '50% off',
+        },
+      ],
+    },
+    // Launches 2026-11-10 at 08:00 Pacific; independent of gate activation.
+    newUntil: new Date('2026-11-15T16:00:00Z'),
   },
 
   [ModelID.GEMINI_4_ARGON]: {
@@ -3030,6 +3986,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 5.0,
     },
     usesUSBasedInference: true,
+    matchPatterns: [/(?:^|[^a-z0-9])kimi[^a-z0-9]*k2(?:[._-]|p)5(?!\d)/i],
   },
   [ModelID.KIMI_K2_6]: {
     id: ModelID.KIMI_K2_6,
@@ -3069,6 +4026,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 4.0,
     },
     usesUSBasedInference: true,
+    matchPatterns: [/(?:^|[^a-z0-9])kimi[^a-z0-9]*k2(?:[._-]|p)6(?!\d)/i],
   },
   [ModelID.KIMI_K2_7_CODE]: {
     id: ModelID.KIMI_K2_7_CODE,
@@ -3109,6 +4067,72 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 4.21,
     },
     usesUSBasedInference: true,
+    matchPatterns: [
+      /(?:^|[^a-z0-9])kimi[^a-z0-9]*k2(?:[._-]|p)7[^a-z0-9]*code/i,
+    ],
+  },
+  [ModelID.KIMI_K3_1_PRO]: {
+    id: ModelID.KIMI_K3_1_PRO,
+    name: 'Kimi K3.1 Pro',
+    shortName: 'Kimi K3.1 Pro',
+    provider: ModelProvider.FACTORY,
+    apiModelProvider: ModelProvider.GENERIC_CHAT_COMPLETION_API,
+    apiProviders: [
+      ApiProvider.FIREWORKS,
+      ApiProvider.BASETEN,
+      ApiProvider.DATABRICKS,
+    ],
+    apiProviderConfig: {
+      [ApiProvider.FIREWORKS]: {
+        ...KIMI_REASONING_PARAMS,
+        modelId: 'accounts/fireworks/models/kimi-k3p1-pro',
+      },
+      [ApiProvider.BASETEN]: {
+        ...KIMI_BASETEN_REASONING_PARAMS,
+        modelId: 'moonshotai/Kimi-K3.1-Pro',
+      },
+      [ApiProvider.DATABRICKS]: {
+        ...KIMI_REASONING_PARAMS,
+        modelId: 'system.ai.kimi-k3-1-pro',
+      },
+    },
+    featureFlag: FactoryFeatureFlags.KimiK31Pro,
+    reasoningEffort: {
+      supported: [RE.Low, RE.High, RE.Max],
+      default: RE.Max,
+    },
+    chatCompletionRequest: kimiReasoningReplayConfig({
+      toolMessageIncludesName: true,
+    }),
+    tier: LLMModelTier.Standard,
+    billingPool: BillingPool.Core,
+    images: true,
+    pdf: false,
+    // Baseten's served context is 1000k, below the native 1,048,576.
+    // Fireworks' Pro example reserves 131,072 output tokens. Keep that
+    // reserve inside the shared window rather than advertising it as input.
+    contextLimits: combinedWindowLimits(1_000_000, 131_072),
+    disabledForPilots: false,
+    // Fireworks and Baseten standard USD/M prices, verified 2026-11-04:
+    // $2 input, $0.20 cached input, $10 output. Against the $2.50 base:
+    // 2/2.5 = 0.8, 10/2 = 5, and 0.20/2 = 0.1.
+    cost: {
+      tokenMultiplier: 0.8,
+      outputTokenMultiplier: 5.0,
+    },
+    // Global Fireworks/Databricks routes do not guarantee US-only inference.
+    // US-region admission remains governed by provider-regions.
+    usesUSBasedInference: false,
+    // Deployments also name this checkpoint without "Pro": Baseten's Pro route
+    // reports `moonshotai/Kimi-K3.1` as its response model. Custom endpoints
+    // also serve it as `kimi-k31`, `kimi-k3_1` or a bare `k3.1-pro`; the
+    // bare form needs `pro` so an unrelated `k3.1` stays unmatched.
+    matchPatterns: [
+      /kimi[^a-z0-9]*k3(?:[._-]?1|p1)(?!\d)/i,
+      /(?:^|[^a-z0-9])k3(?:[._-]?1|p1)[^a-z0-9]*pro(?![a-z0-9])/i,
+    ],
+    // Native API launch: 2026-10-24, not the later hosted rollout.
+    newUntil: new Date('2026-10-29T00:00:00Z'),
   },
   [ModelID.KIMI_K3]: {
     id: ModelID.KIMI_K3,
@@ -3128,10 +4152,19 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...KIMI_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/kimi-k3',
+        pricing: {
+          source: FIREWORKS_PRICING_SOURCE,
+          rates: { input: '1.2', output: '6', cacheRead: '0.12' },
+          regionalMultipliers: { [InferenceRegion.Us]: '1.5' },
+        },
       },
       [ApiProvider.BASETEN]: {
         ...KIMI_BASETEN_REASONING_PARAMS,
         modelId: 'moonshotai/Kimi-K3',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '1.2', output: '6', cacheRead: '0.12' },
+        },
       },
       [ApiProvider.TOGETHER]: {
         ...KIMI_TOGETHER_REASONING_PARAMS,
@@ -3174,13 +4207,20 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...QWEN_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/qwen3p8-max',
+        pricing: {
+          source: FIREWORKS_PRICING_SOURCE,
+          rates: { input: '0.8', output: '2.4', cacheRead: '0.1' },
+        },
       },
     },
     reasoningEffort: {
       supported: [RE.Low, RE.Medium, RE.ExtraHigh],
       default: RE.ExtraHigh,
     },
-    chatCompletionRequest: qwenReasoningReplayConfig(),
+    chatCompletionRequest: {
+      ...qwenReasoningReplayConfig(),
+      systemMessageOnlyAtBeginning: true,
+    },
     tier: LLMModelTier.Standard,
     billingPool: BillingPool.Core,
     images: false,
@@ -3215,10 +4255,12 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       // the hard-deprecation gate is off, but dispatch it to V4.1 Flash.
       [ApiProvider.FIREWORKS]: {
         ...DEEPSEEK_REASONING_PARAMS,
+        pricing: FIREWORKS_DEEPSEEK_FLASH_PRICING,
         modelId: 'accounts/fireworks/models/deepseek-v4p1-flash',
       },
       [ApiProvider.BASETEN]: {
         ...DEEPSEEK_REASONING_PARAMS,
+        pricing: BASETEN_DEEPSEEK_FLASH_PRICING,
         modelId: 'deepseek-ai/DeepSeek-V4.1-Flash',
       },
     },
@@ -3271,10 +4313,12 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...DEEPSEEK_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/deepseek-v4p1-flash-1017',
+        pricing: FIREWORKS_DEEPSEEK_FLASH_PRICING,
       },
       [ApiProvider.BASETEN]: {
         ...DEEPSEEK_REASONING_PARAMS,
         modelId: 'deepseek-ai/DeepSeek-V4.1-Flash-1017',
+        pricing: BASETEN_DEEPSEEK_FLASH_PRICING,
         chatCompletions: {
           ...DEEPSEEK_REASONING_PARAMS.chatCompletions,
           thinkingMode: 'reasoning-effort',
@@ -3318,24 +4362,18 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     shortName: 'DeepSeek V4.1 Flash',
     provider: ModelProvider.FACTORY,
     apiModelProvider: ModelProvider.GENERIC_CHAT_COMPLETION_API,
-    apiProviders: [
-      ApiProvider.FIREWORKS,
-      ApiProvider.BASETEN,
-      ApiProvider.DATABRICKS,
-    ],
+    apiProviders: [ApiProvider.FIREWORKS, ApiProvider.BASETEN],
     routingConfig: ROUTING_CONFIG_KEYS.DEEPSEEK_V4_1_FLASH,
     apiProviderConfig: {
       [ApiProvider.FIREWORKS]: {
         ...DEEPSEEK_REASONING_PARAMS,
+        pricing: FIREWORKS_DEEPSEEK_FLASH_PRICING,
         modelId: 'accounts/fireworks/models/deepseek-v4p1-flash',
       },
       [ApiProvider.BASETEN]: {
         ...DEEPSEEK_REASONING_PARAMS,
+        pricing: BASETEN_DEEPSEEK_FLASH_PRICING,
         modelId: 'deepseek-ai/DeepSeek-V4.1-Flash',
-      },
-      [ApiProvider.DATABRICKS]: {
-        ...DATABRICKS_DEEPSEEK_REASONING_PARAMS,
-        modelId: 'databricks-deepseek-v4-1-flash',
       },
     },
     reasoningEffort: {
@@ -3380,10 +4418,12 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       // the hard-deprecation gate is off, but dispatch it to V4.1 Flash.
       [ApiProvider.FIREWORKS]: {
         ...DEEPSEEK_REASONING_PARAMS,
+        pricing: FIREWORKS_DEEPSEEK_FLASH_PRICING,
         modelId: 'accounts/fireworks/models/deepseek-v4p1-flash',
       },
       [ApiProvider.BASETEN]: {
         ...DEEPSEEK_REASONING_PARAMS,
+        pricing: BASETEN_DEEPSEEK_FLASH_PRICING,
         modelId: 'deepseek-ai/DeepSeek-V4.1-Flash',
       },
     },
@@ -3435,6 +4475,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       // ship M2.5 or M2.7 are served M3 instead of a 404.
       // Same provider, same multipliers, so the swap is price-neutral.
       [ApiProvider.FIREWORKS]: {
+        pricing: FIREWORKS_MINIMAX_M3_PRICING,
         modelId: 'accounts/fireworks/models/minimax-m3',
       },
     },
@@ -3477,6 +4518,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       // ship M2.5 or M2.7 are served M3 instead of a 404.
       // Same provider, same multipliers, so the swap is price-neutral.
       [ApiProvider.FIREWORKS]: {
+        pricing: FIREWORKS_MINIMAX_M3_PRICING,
         modelId: 'accounts/fireworks/models/minimax-m3',
       },
     },
@@ -3507,11 +4549,20 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     matchPatterns: [/minimax-m3p1-flash/i],
     provider: ModelProvider.FACTORY,
     apiModelProvider: ModelProvider.GENERIC_CHAT_COMPLETION_API,
-    apiProviders: [ApiProvider.FIREWORKS],
+    apiProviders: [ApiProvider.FIREWORKS, ApiProvider.TOGETHER],
+    // Keep Together's public BYOK pairing without admitting hosted traffic
+    // before provider approval and BAA readiness are verified.
+    regionOverrides: {
+      [InferenceRegion.Global]: { apiProviders: [ApiProvider.FIREWORKS] },
+    },
     apiProviderConfig: {
       [ApiProvider.FIREWORKS]: {
         ...MINIMAX_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/minimax-m3p1-flash',
+      },
+      [ApiProvider.TOGETHER]: {
+        ...MINIMAX_REASONING_PARAMS,
+        modelId: 'MiniMaxAI/MiniMax-M3.1-Flash',
       },
     },
     reasoningEffort: {
@@ -3559,6 +4610,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...MINIMAX_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/minimax-m3',
+        pricing: FIREWORKS_MINIMAX_M3_PRICING,
       },
       [ApiProvider.TOGETHER]: {
         ...MINIMAX_TOGETHER_REASONING_PARAMS,
@@ -3592,6 +4644,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.MISTRAL]: {
         ...MISTRAL_REASONING_PARAMS,
         modelId: 'mistral-large-4',
+        pricing: {
+          source: MISTRAL_PRICING_SOURCE,
+          rates: { input: '0.28', output: '0.84', cacheRead: '0.028' },
+        },
       },
     },
     reasoningEffort: { supported: [RE.Off, RE.High], default: RE.High },
@@ -3734,6 +4790,8 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 3.2,
     },
     usesUSBasedInference: true,
+    // Fireworks spells 5.1 as 5p1.
+    matchPatterns: [/glm[^a-z0-9]*5p1(?!\d)/i],
   },
   [ModelID.GLM_5_2]: {
     id: ModelID.GLM_5_2,
@@ -3744,7 +4802,6 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     apiModelProvider: ModelProvider.GENERIC_CHAT_COMPLETION_API,
     apiProviders: [
       ApiProvider.BASETEN,
-      ApiProvider.MISTRAL,
       // Together cannot sign a BAA yet, so keep it out of live routing.
       // ApiProvider.TOGETHER,
     ],
@@ -3753,10 +4810,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.BASETEN]: {
         ...GLM_BASETEN_REASONING_PARAMS,
         modelId: 'zai-org/GLM-5.2',
-      },
-      [ApiProvider.MISTRAL]: {
-        ...GLM_REASONING_PARAMS,
-        modelId: 'zai-glm-5-2',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '0.56', output: '1.76', cacheRead: '0.056' },
+        },
       },
       [ApiProvider.TOGETHER]: {
         ...GLM_TOGETHER_REASONING_PARAMS,
@@ -3787,14 +4844,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [InferenceRegion.Global]: {
         apiProviders: [ApiProvider.BASETEN],
       },
-      [InferenceRegion.Eu]: {
-        apiProviders: [ApiProvider.MISTRAL],
-        contextLimits: fixedLimits({
-          maxInputTokens: 200_000,
-          maxOutputTokens: 65_536,
-        }),
-      },
+      [InferenceRegion.Eu]: { apiProviders: [] },
     },
+    // Fireworks spells 5.2 as 5p2.
+    matchPatterns: [/glm[^a-z0-9]*5p2(?!\d)(?![^a-z0-9]*fast)/i],
   },
   [ModelID.GLM_5_2_FAST]: {
     id: ModelID.GLM_5_2_FAST,
@@ -3808,6 +4861,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.BASETEN]: {
         ...GLM_BASETEN_REASONING_PARAMS,
         modelId: 'zai-org/GLM-5.2-Fast',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '0.84', output: '2.64', cacheRead: '0.084' },
+        },
       },
     },
     routingConfig: ROUTING_CONFIG_KEYS.GLM_5_2_FAST,
@@ -3854,14 +4911,27 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...GLM_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/glm-5p3',
+        pricing: {
+          source: FIREWORKS_PRICING_SOURCE,
+          rates: { input: '0.56', output: '1.76', cacheRead: '0.104' },
+          regionalMultipliers: { [InferenceRegion.Us]: '1.5' },
+        },
       },
       [ApiProvider.BASETEN]: {
         ...GLM_BASETEN_REASONING_PARAMS,
         modelId: 'zai-org/GLM-5.3',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '0.56', output: '1.76', cacheRead: '0.056' },
+        },
       },
       [ApiProvider.MISTRAL]: {
         ...GLM_REASONING_PARAMS,
         modelId: 'zai-glm-5-3',
+        pricing: {
+          source: MISTRAL_PRICING_SOURCE,
+          rates: { input: '0.56', output: '1.76', cacheRead: '0.056' },
+        },
       },
       [ApiProvider.DATABRICKS]: {
         ...DATABRICKS_GLM_REASONING_PARAMS,
@@ -3887,7 +4957,8 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 3.15,
     },
     usesUSBasedInference: true,
-    matchPatterns: [/glm-5p3/i],
+    // Provider slugs spell 5.3 as 5p3 (Fireworks) or 5-3 (Mistral, Databricks).
+    matchPatterns: [/glm[^a-z0-9]*5(?:[._-]|p)3(?!\d)(?![^a-z0-9]*flash)/i],
     regionOverrides: {
       [InferenceRegion.Global]: {
         apiProviders: [
@@ -3919,10 +4990,19 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...GLM_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/glm-5p3-flash',
+        pricing: {
+          source: FIREWORKS_PRICING_SOURCE,
+          rates: { input: '0.06', output: '0.2', cacheRead: '0.012' },
+          regionalMultipliers: { [InferenceRegion.Us]: '1.5' },
+        },
       },
       [ApiProvider.BASETEN]: {
         ...GLM_BASETEN_REASONING_PARAMS,
         modelId: 'zai-org/GLM-5.3-Flash',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '0.06', output: '0.2', cacheRead: '0.012' },
+        },
       },
       [ApiProvider.DATABRICKS]: {
         ...DATABRICKS_GLM_REASONING_PARAMS,
@@ -3951,7 +5031,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       outputTokenMultiplier: 3.34,
     },
     usesUSBasedInference: true,
-    matchPatterns: [/glm-5p3-flash/i],
+    matchPatterns: [/glm[^a-z0-9]*5(?:[._-]|p)3[^a-z0-9]*flash/i],
     // Launched 2026-08-26.
     newUntil: new Date('2026-08-31T00:00:00Z'),
   },
@@ -4015,7 +5095,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     unreleased: true,
     inferCustomModelCapabilities: false,
     reasoningEffort: { supported: [RE.Off, RE.High], default: RE.High },
-    chatCompletionRequest: glmReasoningReplayConfig(),
+    chatCompletionRequest: reasoningContentReplayConfig(),
     tier: LLMModelTier.Standard,
     billingPool: BillingPool.Core,
     // Provisional capabilities/limits from the NVIDIA BYOK preset. Confirm
@@ -4050,14 +5130,22 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       [ApiProvider.FIREWORKS]: {
         ...GLM_REASONING_PARAMS,
         modelId: 'accounts/fireworks/models/nemotron-3-ultra-nvfp4',
+        pricing: {
+          source: FIREWORKS_PRICING_SOURCE,
+          rates: { input: '0.24', output: '0.96', cacheRead: '0.048' },
+        },
       },
       [ApiProvider.BASETEN]: {
         ...BASETEN_OPT_IN_THINKING,
         modelId: 'nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '0.24', output: '0.96', cacheRead: '0.048' },
+        },
       },
     },
     reasoningEffort: { supported: [RE.Off, RE.High], default: RE.High },
-    chatCompletionRequest: glmReasoningReplayConfig(),
+    chatCompletionRequest: reasoningContentReplayConfig(),
     tier: LLMModelTier.Standard,
     billingPool: BillingPool.Core,
     images: false,
@@ -4094,10 +5182,11 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       default: RE.High,
     },
     tier: LLMModelTier.Standard,
-    featureFlag: FactoryFeatureFlags.MuseSpark13,
     newUntil: new Date('2026-10-27T00:00:00Z'),
-    images: false,
-    pdf: false,
+    // Vertex's Responses endpoint accepts input_image and input_file (PDF)
+    // parts, though the Model Garden card lists text input only.
+    images: true,
+    pdf: true,
     contextLimits: combinedWindowLimits(1_040_000, 131_072),
     disabledForPilots: false,
     cost: {
@@ -4122,6 +5211,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     apiProviderConfig: {
       [ApiProvider.BASETEN]: {
         modelId: 'meta-models/muse-spark-open',
+        pricing: {
+          source: BASETEN_PRICING_SOURCE,
+          rates: { input: '0.5', output: '1.7', cacheRead: '0.06' },
+        },
         chatCompletions: {
           thinkingMode: 'reasoning-effort',
           buildRequestParams: glmReasoningBodyParams({ emitNone: true }),
@@ -4132,7 +5225,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
       default: RE.High,
     },
-    chatCompletionRequest: glmReasoningReplayConfig(),
+    chatCompletionRequest: reasoningContentReplayConfig(),
     tier: LLMModelTier.Standard,
     featureFlag: FactoryFeatureFlags.MuseSparkOpen,
     // Live on Baseten 2026-10-15; highlight for five days.
@@ -4172,10 +5265,11 @@ export const MODEL_REGISTRY = withChatModelDefaults({
       supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh],
       default: RE.High,
     },
-    chatCompletionRequest: glmReasoningReplayConfig(),
+    chatCompletionRequest: reasoningContentReplayConfig(),
     tier: LLMModelTier.Standard,
     newUntil: new Date('2026-10-18T00:00:00Z'),
-    images: false,
+    // Fireworks accepts image_url parts but rejects PDF file parts.
+    images: true,
     pdf: false,
     contextLimits: combinedWindowLimits(1_040_000, 131_072),
     disabledForPilots: false,
@@ -4232,6 +5326,73 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     usesUSBasedInference: true,
   },
 
+  [ModelID.ERGO_1_0]: {
+    id: ModelID.ERGO_1_0,
+    name: 'Amazon Ergo 1.0',
+    shortName: 'Ergo 1.0',
+    provider: ModelProvider.FACTORY,
+    // Amazon Ergo 1.0 speaks the OpenAI Responses API on Bedrock Runtime only
+    // (not Bedrock Mantle).
+    apiEndpoint: ModelApiEndpoint.Responses,
+    apiProviders: [ApiProvider.BEDROCK_OPENAI],
+    bedrockOpenAIEndpoint: 'runtime',
+    featureFlag: FactoryFeatureFlags.AmazonErgo10,
+    matchPatterns: [/ergo[^a-z0-9]*1[.-]?0/i, /amazon[./ -]ergo\b/i],
+    apiProviderConfig: {
+      [ApiProvider.BEDROCK_OPENAI]: {
+        modelId: 'amazon.ergo-1.0',
+        pricing: {
+          source:
+            'https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html',
+          // FSC per 1M tokens, converted from USD at $2.50 per FSC:
+          // Global CRIS: $1.00 input, $3.00 output, $0.03 cache read, $1.25 cache write (30m).
+          // US CRIS: $1.10 input, $3.30 output, $0.033 cache read, $1.375 cache write (1.1x).
+          rates: {
+            input: '0.4',
+            output: '1.2',
+            cacheRead: '0.012',
+            cacheWrite: {
+              [PromptCacheRetention.ThirtyMinutes]: '0.5',
+            },
+          },
+          regionalMultipliers: {
+            [InferenceRegion.Global]: '1',
+            [InferenceRegion.Us]: '1.1',
+          },
+        },
+      },
+    },
+    // Always-on reasoning; Bedrock accepts low/medium/high/xhigh/max and rejects none.
+    reasoningEffort: {
+      supported: [RE.Low, RE.Medium, RE.High, RE.ExtraHigh, RE.Max],
+      default: RE.Medium,
+    },
+    tier: LLMModelTier.Standard,
+    // Launched 2026-12-01; highlight for 5 days.
+    newUntil: new Date('2026-12-06T00:00:00Z'),
+    images: false,
+    pdf: false,
+    // AWS onboarding guide documents an exact 1,048,568-token combined window
+    // (max output 131,072). Cap output at 32,768 because Bedrock reserves 10x
+    // max_output_tokens against the 10M TPM quota at request start (~328K vs
+    // ~1.31M TPM per concurrent request).
+    contextLimits: combinedWindowLimits(1_048_568, 32_768),
+    disabledForPilots: false,
+    // Official Amazon Bedrock Global CRIS pricing (published 2026-12-01):
+    // $1.00/M input ($2.50 base), $0.03/M cached input (relative to input),
+    // $3.00/M output (relative to input).
+    cost: {
+      tokenMultiplier: 1.0 / 2.5,
+      cacheReadTokenMultiplier: 0.03 / 1.0,
+      outputTokenMultiplier: 3.0 / 1.0,
+    },
+    // AWS publishes only us.amazon.ergo-1.0 and global.amazon.ergo-1.0 profiles
+    // (no eu.* or in.* inference profiles).
+    regionOverrides: {
+      [InferenceRegion.Eu]: { apiProviders: [] },
+    },
+  },
+
   // Router; provider/apiProviders/cost/contextLimits are synthetic safe defaults.
   [ModelID.FACTORY_ROUTER]: {
     id: ModelID.FACTORY_ROUTER,
@@ -4278,6 +5439,8 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     cost: { tokenMultiplier: 1 },
   },
 });
+
+const compiledModelRegistry = Object.freeze({ ...MODEL_REGISTRY });
 
 function isTierAlias(
   modelId: string
@@ -4334,9 +5497,8 @@ function getModelWildcardCandidates(pattern: string): ModelID[] {
     `^${escapeRegExp(prefix)}(\\d+(?:[.-]\\d+)*)${escapeRegExp(suffix)}$`
   );
   const matches: { id: ModelID; version: number[] }[] = [];
-  // Same membership as CLI_MODEL_ORDER (model-registry.test.ts enforces it),
-  // without reading that constant before its declaration.
-  for (const config of Object.values(MODEL_REGISTRY)) {
+  // Runtime additions must not capture a compiled moving alias.
+  for (const config of Object.values(compiledModelRegistry)) {
     if (config.availableInCLI === false) continue;
     if (config.unreleased || config.kind === ModelKind.Router) continue;
     const { id } = config;
@@ -4397,6 +5559,15 @@ export function resolveLatestModelAlias(
 }
 
 /**
+ * Ids `resolveModelId` accepts besides registry ids: the legacy aliases and
+ * the tier aliases. Version wildcards match an open-ended set of ids, so they
+ * are not listed. Use to enumerate the alias ids billing can price.
+ */
+export function listModelIdAliases(): string[] {
+  return [...Object.keys(MODEL_ALIASES), ...Object.keys(MODEL_TIER_ALIASES)];
+}
+
+/**
  * Resolve a model ID, checking aliases first. Without a caller catalog, a
  * latest-model alias resolves to its most preferred candidate that no feature
  * flag gates; callers that know what may run use resolveLatestModelAlias.
@@ -4408,11 +5579,18 @@ export function resolveModelId(modelId: string): ModelID | undefined {
       (candidate) => MODEL_REGISTRY[candidate].featureFlag === undefined
     );
   }
-  const alias = MODEL_ALIASES[modelId];
+  // Own-property checks keep Object.prototype names such as "constructor"
+  // from resolving to inherited members.
+  const alias = Object.hasOwn(MODEL_ALIASES, modelId)
+    ? MODEL_ALIASES[modelId]
+    : undefined;
   if (alias) {
     return alias;
   }
-  if (modelId in ModelID) {
+  if (Object.hasOwn(MODEL_REGISTRY, modelId)) {
+    return MODEL_REGISTRY[modelId as ModelID].id;
+  }
+  if (Object.hasOwn(ModelID, modelId)) {
     return modelId as ModelID;
   }
   // Check if it's a valid ModelID value
@@ -4429,7 +5607,11 @@ export function usesWebSearchToolSelectionGuidance(modelId: string): boolean {
 }
 
 configureModelRegistryAccessors({
-  getModelRegistryEntry: (modelId) => MODEL_REGISTRY[modelId as ModelID],
+  getModelRegistryEntries: () => Object.values(MODEL_REGISTRY),
+  getModelRegistryEntry: (modelId) =>
+    Object.hasOwn(MODEL_REGISTRY, modelId)
+      ? MODEL_REGISTRY[modelId as ModelID]
+      : undefined,
   resolveModelId,
   findClosestModelId: (modelString) => {
     const exactHardDeprecatedModelId = Object.values(ModelID).find(
@@ -4478,13 +5660,13 @@ configureModelRegistryAccessors({
  * Only includes models where availableInCLI !== false.
  */
 // eslint-disable-next-line factory/constants-file-organization -- Part of model registry
-export const CLI_MODEL_ORDER: readonly ModelID[] = [
+export const CLI_MODEL_ORDER: ModelID[] = [
   // Routers
   ModelID.FACTORY_ROUTER,
   ModelID.FACTORY_ROUTER_FAST,
 
-  // Anthropic — Fable (newest first, ranked above Opus so it stays visible
-  // in the collapsed provider group; data-retention opt-in)
+  // Anthropic — Fable (newest first, ranked above Opus)
+  ModelID.CLAUDE_FABLE_5_2,
   ModelID.CLAUDE_FABLE_5_1,
   ModelID.CLAUDE_FABLE_5,
   // Anthropic — Opus (newest first)
@@ -4509,8 +5691,14 @@ export const CLI_MODEL_ORDER: readonly ModelID[] = [
   ModelID.CLAUDE_HAIKU_4_5,
 
   // OpenAI (grouped by family, newest first within each)
+  ModelID.GPT_6_2_ASTRA,
+  ModelID.GPT_6_2_ASTRA_FAST,
+  ModelID.GPT_6_2_ASTRA_ULTRAFAST,
   ModelID.GPT_6_ASTRA,
   ModelID.GPT_6_ASTRA_ULTRAFAST,
+  ModelID.GPT_6_2_SOL,
+  ModelID.GPT_6_2_SOL_FAST,
+  ModelID.GPT_6_2_SOL_ULTRAFAST,
   ModelID.GPT_6_1_SOL,
   ModelID.GPT_6_1_SOL_ULTRAFAST,
   ModelID.GPT_6_SOL,
@@ -4534,6 +5722,9 @@ export const CLI_MODEL_ORDER: readonly ModelID[] = [
   ModelID.GPT_5_2,
 
   // Gemini
+  ModelID.GEMINI_4_NEON,
+  ModelID.GEMINI_4_HYDROGEN,
+  ModelID.GEMINI_4_CARBON,
   ModelID.GEMINI_4_ARGON,
   ModelID.GARNET_0715,
   ModelID.GEMINI_3_1_PRO,
@@ -4557,6 +5748,7 @@ export const CLI_MODEL_ORDER: readonly ModelID[] = [
   ModelID.GLM_5_2_FAST,
 
   // Kimi
+  ModelID.KIMI_K3_1_PRO,
   ModelID.KIMI_K3,
 
   // Qwen
@@ -4583,6 +5775,9 @@ export const CLI_MODEL_ORDER: readonly ModelID[] = [
 
   // Reflection
   ModelID.BEAM_1_0,
+
+  // Amazon
+  ModelID.ERGO_1_0,
 
   // Grok
   ModelID.GROK_4_7,
@@ -4633,7 +5828,12 @@ export function resolvePreferredModels<T extends string = ModelID>(
     preferredModelLines ??
     (CLI_PREFERRED_MODEL_LINES as readonly (readonly T[])[]);
 
-  return resolvePreferredModelsFromLines(lines, availableModelIds);
+  const resolved = resolvePreferredModelsFromLines(lines, availableModelIds);
+  if (preferredModelLines) return resolved;
+  const modelOrder: readonly string[] = CLI_MODEL_ORDER;
+  return resolved.sort(
+    (left, right) => modelOrder.indexOf(left) - modelOrder.indexOf(right)
+  );
 }
 
 /**
@@ -4714,4 +5914,44 @@ export function getLegacyModelStatus(modelId: string): LegacyModelStatus {
   return replacement
     ? { legacy: true, legacyReplacementId: replacement }
     : { legacy: false };
+}
+
+const compiledCliModelOrder = Object.freeze([...CLI_MODEL_ORDER]);
+
+/** Exact compiled bases only; unlike resolution this never follows aliases. */
+export function getCompiledModelRegistryEntry(
+  id: string
+): LLMModelConfig | undefined {
+  return Object.hasOwn(compiledModelRegistry, id)
+    ? compiledModelRegistry[id as ModelID]
+    : undefined;
+}
+
+/**
+ * Publish a prevalidated overlay synchronously. Build both projections before
+ * publishing; no caller callbacks or awaits can observe a partial update.
+ */
+export function replaceModelRegistryExtensions(
+  entries: readonly LLMModelConfig[],
+  placements: ReadonlyMap<string, string>
+): void {
+  const registry = { ...compiledModelRegistry };
+  const order = [...compiledCliModelOrder];
+  for (const entry of entries) {
+    registry[entry.id] = entry;
+    const before = placements.get(entry.id);
+    const index =
+      before === undefined ? -1 : order.findIndex((id) => id === before);
+    if (index < 0) order.push(entry.id);
+    else order.splice(index, 0, entry.id);
+  }
+  const removedIds = Object.keys(MODEL_REGISTRY).filter(
+    (id) => !Object.hasOwn(compiledModelRegistry, id)
+  );
+  // Keep effective views stable for consumers that retain an imported reference.
+  // Definitions are replaced, never edited, so existing admissions keep their facts.
+  for (const id of removedIds) Reflect.deleteProperty(MODEL_REGISTRY, id);
+  Object.assign(MODEL_REGISTRY, registry);
+  CLI_MODEL_ORDER.length = 0;
+  for (const id of order) CLI_MODEL_ORDER.push(id);
 }

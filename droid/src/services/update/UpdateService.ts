@@ -5,19 +5,31 @@
  * the terminal spinner UI for the CLI user experience.
  */
 
+import { monitorEventLoopDelay } from 'perf_hooks';
+
+import {
+  DAEMON_FAILED_START_UPDATE_WAIT_MS,
+  DAEMON_UPDATE_INSTALL_DRAIN_MS,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import {
+  SpanAttribute,
   StartupOperationJoin,
+  StartupOperationOutcome,
   StartupPhase,
 } from '@factory/logging/tracing/startup';
 import { SettingsManager } from '@factory/runtime/settings';
 import { writeSettingsFile } from '@factory/runtime/settings/user-settings-files';
 import {
+  ReleaseUnavailableError,
   Updater,
   UpdaterState,
   UpdaterStateType,
   UpdateOutcome,
+  UpdateSkipReason,
+  classifyUpdateError,
+  releaseIdentifier,
 } from '@factory/updater';
 import {
   isTimeoutError,
@@ -25,11 +37,13 @@ import {
   withTimeout,
 } from '@factory/utils/function';
 
-import { getEnv } from '@/environment';
+import { getEnv, getRuntimeAuthConfig } from '@/environment';
+import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
 import { UpdateDecisionKind, UpdateDrainKind } from '@/services/update/enums';
 import {
   getUpdateService,
   getCliRemoteConfig,
+  relaunchAsChild,
   setUpdaterStateForwarder,
 } from '@/services/update/getUpdateService';
 import {
@@ -39,14 +53,14 @@ import {
 import type {
   AutoUpdateStatus,
   UpdateDrainOutcome,
+  UpdateReport,
+  UpdateRunSnapshot,
 } from '@/services/update/types';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import {
   SHUTDOWN_HOOK_PRIORITY,
   UPDATE_ABORT_DRAIN_TIMEOUT_MS,
-  UPDATE_INSTALL_DRAIN_TIMEOUT_MS,
 } from '@/utils/constants';
-import { prepareTerminalForProcessHandoff } from '@/utils/interactiveTerminalState';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import {
   beginStartupMetricPhase,
@@ -94,8 +108,11 @@ let pendingInstall: UpdateOperationRecord | null = null;
 let drainHookRegistered = false;
 let tuiUpdateDecisionPromise: Promise<UpdateOutcome> | null = null;
 
-const DAEMON_PRE_RESTART_FLUSH_TIMEOUT_MS = 2_000;
+const PRE_RESTART_FLUSH_TIMEOUT_MS = 2_000;
 const UPDATE_CHECK_TIMEOUT_MS = 10_000;
+
+/** How often `update_install` samples RSS for its peak. */
+const UPDATE_INSTALL_RSS_SAMPLE_MS = 50;
 
 type UpdateDecision =
   | {
@@ -180,6 +197,8 @@ interface RunConditionalUpdateOptions {
   detachCheckAfterDecision?: boolean;
   /** Window a retained continuation waits out before it decides and checks. */
   executionReady?: Promise<void>;
+  /** Filled for a caller that says what became of the run; see UpdateReport. */
+  report?: UpdateReport;
 }
 
 /** A started run: the caller's options plus the abort owner every leg shares. */
@@ -187,7 +206,10 @@ type UpdateRun = RunConditionalUpdateOptions & {
   operationAbortController: AbortController;
 };
 
-interface RunDaemonStartupConditionalUpdateOptions {
+interface RunDaemonStartupConditionalUpdateOptions extends Pick<
+  RunConditionalUpdateOptions,
+  'restartBlockingUpdate' | 'report'
+> {
   runWithTimeout: <T>(fn: () => Promise<T>, fallback: T) => Promise<T>;
 }
 
@@ -214,9 +236,9 @@ function getCurrentUpdateStateType(): ExitDrainUpdateState | null {
  * bounded by `timeoutMs`. Safe to call when nothing is in flight.
  */
 export async function awaitInFlightUpdate(
-  timeoutMs: number
+  timeoutMs: number,
+  pending = pendingInstall?.promise
 ): Promise<UpdateDrainOutcome> {
-  const pending = pendingInstall?.promise;
   if (!pending) return { kind: UpdateDrainKind.None };
 
   try {
@@ -254,7 +276,7 @@ export async function drainInFlightUpdateForExit(): Promise<{
       decisionStateType !== null &&
       !ABORTABLE_UPDATE_STATES.has(decisionStateType);
     const decisionTimeoutMs = installing
-      ? UPDATE_INSTALL_DRAIN_TIMEOUT_MS
+      ? DAEMON_UPDATE_INSTALL_DRAIN_MS
       : UPDATE_ABORT_DRAIN_TIMEOUT_MS;
     const decision = withTimeout(pendingDecision.promise, decisionTimeoutMs);
     // An install cut short can leave the binary unusable, so even an exit on
@@ -284,13 +306,57 @@ export async function drainInFlightUpdateForExit(): Promise<{
     stateType !== null && ABORTABLE_UPDATE_STATES.has(stateType);
   const timeoutMs = abortForExit
     ? UPDATE_ABORT_DRAIN_TIMEOUT_MS
-    : UPDATE_INSTALL_DRAIN_TIMEOUT_MS;
+    : DAEMON_UPDATE_INSTALL_DRAIN_MS;
   if (abortForExit) {
     pendingInstall?.controller.abort();
   }
   const drained = awaitInFlightUpdate(timeoutMs);
   if (!abortForExit) getShutdownCoordinator().deferExit(drained);
   return { outcome: await drained, timeoutMs };
+}
+
+/** The run held for the exit drain: its decision, or the install it handed to. */
+function retainedRun(): UpdateOperationRecord | null {
+  return pendingOperation ?? pendingInstall;
+}
+
+/** The retained run's end, following a decision into the install it hands to. */
+function settleRetainedRun(): Promise<UpdateOutcome> | undefined {
+  return retainedRun()?.promise.then(
+    (outcome) => settleRetainedRun() ?? outcome
+  );
+}
+
+/**
+ * Called by a daemon whose startup failed, before it requests its exit, so
+ * the install its startup update handed off to lands and the supervisor's
+ * restart runs the new binary instead of failing the same way again. A run
+ * still deciding (parked until org policy is authoritative) has no install
+ * to protect, so the exit's drain cancels it unless `wholeRun` waits for it.
+ * Org policy that refused this process's credential stays refused until the
+ * credential changes, which a failed start does not wait for.
+ * The exit that follows drains like any other, so a failed start waits, then
+ * drains, and `DAEMON_EXIT_BUDGET_MS` counts both.
+ */
+export async function finishUpdateBeforeFailedStartExit(
+  wholeRun = false
+): Promise<void> {
+  const outcome = await awaitInFlightUpdate(
+    DAEMON_FAILED_START_UPDATE_WAIT_MS,
+    wholeRun &&
+      !SettingsManager.getInstance().getOrgAuthoritySnapshot().authFailed
+      ? settleRetainedRun()
+      : undefined
+  );
+  if (outcome.kind === UpdateDrainKind.Settled) {
+    logInfo('Finished in-flight update before failed-start exit', {
+      outcome: outcome.outcome,
+    });
+  } else if (outcome.kind === UpdateDrainKind.Timeout) {
+    logWarn('In-flight update outlasted the failed-start wait', {
+      timeout: DAEMON_FAILED_START_UPDATE_WAIT_MS,
+    });
+  }
 }
 
 function ensureDrainHookRegistered(): void {
@@ -320,7 +386,7 @@ function ensureDrainHookRegistered(): void {
     },
     {
       priority: SHUTDOWN_HOOK_PRIORITY.UpdateDrain,
-      timeoutMs: UPDATE_INSTALL_DRAIN_TIMEOUT_MS,
+      timeoutMs: DAEMON_UPDATE_INSTALL_DRAIN_MS,
     }
   );
 }
@@ -333,12 +399,11 @@ function emitNonBlockingState(state: UpdaterState | null) {
 let updaterStateForwarderWired = false;
 
 /**
- * getUpdateService forwards every blocking-updater state into the tracker
- * above (headless and pre-Ink runs included) before its terminal-owner
- * check; that check only decides whether its raw spinner paints. Wired once
- * at the first update entry point — before any state can be emitted —
- * instead of at import time, so the coupling is explicit and independent of
- * module load order.
+ * Blocking updates report every state through the non-blocking channel, so
+ * the footer renders them while Ink owns the terminal and the exit drain
+ * reads them in every mode. Wired once at the first update entry point —
+ * before any state can be emitted — instead of at import time, so the
+ * coupling is explicit and independent of module load order.
  */
 function ensureUpdaterStateForwarderWired(): void {
   if (updaterStateForwarderWired) return;
@@ -359,6 +424,27 @@ export function getNonBlockingUpdateState(): UpdaterState | null {
 }
 
 /**
+ * The process's reported run as it reads now, for its caller to put into
+ * words. The updater's state belongs to the process, so this describes a
+ * report only while its run is the one run the process started.
+ */
+export function snapshotUpdateRun({
+  finding,
+}: UpdateReport): UpdateRunSnapshot {
+  const retained = retainedRun() !== null;
+  const state = nonBlockingUpdateState;
+  if (finding && 'release' in finding && !finding.published) {
+    if (state?.type === UpdaterStateType.Complete && state.skipped) {
+      return { finding: { nothing: state.reason }, retained };
+    }
+    if (state?.type === UpdaterStateType.Error) {
+      return { finding, retained, failed: classifyUpdateError(state.error) };
+    }
+  }
+  return { finding, retained };
+}
+
+/**
  * Helper to report update latency metric.
  * Centralizes all CLI_STARTUP_UPDATE_LATENCY metric reporting. Failure
  * detail stays in the logs; `errorMessage` is unbounded and must not be a
@@ -373,6 +459,60 @@ export function reportUpdateLatency(
     { outcome, ...(source && { source }) },
     { failed: outcome === UpdateOutcome.Error }
   );
+}
+
+/**
+ * Open the `update_install` phase. Its span also records the process's RSS
+ * when it opens, its peak RSS while it is open, and the longest event-loop
+ * stall while installing, which the update perf gate reads to bound the
+ * memory the installer adds and how long it blocks the UI.
+ */
+export function beginUpdateInstallPhase(
+  phaseOptions?: Parameters<typeof beginStartupMetricPhase>[1]
+): StartupMetricPhase {
+  const phase = beginStartupMetricPhase(
+    Metric.CLI_STARTUP_UPDATE_INSTALL_LATENCY,
+    phaseOptions
+  );
+  const sampleRss = () => getAgentProcessHost().memoryUsage().rss;
+  const startRssBytes = sampleRss();
+  // Sampled rather than read from process.resourceUsage().maxRSS, which is
+  // the process's lifetime peak: a startup spike before the install sets it.
+  let maxRssBytes = startRssBytes;
+  const rssSampler = setInterval(() => {
+    maxRssBytes = Math.max(maxRssBytes, sampleRss());
+  }, UPDATE_INSTALL_RSS_SAMPLE_MS);
+  rssSampler.unref();
+  const eventLoopDelay = monitorEventLoopDelay({ resolution: 20 });
+  eventLoopDelay.enable();
+  const stopSampling = () => {
+    clearInterval(rssSampler);
+    eventLoopDelay.disable();
+  };
+  return {
+    ...phase,
+    end(labels, endOptions) {
+      stopSampling();
+      return phase.end(labels, {
+        ...endOptions,
+        attributes: {
+          ...endOptions?.attributes,
+          [SpanAttribute.FACTORY_UPDATE_START_RSS_BYTES]: startRssBytes,
+          [SpanAttribute.FACTORY_UPDATE_MAX_RSS_BYTES]: Math.max(
+            maxRssBytes,
+            sampleRss()
+          ),
+          [SpanAttribute.FACTORY_UPDATE_EVENT_LOOP_MAX_STALL_MS]: Math.round(
+            eventLoopDelay.max / 1e6
+          ),
+        },
+      });
+    },
+    endWithoutMetric() {
+      stopSampling();
+      phase.endWithoutMetric();
+    },
+  };
 }
 
 export function reportUpdateInstallLatency(
@@ -421,8 +561,8 @@ function reportDaemonNoRestartLatency(
   );
 }
 
-async function flushTelemetryBeforeDaemonRestart(): Promise<void> {
-  const timeoutSentinel = Symbol('daemon-pre-restart-flush-timeout');
+async function flushTelemetryBeforeRestart(): Promise<void> {
+  const timeoutSentinel = Symbol('pre-restart-flush-timeout');
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
@@ -432,27 +572,67 @@ async function flushTelemetryBeforeDaemonRestart(): Promise<void> {
       new Promise<typeof timeoutSentinel>((resolve) => {
         timer = setTimeout(
           () => resolve(timeoutSentinel),
-          DAEMON_PRE_RESTART_FLUSH_TIMEOUT_MS
+          PRE_RESTART_FLUSH_TIMEOUT_MS
         );
         timer.unref?.();
       }),
     ]);
 
     if (result === timeoutSentinel) {
-      logWarn('[daemon-startup] Pre-restart flush timed out', {
-        timeout: DAEMON_PRE_RESTART_FLUSH_TIMEOUT_MS,
+      logWarn('Pre-restart telemetry flush timed out', {
+        timeout: PRE_RESTART_FLUSH_TIMEOUT_MS,
       });
       void flushPromise.catch((error) => {
-        logWarn('[daemon-startup] Pre-restart flush failed after timeout', {
+        logWarn('Pre-restart telemetry flush failed after timeout', {
           cause: error,
         });
       });
     }
   } catch (error) {
-    logWarn('[daemon-startup] Pre-restart flush failed', { cause: error });
+    logWarn('Pre-restart telemetry flush failed', { cause: error });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+function logUnpublishedPremReleaseSkip(): void {
+  logInfo(
+    'Auto-update skipped: the customer Prem publishes no approved Droid release'
+  );
+}
+
+/** A customer Prem's answer to an update check while it has no release. */
+export const UNPUBLISHED_PREM_RELEASE = Symbol('unpublished-prem-release');
+
+/**
+ * Runs an update check, answering {@link UNPUBLISHED_PREM_RELEASE} when a
+ * customer Prem says it has no published Droid release. Its computers keep
+ * their installed Droid until the operator publishes one, so that check is
+ * skipped rather than failed.
+ */
+export async function classifyUnpublishedPremRelease<T>(
+  check: () => Promise<T>
+): Promise<T | typeof UNPUBLISHED_PREM_RELEASE> {
+  try {
+    return await check();
+  } catch (error) {
+    if (
+      error instanceof ReleaseUnavailableError &&
+      getRuntimeAuthConfig().deployment?.kind === 'customer-prem'
+    ) {
+      return UNPUBLISHED_PREM_RELEASE;
+    }
+    throw error;
+  }
+}
+
+/** The startup outcome of a check run through {@link classifyUnpublishedPremRelease}. */
+export function premReleaseCheckOutcome(
+  result: unknown
+): StartupOperationOutcome {
+  return result === UNPUBLISHED_PREM_RELEASE
+    ? StartupOperationOutcome.Skipped
+    : StartupOperationOutcome.Success;
 }
 
 /** The execution leg's view of a status: off denies, unknown defers. */
@@ -473,6 +653,14 @@ function toUpdateDecision(
   return status satisfies never;
 }
 
+/** Relaunch the installed binary as this process's child. */
+async function relaunchUpdatedBinary(): Promise<void> {
+  await flushTelemetryBeforeRestart();
+  // A headless daemon has no renderer to tear down, but still releases any
+  // stdin resumed during startup before the child inherits the terminal.
+  await relaunchAsChild('update', getLaunchArgv().slice(2));
+}
+
 /**
  * Decide whether this run may update at all, from getAutoUpdateStatus. A
  * decision that read authoritative org policy is persisted for later
@@ -481,13 +669,23 @@ function toUpdateDecision(
  * deferred when the ordinary configured-principal path cannot know org
  * policy yet. `signal` ends this consumer's joins and is checked around the
  * policy write, so an aborted caller never acts on the decision; a write
- * already started still completes.
+ * already started still completes. `report` keeps a status that turns the
+ * update off, or that it could not decide.
  */
 async function authorizeUpdate(
   breakGlass: boolean,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  report?: UpdateReport
 ): Promise<UpdateDecision> {
-  const status = await getAutoUpdateStatus({ breakGlass, signal });
+  const status = await getAutoUpdateStatus({ breakGlass, signal }).catch(
+    (error: unknown) => {
+      // A failed decision is this run's finding; an abort is not a failure.
+      if (report && !signal?.aborted) {
+        report.finding = { nothing: 'decisionFailed' };
+      }
+      throw error;
+    }
+  );
 
   if (status.orgAuthority) {
     // Refresh the persisted last-known org decision so logging out later
@@ -511,18 +709,20 @@ async function authorizeUpdate(
       settingsManager.getOrgAuthoritySnapshot().version !==
       status.orgAuthority.version
     ) {
-      if (breakGlass) return authorizeUpdate(breakGlass, signal);
+      if (breakGlass) return authorizeUpdate(breakGlass, signal, report);
 
       return { kind: UpdateDecisionKind.Deferred };
     }
   }
 
+  if (report && status.state === 'off') report.finding = { status };
   return toUpdateDecision(status, signal);
 }
 
 function runUpdateDecision(options: UpdateRun): Promise<UpdateDecision> {
   const { signal } = options.operationAbortController;
-  const operation = () => authorizeUpdate(options.breakGlass ?? false, signal);
+  const operation = () =>
+    authorizeUpdate(options.breakGlass ?? false, signal, options.report);
   return options.join === StartupOperationJoin.Detached
     ? startBackgroundStartupOperation(StartupPhase.UpdateDecision, operation, {
         signal,
@@ -545,12 +745,14 @@ async function executeAuthorizedUpdate(
     warmAfterInstall,
     join,
     operationAbortController,
+    report,
   }: Pick<
     UpdateRun,
     | 'restartBlockingUpdate'
     | 'warmAfterInstall'
     | 'join'
     | 'operationAbortController'
+    | 'report'
   >
 ): Promise<UpdateOutcome> {
   const { environment } = decision;
@@ -572,15 +774,19 @@ async function executeAuthorizedUpdate(
 
   let updateInfo;
   try {
+    // Classified inside the measured operation so the check records a skip
+    // rather than an error.
     updateInfo = await withStartupLatency(
       Metric.CLI_STARTUP_UPDATE_CHECK_LATENCY,
       () =>
-        withTimeout(
-          updater.checkForUpdates({ signal }),
-          UPDATE_CHECK_TIMEOUT_MS
+        classifyUnpublishedPremRelease(() =>
+          withTimeout(
+            updater.checkForUpdates({ signal }),
+            UPDATE_CHECK_TIMEOUT_MS
+          )
         ),
       {},
-      { join, signal }
+      { join, signal, outcome: premReleaseCheckOutcome }
     );
   } catch (error) {
     if (signal.aborted) {
@@ -592,61 +798,98 @@ async function executeAuthorizedUpdate(
       logWarn(
         'Auto-update skipped: update check did not complete within its cap'
       );
+      if (report) report.finding = { nothing: 'checkTimedOut' };
       reportUpdateLatency(totalPhase, UpdateOutcome.Skipped);
       return UpdateOutcome.Skipped;
     }
+    if (report) report.finding = { nothing: 'checkFailed' };
     reportUpdateLatency(totalPhase, UpdateOutcome.Error);
     throw error;
   }
 
+  if (updateInfo === UNPUBLISHED_PREM_RELEASE) {
+    logUnpublishedPremReleaseSkip();
+    if (report) report.finding = { nothing: 'unpublished' };
+    reportUpdateLatency(totalPhase, UpdateOutcome.Skipped);
+    return UpdateOutcome.Skipped;
+  }
   if (!updateInfo) {
+    if (report) report.finding = { nothing: 'noRelease' };
     reportUpdateLatency(totalPhase, UpdateOutcome.NoUpdate);
     return UpdateOutcome.NoUpdate;
   }
-
-  // Handle rollbacks
-  if (updateInfo.isRollback) {
-    if (!rollbackEnabled) {
-      logInfo(
-        'Rollback detected but rollbacks are disabled (CLI update service)',
-        {
-          version: updateInfo.version.version,
-        }
-      );
-      reportUpdateLatency(totalPhase, UpdateOutcome.Skipped);
-      return UpdateOutcome.Skipped;
-    }
-
-    logInfo('Using blocking update for rollback', {
-      version: updateInfo.version.version,
-    });
-    const installPhase = beginStartupMetricPhase(
-      Metric.CLI_STARTUP_UPDATE_INSTALL_LATENCY,
-      { join }
+  const release = releaseIdentifier(updateInfo.version);
+  const rollbackRefused = updateInfo.isRollback && !rollbackEnabled;
+  // What the check found is recorded before the exit guard, so a start that
+  // exits during the check still says what it was offered.
+  if (report) {
+    report.finding = rollbackRefused
+      ? { nothing: UpdateSkipReason.Rollback }
+      : { release, published: false };
+  }
+  // A shutdown that began during the check may already have run the exit
+  // drain, which would then not wait for an install's swap.
+  if (getShutdownCoordinator().exitSignal.aborted) {
+    reportUpdateLatency(totalPhase, UpdateOutcome.Cancelled);
+    return UpdateOutcome.Cancelled;
+  }
+  if (rollbackRefused) {
+    logInfo(
+      'Rollback detected but rollbacks are disabled (CLI update service)',
+      {
+        version: updateInfo.version.version,
+      }
     );
+    reportUpdateLatency(totalPhase, UpdateOutcome.Skipped);
+    return UpdateOutcome.Skipped;
+  }
+  const onPublished =
+    report &&
+    (() => {
+      report.finding = { release, published: true };
+    });
+
+  const runBlockingInstall = async (
+    source: 'rollback' | 'forced'
+  ): Promise<UpdateOutcome> => {
+    const installPhase = beginUpdateInstallPhase({ join });
+    // The relaunch runs the installed binary at once, warming it as well.
+    const warm = restartBlockingUpdate ? false : warmAfterInstall;
     // The operation's signal travels into the install so the exit drain's
     // abort is honored in every pre-install state; the installer ignores it
     // once the actual install starts.
+    const install = installPhase.runInContext(() =>
+      updater.performUpdate(updateInfo, {
+        signal,
+        onPublished,
+        ...(warm === undefined ? {} : { warmAfterInstall: warm }),
+      })
+    );
+    let outcome: UpdateOutcome;
     try {
-      const outcome = await installPhase.runInContext(() =>
-        restartBlockingUpdate
-          ? updater.runAutoUpdate({ signal })
-          : updater.performUpdate(updateInfo, {
-              launchUpdatedAsChild: false,
-              signal,
-              ...(warmAfterInstall === undefined ? {} : { warmAfterInstall }),
-            })
-      );
-      reportUpdateInstallLatency(installPhase, outcome, 'rollback');
-      reportUpdateLatency(totalPhase, outcome);
-      return outcome;
+      outcome = await install;
     } catch (error) {
       // A throwing installer must still end both phases: a dangling phase is
       // silently dropped at drain and invisible even in uncovered_ms.
-      reportUpdateInstallLatency(installPhase, UpdateOutcome.Error, 'rollback');
+      reportUpdateInstallLatency(installPhase, UpdateOutcome.Error, source);
       reportUpdateLatency(totalPhase, UpdateOutcome.Error);
       throw error;
     }
+    reportUpdateInstallLatency(installPhase, outcome, source);
+    reportUpdateLatency(totalPhase, outcome);
+    // The relaunch parks this process as the child's TTY shim until the child
+    // exits, so the install phase and its samplers must end before it.
+    if (restartBlockingUpdate && outcome === UpdateOutcome.Updated) {
+      await relaunchUpdatedBinary();
+    }
+    return outcome;
+  };
+
+  if (updateInfo.isRollback) {
+    logInfo('Using blocking update for rollback', {
+      version: updateInfo.version.version,
+    });
+    return runBlockingInstall('rollback');
   }
 
   // Force blocking update if environment variable is set
@@ -654,30 +897,7 @@ async function executeAuthorizedUpdate(
     logInfo('Using blocking update (forced by DROID_FORCE_BLOCKING_UPDATE)', {
       version: updateInfo.version.version,
     });
-    const installPhase = beginStartupMetricPhase(
-      Metric.CLI_STARTUP_UPDATE_INSTALL_LATENCY,
-      { join }
-    );
-    try {
-      const outcome = await installPhase.runInContext(() =>
-        restartBlockingUpdate
-          ? updater.runAutoUpdate({ signal })
-          : updater.performUpdate(updateInfo, {
-              launchUpdatedAsChild: false,
-              signal,
-              ...(warmAfterInstall === undefined ? {} : { warmAfterInstall }),
-            })
-      );
-      reportUpdateInstallLatency(installPhase, outcome, 'forced');
-      reportUpdateLatency(totalPhase, outcome);
-      return outcome;
-    } catch (error) {
-      // A throwing installer must still end both phases: a dangling phase is
-      // silently dropped at drain and invisible even in uncovered_ms.
-      reportUpdateInstallLatency(installPhase, UpdateOutcome.Error, 'forced');
-      reportUpdateLatency(totalPhase, UpdateOutcome.Error);
-      throw error;
-    }
+    return runBlockingInstall('forced');
   }
 
   // Handle upgrades - ALWAYS non-blocking for better UX
@@ -689,19 +909,18 @@ async function executeAuthorizedUpdate(
   // installer no longer blocks startup, so re-label both spans detached.
   nonBlockingUpdatePhase = totalPhase;
   totalPhase.detach();
-  const installPhase = beginStartupMetricPhase(
-    Metric.CLI_STARTUP_UPDATE_INSTALL_LATENCY
-  );
+  const installPhase = beginUpdateInstallPhase();
   installPhase.detach();
   nonBlockingUpdateInstallPhase = installPhase;
 
+  const admitted = report && Promise.withResolvers<void>();
   const nonBlockingUpdater = new Updater({
     currentVersion: process.env.CLI_VERSION || '',
-    binaryName: process.platform === 'win32' ? 'droid.exe' : 'droid',
     remoteConfig: getCliRemoteConfig(),
     deploymentEnv: environment.deploymentEnv,
     onStateChange: (state) => {
       emitNonBlockingState(state); // Track for UI
+      if (state.type !== UpdaterStateType.UpdateAvailable) admitted?.resolve();
 
       // Report latency metric when non-blocking update completes
       if (nonBlockingUpdatePhase !== null) {
@@ -712,17 +931,6 @@ async function executeAuthorizedUpdate(
           );
           reportNonBlockingUpdateInstallLatency(
             state.skipped ? UpdateOutcome.Skipped : UpdateOutcome.Updated,
-            'non-blocking-upgrade'
-          );
-          nonBlockingUpdatePhase = null;
-        } else if (state.type === UpdaterStateType.PendingInstall) {
-          // Windows: update staged, will apply on next restart
-          reportUpdateLatency(
-            nonBlockingUpdatePhase,
-            UpdateOutcome.PendingRestart
-          );
-          reportNonBlockingUpdateInstallLatency(
-            UpdateOutcome.PendingRestart,
             'non-blocking-upgrade'
           );
           nonBlockingUpdatePhase = null;
@@ -746,10 +954,7 @@ async function executeAuthorizedUpdate(
     controller: operationAbortController,
     promise: installPhase
       .runInContext(() =>
-        nonBlockingUpdater.performUpdate(updateInfo, {
-          launchUpdatedAsChild: false,
-          signal,
-        })
+        nonBlockingUpdater.performUpdate(updateInfo, { signal, onPublished })
       )
       .then((outcome) => {
         if (outcome === UpdateOutcome.Cancelled) {
@@ -781,6 +986,7 @@ async function executeAuthorizedUpdate(
   // Report immediate metric for the non-blocking handoff; the operation
   // stays open until the completion callback reports the final outcome.
   totalPhase.emitInterim({ outcome: UpdateOutcome.BackgroundInProgress });
+  if (admitted) await Promise.race([admitted.promise, installRecord.promise]);
   return UpdateOutcome.BackgroundInProgress;
 }
 
@@ -831,10 +1037,10 @@ function deferUpdateDecision(options: UpdateRun): void {
     // A logged-out decision never waits: org policy cannot become
     // authoritative for it. Authority can drop again between a wake and the
     // re-decision.
-    let decision = await authorizeUpdate(false, signal);
+    let decision = await authorizeUpdate(false, signal, options.report);
     while (decision.kind === UpdateDecisionKind.Deferred) {
       await SettingsManager.getInstance().waitForAuthoritativeOrgPolicy(signal);
-      decision = await authorizeUpdate(false, signal);
+      decision = await authorizeUpdate(false, signal, options.report);
     }
     signal.throwIfAborted();
     if (decision.kind === UpdateDecisionKind.Denied) {
@@ -844,6 +1050,7 @@ function deferUpdateDecision(options: UpdateRun): void {
       restartBlockingUpdate: false,
       join: StartupOperationJoin.Detached,
       operationAbortController: controller,
+      report: options.report,
     });
   };
   retainPendingOperation(
@@ -885,10 +1092,11 @@ export function runConditionalUpdate(
   if (getShutdownCoordinator().exitSignal.aborted) {
     return Promise.resolve(UpdateOutcome.Cancelled);
   }
-  if (pendingOperation !== null || pendingInstall !== null) {
+  if (retainedRun() !== null) {
     logInfo('Auto-update skipped: an update run is already in flight');
     return Promise.resolve(UpdateOutcome.Skipped);
   }
+  if (options.report) options.report.finding = { checking: true };
 
   const run: UpdateRun = {
     ...options,
@@ -949,11 +1157,13 @@ export function scheduleTuiUpdate(
  *
  * The daemon gives startup updates a short deadline: a blocking install
  * (rollback, or forced for managed workspaces) that finishes in time restarts
- * from here, while late completions are only logged so the already-starting
- * daemon cannot be restarted out from under itself. Upgrades hand off to a
- * non-blocking install and never restart.
+ * from here when `restartBlockingUpdate` allows it, while late completions
+ * are only logged so the already-starting daemon cannot be restarted out from
+ * under itself. Upgrades hand off to a non-blocking install and never restart.
  */
 export async function runDaemonConditionalUpdateRestart({
+  restartBlockingUpdate,
+  report,
   runWithTimeout,
 }: RunDaemonStartupConditionalUpdateOptions): Promise<UpdateOutcome> {
   // Metric parity for timely completions is owned by the inner
@@ -962,9 +1172,12 @@ export async function runDaemonConditionalUpdateRestart({
   const noRestartPhase = beginStartupMetricPhase(
     Metric.CLI_STARTUP_UPDATE_LATENCY
   );
+  // runConditionalUpdate retains the run for the exit drain, so past the
+  // startup deadline a shutdown still aborts the check or waits out the swap.
   const updatePromise = runConditionalUpdate({
     restartBlockingUpdate: false,
     warmAfterInstall: false,
+    report,
   }).catch((error) => {
     logException(error, '[daemon-startup] Failed to run auto-update');
     return UpdateOutcome.Error;
@@ -1001,24 +1214,64 @@ export async function runDaemonConditionalUpdateRestart({
 
   noRestartPhase.endWithoutMetric();
 
-  if (outcome === UpdateOutcome.Updated) {
+  if (outcome === UpdateOutcome.Updated && restartBlockingUpdate) {
     logInfo(
       '[daemon-startup] Auto-update completed before startup deadline; restarting daemon'
     );
-    await flushTelemetryBeforeDaemonRestart();
-    // Headless daemons have no renderer teardown, but still release any stdin
-    // resumed during startup before the child inherits the terminal.
-    await prepareTerminalForProcessHandoff();
-    // The exit drain lets an install finish but never grants the restart: a
-    // daemon told to stop must not start its replacement.
-    if (getShutdownCoordinator().exitSignal.aborted) {
-      logInfo(
-        '[daemon-startup] Auto-update completed during shutdown; not restarting daemon'
-      );
-      return outcome;
-    }
-    await Updater.launchUpdatedAsChild(getLaunchArgv().slice(2));
+    await relaunchUpdatedBinary();
   }
 
   return outcome;
+}
+
+async function installIdleUpdate(
+  controller: AbortController
+): Promise<UpdateOutcome> {
+  const updater = getUpdateService();
+  const updateInfo = await classifyUnpublishedPremRelease(() =>
+    updater.checkForUpdates({ signal: controller.signal })
+  );
+  if (updateInfo === UNPUBLISHED_PREM_RELEASE) {
+    logUnpublishedPremReleaseSkip();
+    return UpdateOutcome.Skipped;
+  }
+  if (!updateInfo) return UpdateOutcome.NoUpdate;
+  return await updater.performUpdate(updateInfo, {
+    // The supervisor immediately launches the updated daemon.
+    warmAfterInstall: false,
+    signal: controller.signal,
+  });
+}
+
+/**
+ * Install any available update for a daemon that exits once it is idle, so
+ * its supervisor restarts it on the new binary. The attempt is retained for
+ * the exit drain: a shutdown aborts the check, and once the install starts
+ * the drain waits for it, since on Windows an exit between moving droid.exe
+ * aside and renaming the new one in leaves no executable.
+ */
+export function runDaemonIdleUpdate(): Promise<UpdateOutcome> {
+  ensureUpdaterStateForwarderWired();
+  // An update already in flight (a forced startup install outliving its
+  // deadline, or the non-blocking install an upgrade handed off to) holds
+  // the update lock and keeps its drain record, and its outcome is this
+  // attempt's: the heartbeat triggers once per idle stretch, so a skip here
+  // would leave an installed update unapplied until the next activity.
+  const inFlight = retainedRun();
+  if (inFlight) {
+    logInfo('Idle update joining the update already in flight');
+    return inFlight.promise.then((outcome) =>
+      outcome === UpdateOutcome.BackgroundInProgress
+        ? runDaemonIdleUpdate()
+        : outcome
+    );
+  }
+  const controller = new AbortController();
+  const update = installIdleUpdate(controller).catch((error: unknown) => {
+    if (controller.signal.aborted) return UpdateOutcome.Cancelled;
+    logException(error, 'Idle update check failed');
+    return UpdateOutcome.Error;
+  });
+  retainPendingOperation({ controller }, update);
+  return update;
 }

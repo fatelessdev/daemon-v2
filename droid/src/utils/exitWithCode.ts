@@ -2,13 +2,19 @@ import { logWarn } from '@factory/logging';
 
 import { installOwnedProcessLifecycle } from '@/runtime/agent/OwnedProcessHost';
 import { ShutdownReason } from '@/utils/enums';
-import { restoreShellTerminalState } from '@/utils/interactiveTerminalState';
+import {
+  isAlternateScreenActive,
+  restoreShellTerminalState,
+} from '@/utils/interactiveTerminalState';
+import { endProgramResume } from '@/utils/programResume';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
 let terminalRestorePromise: Promise<void> | undefined;
 
 function restoreTerminalForExit(): Promise<void> {
-  terminalRestorePromise ??= restoreShellTerminalState().catch((error) => {
+  terminalRestorePromise ??= restoreShellTerminalState({
+    exitAlternateScreen: isAlternateScreenActive(),
+  }).catch((error) => {
     logWarn('[exitWithCode] Failed to restore shell terminal state', {
       error,
     });
@@ -35,11 +41,15 @@ installOwnedProcessLifecycle({
     getShutdownCoordinator().publishExitCode(code);
   },
   exit: exitWithCode,
+  logWarn,
 });
 
-// Synchronous version for event handlers that can't be async
-// This starts the cleanup process but doesn't wait for it
-export function exitWithCodeSync(code: number) {
-  // Start the async cleanup but don't await it
+/**
+ * Starts the exit of a Droid the user ended, which the terminal must not
+ * bring back. Exits a signal or the terminal's loss causes keep the resume
+ * record: a restarted terminal needs it.
+ */
+export function exitByUser(code: number): void {
+  endProgramResume();
   void exitWithCode(code);
 }

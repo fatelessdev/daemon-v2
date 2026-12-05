@@ -33,6 +33,7 @@ import {
 } from '@factory/utils/git';
 import { isRecord } from '@factory/utils/json';
 
+import { readOptionalFile } from '../../utils/read-optional-file';
 import { ScmConfigConflictReason, ScmConfigTarget } from './enums';
 import { LegacyOwnedStateSchema, OwnedStateSchema } from './schemas';
 
@@ -165,15 +166,6 @@ function createDefaultGitConfigRunner(
         }
       );
     });
-}
-
-async function readOptionalFile(path: string): Promise<string | null> {
-  try {
-    return await readFile(path, 'utf8');
-  } catch (error) {
-    if (isErrnoException(error) && error.code === 'ENOENT') return null;
-    throw error;
-  }
 }
 
 async function resolveFileTarget(file: string): Promise<string> {
@@ -582,6 +574,11 @@ function renderCredentialHelperSections(
 
 type YamlMap = Record<string, unknown>;
 
+/** Bare YAML keys (`token:`, `api_host:`) parse as `null`; treat them as unset. */
+function isEmptyYamlValue(value: unknown): boolean {
+  return value === undefined || value === null || value === '';
+}
+
 /** Identifies a CLI host entry by the token Factory wrote into it. */
 function hostEntryFingerprint(
   host: string,
@@ -659,19 +656,19 @@ function mergeHostMap(params: {
       : undefined;
     const settingsOnly =
       params.target === ScmConfigTarget.Glab &&
-      isRecord(previous) &&
-      ['token', 'oauth2_refresh_token'].every(
-        (key) => previous[key] === undefined || previous[key] === ''
-      );
+      (previous === null ||
+        (isRecord(previous) &&
+          ['token', 'oauth2_refresh_token', 'job_token'].every((key) =>
+            isEmptyYamlValue(previous[key])
+          )));
     const incompatibleGlabSettings =
       params.target === ScmConfigTarget.Glab &&
       isRecord(previous) &&
-      ((previous.use_keyring !== undefined &&
+      ((!isEmptyYamlValue(previous.use_keyring) &&
         previous.use_keyring !== false &&
-        previous.use_keyring !== 'false' &&
-        previous.use_keyring !== '') ||
-        (previous.api_host !== undefined && previous.api_host !== host) ||
-        (previous.api_protocol !== undefined &&
+        previous.use_keyring !== 'false') ||
+        (!isEmptyYamlValue(previous.api_host) && previous.api_host !== host) ||
+        (!isEmptyYamlValue(previous.api_protocol) &&
           previous.api_protocol !== 'https'));
     if (
       incompatibleGlabSettings ||
@@ -720,10 +717,14 @@ function parseYamlMap(raw: string | null): YamlMap | null {
   }
 }
 
+/**
+ * Serializes YAML maps with empty scalars for `null` so Go CLIs (`glab`, `gh`)
+ * reading raw YAML nodes see empty settings instead of the literal `"null"`.
+ */
 function dumpYaml(value: YamlMap): string {
   return Object.keys(value).length === 0
     ? ''
-    : yaml.dump(value, { lineWidth: -1 });
+    : yaml.dump(value, { lineWidth: -1, styles: { '!!null': 'empty' } });
 }
 
 /**
@@ -733,6 +734,65 @@ function dumpYaml(value: YamlMap): string {
 function dumpYamlIfChanged(next: YamlMap, previous: YamlMap): string | null {
   const content = dumpYaml(next);
   return content === dumpYaml(previous) ? null : content;
+}
+
+function containsNullValue(value: unknown, seen = new Set<unknown>()): boolean {
+  if (value === null) return true;
+  if (typeof value !== 'object' || seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => containsNullValue(item, seen));
+  }
+  if (isRecord(value)) {
+    return Object.values(value).some((item) => containsNullValue(item, seen));
+  }
+  return false;
+}
+
+function hasExplicitNullNode(
+  parsed: unknown,
+  failsafe: unknown,
+  seen = new Set<unknown>()
+): boolean {
+  if (parsed === null) {
+    return typeof failsafe === 'string' && failsafe.length > 0;
+  }
+  if (typeof parsed !== 'object' || seen.has(parsed)) return false;
+  seen.add(parsed);
+  if (Array.isArray(parsed) && Array.isArray(failsafe)) {
+    return parsed.some((item, index) =>
+      hasExplicitNullNode(item, failsafe[index], seen)
+    );
+  }
+  if (isRecord(parsed) && isRecord(failsafe)) {
+    return Object.entries(parsed).some(
+      ([key, value]) =>
+        Object.hasOwn(failsafe, key) &&
+        hasExplicitNullNode(value, failsafe[key], seen)
+    );
+  }
+  return false;
+}
+
+/**
+ * Detects YAML null values serialized with explicit tokens (`null`, `~`) so
+ * managed glab configs written with literal nulls are repaired in place.
+ */
+function hasExplicitNullScalar(raw: string | null, parsed: YamlMap): boolean {
+  if (raw === null || !containsNullValue(parsed)) return false;
+  try {
+    const failsafe: unknown = yaml.load(raw, {
+      schema: yaml.FAILSAFE_SCHEMA,
+    });
+    return hasExplicitNullNode(parsed, failsafe);
+  } catch (error) {
+    // js-yaml messages quote nearby source lines, which can include tokens,
+    // so only the error's name is logged.
+    logWarn('[Daemon] Failed to inspect SCM CLI config null scalars', {
+      errorName: error instanceof Error ? error.name : typeof error,
+    });
+    return false;
+  }
 }
 
 /**
@@ -922,7 +982,7 @@ async function ensureGhConfigVersion(path: string): Promise<boolean> {
   }
   const config = parseYamlMap(existing);
   if (config === null) return false;
-  if (config.version !== undefined) return true;
+  if (!isEmptyYamlValue(config.version)) return true;
   return writePrivateFileIfChanged(
     path,
     dumpYaml({ ...config, version: 1 }),
@@ -1147,11 +1207,24 @@ function renderGlabConfig(params: NativeHostRenderParams): RenderedNativeHosts {
       Object.keys(settings).length > 0 ? settings : undefined,
   });
   const next: YamlMap = { ...config, hosts: merged.hosts };
-  if (Object.keys(merged.hosts).length === 0 && config.hosts === undefined) {
-    delete next.hosts;
+  if (Object.keys(merged.hosts).length === 0) {
+    if (config.hosts === undefined) delete next.hosts;
+    else if (config.hosts === null) next.hosts = null;
   }
+  const ownedHosts = new Set(merged.ownedHosts);
+  const repairTarget: YamlMap = {
+    ...config,
+    hosts: Object.fromEntries(
+      Object.entries(existingHosts).filter(([host]) => ownedHosts.has(host))
+    ),
+  };
+  const content =
+    dumpYamlIfChanged(next, config) ??
+    (ownedHosts.size > 0 && hasExplicitNullScalar(params.existing, repairTarget)
+      ? dumpYaml(next)
+      : null);
   return {
-    content: dumpYamlIfChanged(next, config),
+    content,
     ownedHosts: merged.ownedHosts,
     ownedEntries: merged.ownedEntries,
     conflicts: merged.conflicts,

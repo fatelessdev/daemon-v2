@@ -2,80 +2,50 @@
  * Windows-specific retry logic for file operations.
  *
  * On Windows, A/V software can lock files for up to 60 seconds (e.g., Parity Bit9),
- * causing EPERM/EACCES errors. This module follows the graceful-fs pattern used by npm:
- * retry for up to 60 seconds using setTimeout to yield the scheduler.
+ * causing EPERM/EACCES/EBUSY errors. This module follows the graceful-fs pattern
+ * used by npm: retry for up to DAEMON_UPDATE_FILE_LOCK_RETRY_MS using
+ * setTimeout to yield the scheduler.
  *
  * Yielding is critical because busy-looping starves the A/V process of CPU,
  * preventing it from releasing the lock.
  */
 
-import { promises as fs } from 'fs';
+import { setTimeout as sleep } from 'timers/promises';
 
-import { logInfo, logWarn } from '@factory/logging';
-import { getErrorCode } from '@factory/utils/errors';
+import { DAEMON_UPDATE_FILE_LOCK_RETRY_MS } from '@factory/droid-sdk-core/protocol/daemon';
+import { logInfo } from '@factory/logging';
+import { isWindowsSharingViolation } from '@factory/utils/errors/errorCode';
 
-const MAX_RETRY_TIME_MS = 60000;
 const MAX_BACKOFF_MS = 100;
 const BACKOFF_INCREMENT_MS = 10;
 
 /**
- * Rename file with retry logic for Windows to handle transient A/V locks.
- * On non-Windows platforms, performs a direct rename without retry.
+ * Run a synchronous file operation, retrying it while Windows reports a file
+ * locked, for up to DAEMON_UPDATE_FILE_LOCK_RETRY_MS. The operation must
+ * leave the files as it found them whenever it throws a lock error.
  */
-export async function renameWithRetry(
-  oldPath: string,
-  newPath: string,
-  platform: string
-): Promise<void> {
-  if (platform !== 'windows') {
-    return fs.rename(oldPath, newPath);
-  }
-
+export async function retryWhileLocked(operation: () => void): Promise<void> {
   const start = Date.now();
-  let backoff = 0;
-
-  const attempt = async (): Promise<void> => {
+  for (let backoff = 0; ;) {
     try {
-      await fs.rename(oldPath, newPath);
+      operation();
+      return;
     } catch (error) {
-      const errorCode = getErrorCode(error);
-      const isRetryable = ['EPERM', 'EACCES', 'EBUSY'].includes(
-        errorCode ?? ''
-      );
-      const withinTimeout = Date.now() - start < MAX_RETRY_TIME_MS;
-
-      if (isRetryable && withinTimeout) {
-        try {
-          await fs.stat(newPath);
-          throw error;
-        } catch (statErr) {
-          if (getErrorCode(statErr) === 'ENOENT') {
-            // Target doesn't exist yet, safe to retry
-            logWarn('Retrying rename after transient error', {
-              cause: statErr,
-            });
-          } else {
-            throw error;
-          }
-        }
-
-        logInfo('Retrying Windows rename due to A/V lock', {
-          durationMs: Date.now() - start,
+      const durationMs = Date.now() - start;
+      if (
+        isWindowsSharingViolation(error) &&
+        durationMs < DAEMON_UPDATE_FILE_LOCK_RETRY_MS
+      ) {
+        logInfo('Retrying Windows file operation through a lock', {
+          durationMs,
           delay: backoff,
-          paths: [oldPath, newPath],
+          cause: error,
         });
-
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, backoff);
-        });
-        if (backoff < MAX_BACKOFF_MS) {
-          backoff += BACKOFF_INCREMENT_MS;
-        }
-        return attempt();
+        await sleep(backoff);
+        backoff = Math.min(backoff + BACKOFF_INCREMENT_MS, MAX_BACKOFF_MS);
+        continue;
       }
       throw error;
     }
-  };
-
-  return attempt();
+  }
 }

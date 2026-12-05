@@ -1,5 +1,8 @@
 import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { isSlackBotToolAvailable } from '../../utils/get-toolkit-status';
 import {
   SLACK_ARCHIVE_CODE_CHANNEL_LLM_TOOL_ID,
   SLACK_ARCHIVE_CODE_CHANNEL_TOOL_ID,
@@ -7,13 +10,11 @@ import {
   slackArchiveCodeChannelUpdateSchema,
   slackArchiveCodeChannelResultSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
-import { isSlackBotToolAvailable } from '../../utils/get-toolkit-status';
 
 export const slackArchiveCodeChannelTool = createTool({
   id: SLACK_ARCHIVE_CODE_CHANNEL_TOOL_ID,
   llmId: SLACK_ARCHIVE_CODE_CHANNEL_LLM_TOOL_ID,
+  backendOnly: true,
   uiGroupId: ToolUIGroupId.SlackArchiveCodeChannel,
   displayName: 'Archive Code Channel',
   description:

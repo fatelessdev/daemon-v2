@@ -8,6 +8,8 @@ import {
 import {
   DroidWorkingState,
   SessionTitleUpdateType,
+  toTurnState,
+  type DroidDisplayState,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 import { normalizeWorktreePath } from '@factory/runtime/git';
@@ -26,6 +28,7 @@ import {
   getRemoteDaemonMachineId,
   getSubagentRowLabel,
   hasConversation,
+  isDroidActive,
   isEmptyPreview,
   previewFromMessages,
   sameDroid,
@@ -73,14 +76,13 @@ interface DroidRecord {
   title: string;
   cwd: string;
   worktree: DroidWorktree | null;
-  workingState: DroidWorkingState;
+  workingState: DroidDisplayState;
   queuedCount: number;
   preview: DroidPreview;
   pullRequest: DroidPullRequest | null;
   mission: MissionV2SessionTagMetadata | null;
   lastActivityAt: number;
   firstMessage: string;
-  stopping: boolean;
   starting: boolean;
   startFailure: DroidStartFailure | null;
   /**
@@ -117,7 +119,7 @@ export class DroidsViewRegistry {
    */
   private readonly dropped = new Set<string>();
 
-  /** Droids past the Ready limit whose close is in flight. */
+  /** Droids whose close, with their subagents, is in flight. */
   private readonly closing = new Set<string>();
 
   private snapshot: readonly Droid[] = [];
@@ -358,9 +360,7 @@ export class DroidsViewRegistry {
    */
   private async remove(sessionId: string): Promise<void> {
     try {
-      await (this.host.isForegroundSession(sessionId)
-        ? this.closeSubagents(sessionId)
-        : this.closeWithSubagents(sessionId));
+      await this.closeWithSubagents(sessionId, true);
     } catch (error) {
       logWarn('[DroidsView] Could not close a removed droid', {
         sessionId,
@@ -434,19 +434,14 @@ export class DroidsViewRegistry {
     if (this.records.get(sessionId)?.startFailure) this.forget(sessionId);
   }
 
-  setStopping(sessionId: string, stopping: boolean): void {
-    const record = this.records.get(sessionId);
-    if (!record || record.stopping === stopping) return;
-    record.stopping = stopping;
-    this.schedulePublish(true);
+  /** The host owns whether a droid is stopping; it says when that changes. */
+  publishStopping(sessionId: string): void {
+    if (this.records.has(sessionId)) this.schedulePublish(true);
   }
 
-  isStopping(sessionId: string): boolean {
-    return this.records.get(sessionId)?.stopping === true;
-  }
-
-  isChild(sessionId: string): boolean {
-    return (this.records.get(sessionId)?.parentSessionId ?? null) !== null;
+  /** The droid that started a listed subagent; undefined for a top-level droid. */
+  getParentSessionId(sessionId: string): string | undefined {
+    return this.records.get(sessionId)?.parentSessionId ?? undefined;
   }
 
   /**
@@ -510,11 +505,17 @@ export class DroidsViewRegistry {
         )
           return;
         this.dropped.delete(sessionId);
+        // A droid already idle before the drop lost no work when its worker
+        // exited (for example, after a daemon restart), so its activity time
+        // stays.
+        const wasActive = isDroidActive(
+          record.workingState,
+          getPendingDroidPrompt(ssm, sessionId) ?? record.listedPrompt
+        );
         record.workingState = DroidWorkingState.Idle;
         record.listedPrompt = null;
         record.queuedCount = 0;
-        record.stopping = false;
-        record.lastActivityAt = this.now();
+        if (wasActive) record.lastActivityAt = this.now();
         ssm.permissionRequests.clearSessionPermissions(sessionId, {
           emitResolved: true,
         });
@@ -569,7 +570,6 @@ export class DroidsViewRegistry {
       mission: null,
       lastActivityAt: this.now(),
       firstMessage: '',
-      stopping: false,
       starting: false,
       startFailure: null,
       awaitingLoad: false,
@@ -588,6 +588,8 @@ export class DroidsViewRegistry {
     if (!manager || !store || !parentSessionId || !this.owns(parentSessionId)) {
       return false;
     }
+    // Unlisted under a droid being closed, so that leaving it closes it.
+    if (this.closing.has(parentSessionId)) return false;
     if (
       getDroidEligibility({ tags: store.getTags() }) ===
       DroidEligibility.Excluded
@@ -661,7 +663,7 @@ export class DroidsViewRegistry {
     }
     const workingState = awaitingLoad
       ? record.workingState
-      : manager.getDroidWorkingState();
+      : manager.getDisplayState();
     const read = previewFromMessages(store.iterateMessagesNewestFirst());
     // Until its session loads, a droid opened from the list has no messages
     // here, and keeps the preview the list showed.
@@ -704,7 +706,8 @@ export class DroidsViewRegistry {
       !isDeepStrictEqual(next.mission, record.mission) ||
       next.listedPrompt !== record.listedPrompt;
     if (!changed) return false;
-    const idle = (state: DroidWorkingState) => state === DroidWorkingState.Idle;
+    const idle = (state: DroidDisplayState) =>
+      toTurnState(state) === DroidWorkingState.Idle;
     if (idle(next.workingState) !== idle(record.workingState)) {
       record.lastActivityAt = this.now();
     }
@@ -738,19 +741,14 @@ export class DroidsViewRegistry {
         !this.closing.has(sessionId)
     );
     for (const sessionId of overflow) {
-      this.closing.add(sessionId);
       // A droid stays listed until its session is closed, so a failed close
       // is retried on a later publish.
-      void this.closeWithSubagents(sessionId)
-        .catch((error: unknown) => {
-          logWarn('[DroidsView] Could not close a droid past the Ready limit', {
-            sessionId,
-            cause: error,
-          });
-        })
-        .finally(() => {
-          this.closing.delete(sessionId);
+      void this.closeWithSubagents(sessionId).catch((error: unknown) => {
+        logWarn('[DroidsView] Could not close a droid past the Ready limit', {
+          sessionId,
+          cause: error,
         });
+      });
     }
     const changed =
       droids.length !== this.snapshot.length ||
@@ -763,14 +761,27 @@ export class DroidsViewRegistry {
 
   /**
    * Finished background subagents stay open after their result is delivered,
-   * so they are closed with the droid, leaf-first.
+   * so they are closed with the droid, leaf-first; the droid is closing all
+   * along, so a subagent put back on screen meanwhile is not listed under it.
+   * With `keepForeground`, a droid on screen once they closed stays open,
+   * and one the user left meanwhile, kept open as listed, is closed.
    */
-  private async closeWithSubagents(sessionId: string): Promise<void> {
+  private async closeWithSubagents(
+    sessionId: string,
+    keepForeground = false
+  ): Promise<void> {
     const record = this.records.get(sessionId);
     if (!record) return;
-    await this.closeSubagents(sessionId);
-    await this.host.closeSession(sessionId, record.machineId);
-    this.forget(sessionId);
+    this.closing.add(sessionId);
+    try {
+      await this.closeSubagents(sessionId);
+      if (!(keepForeground && this.host.isForegroundSession(sessionId))) {
+        await this.host.closeSession(sessionId, record.machineId);
+      }
+      this.forget(sessionId);
+    } finally {
+      this.closing.delete(sessionId);
+    }
   }
 
   private async closeSubagents(sessionId: string): Promise<void> {
@@ -814,7 +825,7 @@ export class DroidsViewRegistry {
         queuedCount: record.queuedCount,
         prompt,
         preview: record.preview,
-        stopping: record.stopping,
+        stopping: this.host.isDroidStopping(record.sessionId),
         starting: record.starting,
         startFailure: record.startFailure,
         lastActivityAt: record.lastActivityAt,

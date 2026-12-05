@@ -13,16 +13,23 @@ import { formatShellCommand } from '@factory/utils/git';
 import { escapeSystemTags } from '@factory/utils/messages';
 
 import { getCriteriaByScope } from '../agent-readiness/utils';
-import {
-  fetchCustomReadinessCriteria,
-  fetchPreviousReadinessReport,
-} from '../api/readiness';
+import { analyticsCommandNames } from '../tools/definitions/cli/constants';
+import { droidCommandToolNames } from '../tools/definitions/cli/droidCli';
 
 import type {
   CustomReadinessCriterionDefinition,
   FactoryAgentReadinessReport,
   ReadinessCriterionDefinition,
 } from '@factory/common/agentReadiness';
+
+const READINESS_STORE_TOOL = droidCommandToolNames(
+  analyticsCommandNames.readinessStore
+).llmId;
+// The backend serves this prompt to released droids whose catalog has only
+// the tool the command replaced. Keep it, with the readiness refresh's
+// enabledToolIds grant in the frontend's useRefreshReadinessReport, until no
+// supported CLI predates the readiness store command.
+const RETIRED_READINESS_STORE_TOOL = 'store_agent_readiness_report';
 
 function stringifyUntrustedSystemReminderData(value: unknown): string {
   const serialized = JSON.stringify(value, null, 2);
@@ -35,7 +42,10 @@ function stringifyUntrustedSystemReminderData(value: unknown): string {
 function generatePreviousReportSection(
   previousReport: FactoryAgentReadinessReport
 ): string {
-  const timestamp = formatTimeAgo(previousReport.createdAt);
+  const timestamp =
+    previousReport.createdAt == null
+      ? 'at an unknown time'
+      : formatTimeAgo(previousReport.createdAt);
   const commitInfo = escapeSystemTags(previousReport.commitHash || 'unknown');
 
   const localChangesInfo = [];
@@ -162,17 +172,17 @@ This is not the session's working directory. Treat ${promptRepoPath} as the repo
 
 interface BuildAgentReadinessPromptParams {
   repoUrl: string;
-  appBaseUrl: string;
+  appBaseUrl?: string;
   customInstructions?: string;
   airgapEnabled?: boolean;
   localReportPath?: string;
+  /** Caller-read prior report; this builder never fetches one itself. */
+  previousReport?: FactoryAgentReadinessReport | null;
   /**
-   * Org-defined custom criteria to evaluate alongside the built-ins. When
-   * omitted, they are fetched from the Factory API (CLI path); the backend
-   * passes them explicitly since it reads Firestore directly and has no API
-   * client config. Only enabled criteria that target `repoUrl` are used.
+   * Caller-supplied organization criteria. Only enabled criteria targeting
+   * `repoUrl` are used; this builder performs no data access.
    */
-  customCriteria?: CustomReadinessCriterionDefinition[];
+  customCriteria: CustomReadinessCriterionDefinition[];
   /** Set when the session's working directory is not inside the repository. */
   repoPath?: string;
 }
@@ -189,15 +199,13 @@ export async function buildAgentReadinessPrompt({
   airgapEnabled = false,
   localReportPath,
   customCriteria,
+  previousReport = null,
   repoPath,
 }: BuildAgentReadinessPromptParams): Promise<string> {
-  // Fetch previous report for this repo (if any)
-  const previousReport = await fetchPreviousReadinessReport(repoUrl, {
-    localReportPath,
-    skipRemote: airgapEnabled,
-  });
   const promptRepoUrl = escapeSystemTags(repoUrl);
-  const promptAppBaseUrl = escapeSystemTags(appBaseUrl);
+  const promptAppBaseUrl = appBaseUrl
+    ? escapeSystemTags(appBaseUrl)
+    : undefined;
   const promptLocalReportPath = localReportPath
     ? escapeSystemTags(localReportPath)
     : undefined;
@@ -206,9 +214,10 @@ export async function buildAgentReadinessPrompt({
     : undefined;
 
   // Org-defined custom criteria that target this repo join the built-ins
-  const resolvedCustomCriteria: ReadinessCriterionDefinition[] = (
-    customCriteria ?? (await fetchCustomReadinessCriteria())
-  ).filter((criterion) => isCustomCriterionAppliedToRepo(criterion, repoUrl));
+  const resolvedCustomCriteria: ReadinessCriterionDefinition[] =
+    customCriteria.filter((criterion) =>
+      isCustomCriterionAppliedToRepo(criterion, repoUrl)
+    );
 
   const repositoryCriteria: ReadinessCriterionDefinition[] = [
     ...getCriteriaByScope(ReadinessCriterionScope.Repository),
@@ -253,7 +262,9 @@ Example:
     ? promptLocalReportPath
       ? `Local report: ${promptLocalReportPath}`
       : ''
-    : `View the full report: ${promptAppBaseUrl}${buildReadinessReportPath(normalizeRepoUrl(repoUrl))}`;
+    : promptAppBaseUrl
+      ? `View the full report: ${promptAppBaseUrl}${buildReadinessReportPath(normalizeRepoUrl(repoUrl))}`
+      : '';
   const persistenceDestination = airgapEnabled
     ? `the local fallback file${promptLocalReportPath ? ` at ${promptLocalReportPath}` : ''}`
     : 'the Factory API, with repository-local fallback if it is unavailable';
@@ -261,7 +272,9 @@ Example:
     ? promptLocalReportPath
       ? 'The "Local report" path above must be output EXACTLY as shown (including case); do not modify it'
       : 'Do not include a Factory SaaS dashboard link'
-    : 'If the tool reports that it saved locally, replace the "View the full report" line with "Local report: <path>" using the exact path from the tool result, and do not include a Factory SaaS dashboard link. Otherwise, output the "View the full report" URL above EXACTLY as shown (including case)';
+    : promptAppBaseUrl
+      ? 'A result that stayed off Factory says so: uploaded: false with its reason and localPath, or, from the retired tool, a message saying the report was saved locally or not uploaded. Then say the report was not uploaded to Factory and replace the "View the full report" line with "Local report: <path>", using the exact path from the result (its localPath, or the path in its message), or with "This report was not uploaded to Factory." when it gives none; include no Factory SaaS dashboard link. Only a result that reports an upload (uploaded: true, or success: true with no local path) keeps the "View the full report" URL above, output EXACTLY as shown (including case)'
+      : 'No qualified report dashboard URL is configured. Do not invent a dashboard link. If the tool saves locally, output "Local report: <path>" using the exact path from its result';
   const localWriteAllowance =
     airgapEnabled && promptLocalReportPath
       ? `\nThe report tool may update only the local report artifact at ${promptLocalReportPath}; do not modify repository source or configuration.\n`
@@ -458,7 +471,7 @@ If ANY validation check fails, STOP and revise before proceeding.
      - **Level 5**: 80-100% pass rate
    • All signals are weighted equally regardless of which level category they belong to
 
-2. **Call the store_agent_readiness_report tool**
+2. **Call the ${READINESS_STORE_TOOL} tool** (${RETIRED_READINESS_STORE_TOOL} on Droid releases without it)
    • Use repoUrl: "${promptRepoUrl}"
    • Create a report object with all ${totalCriteriaCount} criterion IDs as keys
    • The tool schema is STRICT - it will reject reports with invented/missing keys
@@ -466,7 +479,7 @@ If ANY validation check fails, STOP and revise before proceeding.
    • Include the apps field for monorepos: provide a map of app paths to description objects
    • The tool schema defines the exact structure required
    • The tool will persist the evaluation to ${persistenceDestination}
-   • The upload can be declined by the user or disabled by settings. If the tool result says the report was not uploaded, do not call the tool again and follow the instructions in its message
+   • The upload can be declined by the user or disabled by settings. A result that was not uploaded says so: uploaded: false with the reason and the localPath the report was saved to (null, with localError, when saving failed too), or a message saying the report was saved locally or not uploaded. Do not call the tool again for this report
 
 3. **Provide a human-readable summary to the user**
    • After calling the tool, present a structured report in this EXACT format:

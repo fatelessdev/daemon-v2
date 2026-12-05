@@ -1,4 +1,12 @@
-import { loopCliTool } from '@factory/droid-core/tools/definitions';
+import {
+  droidCommandToolNames,
+  loopCommandNames,
+} from '@factory/droid-core/tools/definitions/cli';
+import {
+  COMPUTER_LOOP_LIFETIME_DAYS,
+  type CronRecord,
+  MachineType,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   LOOP_INTERVAL_POLICY,
   SYSTEM_NOTIFICATION_END,
@@ -13,6 +21,10 @@ import {
   isCronRepresentableIntervalMs,
 } from '@factory/utils/crons';
 
+import {
+  getCommandSession,
+  getCommandSessionId,
+} from '@/commands/_helpers/commandSession';
 import { LoopIntervalParseFailureReason } from '@/commands/enums';
 import {
   CommandContext,
@@ -20,14 +32,14 @@ import {
   DeferredPromptResolveContext,
   SlashCommand,
 } from '@/commands/types';
-import { getEnv } from '@/environment';
+import { canScheduleLoops, getDaemonMachineType } from '@/environment';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
-import { createSessionCron } from '@/services/crons/cronActions';
+import { cancelLoop, createSessionCron } from '@/services/crons/cronActions';
 import {
   formatCronRecord,
   formatCronRecordList,
+  formatLoopActionError,
 } from '@/services/crons/format';
 import { resolveDefaultLoopPrompt } from '@/services/crons/loopPrompt';
 import {
@@ -36,13 +48,13 @@ import {
   splitTrailingEveryInterval,
 } from '@/services/crons/loopSchedule';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsService';
+import { getRemoteCallMachineKind } from '@/services/droids-view/droidState';
+import { MachineKind } from '@/services/machines/enums';
+import { getMachineInventory } from '@/services/machines/MachineInventory';
 import { getSessionService } from '@/services/SessionService';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 
-import type { CronRecord } from '@factory/droid-sdk-core/protocol/daemon';
-
-const LOOP_TOOL = loopCliTool;
+const LOOP_CREATE_TOOL = droidCommandToolNames(loopCommandNames.create);
 const LOOP_COMMAND_METRIC = 'cron_loop_command_count';
 
 type LoopIntervalParseResult =
@@ -127,17 +139,16 @@ function isLoopControlSubcommand(subcommand: string | undefined): boolean {
   );
 }
 
-/**
- * Loop crons fire from the host daemon, whose idle timeouts on remote machines
- * let scheduled runs silently stop firing, so remote sessions cannot schedule
- * loops. Stop/status/list stay available to clean up existing loops.
- */
-function rejectRemoteLoopScheduling(
+/** Stop/status/list stay available so existing loops can be cleaned up. */
+function rejectUnschedulableLoop(
   context: DeferredPromptResolveContext
 ): boolean {
-  if (!getEnv().extras.remoteMachineId) return false;
-  logLoopCommand('rejected_remote');
-  addLoopMessage(context, getI18n().t('commands:loop.remoteUnavailable'));
+  if (canScheduleLoops()) return false;
+  logLoopCommand('rejected_ephemeral');
+  addLoopMessage(
+    context,
+    getI18n().t('commands:loop.workspaceSandboxUnavailable')
+  );
   return true;
 }
 
@@ -149,9 +160,9 @@ function hasNoLoopInterval(input: string): boolean {
 }
 
 function getCurrentSessionIdOrReport(
-  context: DeferredPromptResolveContext
+  context: DeferredPromptResolveContext & Pick<CommandContext, 'session'>
 ): string | null {
-  const sessionId = getSessionService().getCurrentSessionId();
+  const sessionId = getCommandSessionId(context);
   if (!sessionId) {
     addLoopMessage(context, getI18n().t('commands:loop.noActiveSession'));
     return null;
@@ -166,9 +177,15 @@ function getCurrentSessionIdOrReport(
 function getLoopSessionCwdOrReport(context: CommandContext): string | null {
   const { remoteDroid } = context;
   if (!remoteDroid) {
-    return (
-      getSessionService().getCurrentSessionCwd() ?? getAgentWorkingDirectory()
-    );
+    const cwd = getCommandSession(context).getResumeCwd();
+    if (!cwd) {
+      addLoopMessage(
+        context,
+        getI18n().t('commands:slashMessages.sessionCwdUnknown')
+      );
+      return null;
+    }
+    return cwd;
   }
   if (!remoteDroid.cwd) {
     addLoopMessage(
@@ -180,17 +197,6 @@ function getLoopSessionCwdOrReport(context: CommandContext): string | null {
     return null;
   }
   return remoteDroid.cwd;
-}
-
-function enableAndLoadLoopToolForSession(sessionId: string): void {
-  const sessionService = getSessionService();
-  const currentEnabled = sessionService.getEnabledToolIds();
-  if (!currentEnabled.includes(LOOP_TOOL.id)) {
-    sessionService.setEnabledToolIds([...currentEnabled, LOOP_TOOL.id]);
-  }
-  getDeferredToolsService().markLoadedBatch(sessionId, [
-    LOOP_TOOL.llmId ?? LOOP_TOOL.id,
-  ]);
 }
 
 function resolveLoopScheduleAndPrompt(input: string): {
@@ -213,22 +219,52 @@ function resolveLoopScheduleAndPrompt(input: string): {
   return { intervalMs: validatedInterval.intervalMs, prompt };
 }
 
+type LoopRemoteDroid =
+  | Pick<NonNullable<CommandContext['remoteDroid']>, 'machineId'>
+  | undefined;
+
+/**
+ * Whether a session's loops outlive it. A managed Computer's daemon keeps
+ * them, waking the computer and reopening the session for each run, until
+ * they are stopped or their lifetime ends; anywhere else they run only while
+ * the session is open.
+ */
+export function loopsOutliveSession(remoteDroid: LoopRemoteDroid): boolean {
+  if (!remoteDroid) return getDaemonMachineType() === MachineType.Computer;
+  return (
+    getRemoteCallMachineKind(
+      remoteDroid.machineId,
+      getMachineInventory().getState().machines
+    ) === MachineKind.DroidComputer
+  );
+}
+
 export function formatLoopScheduledMessage(cron: CronRecord): string {
+  const t = getI18n().t;
   const cadence = formatCronCadence(cron.schedule.expression);
   const nextRun = formatCronTime(cron.schedule.nextRunAt);
   const countdown = formatCronCountdown(cron.schedule.nextRunAt);
+  // Only a daemon that keeps the loop past the session gives it an expiry.
+  const lifetime =
+    cron.expiresAt !== undefined
+      ? t('commands:loop.scheduled.untilExpired', {
+          days: COMPUTER_LOOP_LIFETIME_DAYS,
+        })
+      : t('commands:loop.scheduled.whileOpen');
   if (!nextRun) {
-    return getI18n().t('commands:loop.scheduled.base', { cadence });
+    return t('commands:loop.scheduled.base', { cadence, lifetime });
   }
   if (countdown) {
-    return getI18n().t('commands:loop.scheduled.withCountdown', {
+    return t('commands:loop.scheduled.withCountdown', {
       cadence,
       countdown,
+      lifetime,
       nextRun,
     });
   }
-  return getI18n().t('commands:loop.scheduled.withNextRun', {
+  return t('commands:loop.scheduled.withNextRun', {
     cadence,
+    lifetime,
     nextRun,
   });
 }
@@ -236,10 +272,8 @@ export function formatLoopScheduledMessage(cron: CronRecord): string {
 function buildDynamicLoopSchedulingPrompt(request: string): string {
   const now = new Date();
   return [
-    'Call Loop exactly once with action "create" to schedule this session-scoped /loop request.',
-    'Pass a 5-field `cron` expression. Encode intervals as pure steps (for example "*/15 * * * *" or "0 */2 * * *"); Loop anchors pure steps to creation. Use explicit fields for a named wall-clock time, converted to UTC.',
+    `Call ${LOOP_CREATE_TOOL.llmId} exactly once to schedule this session-scoped /loop request.`,
     `Current time: ${now.toString()} (${now.toISOString()} UTC).`,
-    'Set `prompt` to the concise recurring work. Loop handles every run; never perform that work in this turn. It runs immediately by default; use runImmediately: false only if asked to wait.',
     'If cadence is ambiguous, choose one and state the assumption after the tool call.',
     `Request: ${escapeUserMessageSystemTags(request)}`,
   ].join('\n');
@@ -295,14 +329,14 @@ const resolveLoopDeferredPrompt = async (
     return { handled: false, shouldRunAgent: true };
   }
   logLoopCommand('invoked');
-  if (rejectRemoteLoopScheduling(context)) {
+  if (rejectUnschedulableLoop(context)) {
     return { handled: true, shouldRunAgent: false };
   }
   const sessionId = getCurrentSessionIdOrReport(context);
   if (!sessionId) {
     return { handled: true, shouldRunAgent: false };
   }
-  enableAndLoadLoopToolForSession(sessionId);
+  getSessionService().preloadDeferredTools(sessionId, [LOOP_CREATE_TOOL.id]);
   return {
     handled: true,
     shouldRunAgent: true,
@@ -334,51 +368,84 @@ export const loopCommand: SlashCommand = {
 
     if (
       !isLoopControlSubcommand(subcommand) &&
-      rejectRemoteLoopScheduling(context)
+      rejectUnschedulableLoop(context)
     ) {
       return { handled: true };
     }
 
     const sessionId = getCurrentSessionIdOrReport(context);
     if (!sessionId) return { handled: true };
-    enableAndLoadLoopToolForSession(sessionId);
 
     if (subcommand === 'stop') {
-      const controller =
-        await getTuiDaemonAdapter().getCronControllerForSession(sessionId);
-      const taskId = args[1];
-      if (taskId === 'all') {
-        const { crons } = await controller.listCrons({ sessionId });
-        await Promise.all(
-          crons.map((cron) =>
-            controller.deleteCron({ cronId: cron.id, sessionId })
-          )
+      try {
+        const controller =
+          await getTuiDaemonAdapter().getCronControllerForSession(sessionId);
+        const taskId = args[1];
+        const ids = taskId && taskId !== 'all' ? [taskId] : [];
+        if (!ids.length) {
+          const { crons, goal } = await controller.listCrons({ sessionId });
+          ids.push(...crons.map((cron) => cron.id));
+          // Every listed goal still owns live daemon state (including a spent
+          // goal whose final continuation is still queued), so a bare stop
+          // counts it alongside timers instead of silently leaving it running.
+          if (goal) {
+            ids.push(goal.id);
+          }
+          if (!taskId && ids.length > 1) {
+            logLoopCommand('stop_failed_validation');
+            addLoopMessage(context, getI18n().t('commands:loop.ambiguousStop'));
+            return { handled: true };
+          }
+        }
+        const results = await Promise.allSettled(
+          ids.map((id) => cancelLoop(controller, sessionId, id))
         );
-        logLoopCommand('stopped_all');
-      } else if (taskId) {
-        await controller.deleteCron({ cronId: taskId, sessionId });
-        logLoopCommand('stopped_one');
-      } else {
-        const { crons } = await controller.listCrons({ sessionId });
-        if (crons.length === 1) {
-          await controller.deleteCron({ cronId: crons[0].id, sessionId });
-          logLoopCommand('stopped_one');
-        } else {
-          logLoopCommand('stop_failed_validation');
-          addLoopMessage(context, getI18n().t('commands:loop.usage'));
+        const errors: string[] = [];
+        let stoppedAny = false;
+        for (const result of results) {
+          if (result.status === 'fulfilled') {
+            if (result.value) stoppedAny = true;
+          } else {
+            errors.push(formatLoopActionError(result.reason));
+          }
+        }
+        if (errors.length > 0) {
+          logLoopCommand('stop_failed');
+          const detail = [...new Set(errors)].join('\n');
+          addLoopMessage(
+            context,
+            stoppedAny
+              ? `${getI18n().t('commands:loop.stopped')}\n${detail}`
+              : detail
+          );
           return { handled: true };
         }
+        logLoopCommand(taskId === 'all' ? 'stopped_all' : 'stopped_one');
+        if (!stoppedAny) {
+          addLoopMessage(context, getI18n().t('commands:loop.notFound'));
+          return { handled: true };
+        }
+        addLoopMessage(context, getI18n().t('commands:loop.stopped'));
+      } catch (error) {
+        logLoopCommand('stop_failed');
+        addLoopMessage(context, formatLoopActionError(error));
       }
-      addLoopMessage(context, getI18n().t('commands:loop.stopped'));
       return { handled: true };
     }
 
     if (subcommand === 'status' || subcommand === 'list') {
-      const controller =
-        await getTuiDaemonAdapter().getCronControllerForSession(sessionId);
-      const { crons } = await controller.listCrons({ sessionId });
-      logLoopCommand(subcommand === 'status' ? 'statused' : 'listed');
-      addLoopMessage(context, formatCronRecordList(crons));
+      try {
+        const controller =
+          await getTuiDaemonAdapter().getCronControllerForSession(sessionId);
+        const { crons, goal } = await controller.listCrons({ sessionId });
+        logLoopCommand(subcommand === 'status' ? 'statused' : 'listed');
+        addLoopMessage(context, formatCronRecordList(crons, goal));
+      } catch (error) {
+        logLoopCommand(
+          subcommand === 'status' ? 'status_failed' : 'list_failed'
+        );
+        addLoopMessage(context, formatLoopActionError(error));
+      }
       return { handled: true };
     }
 
@@ -418,12 +485,19 @@ export const loopCommand: SlashCommand = {
     if (sessionCwd === null) {
       return { handled: true };
     }
-    const cron = await createSessionCron({
-      sessionId,
-      sessionCwd,
-      intervalMs,
-      prompt,
-    });
+    let cron: CronRecord;
+    try {
+      cron = await createSessionCron({
+        sessionId,
+        sessionCwd,
+        intervalMs,
+        prompt,
+      });
+    } catch (error) {
+      logLoopCommand('create_failed');
+      addLoopMessage(context, formatLoopActionError(error));
+      return { handled: true };
+    }
     logLoopCommand('created');
     addLoopMessage(
       context,

@@ -1,10 +1,17 @@
 import { taskOutputCliTool } from '@factory/droid-core/tools/definitions/cli';
 import { DaemonSpecificNotificationType } from '@factory/droid-sdk-core/protocol/daemon';
-import { SessionNotificationType } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  AgentTurnCompletionReason,
+  SessionNotificationType,
+} from '@factory/droid-sdk-core/protocol/droid';
 import {
   MessageContentBlockType,
   MessageRole,
   MessageVisibility,
+  SystemNoticeKind,
+  getSessionRename,
+  isSystemNotice,
+  isWorkstreamSetupMessage,
   type FactoryDroidMessage,
   type RuntimeContentBlock,
   type ToolResultBlock,
@@ -16,6 +23,7 @@ import {
   classifyScriptPresentationBlocks,
   cleanMessage,
   isScriptLifecycleToolName,
+  parseCompactionNoticeMessageId,
   toolResultDisplayText,
   type ScriptPresentationAdapter,
 } from '@factory/utils/messages';
@@ -25,18 +33,21 @@ import {
   splitTaskResultPreamble,
 } from '@factory/utils/session';
 
-import { SessionUpdateMetadataSchema } from '@/acp/protocol/schemas';
 import {
-  buildToolCallFields,
+  buildToolCallDescriptor,
+  buildToolInputItems,
   buildToolLocations,
-  buildToolInputContent,
-  buildToolResultContent,
+  buildToolResultItems,
   generateTaskOutputTitle,
   mapTodoPriority,
   mapTodoStatus,
   parseTodoParams,
 } from '@/acp/protocol/translator';
-import type { AcpSessionUpdate } from '@/acp/types';
+import type {
+  AcpAgentChunkKind,
+  AcpSessionUpdateEvent,
+  AcpToolCallContentItem,
+} from '@/acp/protocol/types';
 import {
   parseBackgroundTaskCompletionPrompt,
   parseTaskBackgroundLaunchSessionId,
@@ -44,7 +55,6 @@ import {
 import { TaskCompletionCategory } from '@/services/task-invocations/enums';
 import { generateUUID } from '@/utils/uuid';
 
-import type { ToolCallContent, ToolCallStatus } from '@agentclientprotocol/sdk';
 import type { DaemonSessionNotificationParams } from '@factory/droid-sdk-core/protocol/daemon';
 
 const TODO_WRITE_TOOL_NAME = 'TodoWrite';
@@ -68,19 +78,16 @@ function stripTaskResultPreamble(
 }
 
 interface ExecuteOutput {
-  terminalId?: string;
-  inputContent: ToolCallContent[];
+  terminalId: string;
+  inputContent: AcpToolCallContentItem[];
   output: string;
   exited: boolean;
 }
 
 interface SessionUpdateOptions {
-  terminalOutput?: boolean;
   getCwd?: () => string | undefined;
   /** The local subagent session a Task tool call runs, when one exists. */
   getSubagentSessionId?: (toolUseId: string) => string | undefined;
-  /** Show live user text, for sessions the client does not prompt itself. */
-  showLiveUserText?: boolean;
   /**
    * The Task that started a session, when this machine's ledger has it.
    * `local` is whether this agent can load the session.
@@ -99,17 +106,63 @@ interface SessionUpdateOptions {
   getTaskInvocationId?: (toolUseId: string) => string | undefined;
 }
 
-type AgentChunkKind = 'text' | 'thought';
+interface AgentChunk {
+  kind: AcpAgentChunkKind;
+  text: string;
+}
 
 /**
- * Zed's extension that links a tool call to the subagent session it runs.
- * Droid cannot know the client's entry indexes, so the preview starts at the
- * child's first entry and has no end index.
+ * One traversal of an assistant message. `held` keeps whitespace-only text
+ * of each kind for that kind's next visible text in the message. Each kind
+ * waits apart: a thought between two text blocks, shown or not, keeps the
+ * text's indentation.
  */
-function subagentSessionMeta(sessionId: string) {
-  return {
-    subagent_session_info: { session_id: sessionId, message_start_index: 0 },
-  };
+interface MessageTraversal {
+  id: string;
+  held: Record<AcpAgentChunkKind, string>;
+}
+
+/**
+ * The text and thinking blocks a message streamed. Provider block indexes also
+ * count blocks that never stream (tool calls, redacted thinking), so a gap in
+ * them means such a block sits between. Only blocks contiguous with the first
+ * one stream live; a block after a gap waits for the commit, which places it
+ * after the blocks before it. It is also the message's traversal, so its
+ * deltas and its commit hold whitespace in one place.
+ */
+interface StreamedMessage extends MessageTraversal {
+  firstBlockIndex: number;
+  blocks: AgentChunk[];
+}
+
+/** The text or thinking a content block shows as agent chunks, if any. */
+function agentChunkOf(block: RuntimeContentBlock): AgentChunk | undefined {
+  if (block.type === MessageContentBlockType.Text && block.text) {
+    return { kind: 'text', text: block.text };
+  }
+  if (
+    block.type === MessageContentBlockType.Thinking &&
+    !block.progressUpdate &&
+    block.thinking
+  ) {
+    return { kind: 'thought', text: block.thinking };
+  }
+  return undefined;
+}
+
+/**
+ * Whether committing this tool block sends the client an update it places in
+ * transcript order: a Script wrapper is never shown, a TodoWrite shows a plan
+ * only when its input parses, and every other tool call shows a card. A card
+ * the client already holds is not a reordering, so this errs toward retracting
+ * the streamed text, which only costs a replay.
+ */
+function isClientOrderedToolBlock(block: ToolUseBlock): boolean {
+  if (isScriptLifecycleToolName(block.name)) return false;
+  if (block.name === TODO_WRITE_TOOL_NAME) {
+    return parseTodoParams(block.input) !== undefined;
+  }
+  return true;
 }
 
 /** Output notifications contain bounded snapshots, not append-only chunks. */
@@ -151,11 +204,21 @@ const scriptPresentationAdapter: ScriptPresentationAdapter<
     block.type === MessageContentBlockType.ToolResult ? block : undefined,
   getToolResultContent: (result) => result.content,
   getToolResultIsError: (result) => result.isError,
+  getToolResultModelOnly: (result) => result.modelOnly,
   getToolResultUseId: (result) => result.toolUseId,
   getToolUse: (block) =>
     block.type === MessageContentBlockType.ToolUse ? block : undefined,
   getToolUseId: (toolUse) => toolUse.id,
   getToolUseName: (toolUse) => toolUse.name,
+  isUserTurn: (message) =>
+    message.role === MessageRole.User &&
+    message.content.some(
+      (block) => block.type === MessageContentBlockType.Text
+    ) &&
+    !message.content.some(
+      (block) => block.type === MessageContentBlockType.ToolResult
+    ),
+  isTranscriptEvent: (message) => getSessionRename(message) !== undefined,
 };
 
 function filterScriptWrappersForDisplay(
@@ -168,7 +231,9 @@ function filterScriptWrappersForDisplay(
   if (!classification.requiresFiltering) return messages;
 
   return messages.flatMap((message) => {
-    const content = message.content.filter(classification.shouldKeepBlock);
+    const content = message.content.filter((block) =>
+      classification.shouldKeepBlock(block)
+    );
     if (content.length === message.content.length) return [message];
     if (content.length === 0 && message.content.length > 0) return [];
     return [{ ...message, content }];
@@ -176,10 +241,14 @@ function filterScriptWrappersForDisplay(
 }
 
 /**
- * Translates one daemon session's transcript into ACP `session/update`
- * payloads. Live notifications and history replay share the same projection:
- * assistant messages announce their text, thinking, plan and tool calls, and
- * tool results complete the calls announced before them.
+ * Translates one daemon session's transcript into protocol-neutral ACP session
+ * update facts (`AcpSessionUpdateEvent`). Text and thinking stream live as
+ * they are generated. Committed messages and history replay share one
+ * projection: assistant messages announce their text, thinking, plan and tool
+ * calls, and tool results complete the calls announced before them.
+ *
+ * Wire-format policies (live user echo, Zed terminal `_meta`, JetBrains
+ * `rawOutput`, paragraph breaks) live in per-version encoders rather than here.
  */
 export class AcpSessionUpdateTranslator {
   /** Announced tool calls that still wait for their result, by tool use id. */
@@ -205,24 +274,27 @@ export class AcpSessionUpdateTranslator {
   private readonly settledBackgroundTasks = new Set<string>();
 
   /**
-   * The last text or thinking chunk sent since a tool call or user message.
-   * Clients append consecutive chunks of one kind into one block, so a new
-   * message's chunk needs a paragraph break to stay apart from the last one.
+   * Text and thinking streamed for messages neither committed nor retracted,
+   * by message id.
    */
-  private lastAgentChunk:
-    | { kind: AgentChunkKind; messageId: string | undefined }
-    | undefined;
+  private readonly streamedMessages = new Map<string, StreamedMessage>();
 
-  private readonly emit: (update: AcpSessionUpdate) => Promise<void>;
+  private readonly emit: (event: AcpSessionUpdateEvent) => Promise<void>;
+
+  private readonly options: SessionUpdateOptions;
 
   constructor(
-    emit: (update: AcpSessionUpdate) => Promise<void>,
-    private readonly options: SessionUpdateOptions = {}
+    emit: (event: AcpSessionUpdateEvent) => Promise<void>,
+    options: SessionUpdateOptions = {}
   ) {
     this.emit = emit;
+    this.options = options;
   }
 
   async replay(messages: FactoryDroidMessage[]): Promise<void> {
+    // A replay rebuilds the client's view, so what streamed before it is no
+    // longer on screen.
+    this.streamedMessages.clear();
     for (const message of filterScriptWrappersForDisplay(messages)) {
       this.replayedMessageIds.add(message.id);
       // Replay order is the conversation order the client renders.
@@ -252,9 +324,9 @@ export class AcpSessionUpdateTranslator {
       if (status === 'running') continue;
       this.settledBackgroundTasks.add(toolUseId);
       await this.send({
-        sessionUpdate: 'tool_call_update',
+        type: 'tool_call_result',
         toolCallId: toolUseId,
-        name: TOOL_LLM_ID_TASK,
+        toolName: TOOL_LLM_ID_TASK,
         status,
         // The launch text says the subagent is still running.
         content: [],
@@ -265,9 +337,23 @@ export class AcpSessionUpdateTranslator {
   async handleNotification(
     notification: DaemonSessionNotificationParams['notification']
   ): Promise<void> {
-    // ACP chunks cannot be retracted. CREATE_MESSAGE supplies the committed
-    // content, so provisional text and thinking stay private across retries.
-    if (notification.type === SessionNotificationType.TOOL_PROGRESS_UPDATE) {
+    if (
+      notification.type === SessionNotificationType.ASSISTANT_TEXT_DELTA ||
+      notification.type === SessionNotificationType.THINKING_TEXT_DELTA
+    ) {
+      await this.streamDelta(
+        notification.type === SessionNotificationType.ASSISTANT_TEXT_DELTA
+          ? 'text'
+          : 'thought',
+        notification
+      );
+    } else if (
+      notification.type === SessionNotificationType.ASSISTANT_MESSAGE_RETRACTED
+    ) {
+      await this.dropStreamedMessage(notification.messageId);
+    } else if (
+      notification.type === SessionNotificationType.TOOL_PROGRESS_UPDATE
+    ) {
       await this.updateExecuteOutput(notification);
     } else if (notification.type === SessionNotificationType.CREATE_MESSAGE) {
       if (this.replayedMessageIds.has(notification.message.id)) return;
@@ -291,7 +377,7 @@ export class AcpSessionUpdateTranslator {
       // A title change rewrites the session file, so it is also the latest
       // activity that session/list reports as updatedAt.
       await this.send({
-        sessionUpdate: 'session_info_update',
+        type: 'session_info',
         title: notification.title,
         updatedAt: new Date().toISOString(),
       });
@@ -306,6 +392,16 @@ export class AcpSessionUpdateTranslator {
       // A turn end keeps the last chunk: a background completion starts the
       // next turn without a visible user message between the answers.
       await this.settleFinishedBackgroundTasks({ replay: false });
+      // A cancelled response stays on screen as the user saw it: the next
+      // turn's in-memory history keeps it too. Any other message still
+      // uncommitted at turn end was abandoned, so the client drops it.
+      const cancelled =
+        notification.type === SessionNotificationType.AGENT_TURN_COMPLETED &&
+        notification.reason === AgentTurnCompletionReason.Cancelled;
+      for (const messageId of [...this.streamedMessages.keys()]) {
+        if (cancelled) this.streamedMessages.delete(messageId);
+        else await this.dropStreamedMessage(messageId);
+      }
     }
   }
 
@@ -313,23 +409,138 @@ export class AcpSessionUpdateTranslator {
     await this.sendAgentChunk('text', text, undefined);
   }
 
-  /** A chunk without a message id always starts a new message. */
-  private async sendAgentChunk(
-    kind: AgentChunkKind,
-    text: string,
-    messageId: string | undefined
+  private async streamDelta(
+    kind: AcpAgentChunkKind,
+    {
+      messageId,
+      blockIndex,
+      textDelta,
+    }: { messageId: string; blockIndex: number; textDelta: string }
   ): Promise<void> {
-    const previous = this.lastAgentChunk;
-    const separated =
-      previous?.kind === kind &&
-      (messageId === undefined || previous.messageId !== messageId);
-    this.lastAgentChunk = { kind, messageId };
+    // A replayed message is already on screen whole, and its deltas can still
+    // arrive after the history read that contained it.
+    if (!textDelta || this.replayedMessageIds.has(messageId)) return;
+    let streamed = this.streamedMessages.get(messageId);
+    if (!streamed) {
+      streamed = {
+        id: messageId,
+        held: { text: '', thought: '' },
+        firstBlockIndex: blockIndex,
+        blocks: [{ kind, text: textDelta }],
+      };
+      this.streamedMessages.set(messageId, streamed);
+    } else {
+      const { firstBlockIndex, blocks } = streamed;
+      const position = blockIndex - firstBlockIndex;
+      const block = blocks[position];
+      if (block) block.text += textDelta;
+      else if (position === blocks.length)
+        blocks.push({ kind, text: textDelta });
+      else return;
+    }
+    await this.sendAgentChunk(kind, textDelta, streamed);
+  }
+
+  private async dropStreamedMessage(messageId: string): Promise<void> {
+    if (this.streamedMessages.delete(messageId)) {
+      await this.send({ type: 'message_retracted', messageId });
+    }
+  }
+
+  /**
+   * What a message committed live already streamed: its leading text and
+   * thinking blocks in content order, and the whitespace still held for the
+   * next visible text. Deltas carry the provider's block index, which also
+   * counts blocks that the commit drops when empty, so streamed blocks pair
+   * with committed ones by order, not by index. A commit can also rewrite what
+   * streamed (canonical json-render specs, structured output, a fallback
+   * model's handoff); when a committed block does not extend its streamed
+   * text, the message is retracted and sent whole.
+   */
+  private async takeStreamedMessage(
+    message: FactoryDroidMessage
+  ): Promise<StreamedMessage | undefined> {
+    const streamed = this.streamedMessages.get(message.id);
+    if (!streamed) return undefined;
+    this.streamedMessages.delete(message.id);
+    // The client appends this message's chunks to its own text, so text that
+    // streamed before a block the commit renders first would read above it.
+    if (this.commitLeadsWithOrderedUpdate(message.content)) {
+      await this.send({ type: 'message_retracted', messageId: message.id });
+      return undefined;
+    }
+    const committed = message.content.flatMap(
+      (block) => agentChunkOf(block) ?? []
+    );
+    const { blocks } = streamed;
+    const extendsStream = blocks.every((block, index) => {
+      const match = committed[index];
+      if (match?.kind !== block.kind) return false;
+      // A suffix the commit added can only be appended at the end of the
+      // message, so any block but the last must match its streamed text
+      // exactly.
+      return index === blocks.length - 1
+        ? match.text.startsWith(block.text)
+        : match.text === block.text;
+    });
+    if (extendsStream) return streamed;
+    await this.send({ type: 'message_retracted', messageId: message.id });
+    return undefined;
+  }
+
+  /**
+   * Whether the commit shows a block the client renders in transcript order
+   * before the first streamed chunk. A tool card and a TodoWrite plan both
+   * do; Script wrappers and every block that carries no text for the client
+   * do not.
+   */
+  private commitLeadsWithOrderedUpdate(
+    content: FactoryDroidMessage['content']
+  ): boolean {
+    for (const block of content) {
+      // The first chunk is where this message's streamed text starts.
+      if (agentChunkOf(block)) return false;
+      if (
+        block.type === MessageContentBlockType.ToolUse &&
+        isClientOrderedToolBlock(block)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Clients that show each message id as its own entry render a chunk with
+   * no visible text as an empty message, so whitespace-only text goes out
+   * only as the prefix of the visible text after it.
+   */
+  private consumeVisibleChunkText(
+    kind: AcpAgentChunkKind,
+    text: string,
+    message?: MessageTraversal
+  ): string | undefined {
+    if (!text.trim()) {
+      if (message) message.held[kind] += text;
+      return undefined;
+    }
+    const prefix = message?.held[kind] ?? '';
+    if (message) message.held[kind] = '';
+    return prefix + text;
+  }
+
+  private async sendAgentChunk(
+    kind: AcpAgentChunkKind,
+    text: string,
+    message: MessageTraversal | undefined
+  ): Promise<void> {
+    const visible = this.consumeVisibleChunkText(kind, text, message);
+    if (visible === undefined) return;
     await this.send({
-      sessionUpdate:
-        kind === 'text' ? 'agent_message_chunk' : 'agent_thought_chunk',
-      content: { type: 'text', text: separated ? `\n\n${text}` : text },
-      // Clients such as JetBrains Air name a fork point by this id.
-      ...(messageId !== undefined && { messageId }),
+      type: 'agent_chunk',
+      kind,
+      text: visible,
+      ...(message && { messageId: message.id }),
     });
   }
 
@@ -342,10 +553,59 @@ export class AcpSessionUpdateTranslator {
       return;
     }
 
+    if (message.noticeKind === SystemNoticeKind.ReasoningEffortDisabled) {
+      const traversal: MessageTraversal = {
+        id: message.id,
+        held: { text: '', thought: '' },
+      };
+      for (const block of message.content) {
+        if (block.type !== MessageContentBlockType.Text) continue;
+        const visible = this.consumeVisibleChunkText(
+          'text',
+          block.text,
+          traversal
+        );
+        if (visible !== undefined) {
+          await this.send({
+            type: 'notice',
+            messageId: message.id,
+            text: visible,
+          });
+        }
+      }
+      return;
+    }
+
     if (message.role === MessageRole.Assistant) {
+      const streamed = replay
+        ? undefined
+        : await this.takeStreamedMessage(message);
+      // The commit continues the traversal its deltas started. It hands over
+      // the message whole, so whitespace still held when it ends has no
+      // visible text left to join.
+      const traversal: MessageTraversal = streamed ?? {
+        id: message.id,
+        held: { text: '', thought: '' },
+      };
+      let chunkIndex = 0;
       for (const block of message.content) {
         // Blocks must reach the client in transcript order.
-        await this.translateAssistantBlock(block, message.id, replay);
+        const chunk = agentChunkOf(block);
+        if (chunk) {
+          const sent = streamed?.blocks[chunkIndex++]?.text.length ?? 0;
+          const unsent = chunk.text.slice(sent);
+          if (unsent) {
+            await this.sendAgentChunk(chunk.kind, unsent, traversal);
+          }
+        } else if (
+          block.type === MessageContentBlockType.ToolUse &&
+          // Text after a tool card starts a block of its own; text after a
+          // tool use that shows no card continues the block before it.
+          (await this.announceToolCall(block, replay))
+        ) {
+          traversal.held.text = '';
+          traversal.held.thought = '';
+        }
       }
       return;
     }
@@ -362,58 +622,52 @@ export class AcpSessionUpdateTranslator {
       });
     }
 
-    if (toolResults.length > 0 || message.role !== MessageRole.User) return;
-    // The client shows a prompt it sent as its own entry, so the next agent
-    // message needs no separator.
-    this.lastAgentChunk = undefined;
-    // The client already shows the prompt it sent, so live user text is not
-    // echoed back unless the client did not send it; history replay restores
-    // it.
-    if (!replay && !this.options.showLiveUserText) return;
+    if (
+      toolResults.length > 0 ||
+      message.role !== MessageRole.User ||
+      isSystemNotice(message)
+    )
+      return;
+    // A compaction notice and a workstream's setup row are saved as user rows
+    // but are not prompts. The notice projected from a compaction record
+    // carries no systemNotice marker.
+    if (
+      parseCompactionNoticeMessageId(message.id) ||
+      isWorkstreamSetupMessage(message)
+    )
+      return;
+    const texts: string[] = [];
     for (const block of message.content) {
       if (block.type !== MessageContentBlockType.Text) continue;
       const visible = cleanMessage(block.text, { collapseWhitespace: false });
       // A subagent's prompt shows only the assignment its parent wrote.
       const text = extractTaskInvocationAssignment(visible)?.trim() ?? visible;
       if (!text) continue;
-      await this.send({
-        sessionUpdate: 'user_message_chunk',
-        content: { type: 'text', text },
-        messageId: message.id,
-      });
+      texts.push(text);
     }
+    await this.send({
+      type: 'user_message',
+      messageId: message.id,
+      texts,
+      replay,
+    });
   }
 
-  private async translateAssistantBlock(
-    block: RuntimeContentBlock,
-    messageId: string,
-    replay: boolean
-  ): Promise<void> {
-    if (block.type === MessageContentBlockType.Text) {
-      if (block.text) await this.sendAgentChunk('text', block.text, messageId);
-    } else if (block.type === MessageContentBlockType.Thinking) {
-      if (block.thinking) {
-        await this.sendAgentChunk('thought', block.thinking, messageId);
-      }
-    } else if (block.type === MessageContentBlockType.ToolUse) {
-      await this.announceToolCall(block, replay);
-    }
-  }
-
+  /** Whether the call was announced as a tool card. */
   private async announceToolCall(
     toolUse: ToolUseBlock,
     replay: boolean
-  ): Promise<void> {
-    const status: ToolCallStatus = replay ? 'completed' : 'pending';
+  ): Promise<boolean> {
+    const status = replay ? 'completed' : 'pending';
     // Script and WaitForScript are model-facing wrappers; ACP shows the nested
     // calls they run as their own tool cards instead.
-    if (isScriptLifecycleToolName(toolUse.name)) return;
+    if (isScriptLifecycleToolName(toolUse.name)) return false;
 
     if (toolUse.name === TODO_WRITE_TOOL_NAME) {
       const todos = parseTodoParams(toolUse.input);
       if (todos) {
         await this.send({
-          sessionUpdate: 'plan',
+          type: 'plan',
           entries: todos.map((todo) => ({
             content: todo.content,
             priority: mapTodoPriority(todo.priority),
@@ -421,35 +675,33 @@ export class AcpSessionUpdateTranslator {
           })),
         });
       }
-      return;
+      return false;
     }
 
-    if (this.openToolCalls.has(toolUse.id)) return;
+    if (this.openToolCalls.has(toolUse.id)) return false;
     this.openToolCalls.set(toolUse.id, toolUse.name);
-    const inputContent = buildToolInputContent(toolUse.name, toolUse.input);
+    const inputContent = buildToolInputItems(toolUse.name, toolUse.input);
     const executeOutput =
       toolUse.name === 'Execute' && toolUse.input.fireAndForget !== true
         ? {
-            terminalId: this.options.terminalOutput
-              ? generateUUID()
-              : undefined,
+            terminalId: generateUUID(),
             inputContent: inputContent ?? [],
             output: '',
             exited: false,
           }
         : undefined;
     if (executeOutput) this.executeOutputs.set(toolUse.id, executeOutput);
-    const terminalId = executeOutput?.terminalId;
     const cwd = this.options.getCwd?.();
-    const { _meta: sourceMeta, ...fields } = buildToolCallFields(
+    const descriptor = buildToolCallDescriptor(
       toolUse.name,
       toolUse.input,
       cwd
     );
     // A replayed call may have run in another directory than the session uses
     // now, so only its absolute paths are located.
-    if (replay)
-      fields.locations = buildToolLocations(toolUse.name, toolUse.input);
+    const locations = replay
+      ? buildToolLocations(toolUse.name, toolUse.input)
+      : descriptor.locations;
     const readTaskId =
       toolUse.name === taskOutputCliTool.llmId &&
       typeof toolUse.input.task_id === 'string'
@@ -458,9 +710,9 @@ export class AcpSessionUpdateTranslator {
     const readTask = readTaskId
       ? this.options.getTaskSession?.(readTaskId)
       : undefined;
-    if (readTask) {
-      fields.title = generateTaskOutputTitle(toolUse.input, readTask.title);
-    }
+    const title = readTask
+      ? generateTaskOutputTitle(toolUse.input, readTask.title)
+      : descriptor.title;
     const subagentSessionId =
       toolUse.name === TOOL_LLM_ID_TASK
         ? this.options.getSubagentSessionId?.(toolUse.id)
@@ -468,26 +720,25 @@ export class AcpSessionUpdateTranslator {
           ? readTaskId
           : undefined;
     await this.send({
-      sessionUpdate: 'tool_call',
+      type: 'tool_call',
       toolCallId: toolUse.id,
-      ...fields,
-      name: toolUse.name,
+      toolName: toolUse.name,
+      title,
+      kind: descriptor.kind,
       status,
+      locations,
       rawInput: toolUse.input,
-      content: terminalId ? [{ type: 'terminal', terminalId }] : inputContent,
-      ...((terminalId || sourceMeta || subagentSessionId) && {
-        _meta: {
-          ...sourceMeta,
-          ...(subagentSessionId && subagentSessionMeta(subagentSessionId)),
-          ...(terminalId && {
-            terminal_info: {
-              terminal_id: terminalId,
-              ...(cwd && { cwd }),
-            },
-          }),
+      inputContent,
+      ...(descriptor.source && { source: descriptor.source }),
+      ...(subagentSessionId && { subagentSessionId }),
+      ...(executeOutput && {
+        terminal: {
+          terminalId: executeOutput.terminalId,
+          ...(cwd && { cwd }),
         },
       }),
     });
+    return true;
   }
 
   /**
@@ -506,10 +757,10 @@ export class AcpSessionUpdateTranslator {
       return;
     }
     await this.send({
-      sessionUpdate: 'tool_call_update',
+      type: 'subagent_link',
       toolCallId: toolUseId,
-      name: toolName,
-      _meta: subagentSessionMeta(childSessionId),
+      toolName,
+      childSessionId,
     });
   }
 
@@ -526,42 +777,20 @@ export class AcpSessionUpdateTranslator {
     const exited = exitCode !== undefined || signal !== undefined;
     if (fullOutput !== undefined) output.output = fullOutput;
     output.exited = exited;
-    const terminalId = output.terminalId;
-    if (!terminalId) {
-      if (output.output === previous && !exited) return;
-      // ACP content replaces the prior content. Restate the tool input and the
-      // bounded output snapshot instead of sending append-only text deltas.
-      await this.send({
-        sessionUpdate: 'tool_call_update',
-        toolCallId: notification.toolUseId,
-        name: notification.toolName,
-        status: 'in_progress',
-        // JetBrains command cards read rawOutput, not text content.
-        rawOutput: output.output,
-        content: [
-          ...output.inputContent,
-          ...(buildToolResultContent('Execute', output.output) ?? []),
-        ],
-      });
-      return;
-    }
-    const data =
+    const snapshotChanged = output.output !== previous;
+    if (!snapshotChanged && !exited) return;
+    const delta =
       fullOutput === undefined ? '' : terminalOutputDelta(previous, fullOutput);
-    if (!data && !exited) return;
     await this.send({
-      sessionUpdate: 'tool_call_update',
+      type: 'execute_progress',
       toolCallId: notification.toolUseId,
-      name: notification.toolName,
-      _meta: {
-        ...(data && { terminal_output: { terminal_id: terminalId, data } }),
-        ...(exited && {
-          terminal_exit: {
-            terminal_id: terminalId,
-            ...(exitCode != null && { exit_code: exitCode }),
-            ...(signal && { signal }),
-          },
-        }),
-      },
+      toolName: notification.toolName,
+      terminalId: output.terminalId,
+      inputContent: output.inputContent,
+      output: output.output,
+      snapshotChanged,
+      ...(delta && { delta }),
+      ...(exited && { exit: { exitCode, signal } }),
     });
   }
 
@@ -580,7 +809,6 @@ export class AcpSessionUpdateTranslator {
 
     const output = this.executeOutputs.get(params.toolUseId);
     this.executeOutputs.delete(params.toolUseId);
-    const terminalId = output?.terminalId;
 
     const backgroundSessionId =
       toolName === TOOL_LLM_ID_TASK && !params.isError
@@ -589,58 +817,39 @@ export class AcpSessionUpdateTranslator {
     if (backgroundSessionId) {
       this.backgroundTasks.set(params.toolUseId, backgroundSessionId);
     }
-    // Keep the last snapshot when cancellation supplies no result text.
-    const text =
-      toolName === 'Execute' && !terminalId && !params.text
-        ? (output?.output ?? params.text)
-        : backgroundSessionId
-          ? TASK_BACKGROUND_LAUNCH_TEXT
-          : toolName === TOOL_LLM_ID_TASK
-            ? stripTaskResultPreamble(
-                params.text,
-                this.options.getSubagentSessionId?.(params.toolUseId)
-              )
-            : params.text;
-    const content = buildToolResultContent(toolName, text);
+    const text = backgroundSessionId
+      ? TASK_BACKGROUND_LAUNCH_TEXT
+      : toolName === TOOL_LLM_ID_TASK
+        ? stripTaskResultPreamble(
+            params.text,
+            this.options.getSubagentSessionId?.(params.toolUseId)
+          )
+        : params.text;
+    const content = buildToolResultItems(toolName, text);
     const finalTerminalOutput =
-      terminalId && !output.exited
+      output && !output.exited
         ? terminalOutputDelta(output.output, params.text)
         : '';
-    // Create/Edit results repeat the diff that the tool content already shows.
-    const omitRawOutput = toolName === 'Create' || toolName === 'Edit';
     await this.send({
-      sessionUpdate: 'tool_call_update',
+      type: 'tool_call_result',
       toolCallId: params.toolUseId,
-      name: toolName,
+      toolName,
       // A background Task runs on until its subagent reports back.
       status: backgroundSessionId
         ? 'in_progress'
         : params.isError
           ? 'failed'
           : 'completed',
-      ...(!omitRawOutput &&
-        !terminalId && {
-          rawOutput: toolName === 'Execute' ? text : { text },
-        }),
-      ...(terminalId
-        ? {
-            content: [
-              { type: 'terminal', terminalId },
-              ...(params.isError && output.exited ? (content ?? []) : []),
-            ],
-            ...(!output.exited && {
-              _meta: {
-                ...(finalTerminalOutput && {
-                  terminal_output: {
-                    terminal_id: terminalId,
-                    data: finalTerminalOutput,
-                  },
-                }),
-                terminal_exit: { terminal_id: terminalId },
-              },
-            }),
-          }
-        : content && { content }),
+      resultText: text,
+      ...(content && { content }),
+      ...(output && {
+        terminal: {
+          terminalId: output.terminalId,
+          exited: output.exited,
+          lastOutput: output.output,
+          ...(finalTerminalOutput && { finalOutput: finalTerminalOutput }),
+        },
+      }),
     });
   }
 
@@ -662,16 +871,17 @@ export class AcpSessionUpdateTranslator {
       this.backgroundTasks.delete(toolUseId);
       this.settledBackgroundTasks.delete(toolUseId);
       const { finalOutput } = completion;
+      const content = buildToolResultItems(TOOL_LLM_ID_TASK, finalOutput);
       await this.send({
-        sessionUpdate: 'tool_call_update',
+        type: 'tool_call_result',
         toolCallId: toolUseId,
-        name: TOOL_LLM_ID_TASK,
+        toolName: TOOL_LLM_ID_TASK,
         status:
           completion.category === TaskCompletionCategory.Completed
             ? 'completed'
             : 'failed',
-        rawOutput: { text: finalOutput },
-        content: buildToolResultContent(TOOL_LLM_ID_TASK, finalOutput),
+        resultText: finalOutput,
+        ...(content && { content }),
       });
     }
   }
@@ -679,18 +889,23 @@ export class AcpSessionUpdateTranslator {
   /**
    * A completion is delivered under its invocation's id. Without a ledger
    * entry, a call takes the subagent's oldest unreported launch, because a
-   * subagent runs one call at a time.
+   * subagent runs one call at a time. Only that fallback goes by the child:
+   * the prompt of a call launched again can name an earlier child of it.
    */
   private findBackgroundTask(
     childSessionId: string,
     messageId: string
   ): string | undefined {
     const launches = [...this.backgroundTasks]
-      .filter(([, sessionId]) => sessionId === childSessionId)
-      .map(([toolUseId]) => ({
+      .map(([toolUseId, sessionId]) => ({
         toolUseId,
+        sessionId,
         invocationId: this.options.getTaskInvocationId?.(toolUseId),
-      }));
+      }))
+      .filter(
+        ({ sessionId, invocationId }) =>
+          invocationId !== undefined || sessionId === childSessionId
+      );
     return (
       launches.find(
         ({ invocationId }) =>
@@ -700,27 +915,16 @@ export class AcpSessionUpdateTranslator {
     )?.toolUseId;
   }
 
-  private async send(update: AcpSessionUpdate): Promise<void> {
-    if (
-      update.sessionUpdate === 'tool_call' ||
-      update.sessionUpdate === 'user_message_chunk'
-    ) {
-      this.lastAgentChunk = undefined;
-    }
+  private async send(event: AcpSessionUpdateEvent): Promise<void> {
     try {
-      await this.emit(
-        update._meta
-          ? {
-              ...update,
-              _meta: SessionUpdateMetadataSchema.parse(update._meta),
-            }
-          : update
-      );
+      await this.emit(event);
     } catch (error) {
-      logWarn('[Daemon] ACP failed to send session update', {
-        cause: error,
-        type: update.sessionUpdate,
-      });
+      logWarn(
+        event.type === 'message_retracted'
+          ? '[Daemon] ACP failed to send message retraction'
+          : '[Daemon] ACP failed to send session update',
+        { cause: error, type: event.type }
+      );
     }
   }
 }

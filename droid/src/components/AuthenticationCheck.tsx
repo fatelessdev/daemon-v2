@@ -11,6 +11,7 @@ import {
 import { COLORS } from '@/components/chat/themedColors';
 import { CustomerDeploymentLogin } from '@/components/CustomerDeploymentLogin';
 import { DeploymentSelector } from '@/components/DeploymentSelector';
+import { DeviceCodePrompt } from '@/components/DeviceCodePrompt';
 import { Header } from '@/components/Header';
 import { getRuntimeAuthConfig } from '@/environment';
 import { useDoubleCtrlCExit } from '@/hooks/useDoubleCtrlCExit';
@@ -19,20 +20,18 @@ import { useMountEffect } from '@/hooks/useMountEffect';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey } from '@/keyboard/keyEventMatcher';
 import { assertAuthChangesAllowed } from '@/services/auth/deployment';
-import { exitWithCodeSync } from '@/utils/exitWithCode';
+import { exitByUser } from '@/utils/exitWithCode';
 import { openBrowser } from '@/utils/openBrowser';
 
 interface AuthenticationCheckProps {
   onAuthenticated: () => void | Promise<void>;
   width: number;
-  message?: string | null;
 }
 
 type OAuthFlowState = 'notStarted' | 'waitingForBrowser' | 'error';
 
 interface AuthResponseInfo {
   userCode: string;
-  verificationUri: string;
   verificationUriComplete: string;
 }
 
@@ -48,7 +47,6 @@ interface AuthState {
 export function AuthenticationCheck({
   onAuthenticated,
   width,
-  message,
 }: AuthenticationCheckProps) {
   const { t } = useTranslation();
   const customerOrigin = getCustomerPremOrigin(getRuntimeAuthConfig());
@@ -93,7 +91,6 @@ export function AuthenticationCheck({
             ...prev,
             authResponse: {
               userCode: status.userCode,
-              verificationUri: status.verificationUri,
               verificationUriComplete: status.verificationUriComplete,
             },
           }));
@@ -177,7 +174,7 @@ export function AuthenticationCheck({
         } else if (state.selectedOption === 2) {
           setChoosingDeployment(true);
         } else if (state.selectedOption === 3) {
-          exitWithCodeSync(0);
+          exitByUser(0);
         }
       }
     }
@@ -220,25 +217,17 @@ export function AuthenticationCheck({
         <DeploymentSelector onCancel={() => setChoosingDeployment(false)} />
       )}
       {customerOrigin && (
-        <>
-          {message && <Text color={COLORS.error}>{message}</Text>}
-          <CustomerDeploymentLogin
-            origin={customerOrigin}
-            onboarding
-            onClose={() => exitWithCodeSync(0)}
-            onSuccess={onAuthenticated}
-          />
-        </>
+        <CustomerDeploymentLogin
+          origin={customerOrigin}
+          onboarding
+          onClose={() => exitByUser(0)}
+          onSuccess={onAuthenticated}
+        />
       )}
       {!customerOrigin &&
         !choosingDeployment &&
         state.oauthFlowState === 'notStarted' && (
           <Box flexDirection="column" marginBottom={1}>
-            {message && (
-              <Box marginBottom={1}>
-                <Text color={COLORS.error}>{message}</Text>
-              </Box>
-            )}
             <Text>{t('common:login.pleaseLogin')}</Text>
             <Box marginTop={1} flexDirection="column">
               <Text
@@ -269,17 +258,10 @@ export function AuthenticationCheck({
         state.authResponse && (
           <Box flexDirection="column">
             <Box marginBottom={1}>
-              <Text>
-                {t('common:login.browserPrompt')}{' '}
-                <Text color={COLORS.primary} bold>
-                  {state.authResponse.verificationUri}
-                </Text>{' '}
-                {t('common:login.enterCode')}{' '}
-                <Text color={COLORS.primary} bold>
-                  {state.authResponse.userCode}
-                </Text>{' '}
-                {t('common:login.toComplete')}
-              </Text>
+              <DeviceCodePrompt
+                url={state.authResponse.verificationUriComplete}
+                userCode={state.authResponse.userCode}
+              />
             </Box>
 
             {state.pollingMessage && (

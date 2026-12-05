@@ -9,7 +9,7 @@ export function isUserVisibleCron(cron: Pick<CronRecord, 'status'>): boolean {
   return cron.status !== 'cancelled' && cron.status !== 'expired';
 }
 
-function isRunnableCron(cron: Pick<CronRecord, 'status'>): boolean {
+export function isRunnableCron(cron: Pick<CronRecord, 'status'>): boolean {
   return RUNNABLE_STATUSES.has(cron.status);
 }
 

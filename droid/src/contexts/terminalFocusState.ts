@@ -9,11 +9,18 @@
  */
 
 let currentTerminalFocusState = true;
+let lastFocusedAt: number | undefined;
 
 export function getTerminalFocusState(): boolean {
   return currentTerminalFocusState;
 }
 
+/** When the terminal last went from unfocused to focused, by `performance.now()`. */
+export function getTerminalFocusedAt(): number | undefined {
+  return lastFocusedAt;
+}
+
 export function setTerminalFocusState(focused: boolean): void {
+  if (focused && !currentTerminalFocusState) lastFocusedAt = performance.now();
   currentTerminalFocusState = focused;
 }

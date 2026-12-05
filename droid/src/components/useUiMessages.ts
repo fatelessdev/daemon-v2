@@ -6,8 +6,14 @@ import {
   mergeToolExecutionLifecyclePhase,
   settleToolExecutionLifecyclePhase,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { TOOL_LLM_ID_SCRIPT } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  isFailedHookResult,
+  MessageVisibility,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  parseAskUserReceiptMessageId,
+  TOOL_LLM_ID_SCRIPT,
+} from '@factory/droid-sdk-core/protocol/tools';
 import {
   isDirectCallUnavailableResult,
   isScriptLifecycleWrapper,
@@ -26,6 +32,7 @@ import {
   SPEC_APPROVAL_COMMENT_ID_SUFFIX,
   SPEC_APPROVAL_NOTIFICATION_ID_SUFFIX,
 } from '@/utils/constants';
+import { getHistoryMessageSourceId } from '@/utils/messageUtils';
 import {
   buildSpecApprovalMessage,
   getSpecApprovalComment,
@@ -44,7 +51,7 @@ function isHiddenToolExecution(toolExecution: ToolExecution): boolean {
     (!isPendingScript &&
       isScriptLifecycleWrapper(
         toolExecution.toolName,
-        toolExecution.isScriptOwned
+        toolExecution.scriptExecution !== undefined
       )) ||
     isDirectCallUnavailableResult(
       toolExecution.result,
@@ -124,6 +131,7 @@ function applyToolResultToExecution(
   msg: HistoryMessage
 ): void {
   toolExec.result = msg.content;
+  toolExec.images = msg.images;
   toolExec.status = msg.toolCallStatus ?? ToolCallStatus.Completed;
   toolExec.isError = toolExec.status === ToolCallStatus.Error;
   if (msg.toolExecutionPhase) {
@@ -192,6 +200,14 @@ function applyPendingToolProgressToExecution(
   }
 }
 
+/** A receipt shows nothing; the record that follows it shows the answers. */
+function isAskUserReceiptMessage(message: HistoryMessage): boolean {
+  return (
+    parseAskUserReceiptMessageId(getHistoryMessageSourceId(message)) !==
+    undefined
+  );
+}
+
 export function buildUiMessages(
   messages: HistoryMessage[]
 ): Array<HistoryMessage | ToolExecution> {
@@ -227,8 +243,11 @@ export function buildUiMessages(
         if (msg.toolBatchId) {
           existing.batchId = msg.toolBatchId;
         }
-        if (msg.isScriptOwned) {
-          existing.isScriptOwned = true;
+        if (msg.scriptExecution) {
+          existing.scriptExecution = msg.scriptExecution;
+        }
+        if (msg.scriptOracle) {
+          existing.scriptOracle = msg.scriptOracle;
         }
         if (msg.toolExecutionPhase !== undefined) {
           existing.executionPhase = mergeToolExecutionLifecyclePhase(
@@ -249,13 +268,13 @@ export function buildUiMessages(
           ...(msg.sourceMessageId && {
             sourceMessageId: msg.sourceMessageId,
           }),
-          ...(msg.sourceMessageStreaming && {
-            sourceMessageStreaming: true,
+          ...(msg.awaitsEarlierRows && {
+            awaitsEarlierRows: true,
           }),
           toolName: msg.toolName,
           toolInput,
-          isScriptOwned:
-            msg.isScriptOwned || existing?.isScriptOwned || undefined,
+          scriptExecution: msg.scriptExecution ?? existing?.scriptExecution,
+          scriptOracle: msg.scriptOracle ?? existing?.scriptOracle,
           status: msg.toolCallStatus || ToolCallStatus.Pending,
           turnId: msg.turnId || existing?.turnId,
           batchId: msg.toolBatchId || existing?.batchId,
@@ -338,7 +357,10 @@ export function buildUiMessages(
           }
         }
       }
-    } else if (msg.messageType === MessageType.ToolResult) {
+    } else if (
+      msg.messageType === MessageType.ToolResult ||
+      isAskUserReceiptMessage(msg)
+    ) {
       continue;
     } else {
       grouped.push(msg);
@@ -377,13 +399,16 @@ function isChatHiddenDiscoveryTool(tool: ToolExecution): boolean {
  * A hook row attached to a chat-hidden parent stays visible only when the
  * hook itself failed: a hook error is user-actionable (a failed PreToolUse
  * hook also errors its tool), whereas successful hook chatter on a hidden
- * discovery tool is noise.
+ * discovery tool is noise. The row's results decide once it has any; its
+ * status decides only before then.
  */
-function isFailedHookMessage(message: HistoryMessage): boolean {
-  if (message.hookStatus === HookExecutionStatus.Error) {
-    return true;
-  }
-  return Boolean(message.hookResults?.some((result) => result.exitCode !== 0));
+function isFailedHookMessage({
+  hookStatus,
+  hookResults = [],
+}: HistoryMessage): boolean {
+  return hookResults.length > 0
+    ? hookResults.some(isFailedHookResult)
+    : hookStatus === HookExecutionStatus.Error;
 }
 
 export function filterMainChatMessages(

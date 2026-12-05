@@ -1,42 +1,22 @@
 import { readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { readdir, readFile, stat as statPath } from 'node:fs/promises';
 
+import { parseProcStat, type ProcessTableEntry } from '@factory/runtime/host';
 import { promisePool } from '@factory/utils/promise';
 
 import type {
+  MountRecord,
   OpenFileStamp,
-  ProcessTableEntry,
   SchedulerSample,
 } from '@/perf-engine/types';
 
 /**
- * Linux procfs readers and parsers shared by the perf harness and the CLI's
- * process samplers.
+ * Linux procfs readers and parsers, shared across the CLI.
  *
  * This module owns mechanism only: enumerating and parsing `/proc`. Policy
  * (which failures invalidate a measurement, which are benign races) stays
  * with the callers.
  */
-
-/**
- * Parses ppid and pgrp from `/proc/<pid>/stat` content.
- *
- * The comm field may contain spaces and parentheses, so fields are located
- * relative to the last `)` rather than by splitting the whole line.
- */
-export function parseProcStat(content: string): ProcessTableEntry | undefined {
-  const commandEnd = content.lastIndexOf(')');
-  if (commandEnd === -1) return undefined;
-  const fieldsAfterCommand = content
-    .slice(commandEnd + 1)
-    .trim()
-    .split(/\s+/);
-  const ppid = Number(fieldsAfterCommand[1]);
-  const pgrp = Number(fieldsAfterCommand[2]);
-  if (!Number.isSafeInteger(ppid) || ppid < 0) return undefined;
-  if (!Number.isSafeInteger(pgrp) || pgrp < 0) return undefined;
-  return { ppid, pgrp };
-}
 
 /**
  * Parses `/proc/<pid>/schedstat`: time on CPU, time waiting on a runqueue,
@@ -76,6 +56,50 @@ export function parseProcStatProcessor(content: string): number | undefined {
   return Number.isSafeInteger(processor) && processor >= 0
     ? processor
     : undefined;
+}
+
+// The kernel delimits mountinfo fields with ASCII space; any other byte, CR
+// included, is data. A mount's source, between its type and super options,
+// can be empty. 9p prints three of its option values unescaped, so one
+// holding a space breaks its record, which then matches no shape here.
+const MOUNT_RECORD =
+  /^(\d+) (\d+) ([^ ]+) ([^ ]+) ([^ ]+) ([^ ]+)(?: [^ ]+)*? - ([^ ]+) [^ ]* ([^ ]+)$/;
+
+/** mountinfo writes space, tab, newline, and backslash as octal escapes. */
+function unescapeMountField(field: string): string {
+  return field.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+    String.fromCharCode(Number.parseInt(octal, 8))
+  );
+}
+
+/**
+ * Decodes one mountinfo record, without its LF; undefined for a line in any
+ * other shape.
+ */
+export function parseMountRecord(line: string): MountRecord | undefined {
+  const match = MOUNT_RECORD.exec(line);
+  if (match === null) return undefined;
+  const [
+    ,
+    id,
+    parent,
+    device,
+    root,
+    mountPoint,
+    options,
+    fstype,
+    superOptions,
+  ] = match;
+  return {
+    id,
+    parent,
+    device,
+    root: unescapeMountField(root),
+    mountPoint: unescapeMountField(mountPoint),
+    options: options.split(','),
+    fstype,
+    superOptions: superOptions.split(','),
+  };
 }
 
 /**
@@ -147,9 +171,8 @@ export function parseSwapPssKb(content: string): number | undefined {
 }
 
 /**
- * Parses resident set size from Linux `/proc/<pid>/status` content.
- *
- * Use only when the run-wide PSS probe selected degraded RSS accounting.
+ * Parses resident set size from Linux `/proc/<pid>/status` content:
+ * undefined when the task has no `VmRSS` line (no address space).
  */
 export function parseVmRssKb(content: string): number | undefined {
   const match = /^VmRSS:\s+(\d+)\s+kB\s*$/m.exec(content);
@@ -158,33 +181,39 @@ export function parseVmRssKb(content: string): number | undefined {
   return Number.isSafeInteger(value) ? value : undefined;
 }
 
+/** The pid of every process `/proc` lists; throws when it cannot be read. */
+export function listProcessIds(): number[] {
+  // Numeric names are process directories. Dirent decoding may lstat an
+  // unknown entry after it exits, failing the entire listing with ENOENT.
+  return readdirSync('/proc').flatMap((name) =>
+    /^\d+$/.test(name) ? [Number(name)] : []
+  );
+}
+
 /**
- * Captures parent and process-group relationships in one `/proc` pass.
+ * Captures the identity of `pids` (by default every live process) in one
+ * `/proc` pass.
  *
  * Throws when `/proc` itself cannot be enumerated. Individual entries that
- * vanish or refuse reads mid-scan are counted, not raised: on any live
- * system foreign processes exit constantly, and only pids inside the
- * measured tree are signal (those surface later as memory-read failures).
+ * vanish or refuse reads mid-scan are returned as their read errors, not
+ * raised: on any live system foreign processes exit constantly, and which
+ * failures matter is the caller's policy.
  */
-export function readProcessTable(): {
+export function readProcessTable(pids: readonly number[] = listProcessIds()): {
   table: Map<number, ProcessTableEntry>;
-  skippedEntries: number;
+  skippedErrors: unknown[];
 } {
   const table = new Map<number, ProcessTableEntry>();
-  let skippedEntries = 0;
-  const entries = readdirSync('/proc', { withFileTypes: true });
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+  const skippedErrors: unknown[] = [];
+  for (const pid of pids) {
     try {
-      const parsed = parseProcStat(
-        readFileSync(`/proc/${entry.name}/stat`, 'utf8')
-      );
-      if (parsed !== undefined) table.set(Number(entry.name), parsed);
-    } catch {
-      skippedEntries += 1;
+      const parsed = parseProcStat(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+      if (parsed !== undefined) table.set(pid, parsed);
+    } catch (error) {
+      skippedErrors.push(error);
     }
   }
-  return { table, skippedEntries };
+  return { table, skippedErrors };
 }
 
 /**
@@ -299,7 +328,7 @@ export async function readFilesOpenForWriting(
 }
 /**
  * True when any live process is a direct child of `rootPid` with the given
- * `/proc/<pid>/comm` name. Comm matching matters: a TUI spawns short-lived
+ * comm name. Comm matching matters: a TUI spawns short-lived
  * helpers (ripgrep indexing) well before its agent worker exists.
  */
 export function hasChildProcessNamed(rootPid: number, comm: string): boolean {
@@ -312,10 +341,10 @@ export function hasChildProcessNamed(rootPid: number, comm: string): boolean {
   for (const entry of entries) {
     if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
     try {
-      const stat = readFileSync(`/proc/${entry.name}/stat`, 'utf8');
-      if (parseProcStat(stat)?.ppid !== rootPid) continue;
-      const childComm = readFileSync(`/proc/${entry.name}/comm`, 'utf8');
-      if (childComm.trim() === comm) return true;
+      const parsed = parseProcStat(
+        readFileSync(`/proc/${entry.name}/stat`, 'utf8')
+      );
+      if (parsed?.ppid === rootPid && parsed.comm === comm) return true;
     } catch {
       // The process vanished between listing and read.
     }

@@ -25,6 +25,7 @@ import {
   findCommandWordIndex,
   hasCommandSubstitution,
   hasUnprovenCommandPrefix,
+  namedGrantSegments,
   segmentDefinesShellFunction,
   tokenizeRespectingQuotes,
 } from '../shell/commandExtraction';
@@ -36,14 +37,9 @@ import {
   resolveExecutableToken,
   wordHasUnprovenSpelling,
 } from '../shell/normalizeExecutableToken';
-import { splitCommands } from '../shell/splitCommands';
+import { extractRuntimeInvocations } from '../shell/runtimeInvocations';
 
-import type {
-  LoweredCommand,
-  LoweredInvocation,
-  LoweredSegment,
-  ShellLowering,
-} from './types';
+import type { LoweredCommand, LoweredInvocation, ShellLowering } from './types';
 
 /**
  * Whether the command contains a newline the shell would treat as syntax.
@@ -188,20 +184,17 @@ export class HandWrittenLowering implements ShellLowering {
     // below, so the wrapper itself stays visible to ask/block rules.
     const source = stripShellWrapper(command);
 
-    const segments: LoweredSegment[] = extractCommandSegments(source).map(
-      (segment) => {
-        const words = tokenizeRespectingQuotes(segment.raw);
-        return {
-          raw: segment.raw,
-          ...lowerInvocation(rawArgvFromWords(words)),
-          normalized: segment.normalized,
-          proven:
-            !segmentDefinesShellFunction(segment.raw) &&
-            !hasUnprovenCommandPrefix(words) &&
-            words.every((word) => !wordHasUnprovenSpelling(word)),
-        };
-      }
-    );
+    const segments = extractCommandSegments(source).map((segment) => {
+      const words = tokenizeRespectingQuotes(segment.raw);
+      return {
+        ...segment,
+        ...lowerInvocation(rawArgvFromWords(words)),
+        proven:
+          !segmentDefinesShellFunction(segment.raw) &&
+          !hasUnprovenCommandPrefix(words) &&
+          words.every((word) => !wordHasUnprovenSpelling(word)),
+      };
+    });
 
     const proven =
       !hasCommandSubstitution(source) &&
@@ -253,21 +246,17 @@ export class HandWrittenLowering implements ShellLowering {
       }
     }
 
-    const singleRuntimeCommand = splitCommands(command).length === 1;
-    const runtimeInvocations = extractExecutableInvocationsWithContext(
-      command,
-      {
-        dequoteArguments: false,
-        preserveExecutablePath: true,
-        runtimeOnly: true,
-      }
-    ).invocations.map(({ argv, hasUnprovenArgs }) => ({
+    const { argvs, homeExpansionIsKnown } = extractRuntimeInvocations(command);
+    const runtimeInvocations = argvs.map((argv) => ({
       ...lowerInvocation(argv),
-      homeExpansionIsKnown: singleRuntimeCommand && !hasUnprovenArgs,
+      homeExpansionIsKnown,
     }));
 
     return {
       segments,
+      grantSegments: proven
+        ? namedGrantSegments(segments)?.filter((s) => s.argv.length > 0)
+        : undefined,
       proven,
       invocations: [...invocationArgvs.values()],
       runtimeInvocations,

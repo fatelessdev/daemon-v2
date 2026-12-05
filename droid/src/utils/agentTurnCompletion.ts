@@ -15,13 +15,48 @@ import {
   LLMHostDurationLimitError,
 } from '@factory/droid-core/llms/errors';
 import {
+  AgentTurnCompletedNotificationSchema,
   AgentTurnCompletionReason,
+  AgentTurnStopReason,
   StructuredOutputErrorCode,
 } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  JsonRpcInternalErrorReason,
+  type InternalErrorData,
+} from '@factory/droid-sdk-core/protocol/shared';
+import { findErrorCause, isHostResourceErrno } from '@factory/utils/errors';
+
+import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
 
 const AGENT_TURN_COMPLETION_REASONS = new Set<string>(
   Object.values(AgentTurnCompletionReason)
 );
+
+const AGENT_TURN_STOP_REASONS = Object.values(AgentTurnStopReason);
+
+/**
+ * Whether `error` or a cause of it is a local resource failure: a refusal of
+ * new work on a full disk, or a system error like `ENOSPC` or `EDQUOT`.
+ */
+export function isHostResourceFailure(error: unknown): boolean {
+  return (
+    findErrorCause(
+      error,
+      (candidate) =>
+        candidate instanceof DiskAdmissionRefusedError ||
+        isHostResourceErrno(candidate)
+    ) !== undefined
+  );
+}
+
+/** Classifies local resource failures for the worker's structured RPC error. */
+export function getHostResourceErrorData(
+  error: unknown
+): InternalErrorData | undefined {
+  return isHostResourceFailure(error)
+    ? { reason: JsonRpcInternalErrorReason.HostResourcesExhausted }
+    : undefined;
+}
 
 /**
  * Whether a terminal reason represents the agent finishing its work rather
@@ -69,6 +104,28 @@ export function isFailedTurnCompletionReason(
   );
 }
 
+/** Failed turns a retry repeats until something outside the turn changes. */
+const UNRETRYABLE_TURN_FAILURES = new Set<AgentTurnCompletionReason>([
+  AgentTurnCompletionReason.ModelAuthenticationFailed,
+  AgentTurnCompletionReason.ModelUsageExhausted,
+  AgentTurnCompletionReason.ModelRequestRejected,
+  AgentTurnCompletionReason.NoApproverAvailable,
+  AgentTurnCompletionReason.HostResourcesExhausted,
+]);
+
+/**
+ * Whether whoever started a turn that failed for `reason` can help by
+ * sending it again: yes for an outage, a rate limit or an unclassified
+ * error; no for a failure that repeats until something outside the turn
+ * changes; undefined for a refused prompt, which depends on what refused it.
+ */
+export function isRetryableTurnFailure(
+  reason: AgentTurnCompletionReason
+): boolean | undefined {
+  if (reason === AgentTurnCompletionReason.PromptRejected) return undefined;
+  return !UNRETRYABLE_TURN_FAILURES.has(reason);
+}
+
 /** Classify what ended an agent turn without deciding caller retry policy. */
 export function classifyAgentTurnCompletionReason(
   rawError: unknown
@@ -82,6 +139,9 @@ export function classifyAgentTurnCompletionReason(
   // Wrapping restores the message-based parsing (leading "<status> " prefix,
   // timeout/DNS/firewall message patterns).
   const error = typeof rawError === 'string' ? new Error(rawError) : rawError;
+  if (isHostResourceFailure(error)) {
+    return AgentTurnCompletionReason.HostResourcesExhausted;
+  }
   if (error instanceof StructuredOutputError) {
     switch (error.code) {
       case StructuredOutputErrorCode.MissingStructuredOutput:
@@ -135,6 +195,7 @@ export function classifyAgentTurnCompletionReason(
     status === 401 ||
     status === 403 ||
     reason === ChatFailureReason.AuthError ||
+    reason === ChatFailureReason.MissingCredentials ||
     reason === ChatFailureReason.Forbidden ||
     isUpstreamAuthCredentialFailure(error)
   ) {
@@ -191,4 +252,40 @@ export function toKnownAgentTurnCompletionReason(
   return AGENT_TURN_COMPLETION_REASONS.has(reason)
     ? (reason as AgentTurnCompletionReason)
     : AgentTurnCompletionReason.Error;
+}
+
+/**
+ * Project a persisted stop reason into this protocol. An unfamiliar one is
+ * dropped: a stop reason only explains its reason, which stands on its own,
+ * and a value a newer binary wrote is unreadable to this one without being
+ * corrupt.
+ */
+export function projectAgentTurnStopReason(
+  stopReason: unknown
+): AgentTurnStopReason | undefined {
+  return AGENT_TURN_STOP_REASONS.find((known) => known === stopReason);
+}
+
+/**
+ * Project a persisted list of stopped Script calls into this protocol,
+ * through the field a turn's completion carries it in: the entries that
+ * field can read, or no call when there is none.
+ */
+export function projectStoppedScriptCalls(
+  stoppedScriptCalls: unknown
+): string[] | undefined {
+  return AgentTurnCompletedNotificationSchema.shape.stoppedScriptCalls.parse(
+    stoppedScriptCalls
+  );
+}
+
+/** Whether two endings name the same stopped Script calls, or both none. */
+export function isSameStoppedScriptCalls(
+  a: readonly string[] | undefined,
+  b: readonly string[] | undefined
+): boolean {
+  return (
+    a?.length === b?.length &&
+    (a ?? []).every((toolUseId, index) => toolUseId === b?.[index])
+  );
 }

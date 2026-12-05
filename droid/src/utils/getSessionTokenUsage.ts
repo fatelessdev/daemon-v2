@@ -8,10 +8,11 @@ import type { TokenUsage } from '@factory/common/session/settings';
 
 /**
  * A droid on another machine keeps its subagent rollup in that machine's
- * session files, so only the usage its daemon reports to the store counts;
- * before it reports any, the usage is empty rather than this machine's.
+ * session files, and `SessionService` reads only the main chat's, so for any
+ * other session only the usage its daemon reports to the store counts;
+ * before it reports any, the usage is empty rather than this session's.
  */
-function getRemoteSessionTokenUsage(sessionId: string): TokenUsage {
+function getStoredSessionTokenUsage(sessionId: string): TokenUsage {
   return normalizeTokenUsage(
     getTuiDaemonAdapter()
       .getSessionStateManager()
@@ -22,13 +23,18 @@ function getRemoteSessionTokenUsage(sessionId: string): TokenUsage {
 }
 
 /**
- * Read token usage from the SSM SessionStore for the current session.
+ * Read token usage from the SSM SessionStore for `targetSessionId`, or else
+ * the current session.
  */
-export function getSessionTokenUsage(): TokenUsage {
+export function getSessionTokenUsage(targetSessionId?: string): TokenUsage {
   const sessionService = getSessionService();
-  const sessionId = sessionService.getCurrentSessionId();
+  const currentSessionId = sessionService.getCurrentSessionId();
+  if (targetSessionId !== undefined && targetSessionId !== currentSessionId) {
+    return getStoredSessionTokenUsage(targetSessionId);
+  }
+  const sessionId = currentSessionId;
   if (sessionId && sessionService.isViewingRemoteSession()) {
-    return getRemoteSessionTokenUsage(sessionId);
+    return getStoredSessionTokenUsage(sessionId);
   }
   sessionService.refreshChildInclusiveTokenUsageFromDisk();
 

@@ -8,6 +8,8 @@ import * as Duration from 'effect/Duration';
 import * as Effect from 'effect/Effect';
 import * as Predicate from 'effect/Predicate';
 
+import { findErrorCause } from '@factory/utils/errors/errorCode';
+
 import { ProbeTimeout } from '@/entrypoints/doctor/errors';
 import type { ProbeFailure } from '@/entrypoints/doctor/types';
 
@@ -56,6 +58,15 @@ export function errorCode(error: unknown): string | undefined {
   return Predicate.hasProperty(error, 'code') && Predicate.isString(error.code)
     ? error.code
     : undefined;
+}
+
+/**
+ * The first error code on an error's `cause` chain, such as `ENOTFOUND` or
+ * a TLS code. A request row reports only this: a message can carry text a
+ * peer wrote, or a proxy URL's user name that a failed lookup read as a host.
+ */
+export function causeCode(error: unknown): string | undefined {
+  return errorCode(findErrorCause(error, (cause) => Boolean(errorCode(cause))));
 }
 
 /** Flatten an error and its `cause` chain into one readable message. */

@@ -99,3 +99,17 @@ export function cronExpressionToIntervalMs(expression: string): number | null {
   const gap = uniformGap(hourValues, 24);
   return gap === null ? null : gap * HOUR_MS;
 }
+
+/**
+ * Returns whether a cron expression is a pure relative step cadence.
+ *
+ * Use before re-anchoring model-provided cron syntax to loop creation.
+ */
+export function isRelativeCronStepExpression(expression: string): boolean {
+  const normalized = expression.trim().replace(/\s+/g, ' ');
+  return (
+    normalized === '* * * * *' ||
+    /^\*\/\d+ \* \* \* \*$/.test(normalized) ||
+    /^0 \*\/\d+ \* \* \*$/.test(normalized)
+  );
+}

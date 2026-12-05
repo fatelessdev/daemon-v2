@@ -1,4 +1,3 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
@@ -6,12 +5,7 @@ import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@facto
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarn } from '@factory/logging';
 import { getFactoryApiConfig } from '@factory/utils/api';
-import { getErrorCode } from '@factory/utils/errors';
 
-import { ConfigSyncClient } from './ConfigSyncClient';
-import { ConfigAccessIntent } from './enums';
-import { ConfigSyncError } from './errors';
-import { getConfigSyncFailure } from './utils';
 import {
   getFlag,
   subscribeFeatureFlagChanges,
@@ -19,6 +13,7 @@ import {
 import {
   bindCloudTransport,
   getCloudPrincipal,
+  pinLocalConsentInputs,
   waitForCloudOperation,
 } from '../cloudSync/CloudSyncAccess';
 import { SETTINGS_FILE_NAME } from '../constants';
@@ -27,36 +22,51 @@ import {
   isCloudItemPullEnabled,
   shouldPullCloudItems,
 } from '../SettingsResolver';
+import { ConfigSyncClient } from './ConfigSyncClient';
+import { ConfigAccessIntent } from './enums';
+import { ConfigSyncApiError, ConfigSyncError } from './errors';
+import { getConfigSyncFailure } from './utils';
 
-import type { ConfigAccess, ConfigAccessOptions } from './types';
 import type { SettingsChangedEvent } from '../types';
+import type { ConfigAccess, ConfigAccessOptions } from './types';
+import type { FactoryApiConfig } from '@factory/utils/api';
 
-function settingsFingerprint(file: string): string {
-  try {
-    const stat = fs.lstatSync(file);
-    if (!stat.isFile() || stat.isSymbolicLink())
-      throw new ConfigSyncError(
-        'Configuration consent requires a regular settings file',
-        ConfigSyncFailureReason.UnsafePath
-      );
-    return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(
-      ':'
-    );
-  } catch (error) {
-    if (getErrorCode(error) === 'ENOENT') return 'missing';
-    if (error instanceof ConfigSyncError) throw error;
-    throw new ConfigSyncError(
-      'Configuration consent could not be checked',
-      ConfigSyncFailureReason.StorageUnavailable
-    );
-  }
+function throwConfigCancellation(signal: AbortSignal): void {
+  if (
+    signal.aborted &&
+    (signal.reason instanceof ConfigSyncError ||
+      signal.reason instanceof ConfigSyncApiError)
+  )
+    throw signal.reason;
 }
 
-/** Independent admission for pull/activation and explicit publication, with no automatic writer. */
+export function assertConfigSyncLifetime(
+  signal: AbortSignal,
+  deadline: number
+): void {
+  throwConfigCancellation(signal);
+  if (signal.aborted || Date.now() >= deadline)
+    throw new ConfigSyncError(
+      'Configuration operation deadline expired',
+      ConfigSyncFailureReason.Expired
+    );
+}
+
+function assertPullIntent(intent: ConfigAccessIntent): void {
+  if (intent !== ConfigAccessIntent.Pull)
+    throw new ConfigSyncError(
+      'Pull authorization cannot be reused for publication',
+      ConfigSyncFailureReason.InvalidInput
+    );
+}
+
+/** A pull attempt may share one remote admission; other operations retain per-commit admission. */
 export async function openConfigSyncAccess(
   options: ConfigAccessOptions,
-  intent: ConfigAccessIntent
+  intent: ConfigAccessIntent,
+  authorizationScope: 'commit' | 'pull' = 'commit'
 ): Promise<ConfigAccess> {
+  if (authorizationScope === 'pull') assertPullIntent(intent);
   if (options.level !== 'user')
     throw new ConfigSyncError(
       'Cloud configuration sync supports user-level configurations only',
@@ -66,13 +76,29 @@ export async function openConfigSyncAccess(
   const controller = new AbortController();
   const signal = AbortSignal.any([options.signal, controller.signal]);
   const settingsFile = path.join(manager.getUserPath(), SETTINGS_FILE_NAME);
-  let consentFingerprint: string | undefined;
-  const assertCanCommit = () => {
-    if (signal.aborted || Date.now() >= options.deadline)
+  const consent = pinLocalConsentInputs(manager, {
+    admit: (file, stats, followed) => {
+      if (
+        stats.isFile() ||
+        (!followed && file !== settingsFile && stats.isSymbolicLink())
+      )
+        return;
       throw new ConfigSyncError(
-        'Configuration operation deadline expired',
-        ConfigSyncFailureReason.Expired
+        followed
+          ? 'Configuration consent requires a regular settings target'
+          : 'Configuration consent requires a regular settings file',
+        ConfigSyncFailureReason.UnsafePath
       );
+    },
+    unavailable: () =>
+      new ConfigSyncError(
+        'Configuration consent could not be checked',
+        ConfigSyncFailureReason.StorageUnavailable
+      ),
+  });
+  let consentFingerprint: string | undefined;
+  const assertLifetime = () => {
+    assertConfigSyncLifetime(signal, options.deadline);
     if (
       runtimeAuthConfig.airgapEnabled ||
       !getFlag(FactoryFeatureFlags.ConfigItemSync)
@@ -91,10 +117,13 @@ export async function openConfigSyncAccess(
         'Configuration policy scope changed or is unavailable',
         ConfigSyncFailureReason.SettingsUnavailable
       );
+  };
+  const assertCanCommit = () => {
+    assertLifetime();
     if (
       intent === ConfigAccessIntent.Pull &&
       consentFingerprint !== undefined &&
-      settingsFingerprint(settingsFile) !== consentFingerprint
+      consent.fingerprint() !== consentFingerprint
     )
       throw new ConfigSyncError(
         'Configuration settings changed; pull consent must be checked again',
@@ -147,61 +176,106 @@ export async function openConfigSyncAccess(
     );
   const assertAllowed = async () => {
     if (intent !== ConfigAccessIntent.Pull) return;
-    const before = settingsFingerprint(settingsFile);
-    const raw = await waitForCloudOperation(
-      manager.readUserSettingsJsonRaw(),
-      signal
-    );
-    manager.invalidateResolvedCache();
-    const resolved = await waitForCloudOperation(
-      manager.getResolvedSettings(),
-      signal
+    const { inputs, raw, resolved } = await consent.observe(
+      signal,
+      authorizationScope === 'pull' ? consentFingerprint : undefined
     );
     if (
       !shouldPullCloudItems(raw.cloudItemPull, resolved.general?.cloudItemPull)
-    )
-      throw new ConfigSyncError(
+    ) {
+      const failure = new ConfigSyncError(
         'Configuration pulls are disabled or consent changed',
         ConfigSyncFailureReason.ConsentRequired
       );
-    // Preference sync shares this file. A changed snapshot is not revoked
-    // consent: stop this attempt and reopen all admission checks on retry.
-    if (before !== settingsFingerprint(settingsFile))
+      if (authorizationScope === 'pull') controller.abort(failure);
+      throw failure;
+    }
+    // Never accept a consent snapshot that changed while it was being read.
+    if (inputs !== consent.fingerprint())
       throw new ConfigSyncError(
         'Configuration settings changed; pull consent must be checked again',
         ConfigSyncFailureReason.SettingsChanged
       );
-    consentFingerprint = before;
+    consentFingerprint = inputs;
   };
   await assertAllowed();
+  const invalidate = (cause: unknown): never => {
+    const failure = getConfigSyncFailure(cause);
+    const error =
+      cause instanceof ConfigSyncError || cause instanceof ConfigSyncApiError
+        ? cause
+        : failure.statusCode !== undefined
+          ? new ConfigSyncApiError(failure.statusCode)
+          : new ConfigSyncError(failure.message, failure.reason);
+    controller.abort(error);
+    throw error;
+  };
+  const authorize = async (requestConfig: FactoryApiConfig) => {
+    try {
+      const policy = await waitForCloudOperation(
+        getManagedSettings({ signal }, requestConfig, {
+          target: 'prem',
+        }),
+        signal
+      );
+      if (!policy.success)
+        throw new ConfigSyncError(
+          'Organization policy is unavailable',
+          ConfigSyncFailureReason.SettingsUnavailable
+        );
+      if (policy.configItemSyncEnabled !== true || policy.cmekEnabled === true)
+        throw new ConfigSyncError(
+          'Organization policy does not allow configuration sync',
+          ConfigSyncFailureReason.PolicyDenied
+        );
+    } catch (error) {
+      const failure = getConfigSyncFailure(error);
+      if (
+        authorizationScope === 'pull' &&
+        (failure.reason === ConfigSyncFailureReason.PolicyDenied ||
+          failure.reason === ConfigSyncFailureReason.AuthenticationRequired)
+      )
+        invalidate(error);
+      throw error;
+    }
+  };
   const transport = bindCloudTransport({
     apiConfig: config,
     authority,
     principal,
     runtimeAuthConfig,
     signal,
-    assertCanCommit,
+    assertCanCommit:
+      authorizationScope === 'pull' ? assertLifetime : assertCanCommit,
     assertAllowed,
+    ...(authorizationScope === 'pull' && {
+      operationIdentity: {
+        admit: authorize,
+        invalidate: (cause?: unknown) => {
+          invalidate(
+            cause ??
+              new ConfigSyncError(
+                'Configuration operation scope changed',
+                ConfigSyncFailureReason.ScopeChanged
+              )
+          );
+        },
+      },
+    }),
   });
   const beforeCommit = async () => {
-    await transport.assertCurrent();
-    const policy = await waitForCloudOperation(
-      getManagedSettings({ signal }, transport.requestConfig, {
-        target: 'prem',
-      }),
-      signal
-    );
-    if (!policy.success)
-      throw new ConfigSyncError(
-        'Organization policy is unavailable',
-        ConfigSyncFailureReason.SettingsUnavailable
-      );
-    if (policy.configItemSyncEnabled !== true || policy.cmekEnabled === true)
-      throw new ConfigSyncError(
-        'Organization policy does not allow configuration sync',
-        ConfigSyncFailureReason.PolicyDenied
-      );
-    await transport.assertCurrent();
+    try {
+      if (authorizationScope === 'commit') {
+        assertCanCommit();
+        await authorize(transport.requestConfig);
+      } else {
+        assertLifetime();
+      }
+      await transport.assertCurrent();
+    } catch (error) {
+      throwConfigCancellation(signal);
+      throw error;
+    }
     assertCanCommit();
   };
   await beforeCommit();
@@ -209,6 +283,12 @@ export async function openConfigSyncAccess(
   // Consent-file changes and non-user policy/authority changes still cancel in-flight work.
   const cancel = (reason?: unknown) => controller.abort(reason);
   const settingsChanged = (event?: SettingsChangedEvent) => {
+    if (authorizationScope === 'pull' && event?.level === SettingsLevel.User) {
+      // Pull's own hook/plugin activation may update settings.json. Recheck
+      // actual consent rather than treating every preference write as revocation.
+      void assertAllowed().catch(cancel);
+      return;
+    }
     try {
       assertCanCommit();
       if (event?.level !== SettingsLevel.User) cancel();
@@ -233,7 +313,13 @@ export async function openConfigSyncAccess(
       cwd: path.resolve(options.cwd),
       level: options.level,
     },
-    client: new ConfigSyncClient(transport.requestConfig, signal),
+    client: new ConfigSyncClient(
+      transport.requestConfig,
+      signal,
+      authorizationScope === 'pull'
+        ? (statusCode) => controller.abort(new ConfigSyncApiError(statusCode))
+        : undefined
+    ),
     guard: { beforeCommit, assertCanCommit, signal },
     close: () => {
       cancel();

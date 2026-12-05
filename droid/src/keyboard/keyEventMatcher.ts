@@ -86,6 +86,19 @@ export function isCtrlLetter(event: KeyEvent, letter: string): boolean {
   return isChar(event, letter, { ctrl: true, fold: true });
 }
 
+/**
+ * A paste, or a chord a composer answers by reading the clipboard (Ctrl+V,
+ * Cmd+V), so a surface showing a composer it hasn't focused can hand it on.
+ */
+export function isPasteKeyEvent(event: KeyEvent): boolean {
+  return (
+    event.kind === KeyEventKind.Paste ||
+    (event.kind === KeyEventKind.Character &&
+      (event.modifiers.ctrl || hasAltFamily(event.modifiers)) &&
+      isChar(event, 'v', { fold: true }))
+  );
+}
+
 /** Alt family + letter, case-folded, no Ctrl, no Shift. Global chords only. */
 export function isAltLetter(event: KeyEvent, letter: string): boolean {
   return isChar(event, letter, {

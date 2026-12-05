@@ -4,11 +4,11 @@ import { Box, Text } from 'ink';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import { peekDestination } from '@/agent/file-edit/utils';
 import { COLORS } from '@/components/chat/themedColors';
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { plainChar } from '@/keyboard/keyEventMatcher';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import type {
   FileCreation,
   FileRestoreSelection,
@@ -24,7 +24,7 @@ function formatBytes(bytes: number): string {
 interface FileRestoreMenuProps {
   /** Files available for restoration (edited files with previous content) */
   availableFiles: FileSnapshot[];
-  /** Files that were evicted and cannot be restored */
+  /** Files the rewind plan withholds, each with the reason it gives */
   evictedFiles: Array<{ filePath: string; reason: string }>;
   /** Files that were created and can be deleted on rewind */
   createdFiles: FileCreation[];
@@ -34,12 +34,24 @@ interface FileRestoreMenuProps {
   onCancel: () => void;
   /** Called to skip restoration but continue with rewind */
   onSkip: () => void;
-  /** Working directory for relative path display */
-  cwd?: string;
+  /** The working directory paths are shown relative to (see resolveRewindRoot) */
+  cwd: string;
+}
+
+/**
+ * The working directory as the entries rewind offers spell it: each entry is
+ * resolved the way a write decides its destination, so the directory is too.
+ * Its own path when it cannot be resolved, as it only shapes how paths show.
+ */
+export function resolveRewindRoot(cwd: string): Promise<string> {
+  return peekDestination(cwd).then(
+    ({ target }) => target,
+    () => cwd
+  );
 }
 
 interface FileItem {
-  type: 'available' | 'evicted' | 'created';
+  type: 'available' | 'withheld' | 'created';
   filePath: string;
   displayPath: string;
   snapshot?: FileSnapshot;
@@ -57,7 +69,7 @@ export function FileRestoreMenu({
   onConfirm,
   onCancel,
   onSkip,
-  cwd = getAgentWorkingDirectory(),
+  cwd,
 }: FileRestoreMenuProps) {
   const { t } = useTranslation();
   const [windowStart, setWindowStart] = useState(0);
@@ -73,16 +85,17 @@ export function FileRestoreMenu({
   // Build file items list
   const fileItems = useMemo((): FileItem[] => {
     const items: FileItem[] = [];
+    const displayPath = (filePath: string) => {
+      const relativePath = path.relative(cwd, filePath);
+      return relativePath.startsWith('..') ? filePath : relativePath;
+    };
 
     // Add available files first (to restore)
     for (const file of availableFiles) {
-      const relativePath = path.relative(cwd, file.filePath);
       items.push({
         type: 'available',
         filePath: file.filePath,
-        displayPath: relativePath.startsWith('..')
-          ? file.filePath
-          : relativePath,
+        displayPath: displayPath(file.filePath),
         snapshot: file,
         selected: selectedRestoreFiles.has(file.filePath),
       });
@@ -90,27 +103,20 @@ export function FileRestoreMenu({
 
     // Add created files (to delete)
     for (const file of createdFiles) {
-      const relativePath = path.relative(cwd, file.filePath);
       items.push({
         type: 'created',
         filePath: file.filePath,
-        displayPath: relativePath.startsWith('..')
-          ? file.filePath
-          : relativePath,
+        displayPath: displayPath(file.filePath),
         creation: file,
         selected: selectedDeleteFiles.has(file.filePath),
       });
     }
 
-    // Add evicted files (cannot restore)
     for (const file of evictedFiles) {
-      const relativePath = path.relative(cwd, file.filePath);
       items.push({
-        type: 'evicted',
+        type: 'withheld',
         filePath: file.filePath,
-        displayPath: relativePath.startsWith('..')
-          ? file.filePath
-          : relativePath,
+        displayPath: displayPath(file.filePath),
         reason: file.reason,
         selected: false,
       });
@@ -242,7 +248,7 @@ export function FileRestoreMenu({
   const selectedDeleteCount = selectedDeleteFiles.size;
   const totalAvailable = availableFiles.length;
   const totalCreated = createdFiles.length;
-  const totalEvicted = evictedFiles.length;
+  const totalWithheld = evictedFiles.length;
 
   // No files to show
   if (fileItems.length === 0) {
@@ -252,7 +258,9 @@ export function FileRestoreMenu({
           {t('common:fileRestoreMenu.noFileChanges')}
         </Text>
         <Box marginTop={1}>
-          <Text dimColor>{t('common:fileRestoreMenu.pressEscContinue')}</Text>
+          <Text color={COLORS.text.muted}>
+            {t('common:fileRestoreMenu.pressEscContinue')}
+          </Text>
         </Box>
       </MenuContainer>
     );
@@ -296,9 +304,9 @@ export function FileRestoreMenu({
             .
           </Text>
         )}
-        {totalEvicted > 0 && (
+        {totalWithheld > 0 && (
           <Text color={COLORS.warning}>
-            {t('common:fileRestoreMenu.evictedFiles', { count: totalEvicted })}
+            {t('common:fileRestoreMenu.evictedFiles', { count: totalWithheld })}
           </Text>
         )}
       </Box>
@@ -317,8 +325,11 @@ export function FileRestoreMenu({
                 <Text color={cursorColor}>{isCursor ? '> ' : '  '}</Text>
                 <Text color={cursorColor}>{checkMark} </Text>
                 <Text color={cursorColor}>{item.displayPath}</Text>
-                <Text dimColor> ({formatBytes(item.snapshot!.size)})</Text>
-                <Text color={COLORS.success} dimColor>
+                <Text color={COLORS.text.muted}>
+                  {' '}
+                  ({formatBytes(item.snapshot!.size)})
+                </Text>
+                <Text color={COLORS.success}>
                   {' '}
                   {t('common:fileRestoreMenu.restoreLabel')}
                 </Text>
@@ -335,7 +346,7 @@ export function FileRestoreMenu({
                 <Text color={cursorColor}>{isCursor ? '> ' : '  '}</Text>
                 <Text color={cursorColor}>{checkMark} </Text>
                 <Text color={cursorColor}>{item.displayPath}</Text>
-                <Text color={COLORS.error} dimColor>
+                <Text color={COLORS.error}>
                   {' '}
                   {t('common:fileRestoreMenu.deleteLabel')}
                 </Text>
@@ -343,24 +354,22 @@ export function FileRestoreMenu({
             );
           }
 
-          // Evicted file
           return (
             <Box key={item.filePath} flexDirection="row">
               <Text color={COLORS.text.muted}>{isCursor ? '> ' : '  '}</Text>
               <Text color={COLORS.text.muted} strikethrough>
                 {item.displayPath}
               </Text>
-              <Text color={COLORS.warning} dimColor>
-                {' '}
-                {t('common:fileRestoreMenu.unavailable')}
-              </Text>
+              <Text color={COLORS.warning}> ({item.reason})</Text>
             </Box>
           );
         })}
       </Box>
 
       <Box marginTop={1} flexDirection="column">
-        <Text dimColor>{t('common:fileRestoreMenu.pressApplyOrSkip')}</Text>
+        <Text color={COLORS.text.muted}>
+          {t('common:fileRestoreMenu.pressApplyOrSkip')}
+        </Text>
       </Box>
     </MenuContainer>
   );

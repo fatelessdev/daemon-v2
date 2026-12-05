@@ -5,6 +5,7 @@ import { parseUserModelSelection } from '@factory/utils/llm';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
+import { useMenuWheel } from '@/components/mouse/useMenuWheel';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { matchKeyboardChord } from '@/keyboard/keyboardChords';
 import { getTuiModelDisplayInfo } from '@/models/config';
@@ -22,6 +23,8 @@ interface InlineModelCyclePickerProps {
   currentModel: string;
   onSelect: (modelId: UserModelSelection) => void;
   onCancel: () => void;
+  /** Which of `availableModels` it lists; this machine's model access by default. */
+  isAllowed?: (modelId: string) => boolean;
 }
 
 function getVisibleCycleRows(
@@ -60,15 +63,18 @@ export function InlineModelCyclePicker({
   currentModel,
   onSelect,
   onCancel,
+  isAllowed,
 }: InlineModelCyclePickerProps) {
   const settingsService = getSettingsService();
 
   const allowedModels = useMemo(
     () =>
-      availableModels.filter(
-        (id) => settingsService.validateModelAccess(id).allowed
+      availableModels.filter((id) =>
+        isAllowed
+          ? isAllowed(id)
+          : settingsService.validateModelAccess(id).allowed
       ),
-    [availableModels, settingsService]
+    [availableModels, settingsService, isAllowed]
   );
 
   const currentIndex = allowedModels.indexOf(currentModel);
@@ -96,6 +102,8 @@ export function InlineModelCyclePicker({
     onCancel,
     enableCharKeys: false,
   });
+
+  useMenuWheel(allowedModels.length > 0);
 
   const maxLabelWidth = useMemo(
     () => Math.max(0, ...labeledModels.map(({ label }) => label.length)),

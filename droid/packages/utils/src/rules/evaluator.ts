@@ -10,6 +10,9 @@ import {
   type PermissionRule,
 } from '@factory/common/policy';
 
+import { segmentHasUnsafeOutputRedirect } from '../shell/commandExtraction';
+import { stripShellWrapper } from '../shell/commandParsing';
+import { extractExecutableInvocations } from '../shell/extractExecutableInvocations';
 import { compileRuleSources } from './engine';
 import {
   compileLegacyPolicy,
@@ -23,9 +26,6 @@ import {
   classifyRuntimeSafeguard,
   compileRuntimeSafeguards,
 } from './runtimeSafeguards';
-import { segmentHasUnsafeOutputRedirect } from '../shell/commandExtraction';
-import { stripShellWrapper } from '../shell/commandParsing';
-import { extractExecutableInvocations } from '../shell/extractExecutableInvocations';
 
 import type {
   CompiledLegacyPolicy,
@@ -306,7 +306,7 @@ export class CommandPolicyEvaluator {
     }
     const patterns = getLegacyAllowedPatterns(
       stripped,
-      policy.legacy.allowSet,
+      policy.legacy.allowlist,
       policy.neutralFilters
     );
     if (patterns !== undefined) {
@@ -441,7 +441,7 @@ export class CommandPolicyEvaluator {
         ? undefined
         : getLegacyAllowedPatterns(
             stripped,
-            policy.customAllowLegacy.allowSet,
+            policy.customAllowLegacy.allowlist,
             policy.neutralFilters
           );
     if (patterns !== undefined) {
@@ -464,6 +464,7 @@ export class CommandPolicyEvaluator {
   ) {
     if (
       !lowered.proven ||
+      lowered.grantSegments === undefined ||
       command.trim() !== stripped.trim() ||
       !policy.legacySources.some(({ rules }) => rules.length > 0)
     ) {
@@ -523,17 +524,13 @@ export class CommandPolicyEvaluator {
     invocationAllows: ReadonlyMap<string, InvocationAllowDecision>,
     matches?: MatchedPolicyDecision[]
   ): InvocationAllowDecision[] {
-    if (!lowered.proven) return [];
-
-    const relevant = lowered.segments.filter(
-      (segment) => segment.argv.length > 0 && segment.normalized !== null
-    );
-    if (relevant.length === 0) return [];
+    const relevant = lowered.grantSegments;
+    if (!relevant?.length) return [];
 
     const anchors = relevant.filter(
       (segment) =>
         !(
-          policy.neutralFilters.has(segment.normalized!) &&
+          policy.neutralFilters.has(segment.normalized) &&
           segment.argv[0] === segment.normalized &&
           !segmentHasUnsafeOutputRedirect(segment.raw)
         )
@@ -544,13 +541,11 @@ export class CommandPolicyEvaluator {
     const legacyPatterns = new Set<string>();
     for (const segment of targets) {
       const decision = invocationAllows.get(invocationKey(segment));
-      const legacyAllowed = policy.customAllowLegacy?.allowSet.has(
-        segment.normalized!
-      );
+      const legacyAllowed = policy.customAllowLegacy?.allowlist.covers(segment);
       if (!decision && !legacyAllowed) return [];
       if (!decision && SHELL_STATE_MUTATORS.has(segment.argv[0]!)) return [];
       if (decision) coverage.set(decision.ruleId, decision);
-      if (legacyAllowed) legacyPatterns.add(segment.normalized!);
+      if (legacyAllowed) legacyPatterns.add(segment.normalized);
     }
 
     const decisions = [...coverage.values()];

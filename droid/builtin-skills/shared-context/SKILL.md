@@ -97,7 +97,7 @@ droid space detach "$SPACE_ID"
 A workstream orchestrator gets a members-only space automatically on its first
 request, named after the workstream. The orchestrator and every agent it spawns on
 the same machine are attached to it and share its local copy. It is the
-workstream's shared folder: every agent in the workstream, including the
+workstream's Shared File Space: every agent in the workstream, including the
 orchestrator, can read and change the same documents, on every machine those
 agents run on, and a document one agent publishes is visible to all of them.
 The transcripts of the orchestrator and its agents are published to the space,
@@ -108,14 +108,35 @@ idle or done. A copy that ends with a paused or stopped line (type
 stops may be on a machine that's offline or asleep; ask that agent with
 SendMessage.
 
+#### Workstreams with a local Shared File Space
+
+When the Shared File Space notice says it is a local
+directory, the workstream runs on one machine and the folder is a plain
+directory there. Read and write it directly with your normal file tools and
+the shell, and skip the `droid space` steps in this skill: they are for spaces
+kept on the server. Comment threads on its documents are the exception:
+`droid space comment` takes the workstream id the notice names where a server
+space takes its space id. Other agents see a change as soon as it is written.
+To change a file another agent may also be changing, prefer Edit, which fails
+instead of overwriting their change, over rewriting the whole file. Any file
+type and size can go there. Transcripts aren't copied into it: the
+orchestrator's ListAgents gives each agent's transcript file on the machine,
+and other sessions ask the orchestrator, or the session that started them, for
+a path.
+
 ## Publish findings
 
 Outside a workstream, publish only with the user's authorization to write shared
 context; a request to read or use context is not permission to publish. A
-workstream's own shared folder needs no separate authorization: putting there
+workstream's own Shared File Space needs no separate authorization: putting there
 what other agents or the human will need is part of the work. Share durable,
 task-relevant findings suitable for the space's audience, with sources and any
 uncertainty. Keep secrets, private scratch work, and transient reasoning out.
+
+In a workstream, a file saved in your working directory is not in the shared
+folder until you put it there. Put each deliverable the human asked for, such
+as a report, PDF, spreadsheet, CSV, or archive, in the folder as soon as it is
+final, and name its folder path when you report it.
 
 Create a space only when the user has chosen its audience. Names are at most
 120 characters.
@@ -137,6 +158,12 @@ change while you work, and a document deleted and recreated at the same path
 has a new ID. Both commands update the copy after publishing; read it again
 after they return. If the result has `localCopyStale`, a concurrent sync kept
 the copy from updating; run `droid space sync "$SPACE_ID"` before reading it.
+If it also has `localCopyError`, the change was published but this machine's
+copy could not take it, and the error says why. For a text document it ends
+with the `doc get` command that reads the published version. An image or PDF
+arrives with a later sync, unless the error says the copy can't hold the path.
+A rejected change reports the copy the same way: read its `localCopyPath` as
+the latest version only when `localCopyStale` is absent.
 
 ```bash
 droid space doc edit "$SPACE_ID" notes/plan.md --old "- [ ] ship" --new "- [x] ship"
@@ -161,10 +188,15 @@ droid space doc write "$SPACE_ID" notes/architecture.md \
   put bodies in command-line arguments. Bodies must not exceed 256 KiB. Empty
   input is rejected with `empty_input` unless you pass `--allow-empty` on
   purpose.
-- `doc write --file` also publishes images and PDFs: PNG, JPEG, GIF, and WEBP
-  up to 10 MiB, PDF up to 25 MiB, recognized by their leading bytes. The path
-  must end with a matching extension (`.png`, `.jpg` or `.jpeg`, `.gif`,
-  `.webp`, `.pdf`), or the write fails with `file_extension_mismatch`. Their
+- `doc write --file` also publishes images, PDFs and ZIP archives: PNG, JPEG,
+  GIF, and WEBP up to 10 MiB, PDF up to 25 MiB, ZIP up to 50 MiB, recognized
+  by their leading bytes. The path must end with a matching extension (`.png`,
+  `.jpg` or `.jpeg`, `.gif`, `.webp`, `.pdf`, `.zip`), or the write fails
+  with `file_extension_mismatch`. To share any other file or a folder of
+  files, such as a build or a set of results, zip it and publish the `.zip`
+  rather than leaving it on your machine; its contents are never opened or
+  previewed. To use a ZIP's files, extract it to a directory outside the
+  copy, for example `unzip <copy> -d <temp dir>`, never in place. Their
   copies are the files themselves. `doc get` returns their metadata and
   `localCopyPath` instead of a body, and `doc edit` rejects them with
   `binary_document`. The Read tool views PNG and JPEG copies up to 5 MiB and

@@ -2,6 +2,7 @@ import {
   AutonomyLevel,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
+
 import { hasDecoupledInteractionSettings } from '../../deps';
 
 type InteractionSettings = {

@@ -2,12 +2,14 @@ import { SdkHttpError, UnauthorizedError } from '@modelcontextprotocol/client';
 
 import { McpAuthOutcome } from '@factory/droid-sdk-core/protocol/droid';
 import { HttpStatusCode, MetaError } from '@factory/logging/errors';
+import { findErrorCause } from '@factory/utils/errors';
 
 import type {
   ConnectedHttpClient,
   HttpClientTransport,
   OnAuthFlowCompleted,
 } from '@/mcp/clients/http/types';
+import { hasRefusalFallback } from '@/mcp/clients/protocolEraConnect';
 import {
   connectClientWithTimeout,
   createMcpClient,
@@ -17,7 +19,9 @@ import {
 } from '@/mcp/clients/shared';
 import type { McpConnectBudget } from '@/mcp/clients/shared';
 import { McpProbeTransport } from '@/mcp/enums';
+import { followSandboxedMcpRedirects } from '@/mcp/sandbox';
 import type { ILogger, McpEraPlan } from '@/mcp/types';
+import { mcpToolDispatchGuard } from '@/mcp/utils';
 import { getAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
 import type { McpOAuthDriver } from '@/services/mcp/oauth/core/driver';
 import { McpOAuthGuidanceError } from '@/services/mcp/oauth/core/errors';
@@ -71,29 +75,33 @@ function authCompletionFailureMessage(
   return 'Authentication failed';
 }
 
-// Granular reason code for telemetry: prefer the driver's specific OAuth reason
-// (registration_unsupported, configured_issuer_mismatch, authorization_timeout,
-// ...), falling back to the coarse cancelled/failed outcome.
-function oauthFailureReason(error: unknown, outcome: McpAuthOutcome): string {
-  if (
-    error instanceof McpOAuthGuidanceError &&
-    typeof error.metadata?.reason === 'string'
-  ) {
-    return error.metadata.reason;
-  }
-  return outcome === McpAuthOutcome.Cancelled ? 'cancelled' : 'failed';
-}
-
 export function createMcpOAuthFetch({
+  serverName,
   oauthDriver,
   onResponse,
 }: {
+  serverName: string;
   oauthDriver?: McpOAuthDriver;
   onResponse?: (requestUrl: URL, response: Response) => void;
 }): FetchLike {
   return async (input, init) => {
     const requestUrl = new URL(typeof input === 'string' ? input : input.href);
-    const fetchImpl = oauthDriver?.createFetch() ?? globalThis.fetch;
+    // Native fetch follows redirects internally. For an admitted tool call,
+    // use the existing per-hop owner so a later POST rechecks its authority.
+    const fetchImpl =
+      oauthDriver?.createFetch() ??
+      (mcpToolDispatchGuard.getStore()
+        ? followSandboxedMcpRedirects({
+            serverName,
+            baseUrl: requestUrl,
+            preserveUnsandboxedPolicy: true,
+            phases: {
+              request: 'tool call',
+              effective: 'tool call response',
+              redirect: 'tool call redirect',
+            },
+          })
+        : globalThis.fetch);
     const response = await fetchImpl(input, init);
     oauthDriver?.observeAuthorizationChallenge?.(response);
     onResponse?.(requestUrl, response);
@@ -274,7 +282,7 @@ export async function authenticateBeforeConnect({
     const outcome = authOutcomeFor(authError);
     logger?.warn('MCP OAuth flow failed', {
       name: serverName,
-      reason: oauthFailureReason(authError, outcome),
+      reason: McpOAuthGuidanceError.failureReason(authError, outcome),
       cause: authError,
     });
     onAuthFlowCompleted?.({
@@ -333,7 +341,7 @@ async function maybeAuthenticateAndReconnect<TResult>({
     const outcome = authOutcomeFor(authError);
     logger?.warn('MCP OAuth flow failed', {
       name: serverName,
-      reason: oauthFailureReason(authError, outcome),
+      reason: McpOAuthGuidanceError.failureReason(authError, outcome),
       cause: authError,
     });
     onAuthFlowCompleted?.({
@@ -417,7 +425,12 @@ export async function connectHttpClientWithOAuthDriver<
     McpProbeTransport.Http,
     connectTimeoutMs
   );
-  const client = createMcpClient({ clientInfo, plan, probeTimeoutMs });
+  const client = createMcpClient({
+    clientInfo,
+    plan,
+    probeTimeoutMs,
+    connectSessionAttempts: hasRefusalFallback(plan) ? 1 : undefined,
+  });
 
   try {
     await connectClientWithTimeout({
@@ -434,10 +447,16 @@ export async function connectHttpClientWithOAuthDriver<
     // mismatch, authorization timeout, ...) are not transient connect failures.
     // Surface their actionable guidance verbatim instead of collapsing it into
     // "Failed to connect to MCP server".
+    // The SDK wraps a failure of its protocol probe request in its own
+    // error, so guidance thrown while the probe sends arrives as a cause.
+    const guidance = findErrorCause(
+      error,
+      (cause) => cause instanceof McpOAuthGuidanceError
+    );
     const isTerminalError =
       isSandboxBlockedMcpError(error) ||
       isMcpServerConnectTimeoutError(error) ||
-      error instanceof McpOAuthGuidanceError;
+      Boolean(guidance);
 
     let oauthRetry: ConnectedHttpClient<TTransport> | null = null;
     try {
@@ -471,7 +490,7 @@ export async function connectHttpClientWithOAuthDriver<
     }
 
     if (isTerminalError) {
-      throw error;
+      throw guidance ?? error;
     }
 
     if (isAuthRequiredError(error) && oauthDriver) {

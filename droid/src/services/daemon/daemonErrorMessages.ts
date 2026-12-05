@@ -1,6 +1,9 @@
 import {
+  classifyRequestFailure,
   ConnectionClosedError,
   isRetryableCloseCode,
+  JsonRpcRequestError,
+  RequestFailureKind,
   RequestTimeoutError,
 } from '@factory/daemon-sdk';
 import {
@@ -8,8 +11,13 @@ import {
   ConnectionFailureReason,
 } from '@factory/daemon-sdk/session';
 import { isAuthenticationError } from '@factory/droid-core/llms/errors';
+import {
+  InternalErrorDataSchema,
+  JsonRpcInternalErrorReason,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { EnvironmentVariable } from '@factory/environment';
-import { assertNever } from '@factory/utils/errors';
+import { assertNever, findErrorCause } from '@factory/utils/errors';
+import { isDaemonSessionLimitRefusal } from '@factory/utils/session';
 
 import { getI18n } from '@/i18n';
 import {
@@ -17,6 +25,7 @@ import {
   invalidApiKeyMessage,
   notAuthenticatedMessage,
 } from '@/i18n/authMessages';
+import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
 import { FailedSendState } from '@/services/daemon/enums';
 import {
   MachineKind,
@@ -142,10 +151,57 @@ export function getMachineReadinessErrorMessage(
   }
 }
 
+/** The daemon's own reason for failing a request, sanitized for the terminal. */
+function getDaemonErrorReason(message: string): string {
+  return sanitizeTerminalDisplayText(message, { stripSgr: true }).trim();
+}
+
+/**
+ * Whether the daemon refused a request for a reason written for the user,
+ * such as a checkout being removed or the daemon being at its session limit.
+ * A refusal lasts only as long as its cause.
+ */
+export function isDaemonRefusal(error: unknown): error is JsonRpcRequestError {
+  return (
+    error instanceof JsonRpcRequestError &&
+    (classifyRequestFailure(error).kind === RequestFailureKind.Conflict ||
+      isDaemonSessionLimitRefusal(error))
+  );
+}
+
+/**
+ * The host's own diagnosis of a request it lacked the resources for, or ''
+ * when the failure is something else. A full disk's refusal says which disk is
+ * full and what to do about it. A session this process hosts is refused by the
+ * error itself; a daemon's failure arrives as an RPC error whose reason also
+ * covers other host failures, such as a read-only filesystem, whose own
+ * message it shows.
+ */
+export function getHostResourceFailureMessage(error: unknown): string {
+  const refusal = findErrorCause(
+    error,
+    (cause) => cause instanceof DiskAdmissionRefusedError
+  );
+  if (refusal instanceof DiskAdmissionRefusedError) {
+    return getDaemonErrorReason(refusal.message);
+  }
+  return error instanceof JsonRpcRequestError &&
+    InternalErrorDataSchema.safeParse(error.error.data).data?.reason ===
+      JsonRpcInternalErrorReason.HostResourcesExhausted
+    ? getDaemonErrorReason(error.error.message)
+    : '';
+}
+
 export function getSessionCreationErrorMessage(error: unknown): string {
   if (error instanceof MachineReadinessError) {
     return getMachineReadinessErrorMessage(error);
   }
+  const refusal = isDaemonRefusal(error)
+    ? getDaemonErrorReason(error.error.message)
+    : '';
+  if (refusal) return refusal;
+  const hostResources = getHostResourceFailureMessage(error);
+  if (hostResources) return hostResources;
   return (
     getAuthenticationFailureMessage(error) ??
     getDaemonUnavailableMessage(error) ??
@@ -156,6 +212,23 @@ export function getSessionCreationErrorMessage(error: unknown): string {
   );
 }
 
+/** Why a settings change did not land, such as the organization's model policy. */
+export function getSettingsUpdateErrorMessage(error: unknown): string {
+  if (error instanceof MachineReadinessError) {
+    return getMachineReadinessErrorMessage(error);
+  }
+  const refusal =
+    error instanceof JsonRpcRequestError
+      ? getDaemonErrorReason(error.error.message)
+      : '';
+  if (refusal) return refusal;
+  return (
+    getAuthenticationFailureMessage(error) ??
+    getDaemonUnavailableMessage(error) ??
+    appMessage('settingsUpdateFailed', "Couldn't change the session settings.")
+  );
+}
+
 export function getMessageSendErrorMessage(
   error: unknown,
   state = FailedSendState.Unconfirmed
@@ -163,6 +236,11 @@ export function getMessageSendErrorMessage(
   if (error instanceof MachineReadinessError) {
     return getMachineReadinessErrorMessage(error);
   }
+  // The daemon turned the message away, so its own sentence is the reason.
+  const refusal = isDaemonSessionLimitRefusal(error)
+    ? getDaemonErrorReason(error.error.message)
+    : '';
+  if (refusal) return refusal;
   // A timeout alone does not show the link dropped: the daemon may be slow.
   if (error instanceof RequestTimeoutError) {
     switch (state) {

@@ -1,4 +1,5 @@
 import {
+  canMemberToggleMcpServer,
   McpServerType,
   type McpServerStatusInfo,
   type McpToolInfo,
@@ -65,6 +66,7 @@ export function buildServerListFromDaemon(
       authStatus,
       source: server.source,
       isManaged: server.isManaged,
+      memberCanToggle: canMemberToggleMcpServer(server),
       blockedByPolicy: server.blockedByPolicy,
       hasAuthTokens: server.hasAuthTokens,
       requiresAuth: server.requiresAuth,

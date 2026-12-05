@@ -14,10 +14,10 @@
  */
 
 import {
+  createContextKey,
   trace,
   context as otelContext,
   isSpanContextValid,
-  propagation,
   ROOT_CONTEXT,
   SpanStatusCode,
 } from '@opentelemetry/api';
@@ -25,8 +25,16 @@ import { W3CTraceContextPropagator } from '@opentelemetry/core';
 
 import { TraceContextMeta } from '@factory/droid-sdk-core/protocol/shared';
 import { toError } from '@factory/utils/errors';
+import { getOmittedMessage, scrubError } from '@factory/utils/secretScrubber';
 
-import { SpanAttribute, SpanName } from './enums';
+import {
+  SpanAttribute,
+  SpanName,
+  type ComputerListPhase,
+  type ComputerReadPhase,
+  type DaemonRpcPhase,
+  type SessionLoadPhase,
+} from './enums';
 
 import type { BaseOtelTracingClient } from './BaseOtelTracingClient';
 import type {
@@ -38,6 +46,13 @@ import type { Span, Context, Attributes, Link } from '@opentelemetry/api';
 
 // Use a dedicated propagator instance instead of relying on global propagator
 const w3cPropagator = new W3CTraceContextPropagator();
+
+// Process-local context key for ambient span attributes set via
+// `OtelTracing.runWithAmbientAttributes`. Kept separate from W3C baggage so
+// inbound `baggage` headers on HTTP requests cannot pollute span attributes.
+const AMBIENT_ATTRIBUTES_CONTEXT_KEY = createContextKey(
+  'factory.otel.ambient_attributes'
+);
 
 // Store the client on globalThis so it survives webpack module duplication.
 // In Next.js, each route bundle gets its own copy of module-level statics,
@@ -156,20 +171,20 @@ export class OtelTracing {
   }
 
   /**
-   * Run `fn` with a set of ambient span attributes attached to the
-   * active OTel context via baggage. Every span subsequently created
-   * via {@link OtelTracing.trace} inside `fn` (or its async
-   * descendants) automatically inherits these attributes — so e.g.
-   * stamping `factory.org.id` once at the API middleware boundary
-   * makes it queryable on every child span without each handler
-   * re-stamping it.
+   * Run `fn` with a set of ambient span attributes attached to a process-local
+   * OTel context key. Every span subsequently created via
+   * {@link OtelTracing.trace} or {@link OtelTracing.recordCompletedSpan} inside
+   * `fn` (or its async descendants) automatically inherits these attributes —
+   * so e.g. stamping `factory.org.id` once at the API middleware boundary
+   * makes it queryable on every child span without each handler re-stamping
+   * it.
    *
-   * Explicit attributes passed to `trace()` win on key collision.
+   * Explicit attributes passed to `trace()` / `recordCompletedSpan()` win on
+   * key collision.
    *
-   * Baggage propagation note: `OtelTracing.injectContext` only
-   * propagates `traceparent`/`tracestate` (not the `baggage` header),
-   * so these stay process-local and never leak across service
-   * boundaries.
+   * Stored on a private context key rather than W3C baggage so inbound
+   * `baggage` headers cannot inject untrusted attributes and local ambient
+   * attributes never leak across service boundaries.
    */
   static runWithAmbientAttributes<T>(
     attributes: Attributes,
@@ -178,33 +193,33 @@ export class OtelTracing {
     // Stamp the currently-active span too (typically the auto-
     // instrumented HTTP server span) so the request's root span
     // carries the dimensions even though OTel auto-instrumentation
-    // doesn't read baggage on its own.
+    // doesn't read our process-local context key on its own.
     OtelTracing.setActiveSpanAttributes(attributes);
 
     const ctx = otelContext.active();
-    const existing = propagation.getBaggage(ctx);
-    const builder = existing ?? propagation.createBaggage();
-    let next = builder;
+    const existing = OtelTracing.getAmbientAttributes(ctx);
+    const next: Record<string, string> = { ...existing };
     for (const [key, value] of Object.entries(attributes)) {
       if (value === undefined || value === null) continue;
-      next = next.setEntry(key, { value: String(value) });
+      next[key] = String(value);
     }
-    const newCtx = propagation.setBaggage(ctx, next);
+    const newCtx = ctx.setValue(AMBIENT_ATTRIBUTES_CONTEXT_KEY, next);
     return otelContext.with(newCtx, fn);
   }
 
   /**
-   * Read baggage entries from `ctx` and return them as a flat
-   * `Attributes` object suitable for span creation. Values are
-   * strings (OTel baggage type). Returns an empty object if no
-   * baggage is set.
+   * Read process-local ambient attributes from `ctx` and return them as a flat
+   * string map suitable for span creation. Returns an empty object if none are
+   * set.
    */
-  private static getAmbientAttributes(ctx: Context): Attributes {
-    const baggage = propagation.getBaggage(ctx);
-    if (!baggage) return {};
-    const attrs: Attributes = {};
-    for (const [key, entry] of baggage.getAllEntries()) {
-      attrs[key] = entry.value;
+  private static getAmbientAttributes(ctx: Context): Record<string, string> {
+    const raw = ctx.getValue(AMBIENT_ATTRIBUTES_CONTEXT_KEY);
+    if (!raw || typeof raw !== 'object') return {};
+    const attrs: Record<string, string> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      if (typeof value === 'string') {
+        attrs[key] = value;
+      }
     }
     return attrs;
   }
@@ -229,12 +244,11 @@ export class OtelTracing {
   }
 
   /**
-   * Start a new span (internal use only)
-   * Use trace() instead for automatic cleanup
-   *
-   * @internal
+   * Starts a live span on the process client, or null when tracing is not
+   * initialized. The caller owns ending it; prefer trace(), which ends the
+   * span with its callback, unless the caller's own lifecycle must end it.
    */
-  private static startSpan(
+  static startSpan(
     name: SpanName,
     {
       parentContext,
@@ -261,7 +275,9 @@ export class OtelTracing {
   /**
    * Run a function within a span context (supports both sync and async)
    * The span will be automatically ended when the function completes
-   * Errors are caught, recorded to span, and rethrown
+   * Errors are caught, recorded to span, and rethrown. An error whose message
+   * telemetry omits (`getOmittedMessage`) is recorded as a log record renders
+   * it: its type and frames, with the replacement as its message
    *
    * The callback receives the span and its context. Use the context for nested
    * traces in browsers where async context propagation doesn't work.
@@ -331,8 +347,8 @@ export class OtelTracing {
       ...(links !== undefined ? { links } : {}),
     });
     if (!span) {
-      // OTEL not initialized, still run the function with a dummy span
-      // This ensures code doesn't break when OTEL is disabled
+      // Without a span the callback still runs inside the parent it was
+      // given, so logs inside it keep the caller's trace id.
       // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- partial dummy span for when OTEL is disabled; full Span interface cannot be implemented without the SDK
       const dummySpan = {
         addEvent: () => {},
@@ -340,7 +356,9 @@ export class OtelTracing {
         setStatus: () => {},
         recordException: () => {},
       } as unknown as Span;
-      return fn(dummySpan, activeContext);
+      return otelContext.with(activeContext, () =>
+        fn(dummySpan, activeContext)
+      );
     }
 
     // Create context with span and run callback within it
@@ -348,19 +366,35 @@ export class OtelTracing {
     const spanContext = trace.setSpan(activeContext, span);
 
     const finishSpan = (error?: unknown) => {
-      if (error && !isExpectedError?.(error)) {
-        if (sanitizeErrors) {
+      try {
+        if (error && !isExpectedError?.(error)) {
+          // Mark the span failed before the fallible conversion below: when
+          // that conversion throws, the exported span must still read as an
+          // error, not as an unset one indistinguishable from success.
           span.setStatus({ code: SpanStatusCode.ERROR });
-        } else {
-          const err = toError(error);
-          span.recordException(err);
-          span.setStatus({
-            code: SpanStatusCode.ERROR,
-            message: err.message,
-          });
+          if (!sanitizeErrors) {
+            const caught = toError(error);
+            // A span omits the same message a log record does.
+            const err =
+              getOmittedMessage(caught) === undefined
+                ? caught
+                : scrubError(caught, { redactTelemetryContent: true });
+            span.recordException(err);
+            span.setStatus({
+              code: SpanStatusCode.ERROR,
+              message: err.message,
+            });
+          }
         }
+      } catch {
+        // Recording an error can itself throw (toError stringifies the
+        // value, scrubError reads its getters). That failure must never
+        // replace the callback's error or leave the span unended: the span
+        // is already marked failed above, and the caller rethrows its own
+        // error once the span ends below.
+      } finally {
+        span.end(clock?.());
       }
-      span.end(clock?.());
     };
 
     // Execute the function within the span context
@@ -421,7 +455,17 @@ export class OtelTracing {
     const parentContext = options.newTrace
       ? ROOT_CONTEXT
       : (options.parentContext ?? otelContext.active());
-    const span = client.startSpan(name, parentContext, options.attributes, {
+    // Ambient attributes come from the caller's context even for a new
+    // trace, whose root parent carries no baggage; explicit ones win.
+    const attributes = {
+      ...OtelTracing.getAmbientAttributes(
+        options.newTrace
+          ? otelContext.active()
+          : (options.parentContext ?? otelContext.active())
+      ),
+      ...options.attributes,
+    };
+    const span = client.startSpan(name, parentContext, attributes, {
       startTime: options.startTime,
       ...(options.links !== undefined ? { links: options.links } : {}),
     });
@@ -429,6 +473,79 @@ export class OtelTracing {
     if (options.error) span.setStatus({ code: SpanStatusCode.ERROR });
     span.end(options.endTime);
     return trace.setSpan(parentContext, span);
+  }
+
+  /** Runs `step` as one `daemon.rpc.phase`; see `recordPhase`. */
+  static traceDaemonRpcPhase<T>(
+    phase: DaemonRpcPhase,
+    step: () => T,
+    link?: Link
+  ): T {
+    return OtelTracing.recordPhase(
+      SpanName.DAEMON_RPC_PHASE,
+      SpanAttribute.FACTORY_DAEMON_RPC_PHASE,
+      phase,
+      step,
+      link
+    );
+  }
+
+  /** Runs `step` as one `cli.session_load.phase`; see `recordPhase`. */
+  static traceSessionLoadPhase<T>(phase: SessionLoadPhase, step: () => T): T {
+    return OtelTracing.recordPhase(
+      SpanName.CLI_SESSION_LOAD_PHASE,
+      SpanAttribute.FACTORY_CLI_SESSION_LOAD_PHASE,
+      phase,
+      step
+    );
+  }
+
+  /**
+   * Runs `step` as one phase under the active span, and returns exactly what
+   * `step` returned. A `Promise` is handed back itself and the phase ends
+   * when it settles; any other value ends the phase at once. A throw or a
+   * rejection sets the phase's error status and nothing else. With tracing
+   * off or no active span the step runs unrecorded.
+   *
+   * Unlike `trace`, which chains `.then().catch()` onto a promise only when
+   * it starts a span, this hands back the step's own promise, so a caller's
+   * microtask timing is the same with tracing on and off. The phase span is
+   * never the active span, so whatever the step records keeps the waiting
+   * request's span as its parent, and a phase has no children.
+   */
+  private static recordPhase<T>(
+    name: SpanName,
+    attribute: SpanAttribute,
+    phase: DaemonRpcPhase | SessionLoadPhase,
+    step: () => T,
+    link?: Link
+  ): T {
+    const parentContext = otelContext.active();
+    const span =
+      trace.getSpan(parentContext) &&
+      OtelTracing.startSpan(name, {
+        parentContext,
+        attributes: { [attribute]: phase },
+        ...(link !== undefined ? { links: [link] } : {}),
+      });
+    if (!span) return step();
+    const failed = () => {
+      span.setStatus({ code: SpanStatusCode.ERROR });
+      span.end();
+    };
+    let result: T;
+    try {
+      result = step();
+    } catch (error) {
+      failed();
+      throw error;
+    }
+    if (result instanceof Promise) {
+      void result.then(() => span.end(), failed);
+    } else {
+      span.end();
+    }
+    return result;
   }
 
   /** Runs one bounded, content-free phase inside an LLM proxy request. */
@@ -443,6 +560,28 @@ export class OtelTracing {
         [SpanAttribute.FACTORY_LLM_PROXY_PHASE]: options.phase,
         ...options.attributes,
       },
+    });
+  }
+
+  /**
+   * Runs one content-free phase of listing computers. `run` stamps the counts
+   * it observes on the span it receives.
+   */
+  static traceComputerListPhase<T>(
+    phase: ComputerListPhase,
+    run: (span: Span) => T
+  ): T {
+    return OtelTracing.trace(SpanName.COMPUTER_LIST_PHASE, run, {
+      sanitizeErrors: true,
+      attributes: { [SpanAttribute.FACTORY_COMPUTER_LIST_PHASE]: phase },
+    });
+  }
+
+  /** Runs one content-free phase of reading one computer for a caller. */
+  static traceComputerReadPhase<T>(phase: ComputerReadPhase, run: () => T): T {
+    return OtelTracing.trace(SpanName.COMPUTER_READ_PHASE, run, {
+      sanitizeErrors: true,
+      attributes: { [SpanAttribute.FACTORY_COMPUTER_READ_PHASE]: phase },
     });
   }
 

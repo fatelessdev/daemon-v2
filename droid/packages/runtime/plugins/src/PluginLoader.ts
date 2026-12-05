@@ -10,9 +10,12 @@ import {
   CustomDroidSettings,
   HookConfig,
   HookSettings,
+  HookSettingsIssue,
+  HookSettingsIssueOutcome,
   InstalledPluginEntry,
   InstalledPluginsRegistry,
   McpConfigSchema,
+  McpServerConfig,
   McpSettings,
   OutputStyleSettings,
   Settings,
@@ -20,6 +23,7 @@ import {
   SkillSettings,
   CommandSource,
 } from '@factory/common/settings';
+import { DroidHookEventSchema } from '@factory/droid-sdk-core/protocol/droid';
 import {
   DroidLocation,
   SettingsLevel,
@@ -31,20 +35,14 @@ import {
 import { logWarn, Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import {
-  expandPluginRootEnvVars,
+  bracePluginEnvVars,
+  expandPluginEnvVars,
   mergeOutputStyleSettings,
+  referencesPluginData,
   toClassifiedError,
 } from '@factory/utils/settings';
 import { sanitizeSkillName } from '@factory/utils/skills';
 
-import {
-  AGENT_PLUGIN_SCHEMA_PREFIX,
-  PLUGIN_SCOPE_PRECEDENCE_RANK,
-} from './constants';
-import { PluginComponentAccess } from './enums';
-import { pluginComponentAccess } from './pluginAccess';
-import { readClaudeMcpDocument } from './pluginCopy';
-import { PluginLoadResult, PluginLoadWarning } from './types';
 import {
   directoryExists,
   createPluginOutputStyleId,
@@ -55,13 +53,23 @@ import {
   loadOutputStyleFile,
   loadSkillFile,
 } from '../../frontmatter/src';
+import {
+  AGENT_PLUGIN_SCHEMA_PREFIX,
+  PLUGIN_SCOPE_PRECEDENCE_RANK,
+} from './constants';
+import { PluginComponentAccess } from './enums';
+import { pluginComponentAccess } from './pluginAccess';
+import { readClaudeMcpDocument } from './pluginCopy';
+import { bindHooksToPlugin, readPluginHooks } from './pluginHooks';
+import { PluginLoadResult, PluginLoadWarning } from './types';
+
+import type { PluginRegistry } from './PluginRegistry';
+import type { PluginPaths } from '@factory/common/cli';
 
 const DROIDS_DIR = 'droids';
 const SKILLS_DIR = 'skills';
 const COMMANDS_DIR = 'commands';
 const OUTPUT_STYLES_DIR = 'output-styles';
-const HOOKS_DIR = 'hooks';
-const HOOKS_FILE = 'hooks.json';
 const MCP_FILE = 'mcp.json';
 const SKILL_PROMPT_FILE = 'SKILL.md';
 
@@ -88,180 +96,57 @@ const AgentPluginsDocumentSchema = z.object({
   $schema: z.string().startsWith(AGENT_PLUGIN_SCHEMA_PREFIX),
 });
 
-const HOOK_ARRAY_KEYS = [
-  'PreToolUse',
-  'PostToolUse',
-  'Notification',
-  'UserPromptSubmit',
-  'Stop',
-  'SubagentStop',
-  'PreCompact',
-  'SessionStart',
-  'SessionEnd',
-] as const;
-
-/**
- * Check if an item is in Claude Code flat format (has 'type' and 'command' at top level)
- * vs Droid format (has 'hooks' array).
- */
-function isClaudeCodeHookFormat(
-  item: unknown
-): item is { type: string; command: string } {
-  return (
-    typeof item === 'object' &&
-    item !== null &&
-    'type' in item &&
-    'command' in item &&
-    !('hooks' in item)
-  );
-}
-
-/**
- * Normalize hooks data to Droid format.
- * Claude Code uses flat format: { PreToolUse: [{ type: 'command', command: '...' }] }
- * Droid uses nested format: { PreToolUse: [{ hooks: [{ type: 'command', command: '...' }] }] }
- */
-function normalizeHooksToFactoryFormat(data: unknown): HookSettings {
-  if (!data || typeof data !== 'object') return {};
-
-  const result: HookSettings = {};
-  const record = data as Record<string, unknown>;
-
-  for (const key of HOOK_ARRAY_KEYS) {
-    const configs = record[key];
-    if (!Array.isArray(configs) || configs.length === 0) continue;
-
-    // Check if first item is Claude Code format
-    if (isClaudeCodeHookFormat(configs[0])) {
-      // Convert flat format to nested format
-      result[key] = [
-        {
-          hooks: configs.map((item) => ({
-            type: 'command' as const,
-            command: (item as { command: string }).command,
-            timeout: (item as { timeout?: number }).timeout,
-          })),
-        },
-      ];
-    } else {
-      // Already in Droid format
-      result[key] = configs as HookConfig[];
-    }
-  }
-
-  // Copy scalar fields
-  if ('hooksDisabled' in record && typeof record.hooksDisabled === 'boolean') {
-    result.hooksDisabled = record.hooksDisabled;
-  }
-  if (
-    'showHookOutput' in record &&
-    typeof record.showHookOutput === 'boolean'
-  ) {
-    result.showHookOutput = record.showHookOutput;
-  }
-
-  return result;
-}
-
-/**
- * Expand plugin root env vars in all hook commands within HookSettings.
- * Replaces ${CLAUDE_PLUGIN_ROOT}, $CLAUDE_PLUGIN_ROOT,
- * ${DROID_PLUGIN_ROOT}, $DROID_PLUGIN_ROOT with the actual plugin path.
- */
-function expandHookSettingsEnvVars(
-  hooks: HookSettings,
-  pluginPath: string
-): HookSettings {
-  const result: HookSettings = {};
-
-  for (const key of HOOK_ARRAY_KEYS) {
-    const configs = hooks[key];
-    if (configs && Array.isArray(configs) && configs.length > 0) {
-      const expandedConfigs: HookConfig[] = [];
-      for (const config of configs) {
-        if (!config || typeof config !== 'object') {
-          logWarn('[PluginLoader] Skipping non-object HookConfig entry', {
-            name: key,
-            type: typeof config,
-          });
-          continue;
-        }
-        if (!Array.isArray(config.hooks)) {
-          logWarn(
-            '[PluginLoader] Skipping HookConfig with missing or invalid hooks array',
-            {
-              name: key,
-              reason: 'invalid_hooks_array',
-            }
-          );
-          continue;
-        }
-        expandedConfigs.push({
-          ...config,
-          hooks: config.hooks.map((hook) => ({
-            ...hook,
-            command: hook.command
-              ? expandPluginRootEnvVars(hook.command, pluginPath)
-              : hook.command,
-          })),
-        });
-      }
-      if (expandedConfigs.length > 0) {
-        result[key] = expandedConfigs;
-      }
-    }
-  }
-
-  // Copy scalar fields
-  if (hooks.hooksDisabled !== undefined) {
-    result.hooksDisabled = hooks.hooksDisabled;
-  }
-  if (hooks.showHookOutput !== undefined) {
-    result.showHookOutput = hooks.showHookOutput;
-  }
-
-  return result;
-}
+/** Expands one plugin's path variables in its own text. */
+type ExpandPluginText = (text: string) => string;
 
 type PluginMcpServer = z.output<typeof McpConfigSchema>['mcpServers'][string];
 
-function expandPluginRootEnvVarsInRecord(
-  record: Record<string, string>,
-  pluginPath: string
+function braceRecordValues(
+  record: Readonly<Record<string, string>>
 ): Record<string, string> {
   return Object.fromEntries(
     Object.entries(record).map(([key, value]) => [
       key,
-      expandPluginRootEnvVars(value, pluginPath),
+      bracePluginEnvVars(value),
     ])
   );
 }
 
 /**
- * Expand plugin root env vars in a plugin MCP server's command, args, env,
- * url, and headers, matching hook commands. Runs at load time so the
- * connection-time `${VAR}` resolver never sees these two names.
+ * Bind a plugin MCP server to its plugin's paths. The command, args and url
+ * get the paths here. `env` and `headers` keep the variables, braced, for
+ * the connection-time `${VAR}` resolver to read from `plugin` in the same
+ * pass as the server's other references; it would read a `${...}` inside a
+ * path inserted here as one more reference. Expansion erases a reference, so
+ * whether the server names the data directory is decided first.
  */
-function expandMcpServerEnvVars(
-  server: PluginMcpServer,
-  pluginPath: string
-): PluginMcpServer {
+function bindMcpServerToPlugin(
+  server: Readonly<PluginMcpServer>,
+  paths: Readonly<PluginPaths>
+): McpServerConfig {
+  const expand = (text: string) => expandPluginEnvVars(text, paths);
+  const texts =
+    server.type === 'stdio'
+      ? [server.command, ...server.args, ...Object.values(server.env ?? {})]
+      : [server.url, ...Object.values(server.headers ?? {})];
+  const plugin = {
+    root: paths.root,
+    ...(texts.some(referencesPluginData) && { data: paths.data }),
+  };
   if (server.type === 'stdio') {
     return {
       ...server,
-      command: expandPluginRootEnvVars(server.command, pluginPath),
-      args: server.args.map((arg) => expandPluginRootEnvVars(arg, pluginPath)),
-      ...(server.env && {
-        env: expandPluginRootEnvVarsInRecord(server.env, pluginPath),
-      }),
+      command: expand(server.command),
+      args: server.args.map(expand),
+      ...(server.env && { env: braceRecordValues(server.env) }),
+      plugin,
     };
   }
   return {
     ...server,
-    url: expandPluginRootEnvVars(server.url, pluginPath),
-    ...(server.headers && {
-      headers: expandPluginRootEnvVarsInRecord(server.headers, pluginPath),
-    }),
+    url: expand(server.url),
+    ...(server.headers && { headers: braceRecordValues(server.headers) }),
+    plugin,
   };
 }
 
@@ -381,30 +266,7 @@ function mergeHooks(
 
   const merged: HookSettings = { ...existing };
 
-  type HookArrayKey =
-    | 'PreToolUse'
-    | 'PostToolUse'
-    | 'Notification'
-    | 'UserPromptSubmit'
-    | 'Stop'
-    | 'SubagentStop'
-    | 'PreCompact'
-    | 'SessionStart'
-    | 'SessionEnd';
-
-  const hookKeys: HookArrayKey[] = [
-    'PreToolUse',
-    'PostToolUse',
-    'Notification',
-    'UserPromptSubmit',
-    'Stop',
-    'SubagentStop',
-    'PreCompact',
-    'SessionStart',
-    'SessionEnd',
-  ];
-
-  for (const key of hookKeys) {
+  for (const key of DroidHookEventSchema.options) {
     const existingHooks: HookConfig[] = merged[key] || [];
     const incomingHooks: HookConfig[] = incoming[key] || [];
     if (incomingHooks.length > 0) {
@@ -432,6 +294,13 @@ function mergeMcp(
 }
 
 export class PluginLoader {
+  /** Locates each plugin's data directory. */
+  private readonly registry: PluginRegistry;
+
+  constructor(registry: PluginRegistry) {
+    this.registry = registry;
+  }
+
   /**
    * Load components for every plugin in `installedPlugins` (already filtered
    * to the plugins enabled at `scope`). Entries are content sources: install
@@ -489,6 +358,7 @@ export class PluginLoader {
     // Merge all loaded settings and collect warnings
     let mergedSettings: Settings = {};
     const allWarnings: PluginLoadWarning[] = [];
+    const hookIssues: HookSettingsIssue[] = [];
 
     for (const result of loadedResults) {
       mergedSettings = {
@@ -506,7 +376,9 @@ export class PluginLoader {
         mcp: mergeMcp(mergedSettings.mcp, result.settings.mcp),
       };
       allWarnings.push(...result.warnings);
+      hookIssues.push(...(result.settings.hookIssues ?? []));
     }
+    if (hookIssues.length > 0) mergedSettings.hookIssues = hookIssues;
 
     return { settings: mergedSettings, warnings: allWarnings };
   }
@@ -532,6 +404,11 @@ export class PluginLoader {
     } = { access: PluginComponentAccess.Full }
   ): Promise<PluginLoadResult> {
     const warnings: PluginLoadWarning[] = [];
+    const paths: PluginPaths = {
+      root: pluginCachePath,
+      data: this.registry.getPluginDataPath(pluginId),
+    };
+    const expand = (text: string) => expandPluginEnvVars(text, paths);
 
     const [
       droidsResult,
@@ -541,16 +418,16 @@ export class PluginLoader {
       hooksResult,
       mcpResult,
     ] = await Promise.all([
-      this.loadDroidsWithWarnings(pluginId, pluginCachePath, scope),
-      this.loadSkillsWithWarnings(pluginId, pluginCachePath, scope),
+      this.loadDroidsWithWarnings(pluginId, pluginCachePath, scope, expand),
+      this.loadSkillsWithWarnings(pluginId, pluginCachePath, scope, expand),
       this.loadCommandsWithWarnings(pluginId, pluginCachePath),
       options.access === PluginComponentAccess.Portable
         ? Promise.resolve({ data: undefined, warnings: [] })
-        : this.loadOutputStylesWithWarnings(pluginId, pluginCachePath),
-      this.loadHooksWithWarnings(pluginId, pluginCachePath),
+        : this.loadOutputStylesWithWarnings(pluginId, pluginCachePath, expand),
+      this.loadHooksWithWarnings(pluginId, paths),
       options.access === PluginComponentAccess.Portable
         ? Promise.resolve({ data: undefined, warnings: [] })
-        : this.loadMcpWithWarnings(pluginId, pluginCachePath),
+        : this.loadMcpWithWarnings(pluginId, paths),
     ]);
 
     warnings.push(...droidsResult.warnings);
@@ -567,6 +444,9 @@ export class PluginLoader {
         commands: commandsResult.data,
         outputStyles: outputStylesResult.data,
         hooks: hooksResult.data,
+        ...(hooksResult.issues.length > 0 && {
+          hookIssues: hooksResult.issues,
+        }),
         mcp: mcpResult.data,
       },
       warnings,
@@ -576,7 +456,8 @@ export class PluginLoader {
   private async loadDroidsWithWarnings(
     pluginId: string,
     pluginPath: string,
-    scope: SettingsLevel
+    scope: SettingsLevel,
+    expand: ExpandPluginText
   ): Promise<{
     data: CustomDroidSettings | undefined;
     warnings: PluginLoadWarning[];
@@ -607,10 +488,7 @@ export class PluginLoader {
           });
         } else {
           result.pluginId = pluginId;
-          result.systemPrompt = expandPluginRootEnvVars(
-            result.systemPrompt,
-            pluginPath
-          );
+          result.systemPrompt = expand(result.systemPrompt);
         }
         return result;
       });
@@ -633,7 +511,8 @@ export class PluginLoader {
   private async loadSkillsWithWarnings(
     pluginId: string,
     pluginPath: string,
-    scope: SettingsLevel
+    scope: SettingsLevel,
+    expand: ExpandPluginText
   ): Promise<{
     data: SkillSettings | undefined;
     warnings: PluginLoadWarning[];
@@ -661,10 +540,7 @@ export class PluginLoader {
             error: 'Failed to load skill.',
           });
         } else {
-          result.systemPrompt = expandPluginRootEnvVars(
-            result.systemPrompt,
-            pluginPath
-          );
+          result.systemPrompt = expand(result.systemPrompt);
           result.pluginId = pluginId;
           result.pluginScope = scope;
         }
@@ -733,7 +609,8 @@ export class PluginLoader {
 
   private async loadOutputStylesWithWarnings(
     pluginId: string,
-    pluginPath: string
+    pluginPath: string,
+    expand: ExpandPluginText
   ): Promise<{
     data: OutputStyleSettings | undefined;
     warnings: PluginLoadWarning[];
@@ -758,7 +635,7 @@ export class PluginLoader {
             filePath,
             id: createPluginOutputStyleId(pluginId, filePath),
             source: { type: 'plugin', pluginId },
-            transformBody: (body) => expandPluginRootEnvVars(body, pluginPath),
+            transformBody: expand,
           });
           if (result.issues.some((issue) => issue.code === 'read-error')) {
             warnings.push({
@@ -797,55 +674,43 @@ export class PluginLoader {
 
   private async loadHooksWithWarnings(
     pluginId: string,
-    pluginPath: string
+    paths: Readonly<PluginPaths>
   ): Promise<{
     data: HookSettings | undefined;
+    issues: HookSettingsIssue[];
     warnings: PluginLoadWarning[];
   }> {
-    const warnings: PluginLoadWarning[] = [];
-    // Try hooks/hooks.json first (new location), then fall back to root hooks.json
-    const hooksFileInDir = path.join(pluginPath, HOOKS_DIR, HOOKS_FILE);
-    const hooksFileRoot = path.join(pluginPath, HOOKS_FILE);
-
-    let hooksFile: string | undefined;
-    if (await fileExists(hooksFileInDir)) {
-      hooksFile = hooksFileInDir;
-    } else if (await fileExists(hooksFileRoot)) {
-      hooksFile = hooksFileRoot;
-    }
-
-    if (!hooksFile) return { data: undefined, warnings };
-
-    try {
-      const content = await fs.promises.readFile(hooksFile, 'utf-8');
-      const parsed = JSON.parse(content);
-
-      // Support Claude Code wrapper format: { "description": "...", "hooks": {...} }
-      const hooksData =
-        parsed && typeof parsed === 'object' && 'hooks' in parsed
-          ? parsed.hooks
-          : parsed;
-
-      // Normalize to Droid format (handles both Claude Code flat format and Droid nested format)
-      const normalized = normalizeHooksToFactoryFormat(hooksData);
-
-      // Expand plugin root env vars in hook commands
-      const expanded = expandHookSettingsEnvVars(normalized, pluginPath);
-
-      return { data: expanded, warnings };
-    } catch (err) {
-      logWarn('Failed to load hooks from plugin', {
-        cause: toClassifiedError(err, 'Plugin hooks could not be read'),
-      });
-      return { data: undefined, warnings };
-    }
+    const results = await readPluginHooks(paths.root);
+    const hooks = results.reduce<HookSettings | undefined>(
+      (merged, result) => mergeHooks(merged, result.hooks),
+      undefined
+    );
+    const issues = results.flatMap((result) => result.issues);
+    return {
+      data: hooks && bindHooksToPlugin(hooks, pluginId, paths),
+      issues,
+      warnings: issues
+        // A never-matching entry loaded; it is reported through `hookIssues`.
+        .filter(
+          (issue) => issue.outcome !== HookSettingsIssueOutcome.NeverMatches
+        )
+        .map((issue) => ({
+          pluginId,
+          component: 'hooks',
+          file: issue.source,
+          error: issue.jsonPath
+            ? `${issue.jsonPath}: ${issue.message}`
+            : issue.message,
+        })),
+    };
   }
 
   private async loadMcpWithWarnings(
     pluginId: string,
-    pluginPath: string
+    paths: Readonly<PluginPaths>
   ): Promise<{ data: McpSettings | undefined; warnings: PluginLoadWarning[] }> {
     const warnings: PluginLoadWarning[] = [];
+    const pluginPath = paths.root;
     const mcpFile = path.join(pluginPath, MCP_FILE);
 
     try {
@@ -881,7 +746,7 @@ export class PluginLoader {
       const mcpServers = Object.fromEntries(
         Object.entries(validated.data.mcpServers).map(([name, server]) => [
           name,
-          expandMcpServerEnvVars(server, pluginPath),
+          bindMcpServerToPlugin(server, paths),
         ])
       );
 

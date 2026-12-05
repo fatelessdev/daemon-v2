@@ -1,7 +1,4 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import path from 'node:path';
-import { promisify } from 'node:util';
 
 import {
   logError,
@@ -11,12 +8,11 @@ import {
   Metric,
   Metrics,
 } from '@factory/logging';
-import { MetaError } from '@factory/logging/errors';
+import { UNKNOWN_START_TOKEN } from '@factory/runtime/host/constants';
 import { getErrorCode } from '@factory/utils/errors';
 
 import { parsePssKb, parseSwapPssKb } from '@/perf-engine/procfs';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
-import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import {
   ProcessMemoryOutcome,
   ProcessOwnershipGap,
@@ -29,27 +25,18 @@ import type {
   ResourceSnapshot,
 } from '@/services/types';
 import {
-  UNKNOWN_START_TOKEN,
-  WINDOWS_CREATION_DATE_TOKEN,
-} from '@/utils/constants';
-import {
-  compareOrderedStartTokens,
-  parsePosixLstartMs,
-} from '@/utils/process-utils';
+  readMacosPhysFootprintBytes,
+  readProcessTable,
+} from '@/utils/processTable';
+import type { OsProcessRow } from '@/utils/types';
 
 import type { MetricLabels } from '@factory/logging/metrics/types';
 
 const DEFAULT_INTERVAL_MS = 600_000; // Log every 10 minutes (reduced from 60s to lower log volume)
+/** Bounds the Linux `smaps_rollup` reads, the one read left that can stall. */
 const PROCESS_TREE_PROBE_TIMEOUT_MS = 10_000;
 const BYTES_PER_MB = 1024 * 1024;
-const TRUSTED_POSIX_PS_PATHS = [
-  '/bin/ps',
-  '/usr/bin/ps',
-  '/run/current-system/sw/bin/ps',
-] as const;
-const execFileAsync = promisify(execFile);
 
-type ProcessRssUnit = 'kb' | 'bytes';
 type ProcessRssRow = {
   pid: number;
   parentPid: number;
@@ -87,30 +74,17 @@ type ProcessTree = {
   identityUncertainPids: ReadonlySet<number>;
   rssSample?: ProcessTreeRssSample;
 };
-type ProcessTableProbe = {
-  command: string;
-  args: string[];
-  rssUnit: ProcessRssUnit;
-  env: NodeJS.ProcessEnv;
-};
-type ProcessTableExecutor = (
-  probe: ProcessTableProbe
-) => Promise<{ stdout: string; probePid?: number }>;
+type ProcessTableReader = typeof readProcessTable;
 type ProcessFootprintSample = ReadonlyMap<number, number>;
 /** Keeps per-PID readings until identity validation and component sums finish. */
 type ProcessFootprintReader = (
-  pids: number[]
+  pids: readonly number[]
 ) => Promise<ProcessFootprintSample | undefined>;
 
-/**
- * Best-effort samplers log only a bounded reason, never the raw error,
- * because execFile failures can embed the spawned command line.
- */
+/** Best-effort samplers log only a bounded reason, never the raw error. */
 function getProbeFailureReason(error: unknown): ProcessMemoryOutcome {
   const code = getErrorCode(error);
-  return code === 'ETIMEDOUT' ||
-    code === 'ABORT_ERR' ||
-    (error instanceof Error && 'killed' in error && error.killed === true)
+  return code === 'ETIMEDOUT' || code === 'ABORT_ERR'
     ? ProcessMemoryOutcome.Timeout
     : ProcessMemoryOutcome.Unavailable;
 }
@@ -154,106 +128,57 @@ function classifyProgramKind(name: string | undefined): ProcessProgramKind {
   return ProcessProgramKind.Other;
 }
 
+function toNonNegativeBytes(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isFinite(value) && value >= 0
+    ? value
+    : undefined;
+}
+
 /**
- * `ps -o lstart=` under the C locale, then `pgid=` and `comm=`. The
- * executable name comes last because it may contain spaces.
+ * Validates one table row and reduces its program name to a kind, so nothing
+ * from the name survives into the sample. Rows without a usable pid are
+ * dropped.
  */
-const POSIX_PROBE_ROW_TAIL_PATTERN =
-  /^([A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d{2}:\d{2}:\d{2} \d{4})(?: (\d+)(?: (.*))?)?$/u;
-/** `lstart` has whole-second resolution. */
-const POSIX_START_TOKEN_RESOLUTION_MS = 1000;
-const WINDOWS_START_TOKEN_PATTERN =
-  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3})\d*Z$/u;
-
-function normalizeStartToken(token: string): string {
-  return token.trim().replace(/\s+/gu, ' ');
-}
-
-/** Epoch ms of a start token, or undefined when the token has no time. */
-function parseStartTokenMs(token: string): number | undefined {
-  const windows = WINDOWS_START_TOKEN_PATTERN.exec(token);
-  if (windows) return Date.parse(`${windows[1]}Z`);
-  return parsePosixLstartMs(normalizeStartToken(token));
-}
-
-function parseProcessRssOutput(
-  output: string,
-  rssUnit: ProcessRssUnit
-): ProcessRssRow[] {
-  const multiplier = rssUnit === 'kb' ? 1024 : 1;
-  const rows: ProcessRssRow[] = [];
-
-  for (const line of output.split(/\r?\n/u)) {
-    const [pidText, parentPidText, rssText, ...rest] = line
-      .trim()
-      .split(/\s+/u);
-    const pid = Number(pidText);
-    const parentPid = Number(parentPidText);
-    const rss = Number(rssText);
-    if (
-      !Number.isInteger(pid) ||
-      pid <= 0 ||
-      !Number.isInteger(parentPid) ||
-      parentPid < 0
-    ) {
-      continue;
-    }
-    let privateBytes = NaN;
-    let startToken = UNKNOWN_START_TOKEN;
-    let processGroupId: number | undefined;
-    let programKind = ProcessProgramKind.Unknown;
-    if (rssUnit === 'bytes') {
-      privateBytes = Number(rest.shift());
-      startToken = rest.shift() || UNKNOWN_START_TOKEN;
-      programKind = classifyProgramKind(rest.join(' '));
-    } else {
-      // A tail that does not parse yields no identity and no kind, so an
-      // unexpected format can never carry the executable name into a token.
-      const tail = POSIX_PROBE_ROW_TAIL_PATTERN.exec(rest.join(' '));
-      if (tail) {
-        startToken = tail[1]!;
-        const group = Number(tail[2]);
-        if (Number.isInteger(group) && group > 0) processGroupId = group;
-        programKind = classifyProgramKind(tail[3]);
-      }
-    }
-    rows.push({
-      pid,
-      parentPid,
-      rssBytes: Number.isFinite(rss) && rss >= 0 ? rss * multiplier : undefined,
-      startToken,
-      ...(Number.isFinite(privateBytes) && privateBytes >= 0
-        ? { privateBytes }
-        : {}),
-      ...(processGroupId === undefined ? {} : { processGroupId }),
-      programKind,
-    });
+function toProcessRssRow(row: Readonly<OsProcessRow>): ProcessRssRow[] {
+  if (
+    !Number.isInteger(row.pid) ||
+    row.pid <= 0 ||
+    !Number.isInteger(row.parentPid) ||
+    row.parentPid < 0
+  ) {
+    return [];
   }
-
-  return rows;
+  const rssBytes = toNonNegativeBytes(row.rssBytes);
+  const privateBytes = toNonNegativeBytes(row.privateBytes);
+  const processGroupId =
+    row.processGroupId !== undefined &&
+    Number.isInteger(row.processGroupId) &&
+    row.processGroupId > 0
+      ? row.processGroupId
+      : undefined;
+  return [
+    {
+      pid: row.pid,
+      parentPid: row.parentPid,
+      ...(rssBytes === undefined ? {} : { rssBytes }),
+      startToken: row.startToken || UNKNOWN_START_TOKEN,
+      ...(privateBytes === undefined ? {} : { privateBytes }),
+      ...(processGroupId === undefined ? {} : { processGroupId }),
+      programKind: classifyProgramKind(row.programName),
+    },
+  ];
 }
 
 /**
  * Whether a table row is the process an owner recorded rather than a later
- * holder of its PID. Attribution-only records carry no start token, so the
- * row must have started no later than the record was made.
+ * holder of its PID: by the start token read when the owner spawned it,
+ * which is never the unknown token.
  */
 function isRecordedRoot(
   row: ProcessRssRow,
   root: ProcessOwnershipRoot
 ): boolean {
-  if (row.startToken === UNKNOWN_START_TOKEN) return false;
-  if (root.startToken !== undefined) {
-    return (
-      normalizeStartToken(root.startToken) ===
-      normalizeStartToken(row.startToken)
-    );
-  }
-  const startedAtMs = parseStartTokenMs(row.startToken);
-  return (
-    startedAtMs !== undefined &&
-    startedAtMs <= root.recordedAtMs + POSIX_START_TOKEN_RESOLUTION_MS
-  );
+  return root.startToken === row.startToken;
 }
 
 /**
@@ -373,7 +298,7 @@ function attributeProcessTree({
     const recorded = new Map(
       owner.recordedDescendants.map((descendant) => [
         descendant.pid,
-        normalizeStartToken(descendant.startToken),
+        descendant.startToken,
       ])
     );
     for (const row of tree.tableRows) {
@@ -381,7 +306,7 @@ function attributeProcessTree({
       const held =
         (holdsGroup && row.processGroupId === owner.pid) ||
         (row.startToken !== UNKNOWN_START_TOKEN &&
-          recorded.get(row.pid) === normalizeStartToken(row.startToken)) ||
+          recorded.get(row.pid) === row.startToken) ||
         (row.pid === owner.pid && isRecordedRoot(row, owner));
       if (!held) continue;
       counted.add(row.pid);
@@ -487,92 +412,13 @@ function collectProcessTree(
     treeRows.push(row);
     if (uncertain) identityUncertainPids.add(row.pid);
     for (const child of childrenByParentPid.get(row.pid) ?? []) {
-      const order = compareOrderedStartTokens(child.startToken, row.startToken);
-      // A child older than its Windows parent names an earlier holder of the PID.
-      if (order !== undefined && order < 0) continue;
       queue.push({
         row: child,
-        uncertain:
-          uncertain ||
-          child.startToken === UNKNOWN_START_TOKEN ||
-          (process.platform === 'win32' && order === undefined),
+        uncertain: uncertain || child.startToken === UNKNOWN_START_TOKEN,
       });
     }
   }
   return { rows: treeRows, tableRows: rows, identityUncertainPids };
-}
-
-const WINDOWS_PROBE_ARGS = [
-  '-NoProfile',
-  '-NonInteractive',
-  '-Command',
-  `$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2} {3} {4} {5}' -f $_.ProcessId, $_.ParentProcessId, $_.WorkingSetSize, $_.PrivatePageCount, $(if ($null -ne $_.CreationDate) { ${WINDOWS_CREATION_DATE_TOKEN} } else { '${UNKNOWN_START_TOKEN}' }), $_.Name }`,
-] as const;
-const POSIX_PROBE_ARGS = [
-  '-Ao',
-  'pid=,ppid=,rss=,lstart=,pgid=,comm=',
-] as const;
-
-function isTrustedExecutable(candidate: string): boolean {
-  try {
-    const stats = fs.statSync(candidate, { throwIfNoEntry: false });
-    if (!stats?.isFile()) return false;
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const TRUSTED_MACOS_FOOTPRINT_PATH = '/usr/bin/footprint';
-const MACOS_FOOTPRINT_HEADER_PATTERN = /\[(\d+)\]: \d+-bit\s+Footprint:/u;
-const MACOS_PHYS_FOOTPRINT_PATTERN = /^\s*phys_footprint:\s+(\d+)\s+B\s*$/u;
-
-/**
- * macOS: `footprint` reports `phys_footprint`, the figure the kernel's
- * memory-pressure killer ranks by. It includes compressed and swapped pages
- * and excludes clean shared pages such as the mapped binary.
- *
- * `-p` falls back to matching process names when a pid is gone or not
- * inspectable (`-p 1` matches every process with "1" in its name), so only
- * sections whose header pid is in the tree count.
- */
-async function readMacosFootprintBytes(
-  pids: number[]
-): Promise<ProcessFootprintSample | undefined> {
-  if (!isTrustedExecutable(TRUSTED_MACOS_FOOTPRINT_PATH)) return undefined;
-  const { stdout } = await execFileAsync(
-    TRUSTED_MACOS_FOOTPRINT_PATH,
-    [
-      '--noCategories',
-      '-f',
-      'bytes',
-      ...pids.flatMap((pid) => ['-p', String(pid)]),
-    ],
-    {
-      encoding: 'utf8',
-      maxBuffer: 10 * 1024 * 1024,
-      timeout: PROCESS_TREE_PROBE_TIMEOUT_MS,
-    }
-  );
-  const pending = new Set(pids);
-  let sectionPid: number | undefined;
-  const readings = new Map<number, number>();
-  for (const line of stdout.split('\n')) {
-    const header = MACOS_FOOTPRINT_HEADER_PATTERN.exec(line);
-    if (header) {
-      sectionPid = Number(header[1]);
-      continue;
-    }
-    const footprint = MACOS_PHYS_FOOTPRINT_PATTERN.exec(line);
-    if (!footprint || sectionPid === undefined || !pending.has(sectionPid)) {
-      continue;
-    }
-    pending.delete(sectionPid);
-    const bytes = Number(footprint[1]);
-    if (Number.isFinite(bytes) && bytes >= 0) readings.set(sectionPid, bytes);
-  }
-  return readings;
 }
 
 /**
@@ -580,7 +426,7 @@ async function readMacosFootprintBytes(
  * SwapPss adds the swapped share, so the sum is what the tree costs the host.
  */
 async function readLinuxFootprintBytes(
-  pids: number[]
+  pids: readonly number[]
 ): Promise<ProcessFootprintSample | undefined> {
   const rollups = await Promise.all(
     pids.map((pid) =>
@@ -606,80 +452,26 @@ async function readLinuxFootprintBytes(
 }
 
 const defaultProcessFootprintReader: ProcessFootprintReader = async (pids) => {
-  if (process.platform === 'darwin') return readMacosFootprintBytes(pids);
-  if (process.platform === 'linux') return readLinuxFootprintBytes(pids);
+  if (process.platform === 'darwin') {
+    return await readMacosPhysFootprintBytes(pids);
+  }
+  if (process.platform === 'linux') return await readLinuxFootprintBytes(pids);
   return undefined;
 };
 
-function getTrustedPosixPsPath(): string {
-  for (const candidate of TRUSTED_POSIX_PS_PATHS) {
-    if (isTrustedExecutable(candidate)) return candidate;
-  }
-
-  throw new MetaError('No trusted ps executable found', {
-    reason: 'no_trusted_ps_executable',
-  });
-}
-
-function getTrustedWindowsPowershellPath(): string {
-  // SystemRoot is environment-derived, so validate it (absolute root, real
-  // executable at the canonical relative path) before trusting it; fall back
-  // to the stock install root rather than following a forged value.
-  const roots = [process.env.SystemRoot, 'C:\\Windows'];
-  for (const root of roots) {
-    if (root === undefined || !path.win32.isAbsolute(root)) continue;
-    const candidate = path.win32.join(
-      root,
-      'System32',
-      'WindowsPowerShell',
-      'v1.0',
-      'powershell.exe'
-    );
-    if (isTrustedExecutable(candidate)) return candidate;
-  }
-
-  throw new MetaError('No trusted PowerShell executable found', {
-    reason: 'no_trusted_powershell_executable',
-  });
-}
-
-function getProcessTableProbe(): ProcessTableProbe {
-  const isWindows = process.platform === 'win32';
-  return {
-    command: isWindows
-      ? getTrustedWindowsPowershellPath()
-      : getTrustedPosixPsPath(),
-    args: [...(isWindows ? WINDOWS_PROBE_ARGS : POSIX_PROBE_ARGS)],
-    rssUnit: isWindows ? 'bytes' : 'kb',
-    env: stripWholeProcessSandboxBridgeEnv({
-      ...process.env,
-      LC_ALL: 'C',
-      LANG: 'C',
-    }),
-  };
-}
-
-const defaultProcessTableExecutor: ProcessTableExecutor = async (probe) => {
-  const promise = execFileAsync(probe.command, probe.args, {
-    encoding: 'utf8',
-    env: probe.env,
-    maxBuffer: 10 * 1024 * 1024,
-    timeout: PROCESS_TREE_PROBE_TIMEOUT_MS,
-    windowsHide: true,
-  });
-  const probePid = promise.child.pid;
-  const { stdout } = await promise;
-  return { stdout, probePid };
-};
-
-export function formatBytes(bytes: number): string {
+// `round` turns the last digit down or up, for two sizes that must read apart.
+export function formatBytes(bytes: number, round?: 'floor' | 'ceil'): string {
   const absBytes = Math.abs(bytes);
   const sign = bytes < 0 ? '-' : '';
+  const fixed = (value: number, digits: number): string => {
+    const unit = 10 ** digits;
+    return (round ? Math[round](value * unit) / unit : value).toFixed(digits);
+  };
   if (absBytes < 1024) return `${sign}${absBytes}B`;
-  if (absBytes < 1024 * 1024) return `${sign}${(absBytes / 1024).toFixed(1)}KB`;
+  if (absBytes < 1024 * 1024) return `${sign}${fixed(absBytes / 1024, 1)}KB`;
   if (absBytes < 1024 * 1024 * 1024)
-    return `${sign}${(absBytes / (1024 * 1024)).toFixed(1)}MB`;
-  return `${sign}${(absBytes / (1024 * 1024 * 1024)).toFixed(2)}GB`;
+    return `${sign}${fixed(absBytes / (1024 * 1024), 1)}MB`;
+  return `${sign}${fixed(absBytes / (1024 * 1024 * 1024), 2)}GB`;
 }
 
 function formatMicroseconds(us: number): string {
@@ -768,7 +560,7 @@ export function clearPerformanceAndHintGC(options?: {
 }
 
 export class ResourceMonitorService {
-  private readonly executeProcessTable: ProcessTableExecutor;
+  private readonly readTable: ProcessTableReader;
 
   private readonly readProcessFootprint: ProcessFootprintReader;
 
@@ -777,14 +569,14 @@ export class ResourceMonitorService {
   private readonly readOwnership: () => ProcessOwnershipRoot[];
 
   constructor(
-    executeProcessTable: ProcessTableExecutor = defaultProcessTableExecutor,
+    readTable: ProcessTableReader = readProcessTable,
     readProcessFootprint: ProcessFootprintReader = defaultProcessFootprintReader,
     rootPid: number = process.pid,
     // Injected rather than imported: importing ProcessTracker would create its
     // process-wide singleton for every consumer of this module.
     readOwnership: () => ProcessOwnershipRoot[] = () => []
   ) {
-    this.executeProcessTable = executeProcessTable;
+    this.readTable = readTable;
     this.readProcessFootprint = readProcessFootprint;
     this.rootPid = rootPid;
     this.readOwnership = readOwnership;
@@ -801,14 +593,31 @@ export class ResourceMonitorService {
   private lastSnapshot: ResourceSnapshot | null = null;
 
   async getProcessTreeRss(): Promise<ProcessTreeRssSample | undefined> {
+    let tree: ProcessTree;
     try {
-      return (await this.sampleProcessTree()).rssSample;
+      tree = await this.sampleProcessTree(true);
     } catch (error) {
       logWarn('[ResourceMonitor] Failed to sample process tree RSS', {
         reason: getProbeFailureReason(error),
       });
       return undefined;
     }
+    if (!tree.rssSample) {
+      const missingRssCount = tree.rows.filter(
+        (row) => row.rssBytes === undefined
+      ).length;
+      logWarn('[ResourceMonitor] Process tree RSS incomplete', {
+        reason:
+          tree.identityUncertainPids.size > 0
+            ? 'identity_uncertain'
+            : missingRssCount > 0
+              ? 'missing_rss'
+              : 'root_missing',
+        count: tree.identityUncertainPids.size || missingRssCount,
+        processedCount: tree.rows.length,
+      });
+    }
+    return tree.rssSample;
   }
 
   /** Totals are absent when identity or coverage cannot support a complete tree. */
@@ -820,7 +629,7 @@ export class ResourceMonitorService {
       footprintProcessCount: 0,
     };
     try {
-      const tree = await this.sampleProcessTree();
+      const tree = await this.sampleProcessTree(true);
       const owners = this.readOwnership();
       sample.processCount = tree.rows.length;
       const uncertainPids = new Set(tree.identityUncertainPids);
@@ -858,7 +667,7 @@ export class ResourceMonitorService {
         if (footprint) {
           // This second table validates identity across the footprint read; it is
           // not a second memory observation and its RSS values are not emitted.
-          const after = await this.sampleProcessTree();
+          const after = await this.sampleProcessTree(false);
           const byPid = new Map(after.rows.map((row) => [row.pid, row]));
           const verified = new Map<number, number>();
           for (const row of tree.rows) {
@@ -913,13 +722,9 @@ export class ResourceMonitorService {
     }
   }
 
-  private async sampleProcessTree(): Promise<ProcessTree> {
-    const probe = getProcessTableProbe();
-    const { stdout, probePid } = await this.executeProcessTable(probe);
+  private async sampleProcessTree(memory: boolean): Promise<ProcessTree> {
     const tree = collectProcessTree(
-      parseProcessRssOutput(stdout, probe.rssUnit).filter(
-        (row) => row.pid !== probePid
-      ),
+      (await this.readTable({ memory })).flatMap(toProcessRssRow),
       this.rootPid
     );
     if (

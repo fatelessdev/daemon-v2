@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
-import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  DROID_TOOL_NAMES,
+  ToolExecutionLocation,
+} from '@factory/droid-sdk-core/protocol/tools';
 
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
@@ -41,7 +44,8 @@ const generateDroidOutputSchema = z.object({
 
 export const generateDroidCliTool = createTool({
   id: 'generate-droid-cli',
-  llmId: 'GenerateDroid',
+  llmId: DROID_TOOL_NAMES.GenerateDroid,
+  backendOnly: true,
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
   displayName: 'Generate Droid Configuration',
   description:

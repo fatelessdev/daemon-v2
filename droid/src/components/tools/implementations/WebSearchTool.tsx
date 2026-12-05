@@ -11,12 +11,13 @@ import {
 } from '@/components/tools/registry/types';
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import type { TranscriptViewLevel } from '@/utils/enums';
 import { generateStableKey } from '@/utils/generateStableKey';
 import { getBuiltInNetworkToolInputPreview } from '@/utils/tool-display';
+import { getOverflowHintKey } from '@/utils/transcriptView';
 
 const MAX_PREVIEW_LINES = 8;
 
-// eslint-disable-next-line factory/constants-file-organization
 export const WebSearchTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const query = getBuiltInNetworkToolInputPreview(
@@ -27,22 +28,35 @@ export const WebSearchTool: ToolComponent = {
     return `"${query}"`;
   },
 
-  renderDetailedView({ result, isError }: ToolComponentProps) {
+  renderDetailedView({
+    result,
+    isError,
+    showInputOnlyResult,
+    contentWidth,
+  }: ToolComponentProps) {
     return renderInputOnlyDetailedToolOutput({
       result,
       isError,
+      showResult: showInputOnlyResult,
+      contentWidth,
       errorPrefix: getI18n().t('common:toolDisplay.webSearch.searchFailed'),
     });
   },
 
-  getHeaderSuffix(result: ToolResultContent, isError: boolean) {
+  getHeaderSuffix(
+    result: ToolResultContent,
+    isError: boolean,
+    viewLevel?: TranscriptViewLevel
+  ) {
     if (isError || !result) return undefined;
     const resultText = toolResultDisplayText(result);
     if (!resultText || resultText.includes('No results found'))
       return undefined;
     const lines = resultText.split('\n').filter((l: string) => l.trim());
     if (lines.length <= MAX_PREVIEW_LINES) return undefined;
-    return getI18n().t('common:toolDisplay.ctrlOToViewAll');
+    return getI18n().t(
+      getOverflowHintKey('common:toolDisplay.ctrlOToViewAll', viewLevel)
+    );
   },
 
   renderResult({ input: _input, result, isError }: ToolComponentProps) {

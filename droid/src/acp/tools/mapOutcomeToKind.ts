@@ -1,6 +1,6 @@
 import { ToolConfirmationOutcome } from '@factory/droid-sdk-core/protocol/droid';
 
-import type { PermissionOption } from '@agentclientprotocol/sdk';
+import type { PermissionOption } from '@agentclientprotocol/sdk/unstable';
 
 // ACP permission option kind type (extracted from PermissionOption)
 type PermissionOptionKind = PermissionOption['kind'];

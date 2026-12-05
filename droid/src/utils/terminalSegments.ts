@@ -1,10 +1,16 @@
 import chalk from 'chalk';
 
+import { SGR_RESET } from '@/utils/constants';
 import {
+  ansiRuns,
   displayWidth as getDisplayWidth,
+  expandTabStops,
+  hasAnsiEscape,
+  sgrWithoutControls,
   sliceByDisplayWidth,
   splitGraphemes,
 } from '@/utils/displayWidth';
+import { AnsiRunKind } from '@/utils/enums';
 import {
   makeHyperlink,
   sanitizeHyperlinkUrl,
@@ -18,111 +24,29 @@ import type {
   TwoSidedTerminalRowInput,
 } from '@/utils/terminalSegments/types';
 
-const ESC = '\u001b';
-const BEL = '\u0007';
-const ST = '\u009c';
 const ELLIPSIS = '…';
-const SGR_RESET = `${ESC}[0m`;
+// C0 and C1 control characters other than the tab, which renders as columns.
+const CONTROL_CHARACTER = /(?!\t)\p{Cc}/gu;
 
 interface SanitizeTerminalTextOptions {
   preserveSgr?: boolean;
 }
 
-function getAnsiStringEnd(text: string, start: number): number {
-  let index = start;
-  while (index < text.length) {
-    const char = text[index];
-    if (char === BEL || char === ST) return index + 1;
-    if (char === ESC && text[index + 1] === '\\') return index + 2;
-    index++;
-  }
-  return text.length;
-}
-
-function isCsiFinalByte(code: number): boolean {
-  return code >= 0x40 && code <= 0x7e;
-}
-
-function getCsiEnd(text: string, start: number): number {
-  let index = start;
-  while (index < text.length) {
-    if (isCsiFinalByte(text.charCodeAt(index))) return index + 1;
-    index++;
-  }
-  return text.length;
-}
-
+// The text a terminal would place in cells: every escape sequence (with
+// `preserveSgr`, every one but SGR styling, minus the controls inside it) and
+// every control is dropped.
 export function sanitizeTerminalText(
   text: string,
   options?: SanitizeTerminalTextOptions
 ): string {
   let sanitized = '';
-  let index = 0;
-
-  while (index < text.length) {
-    const char = text[index];
-    const code = text.charCodeAt(index);
-
-    if (char === ESC) {
-      const next = text[index + 1];
-      if (!next) break;
-
-      if (next === '[') {
-        const end = getCsiEnd(text, index + 2);
-        if (options?.preserveSgr && text[end - 1] === 'm') {
-          sanitized += text.slice(index, end);
-        }
-        index = end;
-        continue;
-      }
-
-      if (
-        next === ']' ||
-        next === 'P' ||
-        next === 'X' ||
-        next === '^' ||
-        next === '_'
-      ) {
-        index = getAnsiStringEnd(text, index + 2);
-        continue;
-      }
-
-      index += 2;
-      continue;
+  for (const run of ansiRuns(text)) {
+    if (run.kind === AnsiRunKind.Visible) {
+      sanitized += run.text.replace(CONTROL_CHARACTER, '');
+    } else if (run.kind === AnsiRunKind.Sgr && options?.preserveSgr) {
+      sanitized += sgrWithoutControls(run.text);
     }
-
-    if (code === 0x9b) {
-      const end = getCsiEnd(text, index + 1);
-      if (options?.preserveSgr && text[end - 1] === 'm') {
-        sanitized += text.slice(index, end);
-      }
-      index = end;
-      continue;
-    }
-
-    if (
-      code === 0x9d ||
-      code === 0x90 ||
-      code === 0x98 ||
-      code === 0x9e ||
-      code === 0x9f
-    ) {
-      index = getAnsiStringEnd(text, index + 1);
-      continue;
-    }
-
-    if (
-      (code >= 0 && code <= 0x1f && char !== '\t') ||
-      (code >= 0x7f && code <= 0x9f)
-    ) {
-      index++;
-      continue;
-    }
-
-    sanitized += char;
-    index++;
   }
-
   return sanitized;
 }
 
@@ -152,11 +76,48 @@ export function linkSegment(
   };
 }
 
+/** The column the line reaches after tab-expanded `text` that starts at `column`. */
+function columnAfter(text: string, column: number): number {
+  const lineStart = text.lastIndexOf('\n') + 1;
+  return (
+    (lineStart === 0 ? column : 0) + getDisplayWidth(text.slice(lineStart))
+  );
+}
+
+/**
+ * Visits each text segment, links' labels included, with its text's tabs
+ * expanded to the stops Ink draws them at on the unwrapped line, which is
+ * where the segments' text starts.
+ */
+function forEachExpandedText(
+  segments: TerminalSegment[],
+  visit: (
+    segment: Extract<TerminalSegment, { kind: 'text' }>,
+    text: string,
+    url: string | undefined
+  ) => void
+): void {
+  let column = 0;
+  const walk = (items: TerminalSegment[], url?: string) => {
+    for (const segment of items) {
+      if (segment.kind !== 'text') {
+        walk(segment.label, segment.url);
+        continue;
+      }
+      const text = expandTabStops(segment.text, column);
+      column = columnAfter(text, column);
+      visit(segment, text, url);
+    }
+  };
+  walk(segments);
+}
+
 export function segmentsWidth(segments: TerminalSegment[]): number {
-  return segments.reduce((width, segment) => {
-    if (segment.kind === 'text') return width + getDisplayWidth(segment.text);
-    return width + segmentsWidth(segment.label);
-  }, 0);
+  let width = 0;
+  forEachExpandedText(segments, (_segment, text) => {
+    width += getDisplayWidth(text);
+  });
+  return width;
 }
 
 /** The visible characters of the segments, without styling or link targets. */
@@ -173,7 +134,7 @@ function slicePlainEndByDisplayWidth(text: string, maxWidth: number): string {
 
   let width = 0;
   let result = '';
-  const chars = Array.from(text);
+  const chars = splitGraphemes(text);
   for (let index = chars.length - 1; index >= 0; index--) {
     const char = chars[index]!;
     const charWidth = getDisplayWidth(char);
@@ -185,7 +146,7 @@ function slicePlainEndByDisplayWidth(text: string, maxWidth: number): string {
 }
 
 function resetIfStyled(original: string, text: string): string {
-  if (!original.includes(ESC) && !original.includes('\u009b')) return text;
+  if (!hasAnsiEscape(original)) return text;
   return text.endsWith(SGR_RESET) ? text : `${text}${SGR_RESET}`;
 }
 
@@ -229,11 +190,7 @@ export function wrapTerminalText(
   const boundedRows = Math.max(1, Math.floor(maxRows));
   // Tables and issue lines retain all text. Segment once instead of scanning
   // and copying the entire remaining suffix for every output row.
-  if (
-    boundedRows >= text.length &&
-    !text.includes(ESC) &&
-    !text.includes('\u009b')
-  ) {
+  if (boundedRows >= text.length && !hasAnsiEscape(text)) {
     const rows: string[] = [];
     let row = '';
     let rowWidth = 0;
@@ -438,32 +395,20 @@ function terminalStylesEqual(
 
 function flattenSegments(
   segments: TerminalSegment[],
-  url?: string,
   splitIntoGraphemes = false
 ): TerminalAtom[] {
   const atoms: TerminalAtom[] = [];
-
-  for (const segment of segments) {
-    if (segment.kind === 'text') {
-      const parts = splitIntoGraphemes
-        ? splitGraphemes(segment.text)
-        : [segment.text];
-      for (const char of parts) {
-        atoms.push({
-          text: char,
-          width: getDisplayWidth(char),
-          style: segment.style,
-          url,
-        });
-      }
-      continue;
+  forEachExpandedText(segments, (segment, text, url) => {
+    const parts = splitIntoGraphemes ? splitGraphemes(text) : [text];
+    for (const char of parts) {
+      atoms.push({
+        text: char,
+        width: getDisplayWidth(char),
+        style: segment.style,
+        url,
+      });
     }
-
-    atoms.push(
-      ...flattenSegments(segment.label, segment.url, splitIntoGraphemes)
-    );
-  }
-
+  });
   return atoms;
 }
 
@@ -499,32 +444,6 @@ function tokenizeAtoms(atoms: TerminalAtom[]): TerminalAtom[][] {
   return tokens;
 }
 
-function sliceAtomsByDisplayWidth(
-  atoms: TerminalAtom[],
-  targetWidth: number
-): { slice: TerminalAtom[]; rest: TerminalAtom[] } {
-  if (targetWidth <= 0) {
-    return { slice: [], rest: atoms };
-  }
-
-  let width = 0;
-  let index = 0;
-
-  for (; index < atoms.length; index++) {
-    const atom = atoms[index]!;
-    if (width + atom.width > targetWidth) {
-      break;
-    }
-
-    width += atom.width;
-  }
-
-  return {
-    slice: atoms.slice(0, index),
-    rest: atoms.slice(index),
-  };
-}
-
 function wrapTerminalAtoms(
   atoms: TerminalAtom[],
   width: number
@@ -539,72 +458,44 @@ function wrapTerminalAtoms(
     current = [];
     currentWidth = 0;
   };
+  const place = (atom: TerminalAtom) => {
+    current.push(atom);
+    currentWidth += atom.width;
+  };
 
   for (const token of tokenizeAtoms(atoms)) {
-    const isWord = token.length > 0 && !isWhitespaceAtom(token[0]!);
     const tokenWidth = atomsWidth(token);
-    let rest = token;
-    let restWidth = tokenWidth;
+    if (currentWidth + tokenWidth <= boundedWidth) {
+      for (const atom of token) place(atom);
+      continue;
+    }
 
-    while (rest.length > 0) {
-      const remaining = boundedWidth - currentWidth;
-      if (restWidth <= remaining) {
-        current.push(...rest);
-        currentWidth += restWidth;
-        rest = [];
-        restWidth = 0;
-        continue;
+    if (isWhitespaceAtom(token[0]!)) {
+      // Carrying the overflow to the next row would indent it by a space.
+      for (const atom of token) {
+        if (currentWidth + atom.width > boundedWidth) break;
+        place(atom);
       }
+      continue;
+    }
 
-      if (!isWord) {
-        // Carrying the overflow to the next row would indent it by a space.
-        const { slice } = sliceAtomsByDisplayWidth(rest, remaining);
-        current.push(...slice);
-        currentWidth += atomsWidth(slice);
-        break;
-      }
-
-      if (remaining <= 0) {
-        pushCurrent();
-        continue;
-      }
-
-      if (tokenWidth <= boundedWidth && currentWidth > 0) {
-        pushCurrent();
-        continue;
-      }
-
-      const { slice, rest: nextRest } = sliceAtomsByDisplayWidth(
-        rest,
-        remaining
-      );
-      if (slice.length === 0) {
-        if (current.length > 0) {
-          pushCurrent();
+    // A word that fits a row starts one; a longer one is cut at each row's
+    // end, from where the row stands.
+    if (tokenWidth <= boundedWidth) pushCurrent();
+    for (const atom of token) {
+      if (currentWidth + atom.width > boundedWidth) {
+        if (current.length > 0) pushCurrent();
+        if (atom.width > boundedWidth) {
+          const text = truncateTerminalText(
+            atom.text,
+            boundedWidth,
+            TerminalTruncationPosition.End
+          );
+          rows.push([{ ...atom, text, width: getDisplayWidth(text) }]);
           continue;
         }
-        const atom = rest[0]!;
-        const text = truncateTerminalText(
-          atom.text,
-          boundedWidth,
-          TerminalTruncationPosition.End
-        );
-        current.push({
-          ...atom,
-          text,
-          width: getDisplayWidth(text),
-        });
-        rest = rest.slice(1);
-        restWidth = atomsWidth(rest);
-        pushCurrent();
-        continue;
       }
-
-      current.push(...slice);
-      currentWidth += atomsWidth(slice);
-      rest = nextRest;
-      restWidth = atomsWidth(rest);
-      pushCurrent();
+      place(atom);
     }
   }
 
@@ -651,46 +542,84 @@ export function renderWrappedTerminalRows(
   if (atomsWidth(wholeSegments) <= boundedWidth) {
     return [renderTerminalAtomRow(wholeSegments)];
   }
-  return wrapTerminalAtoms(
-    flattenSegments(segments, undefined, true),
-    boundedWidth
-  ).map(renderTerminalAtomRow);
+  return wrapTerminalAtoms(flattenSegments(segments, true), boundedWidth).map(
+    renderTerminalAtomRow
+  );
 }
 
-export function truncateSegments(
+/**
+ * Plain `text`, sanitized and wrapped to `width` columns line by line. Ink's
+ * own wrap keeps the space a row broke at, so a row that fills its width
+ * exactly pushes that space onto the next row's first column.
+ */
+export function wordWrapTerminalText(text: string, width: number): string {
+  return text
+    .split('\n')
+    .flatMap((line) => renderWrappedTerminalRows([textSegment(line)], width))
+    .join('\n');
+}
+
+function truncateSegmentsFrom(
   segments: TerminalSegment[],
   maxWidth: number,
-  position: TerminalTruncationPosition = TerminalTruncationPosition.End
-): TerminalSegment[] {
-  if (maxWidth <= 0) return [];
-
+  position: TerminalTruncationPosition,
+  startColumn: number
+): { segments: TerminalSegment[]; width: number; column: number } {
   const truncated: TerminalSegment[] = [];
-  let remaining = maxWidth;
+  let remaining = Math.max(0, maxWidth);
+  let column = startColumn;
 
   for (const segment of segments) {
     if (remaining <= 0) break;
 
     if (segment.kind === 'text') {
-      const width = getDisplayWidth(segment.text);
+      const text = expandTabStops(segment.text, column);
+      const width = getDisplayWidth(text);
       if (width <= remaining) {
-        truncated.push(segment);
+        truncated.push(text === segment.text ? segment : { ...segment, text });
         remaining -= width;
+        column = columnAfter(text, column);
         continue;
       }
 
-      const slice = truncateTerminalText(segment.text, remaining, position);
-      if (slice) truncated.push({ ...segment, text: slice });
+      const slice = truncateTerminalText(text, remaining, position);
+      if (slice) {
+        truncated.push({ ...segment, text: slice });
+        remaining -= getDisplayWidth(slice);
+      }
       break;
     }
 
-    const label = truncateSegments(segment.label, remaining, position);
-    const labelWidth = segmentsWidth(label);
-    if (labelWidth <= 0) break;
-    truncated.push({ ...segment, label });
-    remaining -= labelWidth;
+    const label = truncateSegmentsFrom(
+      segment.label,
+      remaining,
+      position,
+      column
+    );
+    if (label.width <= 0) break;
+    truncated.push({ ...segment, label: label.segments });
+    remaining -= label.width;
+    column = label.column;
   }
 
-  return truncated;
+  return {
+    segments: truncated,
+    width: Math.max(0, maxWidth) - remaining,
+    column,
+  };
+}
+
+/**
+ * The segments cut to `maxWidth`. Each tab is expanded to the spaces that
+ * reach its stop on the line the segments start, so the result is exactly as
+ * wide as measured wherever it is drawn, after other text included.
+ */
+export function truncateSegments(
+  segments: TerminalSegment[],
+  maxWidth: number,
+  position: TerminalTruncationPosition = TerminalTruncationPosition.End
+): TerminalSegment[] {
+  return truncateSegmentsFrom(segments, maxWidth, position, 0).segments;
 }
 
 function renderSegments(segments: TerminalSegment[]): string {

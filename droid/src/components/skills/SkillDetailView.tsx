@@ -1,5 +1,9 @@
 import { useTranslation } from 'react-i18next';
 
+import { SkillDefinitionIssue } from '@factory/common/settings';
+import { SkillFrontmatterIssueCode } from '@factory/droid-sdk-core/protocol/settings';
+import { assertNever } from '@factory/utils/errors';
+
 import { COLORS } from '@/components/chat/themedColors';
 import { wrapText } from '@/components/chat/wrapText';
 import { MenuContainer } from '@/components/common/MenuContainer';
@@ -10,7 +14,9 @@ import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { getLedgerSourceLabel } from '@/skills/builtin';
 import { SkillStatus } from '@/skills/enums';
 import type { ResolvedSkillRecord, SkillLedgerSource } from '@/skills/types';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
+import type { SkillFrontmatterIssue } from '@factory/common/settings';
 import type { TFunction } from 'i18next';
 
 const DETAIL_WIDTH_PADDING = 4;
@@ -35,6 +41,91 @@ export function disabledByLabel(
   return frontmatterLabel;
 }
 
+/**
+ * A field, type or path from a skill's diagnostics as one line of plain text.
+ * A remote droid's daemon reports these, so they are untrusted terminal text.
+ */
+export function skillDiagnosticText(value: string): string {
+  return sanitizeTerminalDisplayText(value, { stripSgr: true }).replace(
+    /\s*[\n\u2028\u2029]+\s*/g,
+    ' '
+  );
+}
+
+/** A YAML type the frontmatter schema expects; unknown names pass through. */
+function frontmatterTypeLabel(expected: string, t: TFunction): string {
+  switch (expected) {
+    case 'string':
+      return t('common:skills.frontmatterType.string');
+    case 'boolean':
+      return t('common:skills.frontmatterType.boolean');
+    case 'number':
+      return t('common:skills.frontmatterType.number');
+    case 'array':
+      return t('common:skills.frontmatterType.array');
+    case 'object':
+      return t('common:skills.frontmatterType.object');
+    default:
+      return skillDiagnosticText(expected);
+  }
+}
+
+function frontmatterIssueLabel(
+  issue: SkillFrontmatterIssue,
+  t: TFunction
+): string {
+  const field = skillDiagnosticText(issue.path);
+  switch (issue.code) {
+    case SkillFrontmatterIssueCode.Missing:
+      return t('common:skills.frontmatterIssue.missing', { field });
+    case SkillFrontmatterIssueCode.InvalidType:
+      return issue.expected
+        ? t('common:skills.frontmatterIssue.invalidType', {
+            field,
+            expected: frontmatterTypeLabel(issue.expected, t),
+          })
+        : t('common:skills.frontmatterIssue.wrongType', { field });
+    case SkillFrontmatterIssueCode.Invalid:
+      return t('common:skills.frontmatterIssue.invalid', { field });
+    default:
+      return assertNever(issue.code);
+  }
+}
+
+function definitionIssueLabel(
+  issue: SkillDefinitionIssue,
+  t: TFunction
+): string {
+  switch (issue) {
+    case SkillDefinitionIssue.MissingName:
+      return t('common:skills.definitionIssue.missingName');
+    case SkillDefinitionIssue.InvalidNameCharacters:
+      return t('common:skills.definitionIssue.invalidNameCharacters');
+    case SkillDefinitionIssue.NameWithoutLetterOrNumber:
+      return t('common:skills.definitionIssue.nameWithoutLetterOrNumber');
+    case SkillDefinitionIssue.MissingSystemPrompt:
+      return t('common:skills.definitionIssue.missingSystemPrompt');
+    default:
+      return assertNever(issue);
+  }
+}
+
+/** Why the record failed validation, or undefined when no rule says. */
+export function invalidReasonLabel(
+  record: ResolvedSkillRecord,
+  t: TFunction
+): string | undefined {
+  const { frontmatterIssues = [], definitionIssues = [] } =
+    record.skill.validationResult;
+  const reasons = [
+    ...frontmatterIssues.map((issue) => frontmatterIssueLabel(issue, t)),
+    ...definitionIssues.map((issue) => definitionIssueLabel(issue, t)),
+  ];
+  return reasons.length > 0
+    ? reasons.join(t('common:skills.reasonSeparator'))
+    : undefined;
+}
+
 function statusText(record: ResolvedSkillRecord, t: TFunction): string {
   switch (record.status) {
     case SkillStatus.Enabled:
@@ -47,8 +138,15 @@ function statusText(record: ResolvedSkillRecord, t: TFunction): string {
       return t('common:skills.status.shadowed', {
         source: record.shadowedBy?.sourceLabel ?? '',
       });
-    case SkillStatus.Invalid:
-      return t('common:skills.status.invalid');
+    case SkillStatus.Invalid: {
+      const reason = invalidReasonLabel(record, t);
+      if (!reason) return t('common:skills.status.invalid');
+      const { frontmatterIssues, definitionIssues } =
+        record.skill.validationResult;
+      return frontmatterIssues?.length && !definitionIssues?.length
+        ? t('common:skills.status.invalidFrontmatter', { reason })
+        : t('common:skills.status.invalidWithReason', { reason });
+    }
     default:
       return record.status;
   }

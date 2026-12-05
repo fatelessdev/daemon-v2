@@ -1,12 +1,17 @@
 import { Command } from 'commander';
 
 export function makeCommand(): Command {
+  // `--run-id` is unused. It stays an option because the triage script
+  // passes it, for the droids that require it.
   return new Command('record-triage-input')
     .description(
       'Report consumed-message count for a triage run (Software Factory SIGNAL metric)'
     )
     .requiredOption('--automation-id <id>', 'Triage automation id')
-    .requiredOption('--run-id <id>', 'Unique id for this triage run')
+    .option(
+      '--run-id <id>',
+      'Ignored: the report is for the session the command runs in'
+    )
     .requiredOption('--messages-consumed <n>', 'Raw messages consumed')
     .option(
       '--occurred-at <ms>',

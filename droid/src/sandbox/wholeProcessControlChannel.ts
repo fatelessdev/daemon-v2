@@ -19,10 +19,13 @@
  * Both endpoints may originate requests and serve incoming ones:
  *   - supervisor originates `network_permission`, `terminal_resize`; serves
  *     `attest`, `credential`, `org_settings_cache`, `user_settings_file`,
- *     `exit_spool`
+ *     `user_settings_file_guarded`, `exit_spool`
  *   - child originates `attest`, `credential`, `org_settings_cache`,
- *     `user_settings_file`, `exit_spool`; serves `network_permission`,
- *     `terminal_resize`
+ *     `user_settings_file`, `user_settings_file_guarded`, `exit_spool`;
+ *     serves `network_permission`, `terminal_resize`
+ *
+ * A peer answers a kind it has no handler for with a refusal, so a new kind
+ * is how a sender learns an older peer cannot honor a request.
  */
 
 import { read as fsRead, write as fsWrite } from 'fs';
@@ -32,6 +35,7 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
 import { DROID_WHOLE_PROCESS_SANDBOX_CONTROL_FD_ENV } from '@/sandbox/constants';
+import type { UserSettingsFileRequestKind } from '@/sandbox/enums';
 import type {
   ProcessEnv,
   SandboxedChildLaunchStdio,
@@ -45,7 +49,7 @@ type ControlRequestKind =
   | 'attest'
   | 'credential'
   | 'org_settings_cache'
-  | 'user_settings_file'
+  | `${UserSettingsFileRequestKind}`
   | 'exit_spool'
   | 'terminal_resize';
 

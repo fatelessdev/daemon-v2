@@ -1,4 +1,5 @@
 import { AutonomyLevel } from '@factory/droid-sdk-core/protocol/shared';
+import { RiskLevel } from '@factory/droid-sdk-core/protocol/tools';
 
 const AUTONOMY_LEVEL_ORDER: readonly AutonomyLevel[] = [
   AutonomyLevel.Off,
@@ -50,6 +51,34 @@ export function isAutonomyLevelAllowed(
   return (
     autonomyLevelToNumber(level) <= autonomyLevelToNumber(maxAutonomyLevel)
   );
+}
+
+function riskLevelRank(impact: RiskLevel): number {
+  switch (impact) {
+    case RiskLevel.LOW:
+      return 1;
+    case RiskLevel.MEDIUM:
+      return 2;
+    case RiskLevel.HIGH:
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Whether the org-managed autonomy cap allows `impact`. No cap allows any
+ * impact. Under a cap only the exact RiskLevel values rank: anything else,
+ * such as `'LOW'` or a non-string, is allowed by no cap, so the check fails
+ * closed.
+ */
+export function autonomyAllows(
+  impact: RiskLevel,
+  managedMax: AutonomyLevel | undefined
+): boolean {
+  if (managedMax === undefined) return true;
+  const rank = riskLevelRank(impact);
+  return rank > 0 && rank <= autonomyLevelToNumber(managedMax);
 }
 
 export function clampAutonomyLevelToMax(

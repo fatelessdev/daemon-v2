@@ -12,6 +12,17 @@ export enum ComputerStatus {
   Error = 'error',
 }
 
+/**
+ * Free-space band of the filesystem a computer's daemon writes to, derived
+ * from `statfs` with hysteresis. A dimension of its own, separate from
+ * `ComputerStatus`: status describes lifecycle. Absent means unknown, never ok.
+ */
+export enum DiskBand {
+  Ok = 'ok',
+  Low = 'low',
+  Full = 'full',
+}
+
 /** Selects non-disruptive resume or an explicitly requested disruptive restart. */
 export enum ComputerRestartMode {
   /** Leave a live daemon untouched; resume an offline computer if necessary. */

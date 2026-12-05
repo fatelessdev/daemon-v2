@@ -1,16 +1,17 @@
+import {
+  classifyRequestFailure,
+  RequestFailureKind,
+} from '@factory/daemon-sdk';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getFolderTrustService } from '@/services/FolderTrustService';
-import {
-  changeSessionWorkingDirectory,
-  resolveWorkingDirectoryPath,
-} from '@/utils/sessionCwd';
+import { resolveWorkingDirectoryPath } from '@/utils/sessionCwd';
 
 export function getCwdErrorMessage(error: unknown): string {
   if (error instanceof MetaError && typeof error.metadata?.path === 'string') {
@@ -28,17 +29,20 @@ export const cwdCommand: SlashCommand = {
     args: string[],
     context: CommandContext
   ): Promise<CommandResult> => {
-    const {
-      addEphemeralSystemMessage,
-      onWorkingDirectoryChanged,
-      remoteDroid,
-    } = context;
+    const { addEphemeralSystemMessage, remoteDroid } = context;
     const notify = (content: string): void =>
       addEphemeralSystemMessage(content, {
         messageType: MessageType.SystemNotification,
         visibility: MessageVisibility.UserOnly,
       });
     const targetPath = args.join(' ').trim();
+    const session = getCommandSession(context);
+    const sessionCwd = remoteDroid ? undefined : session.getCwd();
+    // A session on this computer whose daemon has not reported its folder.
+    if (!remoteDroid && !sessionCwd) {
+      notify(getI18n().t('commands:slashMessages.sessionCwdUnknown'));
+      return { handled: true };
+    }
 
     if (!targetPath) {
       if (remoteDroid && !remoteDroid.cwd) {
@@ -51,7 +55,7 @@ export const cwdCommand: SlashCommand = {
       }
       notify(
         getI18n().t('commands:slashMessages.cwdCurrent', {
-          path: remoteDroid ? remoteDroid.cwd : getAgentWorkingDirectory(),
+          path: remoteDroid ? remoteDroid.cwd : sessionCwd,
         })
       );
       return { handled: true };
@@ -68,7 +72,10 @@ export const cwdCommand: SlashCommand = {
         // load the target folder's project hooks/MCP servers. Confirm trust for
         // the target BEFORE switching, so an untrusted folder cannot execute
         // its config without an explicit decision.
-        const resolvedTarget = resolveWorkingDirectoryPath(targetPath);
+        const resolvedTarget = resolveWorkingDirectoryPath(
+          targetPath,
+          sessionCwd
+        );
         if (getFolderTrustService().needsTrustPromptForPath(resolvedTarget)) {
           // Fail closed: when the gate needs a prompt but no prompt surface is
           // available, refuse the change rather than load untrusted config.
@@ -83,7 +90,7 @@ export const cwdCommand: SlashCommand = {
             return { handled: true };
           }
         }
-        resolvedPath = (await changeSessionWorkingDirectory(targetPath))!;
+        resolvedPath = await session.changeWorkingDirectory(resolvedTarget);
       }
 
       notify(
@@ -91,21 +98,14 @@ export const cwdCommand: SlashCommand = {
           path: resolvedPath,
         })
       );
-      if (!remoteDroid) {
-        try {
-          await Promise.resolve(onWorkingDirectoryChanged?.(resolvedPath));
-        } catch (error) {
-          logException(
-            error,
-            'Error refreshing UI after working directory change'
-          );
-        }
-      }
       return { handled: true };
     } catch (error) {
-      logException(error, 'Error changing session working directory', {
-        location: remoteDroid ? 'remote' : 'local',
-      });
+      // Only a failure this client alone saw is its to report.
+      if (classifyRequestFailure(error).kind === RequestFailureKind.Failed) {
+        logException(error, 'Error changing session working directory', {
+          location: remoteDroid ? 'remote' : 'local',
+        });
+      }
       notify(
         getI18n().t('commands:slashMessages.errorChangingCwd', {
           message: getCwdErrorMessage(error),

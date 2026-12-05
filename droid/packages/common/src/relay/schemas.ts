@@ -5,6 +5,7 @@ import {
   TraceContextMetaSchema,
 } from '@factory/droid-sdk-core/protocol/shared';
 
+import { AuthCredentialSchema } from '../api/shared';
 import {
   RelayAuthMethod,
   RelayControlType,
@@ -12,7 +13,6 @@ import {
   RelayFrameType,
   RelayLifecycleState,
 } from './enums';
-import { AuthCredentialSchema } from '../api/shared';
 
 const withTraceMeta = <TShape extends z.ZodRawShape>(shape: TShape) =>
   z.object({
@@ -28,9 +28,15 @@ const withTraceMeta = <TShape extends z.ZodRawShape>(shape: TShape) =>
  * The code is the whole reason. No free-text field rides alongside it, so
  * there is nothing that can contradict it and no caller-supplied string
  * reaching `close()`, where an over-long reason would be a runtime hazard.
+ *
+ * `catch(undefined)` keeps a code a reader's enum does not know from failing
+ * the envelope: a newer writer's code would otherwise reject the whole
+ * `TunnelClientDisconnected`, leaving the reader holding a tunnel it was never
+ * told to end. Dropping just the field degrades it to an unexplained close,
+ * which is the least destructive reading.
  */
 const closeCodeShape = {
-  closeCode: z.nativeEnum(RelayCloseCode).optional(),
+  closeCode: z.nativeEnum(RelayCloseCode).optional().catch(undefined),
 };
 
 export const RelayEnvelopeSchema = z.discriminatedUnion('type', [
@@ -79,20 +85,34 @@ export const RelayAuthenticateRequestSchema = AuthCredentialSchema.and(
      * member of that session to the service-account computer running it.
      */
     sharedSessionId: z.string().uuid().optional(),
+    /**
+     * Client connections only. How long the relay may hold the authorized
+     * connection waiting for the computer's daemon to come online, instead of
+     * closing it with ComputerOffline at once, capped at
+     * RELAY_AUTH_MAX_AWAIT_COMPUTER_MS. Lets a client authenticate while the
+     * computer wakes. Relays that predate it close at once.
+     */
+    awaitComputerMs: z.number().int().nonnegative().optional(),
   })
 );
 
-const RelayControlSchema = z.object({
-  type: z.nativeEnum(RelayControlType),
+export const RelayPingSchema = z.object({
+  type: z.literal(RelayControlType.Ping),
 });
 
-export const RelayPingSchema = RelayControlSchema.refine(
-  (v) => v.type === RelayControlType.Ping
-);
+export const RelayPongSchema = z.object({
+  type: z.literal(RelayControlType.Pong),
+});
 
-export const RelayPongSchema = RelayControlSchema.refine(
-  (v) => v.type === RelayControlType.Pong
-);
+/**
+ * Every frame on a computer's relay socket, in either direction: a control
+ * frame or an envelope.
+ */
+export const RelayComputerFrameSchema = z.discriminatedUnion('type', [
+  RelayPingSchema,
+  RelayPongSchema,
+  ...RelayEnvelopeSchema.options,
+]);
 
 export const RelayHealthResponseSchema = z.object({
   githubSha: z.string().optional(),
@@ -118,4 +138,16 @@ export const RelayHealthResponseSchema = z.object({
 export const RelayComputerStatusSchema = z.object({
   lastFrameAt: z.string().datetime().nullable(),
   relayInstanceId: z.string(),
+});
+
+/**
+ * Optional query for the status endpoint. With `waitMs`, the relay holds the
+ * request until the daemon has a fresh frame (newer than `lastFrameAfter`,
+ * epoch ms, when given) or `waitMs` passes, capped at
+ * RELAY_STATUS_MAX_WAIT_MS, and then answers with the current status. Relays
+ * that predate the query ignore it and answer at once.
+ */
+export const RelayComputerStatusQuerySchema = z.object({
+  waitMs: z.coerce.number().int().nonnegative().optional(),
+  lastFrameAfter: z.coerce.number().int().nonnegative().optional(),
 });

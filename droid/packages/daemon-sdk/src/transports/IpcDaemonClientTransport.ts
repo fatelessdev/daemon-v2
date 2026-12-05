@@ -1,10 +1,20 @@
 import { v4 as uuidv4 } from 'uuid';
 
-import { logWarn, MetaError } from '../deps';
-import { DaemonClientTransportKind } from './enums';
-import { decodeDaemonMessage } from './utils';
+import {
+  getMainThreadPhaseRecorder,
+  MainThreadPhase,
+} from '@factory/droid-sdk-core/main-thread-phases';
+
+import { logWarn } from '../deps';
+import { MetaError } from '../errors';
 import { createConnectionFailure } from '../session/connection-failure';
 import { ConnectionFailureReason } from '../session/enums';
+import { DaemonClientTransportKind } from './enums';
+import {
+  decodeDaemonMessage,
+  dispatchOwnedMessage,
+  textInboundFrame,
+} from './utils';
 
 import type {
   DaemonClientTransport,
@@ -41,7 +51,7 @@ function removeIpcDisconnectListener(
   target.removeListener?.('disconnect', listenerFn);
 }
 
-function createProcessDaemonIpcMessageChannel(
+export function createProcessDaemonIpcMessageChannel(
   processRef: IpcProcessRef
 ): DaemonIpcMessageChannel {
   return {
@@ -87,9 +97,7 @@ function createProcessDaemonIpcMessageChannel(
 }
 
 export class IpcDaemonClientTransport implements DaemonClientTransport {
-  private readonly connectionId = uuidv4();
-
-  private connected = false;
+  private connectionId: string | null = null;
 
   private readonly channel: DaemonIpcMessageChannel;
 
@@ -109,13 +117,16 @@ export class IpcDaemonClientTransport implements DaemonClientTransport {
   };
 
   private readonly handleChannelMessage = (message: string) => {
-    if (!this.connected) {
+    if (this.connectionId === null) {
       return;
     }
 
+    const phases = getMainThreadPhaseRecorder();
     let decoded: JsonRpcMessage;
     try {
-      decoded = decodeDaemonMessage(JSON.parse(message));
+      decoded = phases.run(MainThreadPhase.DaemonFrameDecode, () =>
+        decodeDaemonMessage(JSON.parse(message))
+      );
     } catch (error) {
       logWarn('[Daemon] Invalid IPC message frame', {
         errorName: error instanceof Error ? error.name : typeof error,
@@ -125,23 +136,35 @@ export class IpcDaemonClientTransport implements DaemonClientTransport {
       }
       return;
     }
-    for (const handler of this.handlers.message) {
-      handler(structuredClone(decoded));
-    }
+    dispatchOwnedMessage({
+      handlers: this.handlers.message,
+      message: decoded,
+      frame: textInboundFrame(message),
+      copy: (frame) =>
+        phases.run(MainThreadPhase.DaemonFrameDecode, () =>
+          structuredClone(frame)
+        ),
+      deliver: (handler, owned) =>
+        phases.run(MainThreadPhase.DaemonFrameApply, () => handler(owned)),
+    });
+    // React flushes sync-lane updates in a microtask, so the renders this
+    // frame caused run after the handlers return but before the task ends.
+    phases.begin(MainThreadPhase.FrameFollowup);
+    phases.endAtMicrotaskCheckpoint(MainThreadPhase.FrameFollowup);
   };
 
   private readonly handleChannelDisconnect = (
     event?: DesktopDaemonDisconnectEvent
   ) => {
-    const wasConnected = this.connected;
-    this.connected = false;
+    const connectionId = this.connectionId;
+    this.connectionId = null;
     this.cleanupSubscriptions();
-    if (!wasConnected) {
+    if (connectionId === null) {
       return;
     }
 
     logWarn('[Daemon] IPC channel disconnected', {
-      connectionId: this.connectionId,
+      connectionId,
       reason: event?.reason ?? 'channel_disconnected',
       code: event?.code,
       signal: event?.signal,
@@ -173,16 +196,17 @@ export class IpcDaemonClientTransport implements DaemonClientTransport {
       });
     }
 
-    if (this.connected) {
+    if (this.connectionId !== null) {
       return;
     }
 
     this.unsubscribeMessage = this.channel.onMessage(this.handleChannelMessage);
     this.unsubscribeDisconnect =
       this.channel.onDisconnect?.(this.handleChannelDisconnect) ?? null;
-    this.connected = true;
+    const connectionId = uuidv4();
+    this.connectionId = connectionId;
     queueMicrotask(() => {
-      if (!this.connected) {
+      if (this.connectionId !== connectionId) {
         return;
       }
       for (const handler of this.handlers.open) {
@@ -196,11 +220,11 @@ export class IpcDaemonClientTransport implements DaemonClientTransport {
   }
 
   isConnected(): boolean {
-    return this.connected;
+    return this.connectionId !== null;
   }
 
   getConnectionId(): string | null {
-    return this.connected ? this.connectionId : null;
+    return this.connectionId;
   }
 
   isRelayConnection(): boolean {
@@ -216,7 +240,7 @@ export class IpcDaemonClientTransport implements DaemonClientTransport {
   }
 
   send(data: JsonRpcMessage): void {
-    if (!this.connected) {
+    if (this.connectionId === null) {
       throw new MetaError('IPC transport is not connected');
     }
 

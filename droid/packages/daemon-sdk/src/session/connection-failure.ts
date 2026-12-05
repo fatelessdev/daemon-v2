@@ -11,7 +11,16 @@ import {
   RelayCloseCode,
 } from '@factory/droid-sdk-core/protocol/shared';
 
-import { ComputeLimitExceededError, RelayConnectionError } from '../errors';
+import { DaemonClientErrorCode } from '../enums';
+import {
+  ClientDestroyedError,
+  ComputeLimitExceededError,
+  ConnectionClosedError,
+  DaemonClientError,
+  RelayConnectionError,
+  RequestTimeoutError,
+  WebSocketConnectionError,
+} from '../errors';
 import { ConnectionFailureReason } from './enums';
 import { ConnectionFailureError } from './errors';
 
@@ -96,6 +105,11 @@ const REASON_BEHAVIOR: Record<
     retryable: true,
     message: 'Relay server is unreachable. Please try again.',
   },
+  [ConnectionFailureReason.RelayCredentialUnavailable]: {
+    retryable: true,
+    message:
+      'Relay authentication credential is unavailable. Please try again.',
+  },
   [ConnectionFailureReason.RelayTimeout]: {
     retryable: true,
     message: 'Relay connection timed out.',
@@ -150,6 +164,18 @@ const REASON_BEHAVIOR: Record<
     message:
       'Connection was reset while the computer was reconnecting. Reconnecting.',
   },
+  [ConnectionFailureReason.HeartbeatTimeout]: {
+    retryable: true,
+    message: 'Connection timed out waiting for a response.',
+  },
+  [ConnectionFailureReason.SecureLocalFailure]: {
+    retryable: true,
+    message: 'Connection interrupted. Try again.',
+  },
+  [ConnectionFailureReason.SecureHandshakeFailed]: {
+    retryable: true,
+    message: "Couldn't establish a secure connection. Try again.",
+  },
   [ConnectionFailureReason.ConnectionLost]: {
     retryable: true,
     message: 'Connection lost.',
@@ -203,6 +229,22 @@ export function findConnectionFailureReason(
 }
 
 /**
+ * Whether `error` or an error it wraps satisfies `matches`, looking through
+ * the same `cause` wrappers as {@link findConnectionFailureReason}.
+ */
+export function someErrorInCauseChain(
+  error: unknown,
+  matches: (link: unknown) => boolean
+): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current; depth++) {
+    if (matches(current)) return true;
+    current = nextCause(current);
+  }
+  return false;
+}
+
+/**
  * Whether a connect-phase error is worth another attempt. Errors that carry a
  * classified reason answer from {@link REASON_BEHAVIOR}; anything unclassified
  * (a raw socket error, a daemon RPC failure) stays retryable so a transient
@@ -214,6 +256,30 @@ export function isRetryableConnectionError(error: unknown): boolean {
     return isRetryableReason(error.reason);
   }
   return true;
+}
+
+/**
+ * Whether a request on an established link failed because the link itself is
+ * gone: the socket closed or errored, the transport refused to send, the
+ * client was torn down, the request got no answer in time, or a dial failed.
+ *
+ * A JSON-RPC error answer or a response that failed schema validation proves
+ * the daemon is reachable, so redialing cannot change what it says. A canceled
+ * caller or a request the client rejected locally is not evidence of loss
+ * either. Every such case answers false. Whether a lost link is worth dialing
+ * again is left to the caller that owns the redial.
+ */
+export function isConnectionLossError(error: unknown): boolean {
+  return (
+    error instanceof ConnectionClosedError ||
+    error instanceof WebSocketConnectionError ||
+    error instanceof ClientDestroyedError ||
+    error instanceof RequestTimeoutError ||
+    error instanceof ConnectionFailureError ||
+    error instanceof RelayConnectionError ||
+    (error instanceof DaemonClientError &&
+      error.code === DaemonClientErrorCode.TransportNotConnected)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -365,6 +431,8 @@ export function createConnectionFailure(
     retryable?: boolean;
     /** Server-authored user-facing text that is more specific than the reason's default. */
     message?: string;
+    /** Per-attempt correlation id logged with secure-channel telemetry, when available. */
+    attemptId?: string;
   }
 ): ConnectionFailureError {
   const behavior = REASON_BEHAVIOR[reason];
@@ -372,6 +440,7 @@ export function createConnectionFailure(
     retryable: opts?.retryable ?? behavior.retryable,
     cause: opts?.cause,
     message: opts?.message ?? behavior.message,
+    attemptId: opts?.attemptId,
   });
 }
 
@@ -393,5 +462,9 @@ export function classifyConnectError(error: unknown): ConnectionFailureError {
         : ConnectionFailureReason.DaemonUnreachable;
   return createConnectionFailure(reason, {
     cause: error instanceof Error ? error : undefined,
+    message:
+      error instanceof ComputeLimitExceededError ? error.detail : undefined,
+    attemptId:
+      error instanceof RelayConnectionError ? error.attemptId : undefined,
   });
 }

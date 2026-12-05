@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { FactoryRegion } from '../../../../shared/enums';
 import {
   PREM_WORKFLOW_PLACEMENT_BATCH_MAX,
   WORKFLOW_LOOP_KEY_MAX_LENGTH,
@@ -39,10 +40,12 @@ export const PremWorkflowStartRequestSchema = z.object({
   organizationId: OrganizationIdSchema,
   workflowKey: z.nativeEnum(PremWorkflowKey),
   args: z.unknown(),
+  expectedDeploymentVersion: z.string().min(1).max(256).optional(),
 });
 
 export const PremWorkflowStartResponseSchema = z.object({
   runId: z.string(),
+  deploymentVersion: z.string().optional(),
 });
 
 export const PremWorkflowRunRequestSchema = z.object({
@@ -74,6 +77,8 @@ export const WorkflowLoopSchema = z.object({
   runId: z.string().nullable(),
   token: z.string().nullable(),
   definitionVersion: z.string().optional(),
+  /** Build that confirmed this run, distinct from the registry policy revision. */
+  deploymentVersion: z.string().optional(),
   state: z.string(),
   updatedAt: z.number(),
   // Run lease, in epoch milliseconds of the database clock. A run works only
@@ -97,13 +102,21 @@ export const WorkflowLoopPutRequestSchema = WorkflowLoopKeySchema.extend({
   workflowKey: z.nativeEnum(PremWorkflowKey),
   placement: HostedWorkflowRuntimeSchema,
   backendDefinitionVersion: z.string().min(1),
+  backendDeploymentVersion: z.string().min(1).max(256).optional(),
+});
+
+/** One release pass, scoped to the runtime that just became current. */
+export const WorkflowLoopReleaseRequestSchema = z.object({
+  runtime: HostedWorkflowRuntimeSchema,
+  deploymentVersion: z.string().min(1).max(256),
 });
 
 /**
  * Renews the run lease of the loop armed with `token`. `renewDueInMs` is how
  * soon the run promises its next renewal; past it, the reconciler restarts
  * the loop. A run at its lifetime limit renews with `0` to be restarted on
- * the next reconciler pass.
+ * the next reconciler pass; that renewal ends its lease, so the successor
+ * starts without waiting it out.
  */
 export const WorkflowLoopRenewRequestSchema = WorkflowLoopKeySchema.extend({
   workflowKey: z.nativeEnum(PremWorkflowKey),
@@ -138,6 +151,8 @@ export const WorkflowLoopReconcileResponseSchema = z.object({
 });
 
 export const WorkflowPlacementRequestSchema = z.object({
+  /** Prem's configured hosting region can differ from the Global API ingress. */
+  factoryRegion: z.nativeEnum(FactoryRegion).optional(),
   entries: z
     .array(
       z.object({
@@ -151,17 +166,23 @@ export const WorkflowPlacementRequestSchema = z.object({
 
 /**
  * One placement per requested entry. `placement` is `null` when the backend
- * could not decide, and the caller must leave that organization alone.
+ * could not decide, and the caller must leave that organization alone;
+ * `retryable` marks a null caused by a transient failure (an organization
+ * read or a flag provider), which a retry may resolve.
  * `definitionVersions` holds the backend registry's definition version for
  * each workflow the backend can run.
  */
 export const WorkflowPlacementResponseSchema = z.object({
   definitionVersions: z.record(z.string(), z.string()),
+  deploymentVersion: z.string().optional(),
+  /** Trusted regional alias used to verify a local Prem build before activation. */
+  premBaseHost: z.string().optional(),
   placements: z.array(
     z.object({
       organizationId: z.string(),
       surface: z.string(),
       placement: z.string().nullable(),
+      retryable: z.boolean().optional(),
     })
   ),
 });

@@ -19,6 +19,8 @@ import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { SelectableList } from '@/components/SelectableList';
 import { useKeypressProvider } from '@/contexts/KeypressProvider';
+import { useDraft } from '@/hooks/permissionQueue';
+import type { ApprovalDraft } from '@/hooks/types';
 import { setLastSandboxPromptOutcome } from '@/sandbox/SandboxPermissionPrompt';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
@@ -40,6 +42,8 @@ interface SandboxViolationPromptProps {
   ) => void | Promise<void>;
   isFocused?: boolean;
   width?: number;
+  /** The queue entry's draft, which `useDraft` reads and writes. */
+  draft?: ApprovalDraft;
 }
 
 export function SandboxViolationPrompt({
@@ -49,8 +53,10 @@ export function SandboxViolationPrompt({
   onConfirm,
   isFocused = true,
   width = 60,
+  draft,
 }: SandboxViolationPromptProps) {
   const { t } = useTranslation();
+  const [highlight, setHighlight] = useDraft(draft, 'highlight');
   const keypressProvider = useKeypressProvider();
 
   const promptOptions = useMemo(
@@ -81,9 +87,13 @@ export function SandboxViolationPrompt({
   // Canonical menu-list selection over the emitted options (wraparound
   // arrows, Enter confirms, Esc denies). Char keys stay off: the old
   // hand-rolled handler had no j/k/q bindings.
-  const { selectedIndex } = useMenuListSelection({
+  const { selectedIndex, hoverRow, pressRow } = useMenuListSelection({
     rows: promptOptions,
     rowKey: (option) => String(option.value),
+    anchorKey: highlight,
+    onIndexChange: (index) => {
+      setHighlight(promptOptions[index]?.value);
+    },
     wrapAround: true,
     onSelect: (option) => {
       void handleConfirm(option.value as ToolConfirmationOutcome);
@@ -131,6 +141,8 @@ export function SandboxViolationPrompt({
         helpText="↑↓ to select, Enter to confirm, Esc to deny"
         width={contentWidth}
         marginTop={0}
+        onItemPress={pressRow}
+        onItemHover={hoverRow}
       />
     </Box>
   );

@@ -1,11 +1,17 @@
+import { ToolExecutionLifecyclePhase } from '@factory/droid-sdk-core/protocol/droid';
 import {
+  isWorkstreamSetupMessage,
   MessageContentBlockType,
   MessageVisibility,
+  findToolAnswers,
+  findUnrunToolCalls,
+  getSessionRename,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { TOOL_LLM_ID_GENERATE_IMAGE } from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo } from '@factory/logging';
 import {
+  projectProgressUpdatesAsText,
   classifyScriptPresentationBlocks,
-  findStreamingScriptBlock,
   getToolResultBlocks,
   getToolResultToolUseId,
   isPendingToolResultMarker,
@@ -14,7 +20,9 @@ import {
   shouldBeVisibleToUI,
   toolResultText,
 } from '@factory/utils/messages';
+import { mentionsToText } from '@factory/utils/text';
 
+import { shownHookMessage } from '@/components/hookDisplayUtils';
 import { ERROR_PREFIX } from '@/constants/constants';
 import {
   HookEventName,
@@ -25,8 +33,12 @@ import {
 } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
 import { getI18n } from '@/i18n';
-import { deriveVisibleTextHistoryMessages } from '@/utils/deriveVisibleTextHistoryMessages';
-import { getHistoryMessageSourceId } from '@/utils/messageUtils';
+import type { ImageAttachment } from '@/types/types';
+import {
+  deriveVisibleTextHistoryMessages,
+  textRowIdentity,
+} from '@/utils/deriveVisibleTextHistoryMessages';
+import { isDecodableImageMediaType } from '@/utils/images/compressForLLM';
 import { drawsNoTranscriptRow } from '@/utils/transcriptLiveness';
 import type { DeriveCliMessagesOptions } from '@/utils/types';
 
@@ -39,6 +51,7 @@ import type {
 import type {
   PersistedHookMessage,
   ScriptPresentationAdapter,
+  ScriptPresentationClassifier,
 } from '@factory/utils/messages';
 
 const UI_RENDER_CUTOFF_INDICATOR_ID = 'ui-render-cutoff-indicator';
@@ -49,10 +62,13 @@ const UI_RENDER_CUTOFF_INDICATOR_ID = 'ui-render-cutoff-indicator';
  * not in any store to be counted, so any number would be wrong on resume.
  * The hidden rows stay readable through durable transcript paging.
  */
-function createHiddenHistoryIndicator(): HistoryMessage {
+export function createHiddenHistoryIndicator(
+  hiddenThroughMessageId: string
+): HistoryMessage {
   const i18n = getI18n();
   return {
     id: UI_RENDER_CUTOFF_INDICATOR_ID,
+    hiddenThroughMessageId,
     role: MessageRole.System,
     content: `${i18n.t('common:conversation.historyBeforeCheckpointHidden')} ${i18n.t('common:conversation.olderHistoryHint')}`,
     messageType: MessageType.Text,
@@ -74,59 +90,108 @@ function getHookExecutionStatus(
   }
 }
 
-const cliScriptPresentationAdapter: ScriptPresentationAdapter<
-  FactoryDroidMessage,
-  RuntimeContentBlock,
-  ToolUseBlock,
-  ToolResultBlock
-> = {
-  getBlocks: (message) =>
-    Array.isArray(message.content)
-      ? (message.content as RuntimeContentBlock[])
-      : undefined,
-  getScriptExecution: (toolUse) => toolUse.scriptExecution,
-  getToolResult: (block) =>
-    block.type === MessageContentBlockType.ToolResult ? block : undefined,
-  getToolResultContent: (result) => result.content,
-  getToolResultIsError: isToolResultError,
-  getToolResultUseId: getToolResultToolUseId,
-  getToolUse: (block) =>
-    block.type === MessageContentBlockType.ToolUse ? block : undefined,
-  getToolUseId: (toolUse) => toolUse.id,
-  getToolUseName: (toolUse) => toolUse.name,
-};
+function getMessageBlocks(
+  message: FactoryDroidMessage
+): RuntimeContentBlock[] | undefined {
+  return Array.isArray(message.content)
+    ? (message.content as RuntimeContentBlock[])
+    : undefined;
+}
 
 function isUserTurnMessage(message: FactoryDroidMessage): boolean {
-  const blocks = cliScriptPresentationAdapter.getBlocks(message);
+  const blocks = getMessageBlocks(message);
   return (
     message.role === 'user' &&
     shouldBeVisibleToUI(message) &&
+    !isWorkstreamSetupMessage(message) &&
     blocks !== undefined &&
     blocks.some((block) => block.type === MessageContentBlockType.Text) &&
     !blocks.some((block) => block.type === MessageContentBlockType.ToolResult)
   );
 }
 
+const cliScriptPresentationAdapter: ScriptPresentationAdapter<
+  FactoryDroidMessage,
+  RuntimeContentBlock,
+  ToolUseBlock,
+  ToolResultBlock
+> = {
+  getBlocks: getMessageBlocks,
+  getScriptExecution: (toolUse) => toolUse.scriptExecution,
+  getToolResult: (block) =>
+    block.type === MessageContentBlockType.ToolResult ? block : undefined,
+  getToolResultContent: (result) => result.content,
+  getToolResultIsError: isToolResultError,
+  getToolResultModelOnly: (result) => result.modelOnly,
+  getToolResultUseId: getToolResultToolUseId,
+  getToolUse: (block) =>
+    block.type === MessageContentBlockType.ToolUse ? block : undefined,
+  getToolUseId: (toolUse) => toolUse.id,
+  getToolUseName: (toolUse) => toolUse.name,
+  isUserTurn: isUserTurnMessage,
+  isTranscriptEvent: (message) => getSessionRename(message) !== undefined,
+};
+
 /**
- * Given `messages` oldest first, whether the projection keeps each block:
- * every block but the Script lifecycle wrappers whose nested calls stand in
- * for them. Null when it keeps every block.
+ * Decodable image blocks of one tool result as transcript attachments. Other
+ * image types have no in-process decoder and stay text placeholders.
+ */
+function toolResultImages(
+  messageId: string,
+  toolUseId: string | undefined,
+  content: ToolResultBlock['content']
+): ImageAttachment[] {
+  if (!Array.isArray(content)) return [];
+  const images: ImageAttachment[] = [];
+  for (const block of content) {
+    if (
+      block.type !== MessageContentBlockType.Image ||
+      !isDecodableImageMediaType(block.source.mediaType)
+    ) {
+      continue;
+    }
+    images.push({
+      // One message can carry several results, so the ID names the result too.
+      id: `${messageId}-${toolUseId}-img-${images.length}`,
+      filename: '',
+      path: '',
+      size: block.source.data.length,
+      mimeType: block.source.mediaType,
+      base64Data: block.source.data,
+    });
+  }
+  return images;
+}
+
+/** The row of the images a Script showed with `image()`, and nothing else. */
+export function isScriptOutputImagesMessage(
+  message: HistoryMessage
+): message is HistoryMessage & { images: ImageAttachment[] } {
+  return (
+    message.role === MessageRole.Tool &&
+    message.messageType === MessageType.Text &&
+    message.images !== undefined
+  );
+}
+
+type CliScriptPresentation = ScriptPresentationClassifier<
+  FactoryDroidMessage,
+  RuntimeContentBlock,
+  ToolUseBlock,
+  ToolResultBlock
+>;
+
+/**
+ * Given the classification of `messages` oldest first, whether the projection
+ * keeps each block: every block but the Script lifecycle wrappers whose nested
+ * calls stand in for them. Null when it keeps every block.
  */
 function classifyKeptBlocks(
-  messages: readonly FactoryDroidMessage[]
+  classification: CliScriptPresentation
 ): ((block: RuntimeContentBlock) => boolean) | null {
-  const classification = classifyScriptPresentationBlocks(
-    messages,
-    cliScriptPresentationAdapter
-  );
   if (!classification.requiresFiltering) return null;
   // The status banner reads the source of a Script that is still streaming.
-  const streamingScriptBlock = findStreamingScriptBlock(
-    messages,
-    cliScriptPresentationAdapter,
-    classification,
-    isUserTurnMessage
-  );
+  const streamingScriptBlock = classification.streamingScript()?.block;
   return (block) =>
     block === streamingScriptBlock || classification.shouldKeepBlock(block);
 }
@@ -139,7 +204,9 @@ function classifyKeptBlocks(
 export function createTranscriptBlockFilter(
   messages: readonly FactoryDroidMessage[]
 ): (block: RuntimeContentBlock) => boolean {
-  const isKept = classifyKeptBlocks(messages);
+  const isKept = classifyKeptBlocks(
+    classifyScriptPresentationBlocks(messages, cliScriptPresentationAdapter)
+  );
   return (block) =>
     (isKept?.(block) ?? true) &&
     !(
@@ -148,16 +215,27 @@ export function createTranscriptBlockFilter(
     );
 }
 
+interface ScriptDisplayProjection {
+  messages: FactoryDroidMessage[];
+  /**
+   * The images each Script showed with `image()`, keyed by the message that
+   * carries its hidden lifecycle result.
+   */
+  scriptOutputImages: ReadonlyMap<string, ImageAttachment[]>;
+}
+
 /**
  * Removes model-facing Script lifecycle wrappers from the CLI projection while
  * preserving Script-owned inner tools. The source messages stay untouched so
  * provider tool-use/result pairing and persisted recovery data remain intact.
  */
 function filterScriptWrappersForDisplay(
-  messages: FactoryDroidMessage[]
-): FactoryDroidMessage[] {
-  const isKept = classifyKeptBlocks(messages);
-  if (!isKept) return messages;
+  messages: FactoryDroidMessage[],
+  classification: CliScriptPresentation
+): ScriptDisplayProjection {
+  const scriptOutputImages = new Map<string, ImageAttachment[]>();
+  const isKept = classifyKeptBlocks(classification);
+  if (!isKept) return { messages, scriptOutputImages };
 
   const filteredMessages: FactoryDroidMessage[] = [];
   for (const message of messages) {
@@ -169,8 +247,22 @@ function filterScriptWrappersForDisplay(
     const content = message.content.filter(isKept);
     if (content.length === message.content.length) {
       filteredMessages.push(message);
-    } else if (
+      continue;
+    }
+    const images = message.content.flatMap((block) =>
+      block.type === MessageContentBlockType.ToolResult &&
+      classification.getToolResultOwnership(block) === 'wrapper'
+        ? toolResultImages(
+            message.id,
+            getToolResultToolUseId(block),
+            block.content
+          )
+        : []
+    );
+    if (images.length > 0) scriptOutputImages.set(message.id, images);
+    if (
       content.length > 0 ||
+      images.length > 0 ||
       message.content.length === 0 ||
       message.openaiReasoningSummary ||
       message.chatCompletionReasoningContent
@@ -178,7 +270,15 @@ function filterScriptWrappersForDisplay(
       filteredMessages.push({ ...message, content });
     }
   }
-  return filteredMessages;
+  return { messages: filteredMessages, scriptOutputImages };
+}
+
+function isErroredToolResult(toolResult: ToolResultBlock): boolean {
+  return (
+    isToolResultError(toolResult) ||
+    (typeof toolResult.content === 'string' &&
+      toolResult.content.startsWith(ERROR_PREFIX))
+  );
 }
 
 /**
@@ -189,46 +289,32 @@ export function deriveCliMessages(
   messages: FactoryDroidMessage[],
   options?: DeriveCliMessagesOptions
 ): HistoryMessage[] {
-  let result: HistoryMessage[] = [];
-  const displayMessages = filterScriptWrappersForDisplay(messages);
+  const result: HistoryMessage[] = [];
+  const classification = classifyScriptPresentationBlocks(
+    messages,
+    cliScriptPresentationAdapter
+  );
+  const { messages: scriptFilteredMessages, scriptOutputImages } =
+    filterScriptWrappersForDisplay(messages, classification);
+  const displayMessages = scriptFilteredMessages.map(
+    projectProgressUpdatesAsText
+  );
 
-  // Pre-scan: collect tool results so we can set the correct status on
-  // tool_use blocks. Without this, tool_use blocks always get Pending and
-  // once Ink's <Static> freezes them, they shimmer forever.
-  const completedToolResults = new Set<string>();
-  const errorToolResults = new Set<string>();
-  for (const msg of displayMessages) {
-    for (const tr of getToolResultBlocks(msg)) {
-      const toolUseId = getToolResultToolUseId(tr);
-      if (!toolUseId) {
-        continue;
-      }
-      // Skip pending placeholders — they mean the tool hasn't executed yet
-      if (
-        tr.content === undefined ||
-        tr.content === null ||
-        isPendingToolResultMarker(tr)
-      ) {
-        continue;
-      }
-      const isError =
-        isToolResultError(tr) ||
-        (typeof tr.content === 'string' && tr.content.startsWith(ERROR_PREFIX));
-      if (isError) {
-        errorToolResults.add(toolUseId);
-      } else {
-        completedToolResults.add(toolUseId);
-      }
-    }
-  }
+  // Pre-scan: a tool_use row takes its status from its call's answer, and an
+  // ended-early reply's unanswered call reads as settled without running.
+  // Without this, tool_use blocks always get Pending and once Ink's <Static>
+  // freezes them, they shimmer forever.
+  const answers = findToolAnswers(displayMessages);
+  const unrunIds = findUnrunToolCalls(displayMessages, answers);
 
-  // Convert conversation history to UI messages, filtering by visibility
+  // Convert conversation history to UI messages, filtering by visibility. A
+  // workstream's setup row is shown only by clients that draw it as a card.
   displayMessages
-    .filter((msg) => shouldBeVisibleToUI(msg))
+    .filter((msg) => shouldBeVisibleToUI(msg) && !isWorkstreamSetupMessage(msg))
     .forEach((msg) => {
       const visibility = msg.visibility || MessageVisibility.Both;
       if (isPersistedHookMessage(msg)) {
-        result.push({
+        const hookMessage = shownHookMessage({
           id: msg.id,
           role: MessageRole.System,
           content: '',
@@ -249,33 +335,62 @@ export function deriveCliMessages(
           isParallelExecution: msg.isParallelExecution,
           parallelGroupId: msg.parallelGroupId,
         });
+        if (hookMessage) result.push(hookMessage);
         return;
       }
 
       for (const toolResult of getToolResultBlocks(msg)) {
         const toolUseId = getToolResultToolUseId(toolResult);
-        if (!toolUseId) {
+        if (!toolUseId || isPendingToolResultMarker(toolResult)) {
           continue;
         }
-        if (isPendingToolResultMarker(toolResult)) {
+        // A later result under an answered id never replaces the answer the
+        // model was given.
+        const answer = answers.get(toolUseId);
+        if (answer && answer.block !== toolResult) {
           continue;
         }
+        // Images a tool returns are the model's to inspect, so the transcript
+        // draws only those a Script passes to image() (from its hidden result)
+        // and the pictures a direct GenerateImage call makes.
+        const images =
+          classification.getToolResultOwnership(toolResult) === 'direct' &&
+          classification.getToolResultToolName(toolResult) ===
+            TOOL_LLM_ID_GENERATE_IMAGE
+            ? toolResultImages(msg.id, toolUseId, toolResult.content)
+            : [];
         result.push({
           id: msg.id,
           sourceMessageId: msg.id,
           role: MessageRole.Tool,
           content: toolResultText(toolResult.content, 'placeholder'),
+          ...(images.length > 0 ? { images } : {}),
           messageType: MessageType.ToolResult,
           visibility,
           toolCallId: toolUseId,
-          toolCallStatus: errorToolResults.has(toolUseId)
+          toolCallStatus: isErroredToolResult(toolResult)
             ? ToolCallStatus.Error
             : undefined,
         });
       }
 
+      const scriptImages = scriptOutputImages.get(msg.id);
+      if (scriptImages) {
+        result.push({
+          id: `${msg.id}-script-images`,
+          sourceMessageId: msg.id,
+          role: MessageRole.Tool,
+          content: '',
+          images: scriptImages,
+          messageType: MessageType.Text,
+          visibility,
+        });
+      }
+
       if (msg.role === 'user' || msg.role === 'system') {
-        result.push(...deriveVisibleTextHistoryMessages(msg));
+        result.push(
+          ...deriveVisibleTextHistoryMessages(msg, options?.renameNoun)
+        );
       } else if (msg.role === 'assistant') {
         if (typeof msg.content === 'string') {
           result.push({
@@ -421,10 +536,11 @@ export function deriveCliMessages(
 
               const textIndex = textCounter++;
               result.push({
-                id: `${msg.id}-text-${textIndex}`,
-                sourceMessageId: msg.id,
+                ...textRowIdentity(msg.id, textIndex),
                 role: MessageRole.Assistant,
-                content: block.text,
+                // Drawing, measuring, selecting and clicking all read this
+                // row, so its mention links are labels before any of them.
+                content: mentionsToText(block.text),
                 messageType: MessageType.Markdown,
                 visibility: msg.visibility || MessageVisibility.Both,
                 ...(block.isStreaming && { isStreaming: true }),
@@ -446,11 +562,15 @@ export function deriveCliMessages(
                 toolMessage = `Listing ${input.directory_path || 'directory'}...`;
               }
 
-              const toolStatus = errorToolResults.has(block.id)
-                ? ToolCallStatus.Error
-                : completedToolResults.has(block.id)
-                  ? ToolCallStatus.Completed
-                  : ToolCallStatus.Pending;
+              const answer = answers.get(block.id)?.block;
+              const unrun = unrunIds.has(block.id);
+              const toolStatus = !answer
+                ? unrun
+                  ? ToolCallStatus.Error
+                  : ToolCallStatus.Pending
+                : isErroredToolResult(answer)
+                  ? ToolCallStatus.Error
+                  : ToolCallStatus.Completed;
 
               result.push({
                 id: block.id,
@@ -461,66 +581,24 @@ export function deriveCliMessages(
                 visibility: msg.visibility || MessageVisibility.Both,
                 toolCallStatus: toolStatus,
                 toolCallId: block.id,
+                toolExecutionPhase: unrun
+                  ? ToolExecutionLifecyclePhase.SettledWithoutExecution
+                  : undefined,
                 // Tools in one assistant message form one batch; the transcript
                 // hoist (CLI-1433) relies on batch identity to prove
                 // siblinghood, mirroring ConversationStateManager's local path.
                 toolBatchId: msg.id,
-                sourceMessageStreaming: hasStreamingBlocks || undefined,
+                awaitsEarlierRows: hasStreamingBlocks || undefined,
                 toolName: block.name,
                 toolInput: block.input,
-                isScriptOwned: block.scriptExecution !== undefined || undefined,
+                scriptExecution: block.scriptExecution,
+                scriptOracle: block.scriptOracle,
               });
             }
           });
         }
       }
     });
-
-  // Apply UI render cutoff if set (from compaction).
-  //
-  // When CLI progressive rendering prunes pre-cutoff messages from the store,
-  // they are no longer in `result` to be seen positionally, so the pruned
-  // count is passed in via `uiRenderHiddenMessageCount`; either signal means
-  // history is hidden behind the boundary.
-  const cutoffId = options?.uiRenderCutoffMessageId;
-  if (cutoffId) {
-    let cutoffIndex = result.findIndex((msg) => msg.id === cutoffId);
-    if (cutoffIndex < 0) {
-      // Non-user anchors (assistant/tool messages) derive rows with suffixed
-      // ids (`{id}-thinking-0`, `{id}-text-0`), so resolve by prefix before
-      // treating the anchor as missing.
-      cutoffIndex = result.findIndex((msg) =>
-        String(msg.id).startsWith(`${cutoffId}-`)
-      );
-    }
-    if (cutoffIndex < 0) {
-      const rawCutoffIndex = messages.findIndex((msg) => msg.id === cutoffId);
-      if (rawCutoffIndex >= 0) {
-        // The boundary itself may be a filtered Script wrapper. Resolve it to
-        // the first derived row at or after that raw occurrence, or to the end
-        // of the projection when the retained tail is wrapper-only.
-        const rawMessageIndexById = new Map(
-          messages.map((message, index) => [message.id, index])
-        );
-        cutoffIndex = result.findIndex(
-          (msg) =>
-            (rawMessageIndexById.get(getHistoryMessageSourceId(msg)) ?? -1) >=
-            rawCutoffIndex
-        );
-        if (cutoffIndex < 0) cutoffIndex = result.length;
-      }
-    }
-    if (cutoffIndex < 0) {
-      // Only a resolvable boundary may hide history, so an unresolved one
-      // renders the whole window.
-      options?.onUnresolvedUiRenderCutoff?.(cutoffId, result.length);
-    } else {
-      const hidesHistory =
-        cutoffIndex > 0 || (options?.uiRenderHiddenMessageCount ?? 0) > 0;
-      const tail = result.slice(cutoffIndex);
-      result = hidesHistory ? [createHiddenHistoryIndicator(), ...tail] : tail;
-    }
-  }
 
   return result;
 }

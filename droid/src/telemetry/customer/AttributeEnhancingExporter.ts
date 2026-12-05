@@ -16,6 +16,10 @@ import {
 } from '@opentelemetry/sdk-metrics';
 
 import { logException } from '@factory/logging';
+import {
+  DelegatingMetricExporter,
+  withRewrittenDatapointAttributes,
+} from '@factory/logging/node';
 import { getAuthedUser } from '@factory/runtime/auth';
 import { toError } from '@factory/utils/errors';
 import { withTimeout } from '@factory/utils/function';
@@ -23,10 +27,6 @@ import { withTimeout } from '@factory/utils/function';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getSettingsService } from '@/services/SettingsService';
 import { getCustomerTelemetrySessionId } from '@/telemetry/customer/CustomerTelemetryContext';
-import {
-  DelegatingMetricExporter,
-  withRewrittenDatapointAttributes,
-} from '@/telemetry/customer/DelegatingMetricExporter';
 import {
   isAggregateGranularity,
   stripAggregateModeAttributes,

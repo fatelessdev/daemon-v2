@@ -10,14 +10,34 @@ import {
   type SessionSummaryEvent,
 } from '@factory/common/session/summary';
 import {
+  canonicalizeToolCallIds,
+  createToolCallIdNamer,
+  isWorkstreamSetupMessage,
+  readsToolCallHistory,
+  MessageContentBlockType,
+  MessageVisibility,
+  toolCallNamingStub,
+  type ContentBlock,
   type FactoryDroidMessage,
+  type TextBlock,
+  type ToolResultBlock,
   withEffectiveSeq,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { LfLineDecoder } from '@factory/droid-sdk-core/protocol/shared';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { visitTranscriptRecordBuffersReverse } from '@factory/runtime/session-paths';
-import { rewriteSessionSummaryLineAsync } from '@factory/runtime/session-paths/summary';
+import {
+  visitTranscriptRecordBuffers,
+  visitTranscriptRecordBuffersReverse,
+} from '@factory/runtime/session-paths';
+import {
+  readSessionStartRecord,
+  rewriteSessionSummaryLineAsync,
+} from '@factory/runtime/session-paths/summary';
+import {
+  getCompactionNoticeEvent,
+  getCompactionNoticeKey,
+} from '@factory/utils/messages';
 import {
   MALFORMED_JSONL_LINE_WARNING,
   hasLegacySessionTitle,
@@ -31,6 +51,7 @@ import type {
   ModelContextWindow,
   ReadSessionJsonlOptions,
   CompactionStateEvent,
+  TranscriptAtCompaction,
 } from '@/services/types';
 import { setSecureFilePermissionsSync } from '@/utils/filePermissions';
 
@@ -100,6 +121,20 @@ export function buildDroidSessionFromJsonlResult(params: {
   };
 }
 
+/**
+ * The notice row a load inserts at a compaction record. A record anchored
+ * only by index resolves against loaded row positions, which an inserted row
+ * would shift, so it gets none.
+ */
+function getLoadedCompactionNotice(
+  compaction: CompactionStateEvent,
+  followsMessage: boolean
+): DroidMessageEvent | undefined {
+  const { id, index } = compaction.anchorMessage ?? {};
+  if (id === undefined && index !== undefined && index >= 0) return undefined;
+  return getCompactionNoticeEvent(compaction, { followsMessage });
+}
+
 async function readSessionSummaryAndMessageEventsFromJsonl(
   options: ReadSessionJsonlOptions
 ): Promise<{
@@ -119,6 +154,9 @@ async function readSessionSummaryAndMessageEventsFromJsonl(
   let latestCompaction: CompactionStateEvent | null = null;
   let targetMessageIndex: number | undefined;
   let shouldRewriteSessionSummary = false;
+  // A persisted notice takes its record's place, since only it can carry the
+  // compacted count.
+  const projectedNoticeIndexes = new Map<string, number>();
 
   const fileStream = fs.createReadStream(sessionPath);
 
@@ -147,10 +185,27 @@ async function readSessionSummaryAndMessageEventsFromJsonl(
 
       if (event.type === 'compaction_state') {
         latestCompaction = event as CompactionStateEvent;
+        // The first entry is always a message, since a notice needs one first.
+        const notice = getLoadedCompactionNotice(
+          latestCompaction,
+          messageEvents.length > 0
+        );
+        if (notice) {
+          projectedNoticeIndexes.set(notice.id, messageEvents.length);
+          messageEvents.push(notice);
+        }
         continue;
       }
 
-      if (event.type !== 'message') {
+      if (event.type !== 'message') continue;
+
+      const noticeKey = getCompactionNoticeKey(event.id);
+      const projectedIndex =
+        noticeKey === undefined
+          ? undefined
+          : projectedNoticeIndexes.get(noticeKey);
+      if (projectedIndex !== undefined) {
+        messageEvents[projectedIndex] = event;
         continue;
       }
 
@@ -201,7 +256,9 @@ export async function readSessionSummaryAndMessagesFromJsonl(
 
   return {
     sessionMetadata,
-    messages: messageEvents.map(convertMessageEventToFactoryDroidMessage),
+    messages: canonicalizeToolCallIds(
+      messageEvents.map(convertMessageEventToFactoryDroidMessage)
+    ),
     latestCompaction,
     targetMessageIndex,
   };
@@ -212,17 +269,6 @@ function isLlmCompaction(compaction: CompactionStateEvent): boolean {
     (compaction.summaryKind ?? CompactionSummaryKind.LlmSummary) ===
     CompactionSummaryKind.LlmSummary
   );
-}
-
-async function* sessionLines(sessionPath: string): AsyncGenerator<string> {
-  const fileStream = fs.createReadStream(sessionPath);
-  try {
-    for await (const line of readLfDelimitedLines(fileStream)) {
-      if (line.trim()) yield line;
-    }
-  } finally {
-    fileStream.destroy();
-  }
 }
 
 /**
@@ -262,25 +308,165 @@ async function selectRetainedWindow(sessionPath: string): Promise<{
   return { latestCompaction, previousLlmAnchorId };
 }
 
+/** Where a prefix row holds a result the namer took as its call's answer. */
+interface AnswerSource {
+  offset: number;
+  blockIndex: number;
+}
+
+/** The result `source` locates, from the row that holds it. */
+async function readAnswer(
+  sessionPath: string,
+  { offset, blockIndex }: AnswerSource
+): Promise<ToolResultBlock> {
+  let answer: ContentBlock | undefined;
+  await visitTranscriptRecordBuffers(
+    sessionPath,
+    (row) => {
+      const { event } = parseSessionJsonlLine(row.toString('utf8').trim());
+      if (event?.type === 'message') {
+        answer =
+          convertMessageEventToFactoryDroidMessage(event).content[blockIndex];
+      }
+      return false;
+    },
+    { startByte: offset }
+  );
+  if (answer?.type !== MessageContentBlockType.ToolResult) {
+    throw new MetaError('Session transcript changed while it was read', {
+      path: sessionPath,
+    });
+  }
+  return answer;
+}
+
+/**
+ * Names messages as a read of the whole transcript names them. The namer
+ * reads each row from every row before it, so every message row ahead of the
+ * kept ones goes through it, in file order; none is skipped by the ids it
+ * holds, as a row can name a call it holds no id of. A row that is not kept
+ * passes with only what the namer reads, each answer's content a token for
+ * where it sits, so the pass holds no tool output; a kept result that reads
+ * as such an answer is read back from its row.
+ */
+function createTranscriptNamer(sessionPath: string) {
+  const name = createToolCallIdNamer();
+  const sources = new Map<object, AnswerSource>();
+  // A token object, not text: a kept row's own result can hold any text.
+  const stub = (message: FactoryDroidMessage, offset: number) =>
+    toolCallNamingStub(message, (blockIndex) => {
+      const token: TextBlock = { type: MessageContentBlockType.Text, text: '' };
+      sources.set(token, { offset, blockIndex });
+      return [token];
+    });
+  return {
+    /** Names a row that is not kept. */
+    pass(row: Buffer, { offset }: { offset: number }): void {
+      const { event } = parseSessionJsonlLine(row.toString('utf8').trim());
+      if (event?.type === 'message') {
+        name(stub(convertMessageEventToFactoryDroidMessage(event), offset));
+      }
+    },
+    keep: (message: FactoryDroidMessage) => name(message),
+    /** `named` with each answer a passed row holds read back from that row. */
+    async withAnswers(
+      named: FactoryDroidMessage[]
+    ): Promise<FactoryDroidMessage[]> {
+      return await Promise.all(
+        named.map(async (message) => {
+          let content: ContentBlock[] | undefined;
+          for (const [index, block] of message.content.entries()) {
+            if (
+              block.type !== MessageContentBlockType.ToolResult ||
+              !Array.isArray(block.content)
+            ) {
+              continue;
+            }
+            const source = sources.get(block.content[0] ?? {});
+            if (!source) continue;
+            content ??= [...message.content];
+            content[index] = {
+              ...(await readAnswer(sessionPath, source)),
+              toolUseId: block.toolUseId,
+            };
+          }
+          return content ? { ...message, content } : message;
+        })
+      );
+    },
+  };
+}
+
+/**
+ * `window`, the message rows from byte `startByte` to the end of the file,
+ * as a read of the whole transcript gives them. A window none of whose
+ * messages `readsToolCallHistory` reads alone; any other replays the rows
+ * ahead of it.
+ */
+async function nameWindowToolCalls(
+  sessionPath: string,
+  window: FactoryDroidMessage[],
+  startByte: number
+): Promise<FactoryDroidMessage[]> {
+  if (!window.some(readsToolCallHistory)) {
+    return window;
+  }
+  const namer = createTranscriptNamer(sessionPath);
+  await visitTranscriptRecordBuffers(sessionPath, namer.pass, {
+    endByte: startByte,
+  });
+  return await namer.withAnswers(window.map(namer.keep));
+}
+
+/**
+ * The messages a picker takes from the transcript, in file order, as a read
+ * of the whole transcript gives them. A picker sees every row in order and
+ * returns the message of each row it takes; each pass gets a new one. When a
+ * picked message `readsToolCallHistory`, a second pass names the picked
+ * rows among all the others.
+ */
+export async function readPickedMessages(
+  sessionPath: string,
+  createPicker: () => (row: Buffer) => FactoryDroidMessage | undefined
+): Promise<FactoryDroidMessage[]> {
+  const picked: FactoryDroidMessage[] = [];
+  const pick = createPicker();
+  await visitTranscriptRecordBuffers(sessionPath, (row) => {
+    const message = pick(row);
+    if (message) picked.push(message);
+  });
+  if (!picked.some(readsToolCallHistory)) {
+    return picked;
+  }
+  const namer = createTranscriptNamer(sessionPath);
+  const named: FactoryDroidMessage[] = [];
+  const pickAgain = createPicker();
+  await visitTranscriptRecordBuffers(sessionPath, (row, location) => {
+    const message = pickAgain(row);
+    if (message) named.push(namer.keep(message));
+    else namer.pass(row, location);
+  });
+  return await namer.withAnswers(named);
+}
+
 /**
  * Head pass: the first session_start row, skipping any preamble ahead of it,
- * as the full reader does. Normally one stream chunk.
+ * as the full reader does. Normally one read.
  */
 export async function readSessionStart(sessionPath: string): Promise<{
   sessionMetadata: SessionSummaryEvent;
   shouldRewriteSessionSummary: boolean;
 }> {
-  for await (const line of sessionLines(sessionPath)) {
-    const { event } = parseSessionJsonlLine(line);
-    if (event?.type !== 'session_start') continue;
-    return {
-      sessionMetadata: SessionSummaryEventSchema.parse(event),
-      shouldRewriteSessionSummary: hasLegacySessionTitle(event),
-    };
+  const found = await readSessionStartRecord(sessionPath);
+  if (!found) {
+    throw new MetaError('Invalid session file: missing session_start event', {
+      path: sessionPath,
+    });
   }
-  throw new MetaError('Invalid session file: missing session_start event', {
-    path: sessionPath,
-  });
+  return {
+    sessionMetadata: SessionSummaryEventSchema.parse(found.record),
+    shouldRewriteSessionSummary: hasLegacySessionTitle(found.record),
+  };
 }
 
 /**
@@ -296,56 +482,168 @@ export async function readSessionStart(sessionPath: string): Promise<{
  * anchor means the anchor is not in the file; the events collected by then
  * are the whole transcript, which is the fail-open result. Held memory is
  * the retained events plus the iterator's chunk and open line.
+ *
+ * With `through`, the window ends where that compaction was persisted: rows
+ * after both its record and its anchor are skipped. `holdsThrough` says
+ * whether the file held the record and, when the record names one, the
+ * anchor; `previous` is the compaction record persisted before it.
  */
 async function readRetainedWindow(
   sessionPath: string,
-  anchorMessageId: string
+  anchorMessageId: string | undefined,
+  through?: { recordId: string; anchorId?: string }
 ): Promise<{
   events: DroidMessageEvent[];
+  /** Where the oldest retained row starts. */
+  startByte: number;
   foundAnchor: boolean;
+  holdsThrough: boolean;
+  previous?: CompactionStateEvent;
   wasTruncated: boolean;
 }> {
   const events: DroidMessageEvent[] = [];
+  let startByte = 0;
   let foundAnchor = false;
   let wasTruncated = false;
   let windowHasSeqlessRows = false;
   let seqlessRowsBeforeWindow = 0;
   let seqBeforeWindow = -1;
+  let heldRecord = false;
+  let heldThroughAnchor = false;
+  let previous: CompactionStateEvent | undefined;
 
-  await visitTranscriptRecordBuffersReverse(sessionPath, (record) => {
-    const line = record.toString('utf8').trim();
-    if (!line) return;
-    const { event, error } = parseSessionJsonlLine(line);
-    if (!event) {
-      logWarn(MALFORMED_JSONL_LINE_WARNING, {
-        path: sessionPath,
-        errorMessage: error?.message,
-      });
-      return;
+  await visitTranscriptRecordBuffersReverse(
+    sessionPath,
+    (record, { offset }) => {
+      const line = record.toString('utf8').trim();
+      if (!line) return;
+      const { event, error } = parseSessionJsonlLine(line);
+      if (!event) {
+        logWarn(MALFORMED_JSONL_LINE_WARNING, {
+          path: sessionPath,
+          errorMessage: error?.message,
+        });
+        return;
+      }
+      if (through) {
+        if (event.type === 'compaction_state') {
+          if (event.id === through.recordId) heldRecord = true;
+          else if (heldRecord) previous ??= event as CompactionStateEvent;
+        }
+        heldThroughAnchor ||=
+          event.type === 'message' && event.id === through.anchorId;
+        if (!heldRecord && !heldThroughAnchor) return;
+      }
+      if (event.type === 'compaction_state') {
+        // A compaction's own transcript is what the model saw, so it gets no
+        // display notices.
+        if (foundAnchor || through) return;
+        // Read newest first, a record before the anchor sits after the anchor
+        // message in the file.
+        const notice = getLoadedCompactionNotice(
+          event as CompactionStateEvent,
+          true
+        );
+        // A newer persisted copy of the notice was collected first.
+        if (
+          notice &&
+          !events.some((row) => getCompactionNoticeKey(row.id) === notice.id)
+        ) {
+          events.push(notice);
+        }
+        return;
+      }
+      if (event.type !== 'message') return;
+      if (!foundAnchor) {
+        events.push(event);
+        startByte = offset;
+        foundAnchor = event.id === anchorMessageId;
+        windowHasSeqlessRows ||= event.seq === undefined;
+        return;
+      }
+      wasTruncated = true;
+      if (!windowHasSeqlessRows) return false;
+      if (event.seq === undefined) {
+        seqlessRowsBeforeWindow += 1;
+        return;
+      }
+      seqBeforeWindow = event.seq;
+      return false;
     }
-    if (event.type !== 'message') return;
-    if (!foundAnchor) {
-      events.push(event);
-      foundAnchor = event.id === anchorMessageId;
-      windowHasSeqlessRows ||= event.seq === undefined;
-      return;
-    }
-    wasTruncated = true;
-    if (!windowHasSeqlessRows) return false;
-    if (event.seq === undefined) {
-      seqlessRowsBeforeWindow += 1;
-      return;
-    }
-    seqBeforeWindow = event.seq;
-    return false;
-  });
+  );
 
   events.reverse();
   return {
     events: withEffectiveSeq(events, seqBeforeWindow + seqlessRowsBeforeWindow),
+    startByte,
     foundAnchor,
+    holdsThrough:
+      heldRecord && (through?.anchorId === undefined || heldThroughAnchor),
+    previous,
     wasTruncated,
   };
+}
+
+/**
+ * The transcript as compaction `through` found it: the message rows the
+ * session held when it was persisted, and the compaction record before it,
+ * whose summary those rows were last folded by. Unlike the resume reader,
+ * this never writes to the session file. A file that lacks the compaction's
+ * record or the anchor it names, a missing file included, does not hold the
+ * window, and that is an error: only a window the file does hold may be
+ * empty.
+ */
+export async function readTranscriptAtCompaction(
+  sessionPath: string,
+  through: { recordId: string; anchorId?: string }
+): Promise<TranscriptAtCompaction> {
+  const { events, holdsThrough, previous } = await readRetainedWindow(
+    sessionPath,
+    undefined,
+    through
+  );
+  if (!holdsThrough) {
+    throw new MetaError('Session file does not hold the compaction', {
+      path: sessionPath,
+      anchorMessageId: through.anchorId,
+    });
+  }
+  return {
+    messages: canonicalizeToolCallIds(
+      events.map(convertMessageEventToFactoryDroidMessage)
+    ),
+    previous,
+  };
+}
+
+/**
+ * A workstream's setup row from the rows ahead of `endByte`. A launch writes
+ * it before the first prompt, so the scan ends at the first row the model
+ * sees. User-only rows, such as a worktree checkout's, can precede it, and a
+ * fork keeps the row its source wrote, under the source's id.
+ */
+async function readLeadingWorkstreamSetupRow(
+  sessionPath: string,
+  endByte: number
+): Promise<FactoryDroidMessage | undefined> {
+  let found: FactoryDroidMessage | undefined;
+  await visitTranscriptRecordBuffers(
+    sessionPath,
+    (record) => {
+      const { event } = parseSessionJsonlLine(record.toString('utf8').trim());
+      if (event?.type !== 'message') return;
+      const { role, visibility } = event.message;
+      if (isWorkstreamSetupMessage({ id: event.id, role, visibility })) {
+        found = convertMessageEventToFactoryDroidMessage(event);
+        return false;
+      }
+      if (visibility === undefined || visibility === MessageVisibility.Both) {
+        return false;
+      }
+    },
+    { endByte }
+  );
+  return found;
 }
 
 /**
@@ -363,13 +661,15 @@ async function readRetainedWindow(
  *    as `latestCompaction` so request assembly resumes from it.
  * 2. {@link readRetainedWindow} walks message rows back from the end and
  *    stops just past that anchor, wherever the anchor line sits relative to
- *    its record. Only the retained rows are converted into runtime messages.
+ *    its record.
+ * 3. {@link nameWindowToolCalls} replays the rows ahead of the window through
+ *    the namer, so the window's ids and answers are the ones the full read
+ *    gives.
  *
- * In append-ordered transcripts the I/O is the retained suffix (in whole
- * chunks) plus the head read; a record persisted far ahead of its anchor
- * widens the selection scan but never what is buffered. Held memory is the
- * retained events and their conversions plus one chunk and the longest open
- * line.
+ * A record persisted far ahead of its anchor widens the selection scan but
+ * never what is buffered. Held memory is the retained events and their
+ * conversions plus one chunk and the longest open line, and while naming,
+ * the prefix's tool call names without their output.
  *
  * With fewer than two LLM compactions, or when the selected anchor cannot be
  * resolved (a record without an anchor id, or an anchor message absent from
@@ -377,6 +677,9 @@ async function readRetainedWindow(
  * previous compaction's own anchor, never an older compaction's.
  *
  * A `targetMessageId` (rewind) always reads the full transcript.
+ *
+ * A workstream's setup row ahead of the window leads the retained messages,
+ * so a client showing the thread from its start keeps the setup.
  */
 export async function readSessionWithCompactionTruncation(
   options: ReadSessionJsonlOptions
@@ -401,14 +704,15 @@ export async function readSessionWithCompactionTruncation(
   }
 
   const head = await readSessionStart(sessionPath);
+  // Before any offset is taken: the migration rewrites the head line, which
+  // moves every later row.
+  if (head.shouldRewriteSessionSummary) {
+    await rewriteLegacySessionSummaryLine(sessionPath);
+  }
   const window = await readRetainedWindow(
     sessionPath,
     selection.previousLlmAnchorId
   );
-
-  if (head.shouldRewriteSessionSummary) {
-    await rewriteLegacySessionSummaryLine(sessionPath);
-  }
 
   const retainedFromAnchorId = window.foundAnchor
     ? selection.previousLlmAnchorId
@@ -420,9 +724,18 @@ export async function readSessionWithCompactionTruncation(
     });
   }
 
+  const setupRow = window.wasTruncated
+    ? await readLeadingWorkstreamSetupRow(sessionPath, window.startByte)
+    : undefined;
+  const messages = await nameWindowToolCalls(
+    sessionPath,
+    window.events.map(convertMessageEventToFactoryDroidMessage),
+    window.startByte
+  );
+
   return {
     sessionMetadata: head.sessionMetadata,
-    messages: window.events.map(convertMessageEventToFactoryDroidMessage),
+    messages: setupRow ? [setupRow, ...messages] : messages,
     latestCompaction: selection.latestCompaction,
     ...(retainedFromAnchorId ? { retainedFromAnchorId } : {}),
     wasTruncated: window.wasTruncated,
@@ -431,8 +744,9 @@ export async function readSessionWithCompactionTruncation(
 
 /**
  * The history the acting model works from: the latest LLM compaction summary
- * and the messages after its anchor. One reverse pass stops at the anchor, so
- * summarized rows are never parsed. Malformed rows are skipped. A
+ * and the messages after its anchor. One reverse pass stops at the anchor and
+ * holds only the window; the rows ahead of it are replayed through the namer
+ * ({@link nameWindowToolCalls}). Malformed rows are skipped. A
  * provider-switch record serializes messages that remain on disk, so it never
  * bounds the window. Without an LLM compaction, or when its anchor is not in
  * the file, every message is returned. Unlike the resume reader, this never
@@ -443,39 +757,46 @@ export async function readModelContextWindow(
 ): Promise<ModelContextWindow> {
   // Newest first until the window is complete.
   const events: DroidMessageEvent[] = [];
+  const offsets: number[] = [];
   let compaction: CompactionStateEvent | undefined;
   let anchorPosition: number | undefined;
 
-  await visitTranscriptRecordBuffersReverse(sessionPath, (record) => {
-    const line = record.toString('utf8').trim();
-    if (!line) return;
-    const { event } = parseSessionJsonlLine(line);
-    if (!event) return;
-    if (event.type === 'compaction_state') {
-      const candidate = event as CompactionStateEvent;
-      if (compaction || !isLlmCompaction(candidate)) return;
-      compaction = candidate;
-      // The anchor row can sit after its record on disk.
-      const seen = events.findIndex(
-        (message) => message.id === candidate.anchorMessage?.id
-      );
-      if (seen < 0) return;
-      anchorPosition = seen;
-      return false;
+  await visitTranscriptRecordBuffersReverse(
+    sessionPath,
+    (record, { offset }) => {
+      const line = record.toString('utf8').trim();
+      if (!line) return;
+      const { event } = parseSessionJsonlLine(line);
+      if (!event) return;
+      if (event.type === 'compaction_state') {
+        const candidate = event as CompactionStateEvent;
+        if (compaction || !isLlmCompaction(candidate)) return;
+        compaction = candidate;
+        // The anchor row can sit after its record on disk.
+        const seen = events.findIndex(
+          (message) => message.id === candidate.anchorMessage?.id
+        );
+        if (seen < 0) return;
+        anchorPosition = seen;
+        return false;
+      }
+      if (event.type !== 'message') return;
+      if (compaction && event.id === compaction.anchorMessage?.id) {
+        anchorPosition = events.length;
+        return false;
+      }
+      events.push(event);
+      offsets.push(offset);
     }
-    if (event.type !== 'message') return;
-    if (compaction && event.id === compaction.anchorMessage?.id) {
-      anchorPosition = events.length;
-      return false;
-    }
-    events.push(event);
-  });
+  );
 
+  const window = events.slice(0, anchorPosition);
   return {
-    messages: events
-      .slice(0, anchorPosition)
-      .reverse()
-      .map(convertMessageEventToFactoryDroidMessage),
+    messages: await nameWindowToolCalls(
+      sessionPath,
+      window.reverse().map(convertMessageEventToFactoryDroidMessage),
+      offsets[window.length - 1] ?? 0
+    ),
     ...(compaction?.summaryText
       ? { compactionSummary: compaction.summaryText }
       : {}),

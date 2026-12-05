@@ -1,5 +1,10 @@
-import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  DROID_TOOL_NAMES,
+  ToolExecutionLocation,
+} from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import {
   UPGRADE_SESSION_MODEL_DESCRIPTION,
   UPGRADE_SESSION_MODEL_TOOL_ID,
@@ -8,12 +13,10 @@ import {
   sessionModelUpgradeCliSchema,
   sessionModelUpgradeOutputSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 export const upgradeSessionModelCliTool = createTool({
   id: UPGRADE_SESSION_MODEL_TOOL_ID,
-  llmId: 'UpgradeSessionModel',
+  llmId: DROID_TOOL_NAMES.UpgradeSessionModel,
   uiGroupId: ToolUIGroupId.Planning,
   displayName: 'Upgrade Session Model',
   description: UPGRADE_SESSION_MODEL_DESCRIPTION,

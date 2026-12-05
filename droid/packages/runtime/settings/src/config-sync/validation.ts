@@ -11,6 +11,13 @@ import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
 import { parseFrontmatter } from '@factory/utils/frontmatter';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { loadSkillFromContent } from '../../../frontmatter/src/fileLoaders';
+import {
+  HOOKS_FILE_NAME,
+  MCP_FILE_NAME,
+  SETTINGS_FILE_NAME,
+  SETTINGS_LOCAL_FILE_NAME,
+} from '../constants';
 import { CONFIG_SYNC_PLUGIN_REFERENCE_FILE } from './constants';
 import { ConfigConflictReason } from './enums';
 import { ConfigSyncValidationError } from './errors';
@@ -19,13 +26,6 @@ import {
   ConfigRuntimeMetadataSchema,
 } from './schemas';
 import { configFileText, parseConfigSnapshot } from './utils';
-import { loadSkillFromContent } from '../../../frontmatter/src/fileLoaders';
-import {
-  HOOKS_FILE_NAME,
-  MCP_FILE_NAME,
-  SETTINGS_FILE_NAME,
-  SETTINGS_LOCAL_FILE_NAME,
-} from '../constants';
 
 import type { ConfigMergeConflict } from './types';
 import type { ConfigSnapshot } from '@factory/common/api/config-sync';

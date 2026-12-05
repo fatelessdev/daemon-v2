@@ -9,6 +9,7 @@ import {
   CONTEXT_SESSION_BATCH_MAX_BYTES,
   contextFilePathMatchesType,
   detectContextFileContentType,
+  isDocCommentPath,
 } from '@factory/droid-sdk-core/protocol/context';
 import {
   appendContextSession,
@@ -52,7 +53,10 @@ import {
 import { SharedDocWriteError } from '@/services/space-sync/errors';
 import { decodeUtf8 } from '@/services/space-sync/files';
 import { SpaceDocCopy } from '@/services/space-sync/SpaceDocCopy';
-import { planTranscriptBatches } from '@/services/space-sync/transcripts';
+import {
+  planTranscriptBatches,
+  readWhileStable,
+} from '@/services/space-sync/transcripts';
 import type { BinaryContent } from '@/services/space-sync/types';
 import { exitWithCode } from '@/utils/exitWithCode';
 
@@ -64,6 +68,7 @@ export function printJson(value: unknown): void {
 
 export function printErrorJson(error: unknown): void {
   const payload: Record<string, unknown> = { ok: false };
+
   if (error instanceof ContextApiError) {
     payload.error = error.message;
     payload.status = error.status;
@@ -72,6 +77,11 @@ export function printErrorJson(error: unknown): void {
     payload.currentVersion = error.currentVersion;
     payload.expectedVersion = error.expectedVersion;
     payload.requestId = error.requestId;
+
+    if (error.code === 'reserved_path') {
+      payload.hint =
+        'Files under .comments/ are comment events, which never change once written.';
+    }
   } else if (error instanceof SharedDocWriteError) {
     payload.error = error.message;
     Object.assign(payload, error.details);
@@ -81,6 +91,7 @@ export function printErrorJson(error: unknown): void {
   } else {
     payload.error = error instanceof Error ? error.message : String(error);
   }
+
   process.stderr.write(`${JSON.stringify(payload)}\n`);
 }
 
@@ -189,9 +200,9 @@ function unsupportedImageFormat(bytes: Uint8Array): string | undefined {
 }
 
 /**
- * A document to publish: an image or PDF when the leading bytes say so (the
- * rule the server applies), otherwise UTF-8 text. Text that merely starts
- * like a PDF stays text when `path` has no image or PDF extension.
+ * A document to publish: an image, PDF or ZIP when the leading bytes say so
+ * (the rule the server applies), otherwise UTF-8 text. Text that merely
+ * starts like a PDF stays text when `path` has no image, PDF or ZIP extension.
  */
 export async function readDocumentInput(
   file: string | undefined,
@@ -243,6 +254,16 @@ export async function readDocumentInput(
     throw inputTooLarge(CONTEXT_BODY_MAX_BYTES);
   }
   return { body: decodeTextInput(file, bytes, allowEmpty) };
+}
+
+/** A comment event is not a document, so `droid space doc` never creates one. */
+export function refuseDocCommentPath(path: string): void {
+  if (isDocCommentPath(path)) {
+    throw new MetaError(
+      'Files under .comments/ are comment events. droid space doc does not create them.',
+      { reason: 'reserved_path' }
+    );
+  }
 }
 
 function parseScope(scope: string): 'organization' | 'members' {
@@ -332,7 +353,7 @@ export async function runGetDocument(
       printJson(document);
       return;
     }
-    // An image or PDF has no body to print; point at its bytes in this
+    // An image, PDF or ZIP has no body to print; point at its bytes in this
     // machine's copy instead, refreshing that copy first. A machine that never
     // synced the space has no copy, and one read does not download the space.
     const { body: _body, ...metadata } = document;
@@ -356,6 +377,8 @@ export async function runCreateDocument(
   options: DocumentBodyCommandOptions
 ): Promise<void> {
   await runAndExit(async () => {
+    refuseDocCommentPath(path);
+
     const body = await readTextInput(options.file, {
       allowEmpty: options.allowEmpty,
       maxBytes: CONTEXT_BODY_MAX_BYTES,
@@ -499,7 +522,9 @@ export async function runPushSession(
   options: PushSessionCommandOptions
 ): Promise<void> {
   await runAndExit(async () => {
-    const bytes = await fs.promises.readFile(options.file);
+    const bytes = await readWhileStable(options.file, (path) =>
+      fs.promises.readFile(path)
+    );
     // A live transcript may end mid-record, possibly mid-character; only
     // complete lines are published. 0x0A never occurs inside a UTF-8 sequence.
     const content = decodeUtf8(bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1));

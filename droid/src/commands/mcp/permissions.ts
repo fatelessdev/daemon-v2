@@ -7,6 +7,7 @@
  * - clear: Clear all persistent permissions
  */
 
+import { MCP_TOOL_NAME_SEPARATOR } from '@factory/droid-sdk-core/protocol/tools';
 import { logException } from '@factory/logging';
 
 import type { McpCommandResult } from '@/commands/mcp/types';
@@ -61,7 +62,7 @@ export async function handleListPermissionsCommand(): Promise<McpCommandResult> 
         Array<[string, (typeof toolEntries)[0][1]]>
       >();
       for (const [fullToolName, permission] of toolEntries) {
-        const [serverName] = fullToolName.split('___');
+        const [serverName] = fullToolName.split(MCP_TOOL_NAME_SEPARATOR);
         if (!byServer.has(serverName)) {
           byServer.set(serverName, []);
         }
@@ -75,7 +76,7 @@ export async function handleListPermissionsCommand(): Promise<McpCommandResult> 
         output += `  Server: ${serverName}\n`;
 
         for (const [fullToolName, permission] of toolsForServer) {
-          const [, toolName] = fullToolName.split('___');
+          const [, toolName] = fullToolName.split(MCP_TOOL_NAME_SEPARATOR);
           const approvedDate = new Date(permission.approvedAt).toLocaleString();
           output += `    • ${toolName}\n`;
           output += `      Impact Level: ${permission.impactLevel}\n`;
@@ -125,7 +126,7 @@ export async function handleRevokePermissionCommand(
 
       return {
         success: true,
-        message: `✓ Revoked permission for tool: ${server}___${tool}`,
+        message: `✓ Revoked permission for tool: ${server}${MCP_TOOL_NAME_SEPARATOR}${tool}`,
       };
     }
 

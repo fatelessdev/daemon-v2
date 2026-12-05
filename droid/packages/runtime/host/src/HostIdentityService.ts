@@ -85,7 +85,24 @@ export class HostIdentityService {
   async getHostIdentity(
     authContext?: HostIdentityAuthContext | null
   ): Promise<ResolvedHostIdentity> {
-    const config = await this.ensureHostConfig(authContext);
+    return this.resolveHostIdentity(
+      await this.ensureHostConfig(authContext),
+      authContext
+    );
+  }
+
+  /** Reads this host's identity without initializing or migrating host.json. */
+  async readExistingHostIdentity(
+    authContext: HostIdentityAuthContext
+  ): Promise<ResolvedHostIdentity | null> {
+    const config = await this.store.loadHostConfig();
+    return config ? this.resolveHostIdentity(config, authContext) : null;
+  }
+
+  private resolveHostIdentity(
+    config: HostConfig,
+    authContext?: HostIdentityAuthContext | null
+  ): ResolvedHostIdentity {
     const computerRegistration = this.getValidComputerRegistration(
       config,
       authContext

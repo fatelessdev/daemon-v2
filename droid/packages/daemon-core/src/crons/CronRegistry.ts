@@ -6,16 +6,24 @@ import {
   CronRecordSchema,
   type CronRecord,
   type CronScope,
-  type CronStatus,
   type DaemonCreateCronRequestParams,
   type DaemonCronStateChangedNotificationParams,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { logWarn, Metrics } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { withFileLockSync } from '@factory/runtime/file-lock';
 import { sanitizePathToDirectoryName } from '@factory/runtime/session-paths';
+import { isRunnableCron, isUserVisibleCron } from '@factory/utils/crons';
+
+import type { CronRecordPatch } from './types';
 
 interface CronRegistryOptions {
   cronsDir: string;
+  /**
+   * How long a recurring session cron lives from its creation or the user's
+   * last change before it expires. Absent, session crons run until stopped.
+   */
+  sessionCronLifetimeMs?: number;
   onChange?: (event: DaemonCronStateChangedNotificationParams) => void;
 }
 
@@ -24,36 +32,18 @@ interface ListCronsOptions {
   includeInactive?: boolean;
 }
 
-type SessionCronRecord = Extract<CronRecord, { kind: 'session_prompt' }>;
-type RootCronRecord = Extract<CronRecord, { kind: 'root_prompt' }>;
-type CronRecordPatch = {
-  status?: CronStatus;
-  schedule?: CronRecord['schedule'];
-  stats?: CronRecord['stats'];
-  payload?: CronRecord['payload'];
-};
-
 /**
  * One cron file as last read. `raw` is undefined when the file could not be
  * read; `record` is absent when the bytes did not parse as a cron.
  */
 type CronFileEntry = { raw: string | undefined; record?: CronRecord };
 
-function isSessionPromptPayload(
-  payload: CronRecord['payload'] | undefined
-): payload is SessionCronRecord['payload'] {
-  return payload?.target.type === 'same_session';
-}
-
-function isRootPromptPayload(
-  payload: CronRecord['payload'] | undefined
-): payload is RootCronRecord['payload'] {
-  return payload?.target.type === 'new_session';
-}
-
-const RUNTIME_STATUSES = new Set<CronStatus>(['active', 'running']);
-const INACTIVE_STATUSES = new Set<CronStatus>(['cancelled', 'expired']);
 const CRON_DAEMON_METRIC = 'daemon_cron_operation_count';
+
+/** When a cron expires; one without a lifetime never does. */
+export function cronExpiryMs(cron: CronRecord): number {
+  return cron.expiresAt === undefined ? Infinity : Date.parse(cron.expiresAt);
+}
 
 function createCronId(): string {
   return crypto.randomUUID().replace(/-/g, '').slice(0, 8);
@@ -93,7 +83,7 @@ function assertSafeCronSessionId(sessionId: string): void {
 
 function writeJsonFile(filePath: string, value: unknown): void {
   ensureDirectory(path.dirname(filePath));
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, 'utf-8');
   if (process.platform !== 'win32') {
     fs.chmodSync(tmpPath, 0o600);
@@ -102,10 +92,6 @@ function writeJsonFile(filePath: string, value: unknown): void {
 }
 
 function normalizeCronRecord(cron: CronRecord): CronRecord {
-  if (cron.kind === 'root_prompt') {
-    return cron;
-  }
-
   return {
     ...cron,
     scope: {
@@ -115,22 +101,10 @@ function normalizeCronRecord(cron: CronRecord): CronRecord {
   };
 }
 
-function getSessionPromptPayload(
-  cron: SessionCronRecord,
-  patch: CronRecordPatch
-): SessionCronRecord['payload'] {
-  return isSessionPromptPayload(patch.payload) ? patch.payload : cron.payload;
-}
-
-function getRootPromptPayload(
-  cron: RootCronRecord,
-  patch: CronRecordPatch
-): RootCronRecord['payload'] {
-  return isRootPromptPayload(patch.payload) ? patch.payload : cron.payload;
-}
-
 export class CronRegistry {
   private readonly cronsDir: string;
+
+  private readonly sessionCronLifetimeMs: number | undefined;
 
   private readonly onChange?: (
     event: DaemonCronStateChangedNotificationParams
@@ -148,10 +122,42 @@ export class CronRegistry {
    */
   private cronFiles = new Map<string, CronFileEntry>();
 
+  /** False when the most recent read could not open a directory or file. */
+  private lastReadComplete = true;
+
   constructor(options: CronRegistryOptions) {
     this.cronsDir = options.cronsDir;
+    this.sessionCronLifetimeMs = options.sessionCronLifetimeMs;
     this.onChange = options.onChange;
     ensureDirectory(this.cronsDir);
+  }
+
+  /**
+   * When a session cron created or touched by the user now expires. A
+   * one-shot ends with its only fire, so only recurring crons get a lifetime.
+   */
+  sessionCronExpiresAt(schedule: { recurring: boolean }): string | undefined {
+    if (this.sessionCronLifetimeMs === undefined || !schedule.recurring) {
+      return undefined;
+    }
+    return new Date(Date.now() + this.sessionCronLifetimeMs).toISOString();
+  }
+
+  /**
+   * A loop written without an expiry (by a core with no lifetime, or by an
+   * older daemon) still expires here, counted from its creation, because this
+   * registry's daemon is the one that fires it and keeps the computer waking.
+   */
+  private boundLifetime(cron: CronRecord): CronRecord {
+    if (
+      this.sessionCronLifetimeMs === undefined ||
+      !cron.schedule.recurring ||
+      cron.expiresAt !== undefined
+    ) {
+      return cron;
+    }
+    const expiresAt = Date.parse(cron.createdAt) + this.sessionCronLifetimeMs;
+    return { ...cron, expiresAt: new Date(expiresAt).toISOString() };
   }
 
   createCron(params: DaemonCreateCronRequestParams): CronRecord {
@@ -170,29 +176,19 @@ export class CronRegistry {
       createdAt: timestamp,
       updatedAt: timestamp,
     } as const;
-    const cron =
-      params.kind === 'root_prompt'
-        ? CronRecordSchema.parse({
-            ...baseCron,
-            kind: 'root_prompt',
-            scope: params.scope,
-            runPolicy: params.runPolicy ?? {
-              whenSessionInactive: 'run_in_background',
-            },
-            payload: params.payload,
-          })
-        : CronRecordSchema.parse({
-            ...baseCron,
-            kind: 'session_prompt',
-            scope: {
-              ...params.scope,
-              storageDir: sanitizePathToDirectoryName(params.scope.sessionCwd),
-            },
-            runPolicy: params.runPolicy ?? { whenSessionInactive: 'hold' },
-            payload: params.payload,
-          });
+    const cron = CronRecordSchema.parse({
+      ...baseCron,
+      kind: 'session_prompt',
+      scope: {
+        ...params.scope,
+        storageDir: sanitizePathToDirectoryName(params.scope.sessionCwd),
+      },
+      runPolicy: params.runPolicy ?? { whenSessionInactive: 'hold' },
+      payload: params.payload,
+      expiresAt: this.sessionCronExpiresAt(params.schedule),
+    });
 
-    this.writeCron(cron);
+    this.withWriteLock(() => this.writeCron(cron));
     this.emitChange('created', [cron.id], [cron]);
     logCronOperation('create', {
       source: cron.source,
@@ -207,83 +203,102 @@ export class CronRegistry {
     const crons = this.readAllCrons();
     return crons
       .filter((cron) => {
-        if (!options.includeInactive && INACTIVE_STATUSES.has(cron.status)) {
+        if (!options.includeInactive && !isUserVisibleCron(cron)) {
           return false;
         }
-        if (options.sessionId) {
-          return (
-            cron.scope.type === 'session' &&
-            cron.scope.sessionId === options.sessionId
-          );
-        }
-        return true;
+        return !options.sessionId || cron.scope.sessionId === options.sessionId;
       })
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
   }
 
   listRuntimeCrons(): CronRecord[] {
-    return this.readAllCrons().filter((cron) =>
-      RUNTIME_STATUSES.has(cron.status)
-    );
+    return this.readAllCrons().filter(isRunnableCron);
+  }
+
+  /**
+   * Next session boundary for the computer wake alarm, independent of loaded
+   * workers. A boundary at or after the cron's expiry is not fired, so it
+   * does not wake the computer either. Undefined when no boundary was found
+   * but a cron directory or file could not be read: the unread file may hold
+   * the alarm, so the caller must not report it as cleared.
+   */
+  getWakeInMs(): number | null | undefined {
+    let earliest: number | undefined;
+    const now = Date.now();
+    for (const cron of this.listRuntimeCrons()) {
+      try {
+        const next = Bun.cron.parse(cron.schedule.expression);
+        if (next && next.getTime() < cronExpiryMs(cron)) {
+          earliest = Math.min(earliest ?? Infinity, next.getTime());
+        }
+      } catch (error) {
+        logWarn('[Automation] Could not compute cron wake boundary', {
+          externalId: cron.id,
+          cause: error,
+        });
+      }
+    }
+    if (earliest === undefined) return this.lastReadComplete ? null : undefined;
+    return Math.max(0, earliest - now);
   }
 
   /** Records an older daemon left in the retired `held` status. */
   listHeldSessionCrons(): CronRecord[] {
-    return this.readAllCrons().filter(
-      (cron) => cron.status === 'held' && cron.scope.type === 'session'
-    );
+    return this.readAllCrons().filter((cron) => cron.status === 'held');
   }
 
   getCron(cronId: string, sessionId?: string): CronRecord | null {
     return (
-      this.readAllCrons().find((cron) => {
-        if (cron.id !== cronId) return false;
-        if (!sessionId) return true;
-        return (
-          cron.scope.type === 'session' && cron.scope.sessionId === sessionId
-        );
-      }) ?? null
+      this.readAllCrons().find(
+        (cron) =>
+          cron.id === cronId &&
+          (!sessionId || cron.scope.sessionId === sessionId)
+      ) ?? null
     );
   }
 
+  /**
+   * Merges a patch onto the record as it is on disk under the write lock. A
+   * function `change` decides the patch from that record; when it returns
+   * undefined nothing is written and the result is null. It must not call
+   * this registry, because the lock is not reentrant.
+   */
   updateCron(
     cronId: string,
-    patch: CronRecordPatch,
+    change:
+      | CronRecordPatch
+      | ((current: CronRecord) => CronRecordPatch | undefined),
     sessionId?: string
   ): CronRecord | null {
-    const cron = this.getCron(cronId, sessionId);
-    if (!cron) return null;
+    const updated = this.withWriteLock(() => {
+      const cron = this.getCron(cronId, sessionId);
+      if (!cron) return null;
+      const patch = typeof change === 'function' ? change(cron) : change;
+      if (!patch) return null;
 
-    const updatedAt = new Date().toISOString();
-    const status = patch.status ?? cron.status;
-    const updated = CronRecordSchema.parse(
-      cron.kind === 'root_prompt'
-        ? {
-            ...cron,
-            status,
-            schedule: patch.schedule
-              ? { ...cron.schedule, ...patch.schedule }
-              : cron.schedule,
-            stats: patch.stats ? { ...cron.stats, ...patch.stats } : cron.stats,
-            payload: getRootPromptPayload(cron, patch),
-            updatedAt,
-          }
-        : normalizeCronRecord({
-            ...cron,
-            status,
-            schedule: patch.schedule
-              ? { ...cron.schedule, ...patch.schedule }
-              : cron.schedule,
-            stats: patch.stats ? { ...cron.stats, ...patch.stats } : cron.stats,
-            payload: getSessionPromptPayload(cron, patch),
-            // Retired hold fields written by older daemons drop on the next
-            // write.
-            heldAt: undefined,
-            holdReason: undefined,
-            updatedAt,
-          })
-    );
-    this.writeCron(updated);
+      const updatedAt = new Date().toISOString();
+      const status = patch.status ?? cron.status;
+      const merged = CronRecordSchema.parse(
+        normalizeCronRecord({
+          ...cron,
+          status,
+          schedule: patch.schedule
+            ? { ...cron.schedule, ...patch.schedule }
+            : cron.schedule,
+          stats: patch.stats ? { ...cron.stats, ...patch.stats } : cron.stats,
+          payload: patch.payload ?? cron.payload,
+          expiresAt: patch.expiresAt ?? cron.expiresAt,
+          // Retired hold fields written by older daemons drop on the next
+          // write.
+          heldAt: undefined,
+          holdReason: undefined,
+          updatedAt,
+        })
+      );
+      this.writeCron(merged);
+      return merged;
+    });
+    if (!updated) return null;
     this.emitChange('updated', [updated.id], [updated]);
     logCronOperation('update', {
       source: updated.source,
@@ -294,17 +309,20 @@ export class CronRegistry {
   }
 
   deleteCron(cronId: string, sessionId?: string): boolean {
-    const cron = this.getCron(cronId, sessionId);
-    if (!cron) return false;
-
-    const cancelled = CronRecordSchema.parse(
-      normalizeCronRecord({
-        ...cron,
-        status: 'cancelled',
-        updatedAt: new Date().toISOString(),
-      })
-    );
-    this.writeCron(cancelled);
+    const cancelled = this.withWriteLock(() => {
+      const cron = this.getCron(cronId, sessionId);
+      if (!cron) return null;
+      const record = CronRecordSchema.parse(
+        normalizeCronRecord({
+          ...cron,
+          status: 'cancelled',
+          updatedAt: new Date().toISOString(),
+        })
+      );
+      this.writeCron(record);
+      return record;
+    });
+    if (!cancelled) return false;
     this.emitChange('deleted', [cancelled.id], [cancelled]);
     logCronOperation('delete', {
       source: cancelled.source,
@@ -314,11 +332,29 @@ export class CronRegistry {
     return true;
   }
 
+  /**
+   * Every daemon and CLI process on the machine writes this directory, so
+   * each write's read and rewrite run under one cross-process lock; otherwise
+   * a write decided from an older read lands over a newer one. The lock sits
+   * beside the directory so the cron file walk never sees it.
+   */
+  private withWriteLock<T>(fn: () => T): T {
+    return withFileLockSync(`${this.cronsDir}.lock`, fn, {
+      waitMs: 2_000,
+      // Every critical section is synchronous and takes milliseconds, and the
+      // synchronous wait parks the event loop, so the wait stays short and a
+      // lock older than the stale horizon is wedged even when its pid lives.
+      reclaimStaleWhileAlive: true,
+    });
+  }
+
   private readAllCrons(): CronRecord[] {
     const records: CronRecord[] = [];
     const cronFiles = new Map<string, CronFileEntry>();
+    let complete = true;
     if (!fs.existsSync(this.cronsDir)) {
       this.cronFiles = cronFiles;
+      this.lastReadComplete = complete;
       return records;
     }
 
@@ -327,6 +363,7 @@ export class CronRegistry {
       try {
         entries = fs.readdirSync(dirPath, { withFileTypes: true });
       } catch (error) {
+        complete = false;
         logWarn('[Automation] Failed to read cron directory', {
           cause: error,
         });
@@ -353,10 +390,14 @@ export class CronRegistry {
             }
             continue;
           }
-          const record = CronRecordSchema.parse(JSON.parse(raw));
+          const record = this.boundLifetime(
+            CronRecordSchema.parse(JSON.parse(raw))
+          );
           cronFiles.set(entryPath, { raw, record });
           records.push(record);
         } catch (error) {
+          // Bytes that do not parse never fire; only an unread file is unknown.
+          if (raw === undefined) complete = false;
           cronFiles.set(entryPath, { raw });
           if (!previous || previous.record || previous.raw !== raw) {
             logWarn('[Automation] Skipping invalid cron file', {
@@ -369,6 +410,7 @@ export class CronRegistry {
 
     visit(this.cronsDir);
     this.cronFiles = cronFiles;
+    this.lastReadComplete = complete;
     return records;
   }
 
@@ -381,10 +423,6 @@ export class CronRegistry {
   }
 
   private getCronPath(scope: CronScope, cronId: string): string {
-    if (scope.type === 'root') {
-      return path.join(this.cronsDir, 'root', `${cronId}.json`);
-    }
-
     assertSafeCronSessionId(scope.sessionId);
     return path.join(
       this.cronsDir,

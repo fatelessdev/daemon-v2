@@ -11,6 +11,7 @@ import { toolResultDisplayText, toolResultText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { MC_COLORS } from '@/components/mission-control/constants';
+import { normalizeToSingleLine } from '@/components/mission-control/utils/compactResultSummary';
 import { isMissionStateTimingActive } from '@/components/mission-control/utils/missionElapsedTime';
 import {
   allocateProgressBarSegments,
@@ -38,6 +39,7 @@ import type {
   StartMissionRunProgressDetails,
 } from '@/services/mission/types';
 import { isUserCancellationMessage } from '@/utils/error-messages';
+import { useIsPrintedDetailedTranscript } from '@/utils/transcriptView';
 
 import type { StartMissionRunResult } from '@factory/droid-core/tools/definitions';
 
@@ -138,11 +140,6 @@ function getMissionStatePresentation(state: string): {
     default:
       return { label: state, icon: '○', color: MC_COLORS.tertiary };
   }
-}
-
-function truncateDescription(text: string, maxLength: number): string {
-  if (text.length <= maxLength) return text;
-  return `${text.slice(0, maxLength - 3)}...`;
 }
 
 function isMissionElapsedTimerActive(state: string): boolean {
@@ -311,7 +308,6 @@ function MissionProgressStatusRow({
   pendingInjectedCount,
   activeTime,
   elapsedKey,
-  width,
 }: {
   missionStatePresentation: ReturnType<typeof getMissionStatePresentation>;
   missionState: string;
@@ -320,19 +316,16 @@ function MissionProgressStatusRow({
   pendingInjectedCount: number;
   activeTime: StartMissionRunProgressDetails['activeTime'];
   elapsedKey: string;
-  width?: number;
 }) {
   const statusColor = missionStatePresentation.color;
 
   return (
-    <Box justifyContent="space-between" width={width}>
-      <Box>
-        <Text color={statusColor}>
-          {missionStatePresentation.icon}
-          {'  '}
-        </Text>
-        <Text color={statusColor}>{missionStatePresentation.label}</Text>
-      </Box>
+    <Box justifyContent="space-between">
+      <Text color={statusColor} wrap="truncate-end">
+        {missionStatePresentation.icon}
+        {'  '}
+        {missionStatePresentation.label}
+      </Text>
       <Box flexShrink={0}>
         <Text color={statusColor}>
           {completedFeatures}/{displayTotal}
@@ -380,57 +373,54 @@ function MissionProgressBar({
 
 function MissionFeatureRow({
   feature,
-  innerWidth,
-  descriptionMaxLength,
   showDescription = Boolean(feature.description),
   marginLeft,
   detailed = false,
 }: {
   feature: DisplayedFeature;
-  innerWidth?: number;
-  descriptionMaxLength?: number;
   showDescription?: boolean;
   marginLeft?: number;
   detailed?: boolean;
 }) {
   const featureStatus = getFeatureStatusPresentation(feature.status);
-  const label = detailed
-    ? feature.id
-    : truncateDescription(feature.id, Math.max(10, (innerWidth ?? 30) - 3));
-  const description = detailed
-    ? feature.description
-    : feature.description && descriptionMaxLength
-      ? truncateDescription(feature.description, descriptionMaxLength)
-      : feature.description;
 
   return (
     <Box flexDirection="column" marginLeft={marginLeft}>
       <Box>
-        <Text color={featureStatus.iconColor}>{featureStatus.icon} </Text>
+        {/* A mark that can shrink loses its columns to an overlong text. */}
+        <Box flexShrink={0}>
+          <Text color={featureStatus.iconColor}>{featureStatus.icon} </Text>
+        </Box>
+        {/* A truncating Text draws a row for each line of its text. */}
         <Text
           color={featureStatus.textColor ?? MC_COLORS.secondary}
           bold={!detailed && featureStatus.isActive}
           wrap={detailed ? undefined : 'truncate'}
         >
-          {label}
+          {detailed ? feature.id : normalizeToSingleLine(feature.id)}
           {feature.milestone ? (
             detailed ? (
               ` [${feature.milestone}]`
             ) : (
-              <Text color={MC_COLORS.tertiary}> [{feature.milestone}]</Text>
+              <Text color={MC_COLORS.tertiary}>
+                {' '}
+                [{normalizeToSingleLine(feature.milestone)}]
+              </Text>
             )
           ) : (
             ''
           )}
         </Text>
       </Box>
-      {showDescription && description && (
+      {showDescription && feature.description && (
         <Text
           color={detailed ? MC_COLORS.secondary : MC_COLORS.tertiary}
           wrap={detailed ? 'wrap' : 'truncate'}
         >
           {'   '}
-          {description}
+          {detailed
+            ? feature.description
+            : normalizeToSingleLine(feature.description)}
         </Text>
       )}
     </Box>
@@ -443,7 +433,7 @@ interface ProgressPanelProps {
   borderColor?: string;
   footerMessage?: string;
   footerColor?: string;
-  contentWidth?: number;
+  contentWidth: number;
   overrideState?: string;
 }
 
@@ -456,19 +446,15 @@ function ProgressPanel({
   contentWidth,
   overrideState,
 }: ProgressPanelProps) {
-  const { width: terminalWidth, height: terminalHeight } =
-    useTerminalDimensions();
-  const effectiveWidth = contentWidth ?? terminalWidth;
+  const { height: terminalHeight } = useTerminalDimensions();
   const effectivePreviewBudget = getToolPreviewBudget(terminalHeight);
   const { maxLines, tier } = effectivePreviewBudget;
-  // Border takes 2 chars each side + 2 chars paddingX
-  const innerWidth = Math.max(30, effectiveWidth - 4);
-  const descriptionMaxLength = Math.max(innerWidth - 5, 20);
-  const activityMaxLength = Math.max(innerWidth - 7, 20);
 
   const completedFeatures = snapshot.counts.completed;
   const totalFeatures = snapshot.counts.total;
-  const workerActivityEntries = workerActivity?.recentActivity ?? [];
+  const workerSummaries = (workerActivity?.recentActivity ?? []).map(
+    (activity) => normalizeToSingleLine(activity.summary)
+  );
   const missionState = overrideState ?? snapshot.state;
   const missionStatePresentation = getMissionStatePresentation(missionState);
   const workerSessionId = snapshot.currentWorkerId;
@@ -495,7 +481,7 @@ function ProgressPanel({
     estimated: pendingInjectedCount,
   };
   const displayTotal = getProgressDisplayTotal(progressCounts);
-  const barMaxWidth = Math.max(1, effectiveWidth - 4);
+  const barMaxWidth = Math.max(1, contentWidth);
   const progressSegments = allocateProgressBarSegments(
     progressCounts,
     barMaxWidth
@@ -505,10 +491,7 @@ function ProgressPanel({
   const isCompactPreview =
     tier === ToolPreviewTier.XS || tier === ToolPreviewTier.SM;
   if (isCompactPreview) {
-    const latestActivity =
-      workerActivityEntries.length > 0
-        ? workerActivityEntries[workerActivityEntries.length - 1]?.summary
-        : undefined;
+    const latestActivity = workerSummaries.at(-1);
     const workerSummaryParts = [
       workerSessionId ? `#${workerSessionId.slice(0, 8)}` : undefined,
       workerToolCount > 0
@@ -537,14 +520,10 @@ function ProgressPanel({
             pendingInjectedCount={pendingInjectedCount}
             activeTime={snapshot.activeTime}
             elapsedKey={elapsedKey}
-            width={innerWidth}
           />
           {compactWorkerDetails && (
             <Text color={MC_COLORS.tertiary} wrap="truncate-end">
-              {truncateDescription(
-                compactWorkerDetails,
-                Math.max(10, innerWidth)
-              )}
+              {compactWorkerDetails}
             </Text>
           )}
         </Box>
@@ -585,23 +564,24 @@ function ProgressPanel({
         )}
 
         {compactFeature && (
-          <Text wrap="truncate-end">
-            <Text color={compactFeatureStatus?.iconColor}>
-              {compactFeatureStatus?.icon}{' '}
-            </Text>
-            <Text
-              color={compactFeatureStatus?.textColor ?? MC_COLORS.secondary}
-              bold={compactFeatureStatus?.isActive}
-            >
-              {truncateDescription(
-                compactFeature.id,
-                Math.max(10, innerWidth - 4)
+          <Box>
+            <Box flexShrink={0}>
+              <Text color={compactFeatureStatus?.iconColor}>
+                {compactFeatureStatus?.icon}{' '}
+              </Text>
+            </Box>
+            <Text wrap="truncate-end">
+              <Text
+                color={compactFeatureStatus?.textColor ?? MC_COLORS.secondary}
+                bold={compactFeatureStatus?.isActive}
+              >
+                {normalizeToSingleLine(compactFeature.id)}
+              </Text>
+              {moreLabel && (
+                <Text color={MC_COLORS.tertiary}> · {moreLabel}</Text>
               )}
             </Text>
-            {moreLabel && (
-              <Text color={MC_COLORS.tertiary}> · {moreLabel}</Text>
-            )}
-          </Text>
+          </Box>
         )}
 
         {compactDetails && (
@@ -613,7 +593,7 @@ function ProgressPanel({
             }
             wrap="truncate-end"
           >
-            {truncateDescription(compactDetails, Math.max(10, innerWidth))}
+            {compactDetails}
           </Text>
         )}
       </Box>
@@ -621,7 +601,7 @@ function ProgressPanel({
   }
 
   const hasWorkerSection =
-    Boolean(workerSessionId) || workerActivityEntries.length > 0;
+    Boolean(workerSessionId) || workerSummaries.length > 0;
   const workerSectionSpacing = hasWorkerSection ? 1 : 0;
   const footerSectionSpacing = footerMessage ? 1 : 0;
 
@@ -647,12 +627,12 @@ function ProgressPanel({
   }
 
   const visibleActivityLines = Math.min(
-    workerActivityEntries.length,
+    workerSummaries.length,
     MAX_ACTIVITY_LINES_BY_TIER[tier],
     remainingOptionalLines
   );
   remainingOptionalLines -= visibleActivityLines;
-  const recentActivity = workerActivityEntries.slice(-visibleActivityLines);
+  const recentActivity = workerSummaries.slice(-visibleActivityLines);
   const shouldShowMissionControlHint = remainingOptionalLines >= 2;
 
   return (
@@ -683,8 +663,6 @@ function ProgressPanel({
             <MissionFeatureRow
               key={feature.id}
               feature={feature}
-              innerWidth={innerWidth}
-              descriptionMaxLength={descriptionMaxLength}
               showDescription={
                 feature.isPrimary && shouldShowPrimaryDescription
               }
@@ -706,28 +684,30 @@ function ProgressPanel({
       {/* Active worker info */}
       {workerSessionId && (
         <Box marginTop={1}>
-          <Text color={MC_COLORS.worker}>#{workerSessionId.slice(0, 8)}</Text>
-          {workerToolCount > 0 && (
-            <Text color={MC_COLORS.tertiary}>
-              {' · '}
-              {workerToolCount}{' '}
-              {getI18n().t('common:toolDisplay.startMission.tools')}
-            </Text>
-          )}
+          <Text color={MC_COLORS.worker} wrap="truncate-end">
+            #{workerSessionId.slice(0, 8)}
+            {workerToolCount > 0 && (
+              <Text color={MC_COLORS.tertiary}>
+                {' · '}
+                {workerToolCount}{' '}
+                {getI18n().t('common:toolDisplay.startMission.tools')}
+              </Text>
+            )}
+          </Text>
         </Box>
       )}
 
       {/* Worker activity (last few updates) */}
       {recentActivity.length > 0 && (
         <Box flexDirection="column" marginTop={workerSessionId ? 0 : 1}>
-          {recentActivity.map((activity, activityIndex) => (
+          {recentActivity.map((summary, activityIndex) => (
             <Text
               key={`activity-${activityIndex}`}
               color={MC_COLORS.tertiary}
               wrap="truncate"
             >
               {'  '}
-              {truncateDescription(activity.summary, activityMaxLength)}
+              {summary}
             </Text>
           ))}
         </Box>
@@ -768,7 +748,9 @@ function PendingMissionCard() {
       paddingX={1}
     >
       <Box>
-        <Text color={MC_COLORS.tertiary}>◐ </Text>
+        <Box flexShrink={0}>
+          <Text color={MC_COLORS.tertiary}>◐ </Text>
+        </Box>
         <Text color={MC_COLORS.tertiary}>
           {getI18n().t('common:toolDisplay.startMission.preparingStart')}
         </Text>
@@ -788,20 +770,16 @@ function PausedFallbackCard() {
       paddingX={1}
     >
       <Box>
-        <Text color={state.color}>{state.icon} </Text>
+        <Box flexShrink={0}>
+          <Text color={state.color}>{state.icon} </Text>
+        </Box>
         <Text color={state.color}>{state.label}</Text>
       </Box>
     </Box>
   );
 }
 
-function ErrorFallbackCard({
-  message,
-  contentWidth,
-}: {
-  message: string;
-  contentWidth?: number;
-}) {
+function ErrorFallbackCard({ message }: { message: string }) {
   const lines = message.split('\n');
   const firstLineIndex = lines.findIndex((line) => line.trim().length > 0);
   const firstLine =
@@ -812,7 +790,6 @@ function ErrorFallbackCard({
     .map((line) => line.trim())
     .filter(Boolean)
     .slice(0, 3);
-  const innerWidth = Math.min(96, Math.max(30, (contentWidth ?? 80) - 4));
 
   return (
     <Box
@@ -822,9 +799,11 @@ function ErrorFallbackCard({
       paddingX={1}
     >
       <Box>
-        <Text color={MC_COLORS.fail}>✗ </Text>
+        <Box flexShrink={0}>
+          <Text color={MC_COLORS.fail}>✗ </Text>
+        </Box>
         <Text color={MC_COLORS.fail} wrap="truncate-end">
-          {truncateDescription(firstLine, innerWidth - 2)}
+          {firstLine}
         </Text>
       </Box>
       {detailLines.length > 0 && (
@@ -835,7 +814,7 @@ function ErrorFallbackCard({
               color={MC_COLORS.fail}
               wrap="truncate-end"
             >
-              {truncateDescription(line, innerWidth)}
+              {line}
             </Text>
           ))}
         </Box>
@@ -853,7 +832,9 @@ function UsageLimitFallbackCard() {
       paddingX={1}
     >
       <Box>
-        <Text color={MC_COLORS.fail}>✗ </Text>
+        <Box flexShrink={0}>
+          <Text color={MC_COLORS.fail}>✗ </Text>
+        </Box>
         <Text color={MC_COLORS.fail}>
           {getI18n().t('common:toolDisplay.startMission.usageLimitReached')}
         </Text>
@@ -963,18 +944,19 @@ function getHistoricalResultState(resultData: StartMissionRunResult): {
 
 function HistoricalResultCard({
   resultData,
-  contentWidth,
+  detailed = false,
 }: {
   resultData: StartMissionRunResult;
-  contentWidth?: number;
+  detailed?: boolean;
 }) {
+  const printedDetailed = useIsPrintedDetailedTranscript();
+  const wrapMarkWithLabel = detailed && printedDetailed;
   const state = getHistoricalResultState(resultData);
   const handoff = resultData.latestWorkerHandoff;
   const handoffCount = resultData.workerHandoffs?.length ?? (handoff ? 1 : 0);
   const completed = resultData.completedFeatures?.length ?? 0;
   const total = resultData.totalFeatures ?? 0;
-  const innerWidth = Math.max(30, (contentWidth ?? 80) - 4);
-  const detailMaxLength = Math.max(20, innerWidth);
+  const wrap = detailed ? 'wrap' : 'truncate-end';
 
   return (
     <Box
@@ -983,34 +965,48 @@ function HistoricalResultCard({
       borderColor={state.borderColor}
       paddingX={1}
     >
-      <Box justifyContent="space-between">
+      {/* The counter goes under a wrapped label that leaves it no room. */}
+      <Box
+        justifyContent="space-between"
+        flexWrap={detailed ? 'wrap' : 'nowrap'}
+      >
         <Box>
-          <Text color={state.color}>{state.icon} </Text>
-          <Text color={state.color}>{state.label}</Text>
+          {!wrapMarkWithLabel && (
+            <Box flexShrink={0}>
+              <Text color={state.color}>{state.icon} </Text>
+            </Box>
+          )}
+          <Text color={state.color} wrap={wrap}>
+            {wrapMarkWithLabel && `${state.icon} `}
+            {state.label}
+          </Text>
         </Box>
         {total > 0 && (
-          <Text color={state.color}>
-            {completed}/{total}
-          </Text>
+          <Box flexShrink={0}>
+            <Text color={state.color}>
+              {completed}/{total}
+            </Text>
+          </Box>
         )}
       </Box>
 
       {handoff && (
-        <Box marginTop={1}>
-          <Text color={MC_COLORS.tertiary}>
+        <Box marginTop={1} flexDirection="column">
+          <Text color={MC_COLORS.tertiary} wrap={wrap}>
             {getI18n().t('common:toolDisplay.startMission.lastHandoff')}{' '}
+            <Text
+              color={
+                handoff.resultState === 'pass' ? MC_COLORS.done : MC_COLORS.fail
+              }
+            >
+              {detailed
+                ? handoff.featureId
+                : normalizeToSingleLine(handoff.featureId)}
+            </Text>
+            {' · '}
+            {handoff.resultState}
+            {handoffCount > 1 && ` · +${handoffCount - 1}`}
           </Text>
-          <Text
-            color={
-              handoff.resultState === 'pass' ? MC_COLORS.done : MC_COLORS.fail
-            }
-          >
-            {handoff.featureId}
-          </Text>
-          <Text color={MC_COLORS.tertiary}> · {handoff.resultState}</Text>
-          {handoffCount > 1 && (
-            <Text color={MC_COLORS.tertiary}> · +{handoffCount - 1}</Text>
-          )}
         </Box>
       )}
 
@@ -1023,8 +1019,8 @@ function HistoricalResultCard({
       )}
 
       {state.detail && (
-        <Text color={MC_COLORS.tertiary} wrap="truncate-end">
-          {truncateDescription(state.detail, detailMaxLength)}
+        <Text color={MC_COLORS.tertiary} wrap={wrap}>
+          {detailed ? state.detail : normalizeToSingleLine(state.detail)}
         </Text>
       )}
     </Box>
@@ -1097,9 +1093,7 @@ function StartMissionRunResultView({
       return <PausedFallbackCard />;
     }
 
-    return (
-      <ErrorFallbackCard message={resultText} contentWidth={contentWidth} />
-    );
+    return <ErrorFallbackCard message={resultText} />;
   }
 
   if (resultData?.pauseReason === MissionPauseReason.UnrecoverableUsage402) {
@@ -1159,7 +1153,9 @@ function StartMissionRunResultView({
         paddingX={1}
       >
         <Box>
-          <Text color={MC_COLORS.fail}>✗ </Text>
+          <Box flexShrink={0}>
+            <Text color={MC_COLORS.fail}>✗ </Text>
+          </Box>
           <Text color={MC_COLORS.fail}>{retryLimitLabel}</Text>
         </Box>
         <Text color={MC_COLORS.tertiary} wrap="wrap">
@@ -1180,12 +1176,7 @@ function StartMissionRunResultView({
   }
 
   if (resultData) {
-    return (
-      <HistoricalResultCard
-        resultData={resultData}
-        contentWidth={contentWidth}
-      />
-    );
+    return <HistoricalResultCard resultData={resultData} />;
   }
 
   return <ResultFallbackCard resultText={resultText} />;
@@ -1194,7 +1185,6 @@ function StartMissionRunResultView({
 function StartMissionRunDetailedView({
   result,
   isError,
-  contentWidth,
   progressUpdates,
 }: ToolComponentProps) {
   const rawResultText = toolResultText(result);
@@ -1213,12 +1203,7 @@ function StartMissionRunDetailedView({
   const workerActivityEntries = workerActivity?.recentActivity ?? [];
 
   if (!snapshot && resultData) {
-    return (
-      <HistoricalResultCard
-        resultData={resultData}
-        contentWidth={contentWidth}
-      />
-    );
+    return <HistoricalResultCard resultData={resultData} detailed />;
   }
 
   return (
@@ -1278,7 +1263,11 @@ function StartMissionRunDetailedView({
             {getI18n().t('common:toolDisplay.startMission.workerActivity')}
           </Text>
           {workerActivityEntries.map((activity, activityIndex) => (
-            <Box key={`activity-${activityIndex}`} marginLeft={2}>
+            <Box
+              key={`activity-${activityIndex}`}
+              marginLeft={2}
+              flexDirection="column"
+            >
               <Text color={MC_COLORS.secondary}>{activity.summary}</Text>
             </Box>
           ))}
@@ -1290,7 +1279,7 @@ function StartMissionRunDetailedView({
           <Text color={MC_COLORS.secondary} bold>
             {getI18n().t('common:toolDisplay.startMission.resultLabel')}
           </Text>
-          <Box marginLeft={2}>
+          <Box marginLeft={2} flexDirection="column">
             <Text color={isError ? COLORS.error : MC_COLORS.primary}>
               {resultText}
             </Text>
@@ -1301,7 +1290,6 @@ function StartMissionRunDetailedView({
   );
 }
 
-// eslint-disable-next-line factory/constants-file-organization
 export const StartMissionRunTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const message = input.message as string | undefined;

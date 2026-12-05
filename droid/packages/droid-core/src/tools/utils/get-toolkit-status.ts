@@ -25,11 +25,14 @@ const SLACK_TOOL_IDS = new Set([
  * lists them there for Slack-delegated sessions and for automation runs that
  * post as the Factory app; `droid exec --add-tools` / `--only-tools` put
  * them there for a headless run. Interactive sessions therefore see none of
- * them (they reach Slack through the user-credentialed connector).
+ * them (they reach Slack through the user-credentialed connector). A Task
+ * child whose droid lists a tool (by model-facing name or legacy id) gets
+ * it only when its parent session holds the grant for it.
  *
  * This is a client-side tool-enablement gate: it decides which tools the
  * agent is offered, and it is not an authorization boundary. The backend
- * `/api/tools/slack/*` routes these tools call do not check the grant.
+ * `/api/tools/slack/*` routes these tools call check the grant on the
+ * caller's key.
  */
 export function isSlackBotToolAvailable(
   params: IsNativeToolEnabledParams,

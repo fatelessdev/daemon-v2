@@ -17,6 +17,7 @@ import {
 import { getSessionIndex, searchSessionIndex } from './access';
 import { databaseFailureMetadata } from './driver';
 
+import type { ActiveOrgVisibility } from '../../auth/src';
 import type {
   SessionIndexDaemonSearchOptions,
   SessionIndexDaemonSearchResult,
@@ -29,7 +30,6 @@ import type {
   SessionSearchResult,
   SessionSearchScope,
 } from './types';
-import type { ActiveOrgVisibility } from '../../auth/src';
 import type { CloudSyncSessionSearchRequest } from '@factory/common/api/prem';
 import type {
   DaemonSearchSessionsRequestParams,

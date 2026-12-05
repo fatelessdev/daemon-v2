@@ -16,3 +16,17 @@ export class WorktreeSetupError extends MetaError {
     Object.setPrototypeOf(this, WorktreeSetupError.prototype);
   }
 }
+
+/**
+ * Entry into a checkout was refused because a removal holds it. Callers
+ * tell it by its class, which is what a JSON-RPC answer maps to CONFLICT and
+ * what keeps its message the one the user reads, so a catch that wraps
+ * other failures passes this one on as it is.
+ */
+export class CheckoutRemovalInProgressError extends MetaError {
+  constructor(checkoutPath: string) {
+    super('The checkout is being removed', { path: checkoutPath });
+    this.name = 'CheckoutRemovalInProgressError';
+    Object.setPrototypeOf(this, CheckoutRemovalInProgressError.prototype);
+  }
+}

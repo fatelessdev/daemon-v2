@@ -1,57 +1,83 @@
 import { EventEmitter } from 'eventemitter3';
 
-import { SessionLoadState } from '@factory/droid-sdk-core/protocol/daemon';
 import {
+  DaemonSpecificNotificationType,
+  SessionLoadState,
+} from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  DroidIdleActivity,
   DroidWorkingState,
+  getHandedBackRequestIds,
   SessionNotificationType,
   TERMINAL_TASK_INVOCATION_STATUSES,
 } from '@factory/droid-sdk-core/protocol/droid';
-import {
-  MessageContentBlockType,
-  MessageRole,
-} from '@factory/droid-sdk-core/protocol/sessionV2';
+import { MessageContentBlockType } from '@factory/droid-sdk-core/protocol/sessionV2';
 
-import {
-  DEFAULT_SETTINGS_STORE_SESSION_ID,
-  PENDING_SETTINGS_STORE_SESSION_ID,
-} from './constants';
-import { SessionStateEvent } from './enums';
-import { isDaemonQueuedMessageKind } from './queuedUserMessageHelpers';
-import { SessionStateManager } from './SessionStateManager';
-import { canonicalizeSessionMessages, SessionStore } from './SessionStore';
-import { logInfo, logWarn, MetaError } from '../../deps';
+import { logInfo, logWarn } from '../../deps';
+import { MetaError } from '../../errors';
+import { ActivityStore } from '../activity/ActivityStore';
 import { OptimisticSubmitStatus } from '../core/enums';
 import { AskUserRequestHandler } from '../handlers/AskUserRequestHandler';
 import { PendingUserActionStore } from '../handlers/PendingUserActionStore';
 import { PermissionRequestHandler } from '../handlers/PermissionRequestHandler';
 import { PickOptionsRequestHandler } from '../handlers/PickOptionsRequestHandler';
+import {
+  DEFAULT_SETTINGS_STORE_SESSION_ID,
+  PENDING_SETTINGS_STORE_SESSION_ID,
+} from './constants';
+import { QueuedUserMessageKind, SessionStateEvent } from './enums';
+import { isDaemonQueuedMessageKind } from './queuedUserMessageHelpers';
+import { SessionStateManager } from './SessionStateManager';
+import {
+  canonicalizeSessionMessages,
+  isSubmittedUserMessage,
+  SessionStore,
+} from './SessionStore';
 
-import type { QueuedUserMessageKind } from './enums';
+import type { PendingOptimisticSubmit } from '../core/types';
 import type {
+  PendingAskUserRequest,
+  PendingPermission,
+  PromptEventListener,
+  PromptResolutionContext,
+} from '../handlers/types';
+import type {
+  DaemonLoadSessionControllerParams,
+  PendingSpecHandoffStart,
+  SessionLoadReplayOptions,
+  ToolProgressNotifier,
+} from '../types';
+import type {
+  QueuedMessageViewer,
   QueuedUserMessageState,
   SessionStateEvents,
   SessionStateEventEmitter,
   SessionStateEventName,
   SessionStateEventPayload,
   SessionTodoList,
+  SharedAskUserRequests,
+  SharedPickOptionsRequests,
+  SharedPendingUserActions,
+  SharedPermissionRequests,
 } from './types';
-import type { PendingOptimisticSubmit } from '../core/types';
 import type {
-  PendingAskUserRequest,
-  PendingPermission,
-  PromptEventListener,
-} from '../handlers/types';
+  DaemonGetMessageBlocksResult,
+  DaemonSessionNotificationParams,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import type {
-  PendingSpecHandoffStart,
-  SessionLoadReplayOptions,
-  ToolProgressNotifier,
-} from '../types';
-import type { DaemonSessionNotificationParams } from '@factory/droid-sdk-core/protocol/daemon';
-import type { SubagentInvocationSummary } from '@factory/droid-sdk-core/protocol/droid';
+  AttentionRequest,
+  SubagentInvocationSummary,
+  WorkingStateActivity,
+} from '@factory/droid-sdk-core/protocol/droid';
 import type {
   ContentBlock,
   FactoryDroidMessage,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+
+type SessionLoadRequest = Pick<
+  DaemonLoadSessionControllerParams,
+  'sessionId' | 'mcpOAuthCallbackUri'
+>;
 
 type StateChangeListener = (
   sessionId: string,
@@ -73,78 +99,37 @@ interface PendingNotification {
   options?: HandleNotificationOptions;
 }
 
-/** Default maximum number of sessions to keep in memory before eviction. */
-const DEFAULT_MAX_CAPACITY = 20;
+type SessionNotificationKind =
+  DaemonSessionNotificationParams['notification']['type'];
 
 /**
- * Public views of the shared prompt stores. Consumers (session controllers,
- * the CLI adapter) get per-entry reads, subscriptions, and mutations, but
- * whole-store teardown (clearAll/clearAllPermissions/destroy) stays private to
- * MultiSessionStateManager, which owns store lifetime through
- * removeSession/clear. The previous public `readonly` fields pinned only the
- * reference, leaving any consumer able to wipe shared prompt state or detach
- * every controller's listeners in one call; these narrowed getters remove that
- * footgun.
+ * Notifications that carry a session's whole current value, so the newest
+ * one of a type supersedes the older ones.
  */
-export type SharedAskUserRequests = Pick<
-  AskUserRequestHandler,
-  | 'handleAskUserRequest'
-  | 'resolveAskUser'
-  | 'clearAskUser'
-  | 'clearSessionAskUserRequests'
-  | 'reconcileSessionAskUserRequests'
-  | 'cancelAskUser'
-  | 'getPendingAskUserRequests'
-  | 'getPendingAskUserRequestsForSession'
-  | 'getPendingAskUserRequest'
-  | 'on'
-  | 'off'
->;
+const LAST_VALUE_NOTIFICATION_TYPES: ReadonlySet<SessionNotificationKind> =
+  new Set<SessionNotificationKind>([
+    SessionNotificationType.DROID_WORKING_STATE_CHANGED,
+    SessionNotificationType.SESSION_TITLE_UPDATED,
+  ]);
 
-export type SharedPickOptionsRequests = Pick<
-  PickOptionsRequestHandler,
-  | 'handlePickOptionsRequest'
-  | 'resolvePickOptions'
-  | 'clearPickOptions'
-  | 'clearSessionPickOptionsRequests'
-  | 'reconcileSessionPickOptionsRequests'
-  | 'assertValidPickOptionsResult'
-  | 'cancelPickOptions'
-  | 'getPendingPickOptionsRequests'
-  | 'getPendingPickOptionsRequestsForSession'
-  | 'getPendingPickOptionsRequest'
-  | 'on'
-  | 'off'
->;
+/** Notifications whose whole state a load response carries. */
+const NOTIFICATIONS_COVERED_BY_LOAD: ReadonlySet<SessionNotificationKind> =
+  new Set<SessionNotificationKind>([
+    SessionNotificationType.DROID_WORKING_STATE_CHANGED,
+    SessionNotificationType.MESSAGE_REACTIONS_CHANGED,
+  ]);
 
-export type SharedPermissionRequests = Pick<
-  PermissionRequestHandler,
-  | 'handlePermissionRequest'
-  | 'associateSessions'
-  | 'resolvePermission'
-  | 'clearPermission'
-  | 'clearSessionPermissions'
-  | 'reconcileSessionPermissions'
-  | 'getPendingPermissions'
-  | 'getPendingPermissionsForSession'
-  | 'getPendingPermission'
-  | 'hasPendingPermissions'
-  | 'on'
-  | 'off'
->;
+/** What one machine last reported of a session's archive state. */
+interface ArchiveReport {
+  /** From `archiveReportSeq`: one sequence for every session and machine. */
+  readonly seq: number;
+  readonly archived: boolean;
+  /** The newest report that said archived: this one or an earlier one. */
+  readonly archivedSeq: number | undefined;
+}
 
-export type SharedPendingUserActions = Pick<
-  PendingUserActionStore,
-  | 'savePermission'
-  | 'saveAskUser'
-  | 'getForToolUse'
-  | 'getForToolCall'
-  | 'takeForToolUse'
-  | 'takeForToolCall'
-  | 'getPermissionsForSession'
-  | 'getAskUsersForSession'
-  | 'clearSession'
->;
+/** Default maximum number of sessions to keep in memory before eviction. */
+const DEFAULT_MAX_CAPACITY = 20;
 
 interface MultiSessionStateManagerOptions {
   onToolProgressUpdate?: ToolProgressNotifier;
@@ -179,11 +164,48 @@ export class MultiSessionStateManager {
   // Track sessions that were not found (persists across component remounts)
   private notFoundSessions: Set<string> = new Set();
 
+  /**
+   * Each machine's newest report of each session's archive state, by session
+   * id then machine id: an announcement, or a refusal of the session as
+   * archived. Never forgotten: a restore and the archive reconcile order what
+   * they read against reports made before a reconnect too. Unlike a missing
+   * session, an archived one keeps its state: its transcript, queued prompts
+   * and a parent's tracking of it all outlive the report.
+   */
+  private archiveReports = new Map<string, Map<string, ArchiveReport>>();
+
+  /** The newest sequence number given to an archive report or a reconnect. */
+  private archiveReportSeq = 0;
+
+  /**
+   * The sequence number of each machine's last reconnect. Its earlier
+   * reports no longer say what it holds: it may have unarchived a session
+   * while the connection was down, and that announcement is lost. The next
+   * load asks again.
+   */
+  private archiveReportFloors = new Map<string, number>();
+
   // Track throwaway pre-init sessions (the new-session page warms a session
   // before the user submits). These reach Loaded/Loading like real sessions but
   // must NOT pin a computer connection: an abandoned pre-init should never keep
   // the shared controller alive. `hasActiveSessionsForMachine` skips them.
   private preInitSessions: Set<string> = new Set();
+
+  // Loads of remote sessions the UI opened before their machine finished
+  // connecting, keyed by session. The machine's controller starts them during
+  // connection setup so they ride the authenticate flight; a load clears them.
+  private readonly sessionLoadRequests = new Map<
+    string,
+    { machineId: string; params: SessionLoadRequest }
+  >();
+
+  // Transcripts a view shows while their session holds none, keyed by
+  // session; a newest page merges into the offered one (see
+  // offerFallbackTranscript).
+  private readonly fallbackTranscriptOffers = new Map<
+    string,
+    { getMessages: () => readonly FactoryDroidMessage[] }
+  >();
 
   // Persisted tool-use summaries for Task-spawned subagents, keyed by child
   // session id. Survives child-session removal so the Task renderer can show a
@@ -211,7 +233,10 @@ export class MultiSessionStateManager {
   // that owner, while the first parent's Task history still names it.
   private evictedCallingRelationships = new Map<
     string,
-    { callingSessionId: string; callingToolUseId: string | null }
+    {
+      callingSessionId: string;
+      callingToolUseId: string | null;
+    }
   >();
 
   // A manager's working-state clock starts when this client creates it, so
@@ -240,6 +265,10 @@ export class MultiSessionStateManager {
 
   private readonly _pendingUserActions = new PendingUserActionStore();
 
+  // Fed by every controller sharing this manager and by its Loaded managers;
+  // see ActivityStore for how it selects between them.
+  private readonly activity = new ActivityStore();
+
   // Narrowed public views: per-entry read/subscribe/mutate only. Whole-store
   // teardown stays internal (see removeSession / clear).
   get askUserRequests(): SharedAskUserRequests {
@@ -265,9 +294,6 @@ export class MultiSessionStateManager {
   // - inactiveSessions: whether the daemon paused the session's worker; pairs
   //   with the pendingUserActions buffering above so respondToPermission /
   //   respondToAskUser keep taking the buffer-and-self-resume path.
-  // - sessionsWithConcurrentPrompts: bookkeeping over the prompt stores above;
-  //   must live and die with them so a rebuilt controller does not blanket
-  //   clear the surviving tail prompt of a concurrent batch.
   // - sessionLoadOptions: spawn options and MCP OAuth callback URI replayed on
   //   any later ensureSessionLoaded / self-resume so the session is not
   //   respawned with the wrong flags or OAuth redirect.
@@ -280,9 +306,10 @@ export class MultiSessionStateManager {
   //   there.
   private inactiveSessions = new Set<string>();
 
-  private sessionsWithConcurrentPrompts = new Set<string>();
-
   private sessionLoadOptions = new Map<string, SessionLoadReplayOptions>();
+
+  /** Who views each shared session's queue; see setQueueViewer. */
+  private queueViewers = new Map<string, QueuedMessageViewer>();
 
   private pendingSpecHandoffStarts = new Map<string, PendingSpecHandoffStart>();
 
@@ -309,6 +336,16 @@ export class MultiSessionStateManager {
   private pendingOptimisticSubmits: Map<string, PendingOptimisticSubmit> =
     new Map();
 
+  /** Callbacks waiting for the daemon to store a request's user message. */
+  private storedUserMessageWatchers = new Map<
+    string,
+    {
+      sessionId: string;
+      onStored?: (message: FactoryDroidMessage) => void;
+      onUnsent?: () => void;
+    }
+  >();
+
   /**
    * Default error timeout for pending submits. Replays the
    * OptimisticUpdateConfig defaults from before the manager was deleted.
@@ -323,6 +360,11 @@ export class MultiSessionStateManager {
   private accessCounter = 0;
 
   private activeSessionId: string | null = null;
+
+  // Set while initializeSession or loadSession replays queued notifications
+  // or emits its own working-state notification, so the idle-transition
+  // eviction those notifications trigger cannot drop the session being loaded.
+  private sessionIdBeingLoaded: string | undefined;
 
   constructor(options?: MultiSessionStateManagerOptions) {
     this.onToolProgressUpdate = options?.onToolProgressUpdate;
@@ -341,12 +383,42 @@ export class MultiSessionStateManager {
       onToolProgressUpdate: this.onToolProgressUpdate,
       onStateEvent: this.emitSessionStateEvent,
     });
+    const recordPromptAnswered = (
+      _id: string,
+      _outcome: unknown,
+      context?: PromptResolutionContext
+    ): void => this.recordPromptAnswered(context);
+    this.subscribeToPromptEvents({
+      onPermissionResolved: recordPromptAnswered,
+      onAskUserResolved: recordPromptAnswered,
+      onPickOptionsResolved: recordPromptAnswered,
+    });
+  }
+
+  /** Tells every session that surfaced a prompt that a person decided it. */
+  recordPromptAnswered(context: PromptResolutionContext | undefined): void {
+    const toolUseIds = context?.decidedToolUseIds;
+    if (!context || !toolUseIds) return;
+    for (const sessionId of new Set([
+      context.sessionId,
+      ...context.associatedSessionIds,
+    ])) {
+      this.sessions
+        .get(sessionId)
+        ?.recordPromptAnswered(toolUseIds, context.decidedAtMs);
+    }
   }
 
   private readonly emitSessionStateEvent: SessionStateEventEmitter = (
     event,
     payload
   ) => {
+    if (
+      event === SessionStateEvent.WorkingStateChanged ||
+      event === SessionStateEvent.LoadStateChanged
+    ) {
+      this.syncLoadedActivity(payload.sessionId);
+    }
     for (const listener of this.sessionStateEvents.listeners(event)) {
       try {
         Reflect.apply(listener, undefined, [payload]);
@@ -360,12 +432,34 @@ export class MultiSessionStateManager {
     if (
       event === SessionStateEvent.WorkingStateChanged &&
       this.sessions.size > this.maxCapacity &&
-      this.sessions.get(payload.sessionId)?.getDroidWorkingState() ===
+      this.sessions.get(payload.sessionId)?.getDisplayState() ===
         DroidWorkingState.Idle
     ) {
-      this.evictIfNeeded();
+      this.evictIfNeeded(this.sessionIdBeingLoaded);
     }
   };
+
+  /**
+   * A manager's display state owns the activity row only while it is Loaded;
+   * a listed or notified state keeps it before that, and a rollback to
+   * NotLoaded leaves the last loaded reading in place as no longer current.
+   */
+  private syncLoadedActivity(sessionId: string): void {
+    const manager = this.sessions.get(sessionId);
+    if (manager?.getLoadState() === SessionLoadState.Loaded) {
+      this.activity.setLoaded({
+        machineId: manager.getMachineId(),
+        sessionId,
+        state: manager.getDisplayState(),
+      });
+    } else {
+      this.activity.unload(sessionId);
+    }
+  }
+
+  getActivityStore(): ActivityStore {
+    return this.activity;
+  }
 
   subscribeToSessionEvent<TEvent extends SessionStateEventName>(
     event: TEvent,
@@ -527,6 +621,16 @@ export class MultiSessionStateManager {
     return this._askUserRequests.getPendingAskUserRequestsForSession(sessionId);
   }
 
+  /** The doc requests the session's store holds: dropped when its worker exits, re-read on load. */
+  getPendingAttentionRequestsForSession(
+    sessionId: string
+  ): readonly AttentionRequest[] {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    return (
+      this.getSessionManager(sessionId)?.getStore().getAttentionRequests() ?? []
+    );
+  }
+
   /**
    * Get the pending store for sessions not yet connected to the daemon.
    * Callers should populate it with resolved defaults on startup / session change.
@@ -590,13 +694,16 @@ export class MultiSessionStateManager {
    *
    * Protected sessions (never evicted):
    * - The currently active/viewed session (this.activeSessionId)
+   * - `protectedSessionId`: the session whose load or registration triggered
+   *   this pass. The caller is about to show it, often before it becomes the
+   *   active session, so evicting it here would leave its view empty.
    * - Sessions in Loading state
    * - Sessions that are not idle
    * - Sessions holding client-only queued messages
    */
-  private evictIfNeeded(): void {
+  private evictIfNeeded(protectedSessionId?: string): void {
     while (this.sessions.size > this.maxCapacity) {
-      const evictionTarget = this.findEvictionTarget();
+      const evictionTarget = this.findEvictionTarget(protectedSessionId);
       if (!evictionTarget) {
         break;
       }
@@ -616,6 +723,7 @@ export class MultiSessionStateManager {
         });
       }
       this.evictCachedSession(evictionTarget);
+      this.activity.unload(evictionTarget, { forget: true });
     }
   }
 
@@ -623,12 +731,15 @@ export class MultiSessionStateManager {
    * Find the least-recently-accessed session that is eligible for eviction.
    * Returns null if no session can be evicted.
    */
-  private findEvictionTarget(): string | null {
+  private findEvictionTarget(protectedSessionId?: string): string | null {
     let oldestTime = Infinity;
     let oldestSessionId: string | null = null;
 
     for (const [sessionId, sessionManager] of this.sessions) {
-      if (sessionId === this.activeSessionId) {
+      if (
+        sessionId === this.activeSessionId ||
+        sessionId === protectedSessionId
+      ) {
         continue;
       }
 
@@ -636,10 +747,16 @@ export class MultiSessionStateManager {
         continue;
       }
 
+      // A reload of a Loaded session stays Loaded, but its response hydrates
+      // this manager; a replacement would never get what streamed meanwhile.
+      if (sessionManager.hasPendingLoad()) {
+        continue;
+      }
+
       // Never evict a session that is actively working (e.g. a running
       // background task whose completion output is later read from this
       // store). Idle cached sessions re-hydrate from the daemon on view.
-      if (sessionManager.getDroidWorkingState() !== DroidWorkingState.Idle) {
+      if (sessionManager.getDisplayState() !== DroidWorkingState.Idle) {
         continue;
       }
 
@@ -749,6 +866,7 @@ export class MultiSessionStateManager {
         sessionId,
         new SessionStateManager(store, {
           enableProgressiveUiRendering: this.isProgressiveUiRenderingEnabled,
+          getQueueViewer: () => this.queueViewers.get(sessionId),
         })
       );
       this.emitSessionStateEvent(SessionStateEvent.SessionRegistered, {
@@ -759,6 +877,62 @@ export class MultiSessionStateManager {
     this.touchSession(sessionId);
 
     return { manager: this.sessions.get(sessionId)!, isNew };
+  }
+
+  /**
+   * Queue a notification for a session that has no manager yet.
+   *
+   * A user-facing client receives working-state and title updates for every
+   * session on the daemon, so the queue of a session it never opens would
+   * otherwise keep all of them for the client's lifetime. Replay needs only
+   * the newest value of each, so a new update replaces the queued one of its
+   * type, unless another kind of notification was queued after that one.
+   */
+  private enqueuePendingNotification(
+    params: DaemonSessionNotificationParams,
+    options: HandleNotificationOptions | undefined
+  ): void {
+    const { sessionId, notification } = params;
+    let queued = this.pendingNotifications.get(sessionId);
+    if (!queued) {
+      queued = [];
+      this.pendingNotifications.set(sessionId, queued);
+    }
+
+    const supersededIndex = MultiSessionStateManager.findSupersededUpdateIndex(
+      queued,
+      notification.type
+    );
+    if (supersededIndex !== -1) {
+      queued.splice(supersededIndex, 1);
+    } else if (
+      notification.type === SessionNotificationType.DROID_WORKING_STATE_CHANGED
+    ) {
+      logInfo(
+        '[Daemon] Queueing working state notification without session manager',
+        { sessionId, value: notification.newState }
+      );
+    }
+    queued.push({ params, options });
+  }
+
+  /**
+   * The queued update a new `type` update supersedes, or -1. Only the trailing
+   * run of last-value updates is searched, so an update never moves past
+   * another kind of notification and replay applies the same transitions
+   * around it.
+   */
+  private static findSupersededUpdateIndex(
+    queued: readonly PendingNotification[],
+    type: SessionNotificationKind
+  ): number {
+    if (!LAST_VALUE_NOTIFICATION_TYPES.has(type)) return -1;
+    for (let index = queued.length - 1; index >= 0; index -= 1) {
+      const queuedType = queued[index]!.params.notification.type;
+      if (queuedType === type) return index;
+      if (!LAST_VALUE_NOTIFICATION_TYPES.has(queuedType)) return -1;
+    }
+    return -1;
   }
 
   /**
@@ -795,19 +969,30 @@ export class MultiSessionStateManager {
     });
   }
 
+  private whileLoading(sessionId: string, run: () => void): void {
+    const previous = this.sessionIdBeingLoaded;
+    this.sessionIdBeingLoaded = sessionId;
+    try {
+      run();
+    } finally {
+      this.sessionIdBeingLoaded = previous;
+    }
+  }
+
   /**
-   * Drop working-state notifications queued for `sessionId` while it had no
-   * session manager. A load response carries the session's current working
-   * state, so replaying older samples on top of it only replays transitions
-   * that already finished, which makes the session look freshly active.
+   * Drop notifications queued for `sessionId` while it had no session manager
+   * when the load response fully covers their state. Replaying older working
+   * state samples only replays transitions that already finished, which makes
+   * the session look freshly active. Replaying an older reaction change would
+   * count as newer than the load and override its snapshot, bringing back a
+   * reaction someone has since taken back.
    */
-  discardQueuedWorkingStateNotifications(sessionId: string): void {
+  discardQueuedNotificationsCoveredByLoad(sessionId: string): void {
     const queued = this.pendingNotifications.get(sessionId);
     if (!queued) return;
     const remaining = queued.filter(
       ({ params }) =>
-        params.notification.type !==
-        SessionNotificationType.DROID_WORKING_STATE_CHANGED
+        !NOTIFICATIONS_COVERED_BY_LOAD.has(params.notification.type)
     );
     if (remaining.length === 0) {
       this.pendingNotifications.delete(sessionId);
@@ -907,6 +1092,7 @@ export class MultiSessionStateManager {
     this.restoreEvictedCallingRelationship(store);
     const manager = new SessionStateManager(store, {
       enableProgressiveUiRendering: this.isProgressiveUiRenderingEnabled,
+      getQueueViewer: () => this.queueViewers.get(sessionId),
     });
     this.sessions.set(sessionId, manager);
     this.touchSession(sessionId);
@@ -915,7 +1101,7 @@ export class MultiSessionStateManager {
     });
     this.emitStateChange(sessionId, manager.getLoadState());
     if (this.sessions.size > this.maxCapacity) {
-      this.evictIfNeeded();
+      this.evictIfNeeded(sessionId);
     }
     return manager;
   }
@@ -977,6 +1163,13 @@ export class MultiSessionStateManager {
         const entry = this.pendingOptimisticSubmits.get(externalKey);
         if (!entry) return;
         entry.status = OptimisticSubmitStatus.Error;
+        // Backstop for a submit that received no terminal frame at all (a
+        // lost acknowledgement, a dropped connection). Drop the placeholder
+        // so the transcript stops drawing an empty streaming reply with a
+        // Stop control nothing will ever end, but keep the entry: a launch
+        // whose first addUserMessage is merely slow still has to answer
+        // `hasPendingOptimisticSubmitForSession`.
+        this.settleUnconfirmedSubmit(entry);
         entry.onError?.(
           new MetaError('Optimistic submit timeout - no server confirmation')
         );
@@ -986,8 +1179,14 @@ export class MultiSessionStateManager {
     // caller (e.g. consumePreInit running after NewSession.submit
     // already seeded the bubble for the same turn) registering again
     // shouldn't tear down the user's already-rendered bubble. Just
-    // refresh the timer and overlay callbacks.
-    if (existing && existing.assistantBubbleId === assistantBubbleId) {
+    // refresh the timer and overlay callbacks. A settled entry is not
+    // idempotent: its bubbles are gone, so it re-registers from scratch
+    // below like a new submit.
+    if (
+      existing &&
+      !existing.settled &&
+      existing.assistantBubbleId === assistantBubbleId
+    ) {
       if (existing.errorTimeoutId) {
         clearTimeout(existing.errorTimeoutId);
       }
@@ -1024,6 +1223,106 @@ export class MultiSessionStateManager {
   }
 
   /**
+   * Stop rendering a pending submit that can no longer be confirmed.
+   *
+   * An optimistic submit draws a user bubble and an empty assistant bubble
+   * until a `CREATE_MESSAGE` carrying its requestId confirms it. A prompt
+   * the daemon accepts and then fails before that notification — an
+   * undecodable attachment, an oversized message, any preparation throw —
+   * never confirms, so the placeholder would render as an empty streaming
+   * reply with a Stop control forever. The frame that ends its turn is the
+   * last one that can still belong to it, so settling there is what ends the
+   * streaming state; the timeout caller covers a submit that gets no such
+   * frame at all.
+   *
+   * Only the assistant placeholder is dropped. It is the phantom: an empty
+   * streaming reply whose Stop control nothing will ever end. The optimistic
+   * user message stays, because the user did send it and it is the record of
+   * what failed; removing it would erase their text whenever the daemon never
+   * persisted the turn. A confirming `CREATE_MESSAGE` still removes it, and
+   * an explicit cancel (interrupt, rollback) still restores the draft.
+   *
+   * The entry itself survives, marked `settled`, for three reasons: a late
+   * `CREATE_MESSAGE` still confirms it and clears the queued-message
+   * bookkeeping, a load that reconciles by text still finds the kept message,
+   * and a submit folded in behind a later one is still accounted for. It stops
+   * answering `hasPendingOptimisticSubmitForSession`, so a settled submit
+   * cannot hold `isLaunchPending` true forever or claim a session that no
+   * longer needs creating.
+   */
+  private settleUnconfirmedSubmit(pending: PendingOptimisticSubmit): void {
+    if (pending.settled) return;
+    pending.settled = true;
+    if (pending.errorTimeoutId) {
+      clearTimeout(pending.errorTimeoutId);
+    }
+    const manager = this.sessions.get(pending.sessionId);
+    if (
+      manager?.getOptimisticAssistantBubbleId() === pending.assistantBubbleId
+    ) {
+      manager.clearOptimisticAssistantBubbleId();
+    }
+  }
+
+  /**
+   * Settle the turn a terminal notification ended: the client's guess about
+   * its submit, and the working-state revision a load compares against.
+   *
+   * Only `AGENT_TURN_COMPLETED` names the turn it ended. A worker that dies
+   * mid-turn ends it with an `ERROR` the daemon synthesizes or a session
+   * exit instead, and neither names a turn. A terminal signal therefore
+   * settles the session's unconfirmed submits, which is unambiguous in the
+   * case they exist to fix: the placeholder is only registered while the
+   * session was Idle with nothing queued, so at most one turn could have
+   * produced it. A submit that already confirmed left the map and is
+   * unaffected.
+   *
+   * Three frames can end a turn: `ERROR` (which forces Idle itself),
+   * `AGENT_TURN_COMPLETED`, and the `Idle` working-state commit. The last two
+   * arrive in that order for a turn that fails without an error — the daemon
+   * publishes the completion first and commits Idle once, at the end — so
+   * the Idle commit is the frame that actually proves the turn is over. A
+   * session that closes, exits, or goes inactive ends its turn the same way
+   * (each drops to `NotLoaded`, which stops streaming), so those count too.
+   */
+  private settleEndedTurn(params: DaemonSessionNotificationParams): void {
+    const { notification } = params;
+    const ended =
+      notification.type === SessionNotificationType.ERROR ||
+      notification.type === SessionNotificationType.AGENT_TURN_COMPLETED ||
+      notification.type === DaemonSpecificNotificationType.SESSION_CLOSED ||
+      notification.type ===
+        DaemonSpecificNotificationType.SESSION_PROCESS_EXITED ||
+      notification.type === DaemonSpecificNotificationType.SESSION_INACTIVITY ||
+      (notification.type ===
+        SessionNotificationType.DROID_WORKING_STATE_CHANGED &&
+        notification.newState === DroidWorkingState.Idle);
+    if (!ended) return;
+    // Only an idle session proves the turn that just ended is the one this
+    // submit belongs to. A replayed or out-of-order signal can arrive while a
+    // newer turn is already streaming; settling then would drop a placeholder
+    // that is still about to be confirmed, so it is left for the commit that
+    // really ends that turn. This covers only the streaming case: before the
+    // daemon's first non-Idle frame there is no evidence either way, and
+    // settling a submit whose turn is about to run only hides it until its
+    // own `CREATE_MESSAGE` re-renders it.
+    const manager = this.sessions.get(params.sessionId);
+    if (manager?.getDroidWorkingState() !== DroidWorkingState.Idle) return;
+    // The turn is over, so a load snapshot taken before this frame cannot
+    // restore it. A launch loads its session again while the failure is still
+    // landing; that load reports the loop as in progress, and without this
+    // revision bump it hydrates `Streaming` over the settled turn, which
+    // draws the same phantom reply and Stop control as an unsettled submit
+    // but with no placeholder entry and so no timeout to end it.
+    manager.settleIdle();
+    for (const pending of this.pendingOptimisticSubmits.values()) {
+      if (pending.sessionId === params.sessionId) {
+        this.settleUnconfirmedSubmit(pending);
+      }
+    }
+  }
+
+  /**
    * Confirm a pending submit by externalKey (typically the daemon's
    * CREATE_MESSAGE.requestId echo). Removes the user bubble + assistant
    * placeholder from session state and fires onConfirm. No-op if no
@@ -1037,7 +1336,7 @@ export class MultiSessionStateManager {
     }
     const manager = this.sessions.get(pending.sessionId);
     if (manager) {
-      manager.removeOptimisticMessage(externalKey);
+      manager.confirmOptimisticMessage(externalKey);
       // A confirmed turn is a real, rendered message, so it must never
       // linger in (or later re-enter) the queued panel. The externalKey
       // doubles as the addUserMessage requestId, so clear any queued entry
@@ -1098,6 +1397,72 @@ export class MultiSessionStateManager {
     return count;
   }
 
+  /**
+   * Call `onStored` with the user message the daemon stored for `requestId`,
+   * whether it ran at once or waited in the daemon's queue. Accepting the
+   * request is not enough: a queued prompt, or one a UserPromptSubmit hook
+   * blocks, can still come back unsent, and the stored message carries what
+   * the daemon kept of it. A hand-back or discard naming the request, such as
+   * Stop draining it, calls `onUnsent` instead, as `withdrawUserMessage`
+   * does, whether or not a chat shows the session. A caller given
+   * `onUnsent` takes the prompt back itself, so the session keeps no copy of
+   * it for the user to send again, and the composer restores none. Returns a
+   * function that drops both callbacks.
+   */
+  onUserMessageStored({
+    sessionId,
+    requestId,
+    onStored,
+    onUnsent,
+  }: {
+    sessionId: string;
+    requestId: string;
+    onStored?: (message: FactoryDroidMessage) => void;
+    onUnsent?: () => void;
+  }): () => void {
+    const watcher = { sessionId, onStored, onUnsent };
+    this.storedUserMessageWatchers.set(requestId, watcher);
+    return () => {
+      if (this.storedUserMessageWatchers.get(requestId) === watcher) {
+        this.storedUserMessageWatchers.delete(requestId);
+      }
+    };
+  }
+
+  /**
+   * The client deleted `requestId` from the session's queue, so the daemon
+   * will never store its message: the request's `onUnsent` is called.
+   */
+  withdrawUserMessage(sessionId: string, requestId: string): void {
+    this.settleUnsentUserMessage(sessionId, requestId);
+  }
+
+  private notifyUserMessageStored(
+    sessionId: string,
+    requestId: string,
+    message: FactoryDroidMessage
+  ): void {
+    const watcher = this.storedUserMessageWatchers.get(requestId);
+    if (watcher?.sessionId !== sessionId) return;
+    this.storedUserMessageWatchers.delete(requestId);
+    watcher.onStored?.(message);
+  }
+
+  private settleUnsentUserMessage(sessionId: string, requestId: string): void {
+    const watcher = this.storedUserMessageWatchers.get(requestId);
+    if (watcher?.sessionId !== sessionId) return;
+    this.storedUserMessageWatchers.delete(requestId);
+    if (!watcher.onUnsent) return;
+    const manager = this.sessions.get(sessionId);
+    // The client hears a notice only after this manager applied it, so the
+    // claim keeps the composer from restoring the prompt as well.
+    manager?.claimHandedBackRequest(requestId);
+    if (manager?.getQueuedMessage(requestId)) {
+      manager.clearQueuedMessage(requestId);
+    }
+    watcher.onUnsent();
+  }
+
   /** Inspect a single pending submit. For tests and diagnostics. */
   getPendingOptimisticSubmit(
     externalKey: string
@@ -1110,11 +1475,13 @@ export class MultiSessionStateManager {
    * Used by handleConnected to skip a phantom `loadSession` against
    * a session that the client itself is about to create via
    * `initializeSession` (otherwise the daemon's "session not found"
-   * fires before init has had a chance to run).
+   * fires before init has had a chance to run). A settled submit no
+   * longer claims a launch: its turn already ended, so no session is
+   * about to be created on its behalf.
    */
   hasPendingOptimisticSubmitForSession(sessionId: string): boolean {
     for (const pending of this.pendingOptimisticSubmits.values()) {
-      if (pending.sessionId === sessionId) return true;
+      if (pending.sessionId === sessionId && !pending.settled) return true;
     }
     return false;
   }
@@ -1150,7 +1517,11 @@ export class MultiSessionStateManager {
    * Initialize a new session or update an existing one.
    * Session manager must already exist (created by markSessionLoading).
    */
-  initializeSession(sessionId: string, messages: FactoryDroidMessage[]): void {
+  initializeSession(
+    sessionId: string,
+    messages: FactoryDroidMessage[],
+    options?: { hasOlderMessages?: boolean }
+  ): void {
     MultiSessionStateManager.validateSessionId(sessionId);
 
     const manager = this.sessions.get(sessionId);
@@ -1161,22 +1532,30 @@ export class MultiSessionStateManager {
       );
     }
 
+    this.sessionLoadRequests.delete(sessionId);
     this.touchSession(sessionId);
 
     const previousState = manager.getLoadState();
     manager.initializeSession(sessionId, messages);
+    // A session started with imported history pages like a load.
+    manager.setOlderMessagesWindow(
+      messages,
+      options?.hasOlderMessages ?? false
+    );
 
     // Emit state change if it actually changed
     if (previousState !== SessionLoadState.Loaded) {
       this.emitStateChange(sessionId, SessionLoadState.Loaded);
     }
 
-    this.replayPendingNotifications(sessionId, 'init');
+    this.whileLoading(sessionId, () => {
+      this.replayPendingNotifications(sessionId, 'init');
+    });
 
-    // Session transitioned from Loading -> Loaded, making it eligible
-    // for eviction. Re-run eviction to drain any capacity overage.
+    // An earlier session that finished loading may now be evictable, so
+    // re-run eviction to drain any capacity overage.
     if (this.sessions.size > this.maxCapacity) {
-      this.evictIfNeeded();
+      this.evictIfNeeded(sessionId);
     }
   }
 
@@ -1192,21 +1571,29 @@ export class MultiSessionStateManager {
       cwd?: string | null;
       hasOlderMessages?: boolean;
       /**
+       * The messages are the session's newest rows, as a session load serves
+       * them, rather than an older page fetched from a cursor. Carries the
+       * ids of the messages the session held when the load was requested.
+       */
+      newestPage?: { cachedMessageIdsAtRequest: ReadonlySet<string> };
+      /**
        * The load lists the daemon's running terminals after this, so the
        * session reports `isRestoringTerminals` from the moment it is Loaded.
        */
       restoresTerminals?: boolean;
       workingState?: DroidWorkingState;
+      activity?: WorkingStateActivity;
     }
   ): void {
     MultiSessionStateManager.validateSessionId(sessionId);
+    this.sessionLoadRequests.delete(sessionId);
 
     const { manager } = this.getOrCreateSessionManager(sessionId, machineId);
     const previousState = manager.getLoadState();
     if (options?.restoresTerminals) {
       manager.setRestoringTerminals(true);
     }
-    const previousWorkingState = manager.getDroidWorkingState();
+    const previousDisplayState = manager.getDisplayState();
 
     // Snapshot the message ids already known to this manager *before* the
     // merge. The reconcile sweep below uses it to tell a newly persisted
@@ -1216,55 +1603,85 @@ export class MultiSessionStateManager {
       manager.getMessages().map((message) => message.id)
     );
 
-    manager.setHasOlderMessages(options?.hasOlderMessages ?? false);
-    // `messages` arrive in the daemon's durable order, so the first one is
-    // the cursor for the next older page. It is taken from the page, not the
-    // merged store, which also holds cached rows the daemon did not serve.
-    manager.setOlderMessagesCursor(
-      options?.hasOlderMessages ? messages[0]?.id : undefined
+    // The cursor is taken from the page, not the merged store, which also
+    // holds cached rows the daemon did not serve.
+    manager.setOlderMessagesWindow(
+      messages,
+      options?.hasOlderMessages ?? false
     );
-    const workingState = options?.workingState;
-    const didHydrateWorkingState =
-      workingState !== undefined && previousWorkingState !== workingState;
-    if (didHydrateWorkingState) {
-      manager.hydrateDroidWorkingState(workingState);
+    if (options?.workingState !== undefined) {
+      manager.applyLoadedWorkingState(options.workingState, options.activity, {
+        hydrate: true,
+      });
     }
-    manager.loadSession(sessionId, messages);
+    const newestPage = options?.newestPage && {
+      ...options.newestPage,
+      fallbackTranscript: this.fallbackTranscriptOffers
+        .get(sessionId)
+        ?.getMessages(),
+    };
+    manager.loadSession(sessionId, messages, { newestPage });
     if (options && 'cwd' in options) {
       manager.getStore().setCwd(options.cwd ?? null);
     }
 
+    const nextDisplayState = manager.getDisplayState();
+    const didHydrateDisplayState = nextDisplayState !== previousDisplayState;
     // Emit state change to Loaded (loadSession sets this internally)
     if (previousState !== SessionLoadState.Loaded) {
       this.emitStateChange(sessionId, SessionLoadState.Loaded);
+    } else if (didHydrateDisplayState) {
+      // The hydration was silent and no load-state event follows it.
+      this.syncLoadedActivity(sessionId);
     }
 
     // Reconcile pending optimistic submits against the loaded messages.
     // CREATE_MESSAGE notifications can be lost across a WS drop — without
     // this sweep, the optimistic user bubble + assistant placeholder
     // would render alongside the persisted real message until the next
-    // reload. Match by user-message text (FactoryDroidMessage carries no
-    // externalRequestId we can compare against), restricted to messages
-    // that newly appeared in this load.
+    // reload. Match by message id, which is the submit's request id, or
+    // else by user-message text among messages that newly appeared in this
+    // load.
     this.reconcileOptimisticSubmitsWithLoadedMessages(
       sessionId,
       messages,
       priorMessageIds
     );
-
-    this.replayPendingNotifications(sessionId, 'load');
-
-    // The completed load can make an existing protected session evictable.
-    if (this.sessions.size > this.maxCapacity) {
-      this.evictIfNeeded();
+    const newlyLoadedMessages = new Map(
+      messages
+        .filter((message) => !priorMessageIds.has(message.id))
+        .map((message) => [message.id, message])
+    );
+    for (const [requestId, watcher] of [...this.storedUserMessageWatchers]) {
+      if (watcher.sessionId !== sessionId) continue;
+      const stored = newlyLoadedMessages.get(requestId);
+      if (stored) this.notifyUserMessageStored(sessionId, requestId, stored);
     }
+
+    this.whileLoading(sessionId, () => {
+      this.replayPendingNotifications(sessionId, 'load');
+    });
+
+    // An earlier session that finished loading may now be evictable, so
+    // re-run eviction to drain any capacity overage.
+    if (this.sessions.size > this.maxCapacity) {
+      this.evictIfNeeded(sessionId);
+    }
+    // The hydrate above is silent so transcript and state publish together.
+    // A refinement still has to reach subscribers of an already-loaded
+    // session, which get no LoadStateChanged.
     if (
-      didHydrateWorkingState &&
-      manager.getDroidWorkingState() !== previousWorkingState &&
-      (workingState === DroidWorkingState.Authenticating ||
-        previousWorkingState === DroidWorkingState.Authenticating)
+      didHydrateDisplayState &&
+      manager.getDisplayState() !== previousDisplayState &&
+      [nextDisplayState, previousDisplayState].some(
+        (state) =>
+          state === DroidWorkingState.Authenticating ||
+          state === DroidIdleActivity.AwaitingBackgroundWork
+      )
     ) {
-      manager.getStore().flushNotify(SessionStateEvent.WorkingStateChanged);
+      this.whileLoading(sessionId, () => {
+        manager.getStore().flushNotify(SessionStateEvent.WorkingStateChanged);
+      });
     }
   }
 
@@ -1275,8 +1692,14 @@ export class MultiSessionStateManager {
    * while the daemon loads in the background. The daemon's loadSession will
    * later reconcile and transition to Loaded.
    *
-   * Returns whether the messages were staged; false when a load already owns
-   * the session's state.
+   * Also stages while a load has claimed the session but nothing has reached
+   * its conversation yet: the daemon load usually starts before the local
+   * read returns, and it can take seconds while the daemon starts the
+   * session. That load keeps its claim on the Loading state.
+   *
+   * Returns whether the messages were staged; false when the session is
+   * Loaded, or when a load has claimed it and either its conversation already
+   * shows messages (delivered or being sent) or the read found none.
    */
   loadOptimisticMessages(
     sessionId: string,
@@ -1291,37 +1714,49 @@ export class MultiSessionStateManager {
       machineId
     );
 
-    // Race guard: if a daemon-driven load is already in flight or has
-    // populated the store, do NOT clobber it with stale local-file content.
-    // Without this, an optimistic IPC that resolves while loadSession is
-    // mid-stream would clearMessages() and overwrite the partial daemon
-    // state. Bail when state is Loading or Loaded; we only apply optimistic
-    // content from the cold NotLoaded entry path.
-    if (manager.getLoadState() !== SessionLoadState.NotLoaded) {
+    // Never overwrite content a load or notification delivered, or the bubble
+    // of a message the user is sending, with the older local-file copy. An
+    // empty read has nothing to show, so it leaves a claimed load alone.
+    const loadState = manager.getLoadState();
+    const canStageIntoClaimedLoad =
+      loadState === SessionLoadState.Loading &&
+      manager.isConversationEmpty() &&
+      messages.length > 0;
+    if (loadState !== SessionLoadState.NotLoaded && !canStageIntoClaimedLoad) {
       return false;
     }
 
     // Set messages on the store without transitioning to Loaded.
     // Rebuild todo state before setSession so its notify already reflects it.
     const canonicalMessages = canonicalizeSessionMessages(messages);
-    manager.getStore().clearMessages();
+    // A claimed load's store holds no messages, only settings its launcher
+    // may have seeded, which clearMessages would also reset.
+    if (loadState === SessionLoadState.NotLoaded) {
+      manager.getStore().clearMessages();
+    }
     manager.rebuildTodoStateFromMessages(canonicalMessages);
     manager.getStore().setSession(sessionId, {
       messages: canonicalMessages,
     });
     if (options && 'cwd' in options) {
-      manager.getStore().setCwd(options.cwd ?? null);
+      const cwd = options.cwd ?? null;
+      // A read without a cwd must not clear one a claimed load already holds.
+      if (cwd !== null || loadState === SessionLoadState.NotLoaded) {
+        manager.getStore().setCwd(cwd);
+      }
     }
-    // A windowed local read pages like a daemon load: the oldest staged row is
-    // the cursor for the next older page.
-    manager.setHasOlderMessages(options?.hasOlderMessages ?? false);
-    manager.setOlderMessagesCursor(
-      options?.hasOlderMessages ? canonicalMessages[0]?.id : undefined
+    // A windowed local read pages like a daemon load.
+    manager.setOlderMessagesWindow(
+      canonicalMessages,
+      options?.hasOlderMessages ?? false
     );
 
-    // Keep state as Loading -- daemon hasn't connected yet
-    manager.setLoadingFromOptimisticStage();
-    this.emitStateChange(sessionId, SessionLoadState.Loading);
+    // Keep state as Loading until the daemon load reconciles. A claimed load
+    // already set Loading and stays its owner.
+    if (loadState === SessionLoadState.NotLoaded) {
+      manager.setLoadingFromOptimisticStage();
+      this.emitStateChange(sessionId, SessionLoadState.Loading);
+    }
 
     // Evict after adding (the new session is in Loading state, protected from eviction)
     if (isNew) {
@@ -1331,14 +1766,92 @@ export class MultiSessionStateManager {
   }
 
   /**
+   * Ask `machineId`'s controller to load a session as it connects. The
+   * returned callback withdraws this request if the controller has not taken it.
+   */
+  requestSessionLoad(
+    machineId: string,
+    params: SessionLoadRequest
+  ): () => void {
+    MultiSessionStateManager.validateSessionId(params.sessionId);
+    const request = { machineId, params };
+    this.sessionLoadRequests.set(params.sessionId, request);
+    return () => {
+      if (this.sessionLoadRequests.get(params.sessionId) === request) {
+        this.sessionLoadRequests.delete(params.sessionId);
+      }
+    };
+  }
+
+  /**
+   * Offer the transcript a view shows while `sessionId` holds none (its cloud
+   * copy or a device cache), so the session's newest page keeps that
+   * transcript's older rows instead of replacing them. `getMessages` is read
+   * when a newest page loads. The returned callback withdraws the offer.
+   */
+  offerFallbackTranscript(
+    sessionId: string,
+    getMessages: () => readonly FactoryDroidMessage[]
+  ): () => void {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    const offer = { getMessages };
+    this.fallbackTranscriptOffers.set(sessionId, offer);
+    return () => {
+      if (this.fallbackTranscriptOffers.get(sessionId) === offer) {
+        this.fallbackTranscriptOffers.delete(sessionId);
+      }
+    };
+  }
+
+  /** The loads requested of `machineId`, left in place for its controller to take. */
+  peekSessionLoadRequests(machineId: string): SessionLoadRequest[] {
+    const requests: SessionLoadRequest[] = [];
+    for (const request of this.sessionLoadRequests.values()) {
+      if (request.machineId === machineId) requests.push(request.params);
+    }
+    return requests;
+  }
+
+  /**
+   * Whether the session shows a transcript: messages of its own (delivered
+   * or being sent), or one a view offered while it holds none (see
+   * {@link offerFallbackTranscript}).
+   */
+  hasTranscript(sessionId: string): boolean {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    if (this.fallbackTranscriptOffers.has(sessionId)) return true;
+    const manager = this.sessions.get(sessionId);
+    return manager !== undefined && !manager.isConversationEmpty();
+  }
+
+  /** Remove and return the loads requested of `machineId`. */
+  takeSessionLoadRequests(machineId: string): SessionLoadRequest[] {
+    const requests = this.peekSessionLoadRequests(machineId);
+    for (const { sessionId } of requests) {
+      this.sessionLoadRequests.delete(sessionId);
+    }
+    return requests;
+  }
+
+  /**
+   * Apply blocks hydrated through daemon.get_message_blocks; see
+   * {@link SessionStateManager.replaceBlocks}.
+   */
+  replaceBlocks(
+    sessionId: string,
+    blocks: DaemonGetMessageBlocksResult['blocks']
+  ): void {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    this.sessions.get(sessionId)?.replaceBlocks(blocks);
+  }
+
+  /**
    * Link a child/subagent session to its parent as soon as the Task tool emits
    * the child session id. This gives UI clients a shared optimistic state path
    * before the child session has been fully loaded from the daemon registry.
    *
-   * Set `isLiveInvocation` when the call reports a live launch or resume: a
-   * resumed Task reuses its child session, possibly from a different parent,
-   * so the latest invocation must take ownership. Hydration paths leave it
-   * unset so they never displace a newer owner.
+   * Only a live announcement naming a tool use can replace the calling
+   * relationship; unnamed availability is discovery, not an invocation claim.
    */
   registerOptimisticChildSession(params: {
     parentSessionId: string;
@@ -1352,8 +1865,9 @@ export class MultiSessionStateManager {
       childSessionId,
       machineId,
       toolUseId,
-      isLiveInvocation = false,
+      isLiveInvocation: claimedLive = false,
     } = params;
+    const isLiveInvocation = claimedLive && toolUseId !== undefined;
     MultiSessionStateManager.validateSessionId(parentSessionId);
     MultiSessionStateManager.validateSessionId(childSessionId);
 
@@ -1369,17 +1883,17 @@ export class MultiSessionStateManager {
     const manager = this.ensureSessionManager(childSessionId, machineId);
     const store = manager.getStore();
 
-    if (isLiveInvocation || !store.getCallingSessionId()) {
-      store.setCallingSessionId(parentSessionId);
-    }
+    this.recordCallingInvocation(childSessionId, {
+      machineId,
+      callingSessionId: parentSessionId,
+      callingToolUseId: toolUseId,
+      isLiveInvocation,
+    });
     this.recordSubagentParent(
       childSessionId,
       parentSessionId,
       isLiveInvocation
     );
-    if (toolUseId && (isLiveInvocation || !store.getCallingToolUseId())) {
-      store.setCallingToolUseId(toolUseId);
-    }
     if (parentCwd && !store.getCwd()) {
       store.setCwd(parentCwd);
     }
@@ -1405,6 +1919,51 @@ export class MultiSessionStateManager {
     return this.sessions.get(sessionId) || null;
   }
 
+  /**
+   * Record the session, and its tool call, that invoked `sessionId`. A resumed
+   * Task reuses its child session, possibly from another parent, so a live
+   * launch or resume names the current invocation. Every other source (a load,
+   * a listing) reports the invocation the daemon persisted when it created the
+   * child, which a resume never rewrites, so it only fills what is unset and
+   * is never taken as the current invocation.
+   */
+  recordCallingInvocation(
+    sessionId: string,
+    {
+      machineId,
+      callingSessionId,
+      callingToolUseId,
+      isLiveInvocation = false,
+    }: {
+      machineId: string;
+      callingSessionId?: string;
+      callingToolUseId?: string;
+      isLiveInvocation?: boolean;
+    }
+  ): void {
+    const store = this.getSessionManager(sessionId)?.getStore();
+    if (!store) return;
+    if (isLiveInvocation) {
+      this.activity.recordLiveInvocation({
+        machineId,
+        sessionId,
+        toolUseId: callingToolUseId,
+      });
+    }
+    if (
+      callingSessionId &&
+      (isLiveInvocation || !store.getCallingSessionId())
+    ) {
+      store.setCallingSessionId(callingSessionId);
+    }
+    if (
+      callingToolUseId &&
+      (isLiveInvocation || !store.getCallingToolUseId())
+    ) {
+      store.setCallingToolUseId(callingToolUseId);
+    }
+  }
+
   private restoreEvictedCallingRelationship(store: SessionStore): void {
     const sessionId = store.getSessionId();
     const relationship = this.evictedCallingRelationships.get(sessionId);
@@ -1416,17 +1975,24 @@ export class MultiSessionStateManager {
     }
   }
 
-  /**
-   * The session that last called this one, such as the parent of a Task
-   * subagent, kept while its manager is evicted; null when none is known.
-   */
+  /** The latest caller pair, retained across LRU eviction. */
+  getCallingRelationship(sessionId: string):
+    | {
+        readonly callingSessionId: string | null;
+        readonly callingToolUseId: string | null;
+      }
+    | undefined {
+    const store = this.getSessionManager(sessionId)?.getStore();
+    return store
+      ? {
+          callingSessionId: store.getCallingSessionId(),
+          callingToolUseId: store.getCallingToolUseId(),
+        }
+      : this.evictedCallingRelationships.get(sessionId);
+  }
+
   getCallingSessionId(sessionId: string): string | null {
-    MultiSessionStateManager.validateSessionId(sessionId);
-    return (
-      this.sessions.get(sessionId)?.getStore().getCallingSessionId() ??
-      this.evictedCallingRelationships.get(sessionId)?.callingSessionId ??
-      null
-    );
+    return this.getCallingRelationship(sessionId)?.callingSessionId ?? null;
   }
 
   /**
@@ -1597,13 +2163,7 @@ export class MultiSessionStateManager {
       latestByChildSessionId.set(summary.childSessionId, summary);
     }
     for (const [childSessionId, summary] of latestByChildSessionId) {
-      if (parentSessionId !== undefined) {
-        this.recordSubagentParent(
-          childSessionId,
-          parentSessionId,
-          !TERMINAL_TASK_INVOCATION_STATUSES.has(summary.status)
-        );
-      }
+      // A live update newer than this load also owns the child's parent.
       if (
         expectedRevision !== undefined &&
         (this.subagentInvocationSummaryLastModifiedRevision.get(
@@ -1611,6 +2171,13 @@ export class MultiSessionStateManager {
         ) ?? 0) > expectedRevision.revision
       ) {
         continue;
+      }
+      if (parentSessionId !== undefined) {
+        this.recordSubagentParent(
+          childSessionId,
+          parentSessionId,
+          !TERMINAL_TASK_INVOCATION_STATUSES.has(summary.status)
+        );
       }
       this.setSubagentInvocationSummary(childSessionId, summary);
     }
@@ -1632,6 +2199,11 @@ export class MultiSessionStateManager {
     ) {
       this.subagentInvocationParentIds.set(childSessionId, parentSessionId);
     }
+  }
+
+  /** The parent a subagent's launch or its parent's load named, if any. */
+  getSubagentInvocationParentId(childSessionId: string): string | undefined {
+    return this.subagentInvocationParentIds.get(childSessionId);
   }
 
   /** The summaries of `parentSessionId`'s subagents, launched or listed by its load. */
@@ -1693,9 +2265,9 @@ export class MultiSessionStateManager {
    *
    * A session counts when:
    * - It is bound to `machineId` and its store's cwd matches `cwd`.
-   * - Its {@link DroidWorkingState} is anything other than `Idle` (i.e. the
-   *   agent is thinking, streaming, executing a tool, or awaiting
-   *   confirmation).
+   * - What it shows is anything other than `Idle`: the agent is thinking,
+   *   streaming, executing a tool or awaiting confirmation, or it is at rest
+   *   waiting on its own background work.
    *
    * Throwaway pre-init sessions (see `markSessionPreInit`) are skipped so the
    * new-session page's own warm-up session never counts against the warning.
@@ -1709,7 +2281,7 @@ export class MultiSessionStateManager {
       if (manager.getMachineId() !== machineId) {
         continue;
       }
-      if (manager.getDroidWorkingState() === DroidWorkingState.Idle) {
+      if (manager.getDisplayState() === DroidWorkingState.Idle) {
         continue;
       }
       if (manager.getStore().getCwd() !== cwd) {
@@ -1735,6 +2307,10 @@ export class MultiSessionStateManager {
       if (manager.getLoadState() === SessionLoadState.NotLoaded) {
         continue;
       }
+      // Unlike questions, a doc request has no offline buffer, so a stale one
+      // would hold the composer card and refuse Dismiss. The next load reads
+      // it back from the worker's transcript.
+      manager.getStore().setAttentionRequests([]);
       manager.setLoadState(SessionLoadState.NotLoaded);
       this.emitStateChange(sessionId, SessionLoadState.NotLoaded);
     }
@@ -1769,10 +2345,9 @@ export class MultiSessionStateManager {
    *
    * Pending prompts can never be answered, so they are cleared with
    * resolution events; the durable session-scoped collections (inactive
-   * flag, concurrent-prompt marker, load options, pending spec handoff start)
-   * go with them; and buffered answers in pendingUserActions are dropped too,
-   * because no future load or SESSION_CLOSED can confirm or drain them once
-   * the session is gone.
+   * flag, load options, pending spec handoff start) go with them; and
+   * buffered answers in pendingUserActions are dropped too, because no future
+   * load or SESSION_CLOSED can confirm or drain them once the session is gone.
    *
    * Contrast {@link evictCachedSession}, which drops only the LRU cache
    * entities while the daemon still holds the session.
@@ -1780,6 +2355,7 @@ export class MultiSessionStateManager {
   removeSession(sessionId: string): void {
     MultiSessionStateManager.validateSessionId(sessionId);
     this.evictCachedSession(sessionId);
+    this.activity.unload(sessionId, { forget: true });
     this.evictedCallingRelationships.delete(sessionId);
     this._askUserRequests.clearSessionAskUserRequests(sessionId);
     this._pickOptionsRequests.clearSessionPickOptionsRequests(sessionId);
@@ -1788,17 +2364,24 @@ export class MultiSessionStateManager {
     });
     this._pendingUserActions.clearSession(sessionId);
     this.inactiveSessions.delete(sessionId);
-    this.sessionsWithConcurrentPrompts.delete(sessionId);
     this.sessionLoadOptions.delete(sessionId);
+    this.queueViewers.delete(sessionId);
+    this.sessionLoadRequests.delete(sessionId);
+    this.fallbackTranscriptOffers.delete(sessionId);
     this.pendingSpecHandoffStarts.delete(sessionId);
+    for (const [requestId, watcher] of [...this.storedUserMessageWatchers]) {
+      if (watcher.sessionId === sessionId) {
+        this.storedUserMessageWatchers.delete(requestId);
+      }
+    }
   }
 
   /**
    * Drop only the LRU cache entities for a session (render-cache manager,
    * access time, queued notifications) under cache pressure, leaving the
    * durable session-scoped state intact: pending prompts, the inactive flag,
-   * the concurrent-prompt marker, stashed load options, buffered answers, and
-   * a pending spec handoff start all survive.
+   * stashed load options, buffered answers, and a pending spec handoff start
+   * all survive.
    *
    * The daemon still holds an evicted session and may be blocked on a pending
    * prompt, so a later re-open (or a response from another surface) still
@@ -1820,8 +2403,9 @@ export class MultiSessionStateManager {
    * Clear all sessions.
    */
   clear(): void {
-    for (const session of this.sessions.values()) {
+    for (const [sessionId, session] of this.sessions) {
       session.getStore().dispose();
+      this.activity.unload(sessionId, { forget: true });
     }
     for (const pending of this.pendingOptimisticSubmits.values()) {
       if (pending.errorTimeoutId) {
@@ -1829,6 +2413,7 @@ export class MultiSessionStateManager {
       }
     }
     this.pendingOptimisticSubmits.clear();
+    this.storedUserMessageWatchers.clear();
     this.sessions.clear();
     this.lastAccessTime.clear();
     this.subagentInvocationSummaries.clear();
@@ -1838,13 +2423,15 @@ export class MultiSessionStateManager {
     this.subagentInvocationSummaryRevision += 1;
     this.subagentInvocationSummaryEpoch += 1;
     this.preInitSessions.clear();
+    this.sessionLoadRequests.clear();
+    this.fallbackTranscriptOffers.clear();
     this._askUserRequests.clearAll();
     this._pickOptionsRequests.clearAll();
     this._permissionRequests.clearAllPermissions();
     this._pendingUserActions.clearAll();
     this.inactiveSessions.clear();
-    this.sessionsWithConcurrentPrompts.clear();
     this.sessionLoadOptions.clear();
+    this.queueViewers.clear();
     this.pendingSpecHandoffStarts.clear();
   }
 
@@ -1871,26 +2458,10 @@ export class MultiSessionStateManager {
 
     const manager = this.sessions.get(sessionId);
     if (!manager) {
-      if (
-        params.notification.type ===
-        SessionNotificationType.DROID_WORKING_STATE_CHANGED
-      ) {
-        logInfo(
-          '[Daemon] Queueing working state notification without session manager',
-          {
-            sessionId,
-            value: params.notification.newState,
-          }
-        );
-      }
-
       // Queue notifications for sessions that haven't been initialized yet
       // This prevents state drift when notifications arrive during loadSession request
       // The notifications will be replayed once the session is initialized
-      if (!this.pendingNotifications.has(sessionId)) {
-        this.pendingNotifications.set(sessionId, []);
-      }
-      this.pendingNotifications.get(sessionId)!.push({ params, options });
+      this.enqueuePendingNotification(params, options);
       return;
     }
 
@@ -1905,9 +2476,15 @@ export class MultiSessionStateManager {
     // Delegate all notification handling to the SessionStateManager
     manager.handleNotification(params, options);
 
-    // Confirm matching pending optimistic submit (if any) on
-    // CREATE_MESSAGE — single point of entry for the lifecycle map.
-    this.maybeConfirmOptimisticSubmit(params);
+    // Single point of entry for the lifecycle map: the daemon's answer to a
+    // pending submit arrives as a notification naming its requestId.
+    this.settleOptimisticSubmit(params);
+
+    // A turn that ended without ever confirming its submit never produces
+    // that CREATE_MESSAGE, so its placeholder would render as an empty
+    // streaming reply. The frame that ends the turn is the last moment it can
+    // still be the current turn, so settle it here.
+    this.settleEndedTurn(params);
 
     // Check if state changed and emit if it did
     const newState = manager.getLoadState();
@@ -1917,19 +2494,49 @@ export class MultiSessionStateManager {
   }
 
   /**
-   * If the notification is a CREATE_MESSAGE carrying a requestId that
-   * matches a pending submit, confirm it (clears UI, fires onConfirm).
-   * Called from the main handleNotification path and from queued-
-   * notification replay sites.
+   * A CREATE_MESSAGE echoing a pending submit's requestId confirms it (clears
+   * UI, fires onConfirm). A hand-back naming it means the daemon handed the
+   * prompt back unsent, so the streaming placeholder and error timer go with
+   * the user bubble the session manager already handed back; no
+   * CREATE_MESSAGE will ever settle them.
    */
-  private maybeConfirmOptimisticSubmit(
+  private settleOptimisticSubmit(
     params: DaemonSessionNotificationParams
   ): void {
-    if (
-      params.notification.type === SessionNotificationType.CREATE_MESSAGE &&
-      params.notification.requestId !== undefined
-    ) {
-      this.confirmOptimisticSubmit(params.notification.requestId);
+    const { sessionId, notification } = params;
+    // Request ids are caller-supplied, so another session may reuse one.
+    const owned = (requestId: string): boolean =>
+      this.pendingOptimisticSubmits.get(requestId)?.sessionId === sessionId;
+    switch (notification.type) {
+      case SessionNotificationType.CREATE_MESSAGE:
+        // The request id marks the request's own prompt; a notice about a
+        // request never carries one, so this cannot fire for a refusal and
+        // retire the id the hand-back claims.
+        if (
+          notification.requestId !== undefined &&
+          owned(notification.requestId)
+        ) {
+          this.confirmOptimisticSubmit(notification.requestId);
+        }
+        if (notification.requestId !== undefined) {
+          this.notifyUserMessageStored(
+            sessionId,
+            notification.requestId,
+            notification.message
+          );
+        }
+        break;
+      case SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK:
+      case SessionNotificationType.QUEUED_MESSAGES_DISCARDED:
+        for (const requestId of getHandedBackRequestIds(notification)) {
+          if (owned(requestId)) {
+            this.cancelOptimisticSubmit(requestId);
+          }
+          this.settleUnsentUserMessage(sessionId, requestId);
+        }
+        break;
+      default:
+        break;
     }
   }
 
@@ -1938,13 +2545,20 @@ export class MultiSessionStateManager {
    * loadSession. Covers the case where a CREATE_MESSAGE notification
    * was lost across a WS drop: the daemon already persisted the user
    * message, but MSSM never observed the confirmation, so the
-   * optimistic bubble lingers alongside the real one. We match by user
-   * message text since FactoryDroidMessage carries no externalRequestId
-   * we could compare against.
+   * optimistic bubble lingers alongside the real one.
    *
-   * Matching is restricted to user messages that *newly appeared* in this
-   * load -- i.e. whose ids were not already present in the manager before
-   * the merge (`priorMessageIds`). Text alone cannot distinguish a newly
+   * The CLI stores a submitted message under the request id it was sent
+   * with, which is the submit's externalKey, so a loaded user message with
+   * that id is the submit's own and confirms it, bubble or not: a submit the
+   * daemon queued has none. Two submits with the same text then each match
+   * their own message, and one that has not persisted yet matches nothing.
+   *
+   * A submit no id matches falls back to its user message text, for a
+   * message stored under an id of the CLI's own. That match is restricted
+   * to user messages that *newly appeared* in this load -- i.e. whose ids
+   * were not already present in the manager before the merge
+   * (`priorMessageIds`) -- and never takes a message that carries a pending
+   * submit's key. Text alone cannot distinguish a newly
    * persisted turn from an already-loaded latest turn carrying the same
    * text: in the sequence "history latest = 'hi', user submits another
    * 'hi', loadSession runs before that addUserMessage RPC persists", a
@@ -1952,12 +2566,12 @@ export class MultiSessionStateManager {
    * submit. Because confirm now also clears the queued entry and marks the
    * requestId processed, that false confirm would suppress the real queued
    * message for the still-in-flight addUserMessage RPC, dropping the turn
-   * entirely. A genuinely lost-CREATE_MESSAGE turn was persisted by the
-   * daemon with a fresh id, so it shows up in `priorMessageIds`'s
-   * complement; an unpersisted resubmit does not. We further restrict to
-   * the most recent such message(s) and order by createdAt (daemon-assigned)
-   * rather than compare against pending.timestamp (a client clock value),
-   * so the match is robust to client/daemon clock skew.
+   * entirely. A genuinely lost-CREATE_MESSAGE turn shows up in
+   * `priorMessageIds`'s complement; an unpersisted resubmit does not. We
+   * further restrict to the most recent such message(s) and order by
+   * createdAt (daemon-assigned) rather than compare against
+   * pending.timestamp (a client clock value), so the match is robust to
+   * client/daemon clock skew.
    */
   private reconcileOptimisticSubmitsWithLoadedMessages(
     sessionId: string,
@@ -1969,29 +2583,54 @@ export class MultiSessionStateManager {
     ).filter((entry) => entry.sessionId === sessionId);
     if (pendingForSession.length === 0) return;
 
-    const newUserTexts = new Set<string>();
+    const manager = this.sessions.get(sessionId);
+    const userMessagesById = new Map(
+      messages
+        .filter(isSubmittedUserMessage)
+        .map((message) => [message.id, message])
+    );
+    const unmatched: PendingOptimisticSubmit[] = [];
+    for (const entry of pendingForSession) {
+      // Queueing a submit takes its bubble, but its id still names its
+      // message, so only the text pass below needs the bubble.
+      const stored = userMessagesById.get(entry.externalKey);
+      if (stored) {
+        this.confirmOptimisticSubmit(entry.externalKey);
+        this.notifyUserMessageStored(sessionId, entry.externalKey, stored);
+      } else {
+        unmatched.push(entry);
+      }
+    }
+    if (unmatched.length === 0) return;
+
+    const pendingKeys = new Set(
+      pendingForSession.map((entry) => entry.externalKey)
+    );
+    const newUserMessagesByText = new Map<string, FactoryDroidMessage>();
+    // A harness row persisted after the turn would take its slot below.
     const newUserMessages = messages
       .filter(
         (message) =>
-          message.role === MessageRole.User && !priorMessageIds.has(message.id)
+          isSubmittedUserMessage(message) && !priorMessageIds.has(message.id)
       )
       .sort((a, b) => a.createdAt - b.createdAt);
     for (const message of newUserMessages.slice(-pendingForSession.length)) {
+      if (pendingKeys.has(message.id)) continue;
       const text = MultiSessionStateManager.extractUserText(message);
-      if (text) newUserTexts.add(text);
+      if (text) newUserMessagesByText.set(text, message);
     }
-    if (newUserTexts.size === 0) return;
+    if (newUserMessagesByText.size === 0) return;
 
-    for (const entry of pendingForSession) {
-      const optimistic = this.sessions
-        .get(sessionId)
-        ?.getOptimisticMessage(entry.externalKey);
+    for (const entry of unmatched) {
+      const optimistic = manager?.getOptimisticMessage(entry.externalKey);
       if (!optimistic) continue;
       const optimisticText =
         MultiSessionStateManager.extractUserText(optimistic);
       if (!optimisticText) continue;
-      if (newUserTexts.has(optimisticText)) {
+      const stored = newUserMessagesByText.get(optimisticText);
+      if (stored) {
         this.confirmOptimisticSubmit(entry.externalKey);
+        this.notifyUserMessageStored(sessionId, entry.externalKey, stored);
       }
     }
   }
@@ -2015,12 +2654,34 @@ export class MultiSessionStateManager {
     content: ContentBlock[];
     kind?: QueuedUserMessageKind;
     createdAt?: number;
+    activeFile?: QueuedUserMessageState['activeFile'];
+    mentions?: QueuedUserMessageState['mentions'];
+    replyTo?: QueuedUserMessageState['replyTo'];
   }): void {
-    const { sessionId, requestId, content, kind, createdAt } = params;
+    const {
+      sessionId,
+      requestId,
+      content,
+      kind,
+      createdAt,
+      activeFile,
+      mentions,
+      replyTo,
+    } = params;
     MultiSessionStateManager.validateSessionId(sessionId);
     const manager = this.sessions.get(sessionId);
     if (manager) {
-      manager.queueUserMessage(requestId, content, kind, createdAt);
+      manager.queueUserMessages([
+        {
+          requestId,
+          content,
+          kind: kind ?? QueuedUserMessageKind.DaemonQueuedDiscardable,
+          createdAt: createdAt ?? Date.now(),
+          ...(activeFile ? { activeFile } : {}),
+          ...(mentions?.length ? { mentions } : {}),
+          ...(replyTo?.length ? { replyTo } : {}),
+        },
+      ]);
     }
   }
 
@@ -2114,6 +2775,138 @@ export class MultiSessionStateManager {
   }
 
   /**
+   * Records what `machineId` said of the session's archive state: an
+   * announcement, or a refusal of it as archived. Where the machine that
+   * runs the session now holds it archived, it no longer runs there, so a
+   * loading or loaded session goes NotLoaded until that machine unarchives
+   * it or reconnects.
+   */
+  reportSessionArchiveState(
+    sessionId: string,
+    machineId: string,
+    archived: boolean
+  ): void {
+    const held = this.machinesHoldingArchived(sessionId).has(machineId);
+    this.archiveReportSeq += 1;
+    const reports = this.archiveReports.get(sessionId) ?? new Map();
+    reports.set(machineId, {
+      seq: this.archiveReportSeq,
+      archived,
+      archivedSeq: archived
+        ? this.archiveReportSeq
+        : reports.get(machineId)?.archivedSeq,
+    });
+    this.archiveReports.set(sessionId, reports);
+    if (archived && this.isSessionArchived(sessionId)) {
+      if (this.getSessionLoadState(sessionId) === SessionLoadState.NotLoaded) {
+        this.emitStateChange(sessionId, SessionLoadState.NotLoaded);
+        return;
+      }
+      this.markSessionNotLoaded(sessionId);
+      return;
+    }
+    if (held !== archived) {
+      this.emitStateChange(sessionId, this.getSessionLoadState(sessionId));
+    }
+  }
+
+  /**
+   * The sequence number of the newest archive report or reconnect, 0 before
+   * the first. Read it before an action to ask later, with
+   * `getArchiveReportsSince`, what machines reported after.
+   */
+  getArchiveReportSeq(): number {
+    return this.archiveReportSeq;
+  }
+
+  /**
+   * What each machine last reported of the session after `since`: true
+   * archived, false not. A machine that reported nothing since is left out.
+   * A reconnect hides none of them.
+   */
+  getArchiveReportsSince(
+    sessionId: string,
+    since: number
+  ): ReadonlyMap<string, boolean> {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    const reports = new Map<string, boolean>();
+    for (const [machineId, { seq, archived }] of this.archiveReports.get(
+      sessionId
+    ) ?? []) {
+      if (seq > since) {
+        reports.set(machineId, archived);
+      }
+    }
+    return reports;
+  }
+
+  /**
+   * Whether `machineId` may have archived the session after `since` (from
+   * `getArchiveReportSeq`): it reported the session archived since then, or
+   * reconnected, so what it did meanwhile went unheard.
+   */
+  mayHaveArchivedSince(
+    sessionId: string,
+    machineId: string,
+    since: number
+  ): boolean {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    const archivedSeq =
+      this.archiveReports.get(sessionId)?.get(machineId)?.archivedSeq ?? 0;
+    const reconnectedSeq = this.archiveReportFloors.get(machineId) ?? 0;
+    return Math.max(archivedSeq, reconnectedSeq) > since;
+  }
+
+  /**
+   * The machines that hold the session archived: each one's newest report
+   * says so, and it has not reconnected since.
+   */
+  machinesHoldingArchived(sessionId: string): ReadonlySet<string> {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    const holders = new Set<string>();
+    for (const [machineId, { seq, archived }] of this.archiveReports.get(
+      sessionId
+    ) ?? []) {
+      if (archived && seq > (this.archiveReportFloors.get(machineId) ?? 0)) {
+        holders.add(machineId);
+      }
+    }
+    return holders;
+  }
+
+  /**
+   * Whether the machine that runs the session holds it archived: the one its
+   * manager is bound to, else `viewedMachineId`, the one the caller places it
+   * on. A copy another machine still holds archived says nothing about that
+   * one. With neither, any machine holding it archived counts. A tracked
+   * child refused as not found is bound to `''`, which places it nowhere.
+   */
+  isSessionArchived(sessionId: string, viewedMachineId?: string): boolean {
+    const holders = this.machinesHoldingArchived(sessionId);
+    if (holders.size === 0) {
+      return false;
+    }
+    const holder =
+      this.sessions.get(sessionId)?.getMachineId() || viewedMachineId;
+    return holder ? holders.has(holder) : true;
+  }
+
+  /**
+   * `machineId`'s connection came back, so what it reported before no longer
+   * says which sessions it holds archived.
+   */
+  noteMachineReconnected(machineId: string): void {
+    const held = [...this.archiveReports.keys()].filter((sessionId) =>
+      this.machinesHoldingArchived(sessionId).has(machineId)
+    );
+    this.archiveReportSeq += 1;
+    this.archiveReportFloors.set(machineId, this.archiveReportSeq);
+    for (const sessionId of held) {
+      this.emitStateChange(sessionId, this.getSessionLoadState(sessionId));
+    }
+  }
+
+  /**
    * Flag a session as a throwaway pre-init session so it does not count as an
    * active user of its machine's connection (see `hasActiveSessionsForMachine`).
    * The new-session page warms a session before the user submits; that session
@@ -2186,31 +2979,6 @@ export class MultiSessionStateManager {
   }
 
   /**
-   * Mark that a session is draining a batch of concurrent prompts, so a
-   * resume-driven auto-clear does not strand the surviving tail prompt.
-   */
-  markConcurrentPrompts(sessionId: string): void {
-    MultiSessionStateManager.validateSessionId(sessionId);
-    this.sessionsWithConcurrentPrompts.add(sessionId);
-  }
-
-  /**
-   * Forget a session's concurrent-prompt marker once its batch fully drains.
-   */
-  clearConcurrentPrompts(sessionId: string): void {
-    MultiSessionStateManager.validateSessionId(sessionId);
-    this.sessionsWithConcurrentPrompts.delete(sessionId);
-  }
-
-  /**
-   * Whether a session is mid-way through draining a concurrent prompt batch.
-   */
-  hasConcurrentPrompts(sessionId: string): boolean {
-    MultiSessionStateManager.validateSessionId(sessionId);
-    return this.sessionsWithConcurrentPrompts.has(sessionId);
-  }
-
-  /**
    * Stash the spawn options used to load a session so they can be replayed on
    * a later ensureSessionLoaded / self-resume by whichever controller loads
    * the session next.
@@ -2239,6 +3007,24 @@ export class MultiSessionStateManager {
   deleteSessionLoadOptions(sessionId: string): void {
     MultiSessionStateManager.validateSessionId(sessionId);
     this.sessionLoadOptions.delete(sessionId);
+  }
+
+  /**
+   * Record who views a shared session's queue, so entries other members
+   * queued are never restored to this viewer's composer, paused, or resent.
+   * `undefined` treats every entry as the viewer's own, as in a session that
+   * is not shared.
+   */
+  setQueueViewer(
+    sessionId: string,
+    viewer: QueuedMessageViewer | undefined
+  ): void {
+    MultiSessionStateManager.validateSessionId(sessionId);
+    if (viewer) {
+      this.queueViewers.set(sessionId, viewer);
+    } else {
+      this.queueViewers.delete(sessionId);
+    }
   }
 
   setPendingSpecHandoffStart(

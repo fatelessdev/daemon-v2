@@ -1,6 +1,10 @@
+import { PROXY_CONTENT_POLICY_CODE } from '@factory/common/api/llm-proxy';
 import { logWarn } from '@factory/logging';
+import { FetchError } from '@factory/logging/errors';
 
+import { LlmFailureDetail, NetworkFailureCause } from '../../../core/enums';
 import {
+  LLMError,
   LLMUnknownError,
   LLMThrottlingError,
   LLMStreamError,
@@ -11,12 +15,17 @@ import {
   LLMRequestTooLargeError,
   LLMTextFieldsTooLargeError,
   LLMNetworkError,
+  classifyLlmFailureFacts,
   extractHttpStatus,
+  getReasoningEffortPolicyRejectionMessage,
   isContextLimitError,
+  isProxyGateForbiddenError,
+  isProxyInvalidModelError,
 } from '../../errors';
 import {
   INVALID_REQUEST_MESSAGE,
   LLM_THROTTLING_ERROR_MESSAGE,
+  MODEL_NOT_FOUND_MESSAGE,
 } from '../../errors/constants';
 
 /**
@@ -84,6 +93,15 @@ function extractRetryDelayMs(error: unknown): number | undefined {
   return undefined;
 }
 
+function isContextLengthMessage(message: string): boolean {
+  return (
+    message.includes('Input too long') ||
+    message.includes('Prompt is too long') ||
+    message.includes('exceed context limit') ||
+    message.includes('exceeds the maximum number of tokens')
+  );
+}
+
 /**
  * Gemini can answer HTTP 200 and still end the SSE stream with a bare
  * `{ error: { code, status, message } }` envelope. Same test `@google/genai`
@@ -102,10 +120,16 @@ export function isGeminiErrorEnvelope(
 /**
  * Maps Google Gemini errors to our custom LLM error types. Inputs are the
  * parsed REST error body (or a synthesized `{ status, message }`) from the
- * Gemini proxy fetch, plus anything already thrown as an LLM error.
+ * Gemini proxy fetch, or a stream error envelope, plus anything already
+ * thrown as an LLM error. `viaFactoryProxy` marks the managed route;
+ * `headers` are the HTTP response headers, which envelopes do not have.
  */
 export function mapGoogleError(
-  error: unknown
+  error: unknown,
+  {
+    viaFactoryProxy = false,
+    headers,
+  }: { viaFactoryProxy?: boolean; headers?: Headers } = {}
 ):
   | LLMContextLengthExceededError
   | LLMRequestTooLargeError
@@ -157,12 +181,7 @@ export function mapGoogleError(
       statusCode = Number(statusMatch[1]);
     }
 
-    if (
-      errorMessage.includes('Input too long') ||
-      errorMessage.includes('Prompt is too long') ||
-      errorMessage.includes('exceed context limit') ||
-      errorMessage.includes('exceeds the maximum number of tokens')
-    ) {
+    if (isContextLengthMessage(errorMessage)) {
       return new LLMContextLengthExceededError();
     }
 
@@ -228,32 +247,60 @@ export function mapGoogleError(
 
   switch (statusCode) {
     case 400:
+      // Gemini reports context overflow as INVALID_ARGUMENT.
+      if (isContextLengthMessage(errorMessage)) {
+        return new LLMContextLengthExceededError();
+      }
+      // Carry only the status as `cause`: `extractHttpStatus` reads it there
+      // for the failure metric's `statusCode`, and loggers serialize `cause`,
+      // so the provider body must stay out of it.
+      return new LLMInvalidRequestError({
+        message: INVALID_REQUEST_MESSAGE,
+        cause: { status: statusCode },
+      }).withLocalDiagnosticMessage(errorMessage);
     case 401:
     case 402:
       return new LLMInvalidRequestError({
         message: INVALID_REQUEST_MESSAGE,
       }).withLocalDiagnosticMessage(errorMessage);
-    case 403:
     case 429:
+      // On the managed route a Google 429 is Factory's own Vertex quota, not
+      // the user's billing. Google words it as quota ("check your plan and
+      // billing details"), which `isQuotaExhaustedError` reads from the local
+      // diagnostic as long-lived exhaustion and so stops the retry. The error
+      // carries no override for that, so the provider text stays out of the
+      // diagnostic. `cause` keeps only the status and headers, so the retry
+      // policy still honors a `Retry-After` header.
+      if (viaFactoryProxy) {
+        return new LLMThrottlingError({
+          message: LLM_THROTTLING_ERROR_MESSAGE,
+          retryAfterMs,
+          ...(headers && { cause: { status: statusCode, headers } }),
+        });
+      }
+      return new LLMThrottlingError({
+        message: LLM_THROTTLING_ERROR_MESSAGE,
+        retryAfterMs,
+      }).withLocalDiagnosticMessage(errorMessage);
+    case 403:
     case 503:
       return new LLMThrottlingError({
         message: LLM_THROTTLING_ERROR_MESSAGE,
         retryAfterMs,
       }).withLocalDiagnosticMessage(errorMessage);
     case 404:
-      return new LLMInvalidResponseDataError();
+      // Keep the status so provider rotation can still try another endpoint.
+      return new LLMInvalidRequestError({
+        message: MODEL_NOT_FOUND_MESSAGE,
+        cause: { status: statusCode },
+      }).withLocalDiagnosticMessage(errorMessage);
     case 413:
       return isContextLimitError(error)
         ? new LLMContextLengthExceededError()
         : new LLMRequestTooLargeError();
     case 500:
       // Context length errors often come as 500 errors
-      if (
-        errorMessage.includes('Input too long') ||
-        errorMessage.includes('Prompt is too long') ||
-        errorMessage.includes('exceed context limit') ||
-        errorMessage.includes('exceeds the maximum number of tokens')
-      ) {
+      if (isContextLengthMessage(errorMessage)) {
         return new LLMContextLengthExceededError();
       }
       return new LLMInternalError();
@@ -264,4 +311,92 @@ export function mapGoogleError(
   }
 
   return new LLMUnknownError();
+}
+
+/** Preserve coded Factory proxy errors; keep Google's other HTTP mappings. */
+export async function mapGoogleHttpError(
+  error: FetchError | Response,
+  viaFactoryProxy: boolean
+): Promise<ReturnType<typeof mapGoogleError> | FetchError> {
+  const status =
+    error instanceof FetchError ? error.response.status : error.status;
+  const bodyText =
+    error instanceof FetchError
+      ? error.message.replace(/^\d+\s*/, '')
+      : await error.text();
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(bodyText);
+  } catch (parseError) {
+    if (error instanceof FetchError) {
+      logWarn('[LLM] Non-JSON Gemini error body, using raw text', {
+        cause: parseError,
+      });
+    } else {
+      logWarn('[LLM] Non-JSON managed Gemini error body', {
+        errorName: parseError instanceof Error ? parseError.name : undefined,
+        statusCode: status,
+      });
+    }
+  }
+  const body =
+    typeof parsedBody === 'object' &&
+    parsedBody !== null &&
+    !Array.isArray(parsedBody)
+      ? parsedBody
+      : undefined;
+  if (viaFactoryProxy && body) {
+    const original =
+      error instanceof FetchError ? error : new FetchError(bodyText, error);
+    if (
+      'code' in body &&
+      body.code === PROXY_CONTENT_POLICY_CODE &&
+      isProxyGateForbiddenError(original)
+    ) {
+      return original;
+    }
+    if (isProxyInvalidModelError(original)) {
+      // The 400 mapping below attaches the body's provider `message` as the
+      // local diagnostic, and this body has none. Keep that: a reader of the
+      // diagnostic must not fall back to the raw body in `message`.
+      return LLMError.withLocalDiagnosticMessage(original, '');
+    }
+    // A reasoning level denial is final and its `detail` is the sentence the
+    // user needs; the generic 403 mapping below would retry it as throttling.
+    if (getReasoningEffortPolicyRejectionMessage(original) !== undefined) {
+      return original;
+    }
+  }
+  const mapped = mapGoogleError(
+    body
+      ? { ...body, status }
+      : {
+          status,
+          message:
+            error instanceof FetchError ? bodyText || error.message : bodyText,
+        },
+    {
+      viaFactoryProxy,
+      headers:
+        error instanceof FetchError ? error.response.headers : error.headers,
+    }
+  );
+  const original =
+    error instanceof FetchError ? error : new FetchError(bodyText, error);
+  const facts = classifyLlmFailureFacts(original, {
+    isCustomModel: !viaFactoryProxy,
+  });
+  return LLMError.withHttpFailureFacts(mapped, {
+    failureStatus: status,
+    upstreamErrorHeader: facts.upstreamErrorHeader,
+    factory402Detail:
+      facts.failureDetail === LlmFailureDetail.FactoryAllowance ||
+      facts.failureDetail === LlmFailureDetail.FactoryNoSubscription
+        ? facts.failureDetail
+        : undefined,
+    networkCause:
+      facts.failureNetworkCause === NetworkFailureCause.Firewall
+        ? facts.failureNetworkCause
+        : undefined,
+  });
 }

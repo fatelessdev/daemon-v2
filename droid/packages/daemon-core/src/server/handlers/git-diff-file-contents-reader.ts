@@ -36,21 +36,30 @@ interface DiffFileSideRead {
 export class GitDiffFileContentsReader {
   private static readonly MAX_DIFF_FILE_CONTENTS_SIZE = 3 * 1024 * 1024;
 
+  private static readonly OUTSIDE_SESSION_FOLDER_MESSAGE =
+    'Refusing to read a file outside the session folder';
+
   /**
    * Serves both sides of one file in a session's diff so the viewer can reveal
    * context the patch never carried. Reads are byte-exact and refuse rather
    * than truncate: hunks are hydrated onto absolute file offsets, so contents
    * that are cut short or taken from another revision misrender the whole
    * file, not just the newly revealed lines.
+   *
+   * `sessionCwd` is the session's folder by its real path.
+   * `confineToSessionCwd` holds both sides to that folder rather than to the
+   * repository it is part of.
    */
   static async read({
     params,
     sessionCwd,
+    confineToSessionCwd,
     baseBranch,
     runGitCommand,
   }: {
     params: DaemonGetGitDiffFileContentsRequestParams;
     sessionCwd: string;
+    confineToSessionCwd: boolean;
     baseBranch: string;
     runGitCommand: Parameters<typeof resolveGitDiffRefs>[0]['runGitCommand'];
   }): Promise<DaemonGetGitDiffFileContentsResult> {
@@ -83,6 +92,22 @@ export class GitDiffFileContentsReader {
         sessionCwd,
         runGitCommand
       );
+    // Diff paths are relative to the repository, which can reach above the
+    // session's folder. A caller held to the folder gets neither side from
+    // outside it, by the path as spelled here and, for the working tree, by
+    // where a link in it leads.
+    const readRoot = confineToSessionCwd ? sessionCwd : repoRoot;
+    if (confineToSessionCwd) {
+      for (const repositoryPath of [newPath, oldPath]) {
+        assertCanonicalPathInsideCwd({
+          sessionId,
+          canonicalCwd: readRoot,
+          canonicalTarget: path.resolve(repoRoot, repositoryPath),
+          outsideCwdMessage:
+            GitDiffFileContentsReader.OUTSIDE_SESSION_FOLDER_MESSAGE,
+        });
+      }
+    }
 
     const headCommitSha = await runGitCommand(['rev-parse', 'HEAD'], repoRoot);
     if (diffHeadCommitSha && headCommitSha !== diffHeadCommitSha) {
@@ -133,6 +158,7 @@ export class GitDiffFileContentsReader {
             diffCapturedAtMs,
             path: newPath,
             repoRoot,
+            readRoot,
             sessionId,
           });
     if (newSide.unavailableReason) {
@@ -189,11 +215,14 @@ export class GitDiffFileContentsReader {
     diffCapturedAtMs,
     path: filePath,
     repoRoot,
+    readRoot,
     sessionId,
   }: {
     diffCapturedAtMs: number | undefined;
     path: string;
     repoRoot: string;
+    /** The canonical folder the file must lie in: `repoRoot` or one below it. */
+    readRoot: string;
     sessionId: string;
   }): Promise<DiffFileSideRead> {
     let canonicalTarget: string;
@@ -217,9 +246,12 @@ export class GitDiffFileContentsReader {
 
     assertCanonicalPathInsideCwd({
       sessionId,
-      canonicalCwd: repoRoot,
+      canonicalCwd: readRoot,
       canonicalTarget,
-      outsideCwdMessage: 'Refusing to read a file outside the repository',
+      outsideCwdMessage:
+        readRoot === repoRoot
+          ? 'Refusing to read a file outside the repository'
+          : GitDiffFileContentsReader.OUTSIDE_SESSION_FOLDER_MESSAGE,
     });
 
     let stat: fs.Stats;

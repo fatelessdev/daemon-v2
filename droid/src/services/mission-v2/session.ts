@@ -1,20 +1,27 @@
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   MISSION_V2_SESSION_TAG,
   MissionAgentAttentionKind,
   MissionV2SessionKind,
+  MissionV2UserMessaging,
   SessionPrivacyLevel,
 } from '@factory/common/session';
+import {
+  getStartedByTopLevelSessionId,
+  isMissionV2Lead,
+} from '@factory/droid-sdk-core/protocol/session';
+import { TOOL_LLM_ID_SEND_MESSAGE } from '@factory/droid-sdk-core/protocol/tools';
 import { MetaError } from '@factory/logging/errors';
+import { getFlag } from '@factory/runtime/feature-flags';
 import { readValidatedSessionSummary } from '@factory/runtime/session-paths';
 import {
   getMissionV2SessionTagMetadata,
   hasMissionV2SessionTag,
-  sanitizeSessionTitle,
 } from '@factory/utils/session';
 
 import { registerMissionSessionMetadata } from '@/api/missions';
-import { isAirgapEnabled } from '@/environment';
 import { getCloudSyncService } from '@/services/CloudSyncService';
+import { MISSION_V2_TOOL_CALLERS } from '@/services/mission-v2/constants';
 import { MissionStorageMode } from '@/services/mission-v2/enums';
 import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
 import {
@@ -22,7 +29,11 @@ import {
   getMissionStorageMode,
   resolveMissionStorageMode,
 } from '@/services/mission-v2/mode';
-import type { MissionSessionMetadata } from '@/services/mission-v2/types';
+import type {
+  MissionSessionMetadata,
+  MissionV2ToolCaller,
+  MissionV2ToolName,
+} from '@/services/mission-v2/types';
 import { getSettingsService } from '@/services/SettingsService';
 
 import type {
@@ -30,6 +41,47 @@ import type {
   MissionV2SessionTagMetadata,
 } from '@factory/common/session';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
+
+export function isMissionV2ToolName(
+  toolName: string
+): toolName is MissionV2ToolName {
+  return Object.hasOwn(MISSION_V2_TOOL_CALLERS, toolName);
+}
+
+/**
+ * Whether the session is an agent its own top-level session spawned. Its
+ * turns reach that session through the watch list, not SendMessage.
+ */
+export function isTopLevelSessionAgent(
+  identity: MissionV2SessionTagMetadata | undefined,
+  tags: readonly Pick<SessionTag, 'name' | 'metadata'>[] | undefined
+): boolean {
+  return (
+    identity?.kind === MissionV2SessionKind.Agent &&
+    getStartedByTopLevelSessionId(tags) === identity.missionId
+  );
+}
+
+/**
+ * Whether a session with `identity` and `tags`, if any, may call
+ * `toolName`.
+ */
+export function mayCallMissionV2Tool<TName extends MissionV2ToolName>(
+  toolName: TName,
+  identity: MissionV2SessionTagMetadata | undefined,
+  tags: readonly Pick<SessionTag, 'name' | 'metadata'>[] | undefined
+): identity is MissionV2ToolCaller<TName> {
+  const callers: readonly MissionV2SessionKind[] =
+    MISSION_V2_TOOL_CALLERS[toolName];
+  return (
+    identity !== undefined &&
+    callers.includes(identity.kind) &&
+    !(
+      toolName === TOOL_LLM_ID_SEND_MESSAGE &&
+      isTopLevelSessionAgent(identity, tags)
+    )
+  );
+}
 
 /**
  * The session's Missions 2.0 identity, or undefined outside a mission. A
@@ -50,6 +102,22 @@ export function resolveMissionV2Identity(
 }
 
 /**
+ * How a new lead reaches the human, read only as the lead is created so a
+ * running workstream keeps the messaging it started with.
+ */
+export function getNewMissionLeadMessaging(): Pick<
+  Extract<
+    MissionV2SessionTagMetadata,
+    { kind: MissionV2SessionKind.Orchestrator }
+  >,
+  'userMessaging'
+> {
+  return getFlag(FactoryFeatureFlags.MissionsV2MessageUser)
+    ? { userMessaging: MissionV2UserMessaging.Tool }
+    : {};
+}
+
+/**
  * Sends a renamed mission session's title to the backend, where other
  * machines list mission sessions from: through Prem, or with Cloud Sync on,
  * under the user's Cloud Sync consent. Returns whether it was sent; with
@@ -61,14 +129,10 @@ export async function syncMissionSessionTitle(
   title: string
 ): Promise<boolean> {
   if (!canListMissionSessionsElsewhere()) return false;
-  await getCloudSyncService().syncSessionTitle(
-    sessionId,
-    sanitizeSessionTitle(title),
-    {
-      consent: getSettingsService().getCloudSessionSyncConsent(),
-      isManuallySet: true,
-    }
-  );
+  await getCloudSyncService().syncSessionTitle(sessionId, title, {
+    consent: getSettingsService().getCloudSessionSyncConsent(),
+    isManuallySet: true,
+  });
   return true;
 }
 
@@ -137,10 +201,10 @@ export function isMultiMachineMission(
     resolveMissionStorageMode({
       premRouted: false,
       cloudSessionSync: false,
-      machines:
-        identity.kind === MissionV2SessionKind.Orchestrator
-          ? identity.machines
-          : undefined,
+      machines: isMissionV2Lead(identity) ? identity.machines : undefined,
+      removedMachines: isMissionV2Lead(identity)
+        ? identity.removedMachines
+        : undefined,
       orchestratorComputerId:
         identity.kind === MissionV2SessionKind.Agent
           ? identity.orchestratorComputerId
@@ -164,7 +228,6 @@ export class MissionSessionRegistration {
     metadata: MissionSessionMetadata;
   }): Promise<void> {
     if (
-      isAirgapEnabled() ||
       getMissionStorageMode(identity) !== MissionStorageMode.SyncOffMultiMachine
     ) {
       return;
@@ -199,10 +262,6 @@ export class MissionSessionRegistration {
           metadata: {
             kind: identity.kind,
             missionId: identity.missionId,
-            ...(identity.kind === MissionV2SessionKind.Agent &&
-            identity.listenerId
-              ? { listenerId: identity.listenerId }
-              : {}),
           },
         },
       ],

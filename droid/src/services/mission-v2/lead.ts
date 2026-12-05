@@ -1,11 +1,12 @@
 import { DEFAULT_USER_MISSION_DEFAULT_SETTINGS } from '@factory/common/api/user';
 import { SandboxEnvironmentStatus } from '@factory/common/api/v0/environments/enums';
 import {
-  MissionMachineTargetKind,
   MissionV2SessionKind,
   SessionPrivacyLevel,
 } from '@factory/common/session';
+import { WorkstreamMachineSizesUnsupportedError } from '@factory/daemon-sdk';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
+import { MissionMachineTargetKind } from '@factory/droid-sdk-core/protocol/session';
 import {
   DroidInteractionMode,
   type AutonomyLevel,
@@ -25,8 +26,10 @@ import {
   missionMachineTargetKey,
   summarizeMissionAgentMachines,
 } from '@factory/utils/mission';
+import { isSharedFolderAllowed } from '@factory/utils/organization/compliance/utils';
 import { upsertMissionV2SessionTag } from '@factory/utils/session';
 
+import { readWorkstreamAmbientModeTags } from '@/api/ambientDefaults';
 import { getCwdErrorMessage } from '@/commands/cwd';
 import { DroidsWorktreeSupport } from '@/components/droids-view/enums';
 import {
@@ -37,7 +40,6 @@ import {
   isMachineStartable,
   isOtherTargetMachine,
 } from '@/components/droids-view/utils';
-import { areMissionsHidden } from '@/feature-flags/service';
 import { getI18n } from '@/i18n';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { ComputerConnectIntent } from '@/services/daemon/enums';
@@ -47,8 +49,8 @@ import { MachineFolderKind, MachineKind } from '@/services/machines/enums';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import { TemplateComputerLaunch } from '@/services/machines/TemplateComputerLaunch';
 import type { MachineEntry, MachineFolder } from '@/services/machines/types';
-import { MISSIONS_HIDDEN_ENTRY_ERROR } from '@/services/mission/constants';
 import { assertMissionV2Access } from '@/services/mission/missionV2Access';
+import { MissionSharedFolderAccess } from '@/services/mission-v2/enums';
 import { canListMissionSessionsElsewhere } from '@/services/mission-v2/mode';
 import type {
   MissionLeadChoice,
@@ -56,11 +58,15 @@ import type {
   MissionLeadFolderCheck,
   StartMissionLeadSessionParams,
 } from '@/services/mission-v2/types';
+import { getSettingsService } from '@/services/SettingsService';
 import { resolveWorkingDirectoryPath } from '@/utils/sessionCwd';
 import { generateUUID } from '@/utils/uuid';
 
-import type { UserMissionDefaultSettings } from '@factory/common/api/user';
-import type { MissionMachineTarget } from '@factory/common/session';
+import type {
+  UserMissionDefaultSettings,
+  UserMissionDefaultSettingsWithSizes,
+} from '@factory/common/api/user';
+import type { MissionMachineTarget } from '@factory/droid-sdk-core/protocol/session';
 import type {
   MissionMachineOption,
   MissionMachineSnapshot,
@@ -132,19 +138,25 @@ function missionLeadTarget(choice: MissionLeadChoice): MissionMachineTarget {
   }
 }
 
+/** Stable identity of a choice, for list keys. */
+export function missionLeadChoiceKey(choice: MissionLeadChoice): string {
+  return missionMachineTargetKey(missionLeadTarget(choice));
+}
+
 /**
- * The choice the picker starts on: the user's default template from Mission
- * Defaults when it is ready, otherwise this machine.
+ * The choice the picker starts on: the user's default machine from Mission
+ * Defaults when it can start, otherwise this machine.
  */
 export function getDefaultMissionLeadChoiceIndex(
   choices: readonly MissionLeadChoice[],
   userDefaults: UserMissionDefaultSettings | null | undefined
 ): number {
-  const templateId = userDefaults?.defaultTemplate?.templateId;
+  const defaultTarget = userDefaults?.defaultMachine?.target;
+  if (!defaultTarget) return 0;
+  const defaultKey = missionMachineTargetKey(defaultTarget);
   const index = choices.findIndex(
     (choice) =>
-      choice.kind === MissionMachineTargetKind.Template &&
-      choice.template.id === templateId &&
+      missionLeadChoiceKey(choice) === defaultKey &&
       isMissionLeadChoiceStartable(choice)
   );
   return Math.max(index, 0);
@@ -190,27 +202,51 @@ export function getMissionMachineOptions(
 }
 
 /**
+ * Where the organization lets a new workstream's shared folder live. Org
+ * settings that failed to load read as allowing everything, so only an
+ * authoritative read says either way.
+ */
+export async function readMissionSharedFolderAccess(): Promise<MissionSharedFolderAccess> {
+  const policy =
+    await getSettingsService().getAuthoritativeOrgSharedFolderPolicy();
+  if (!policy) return MissionSharedFolderAccess.Unreadable;
+  return isSharedFolderAllowed(policy)
+    ? MissionSharedFolderAccess.Allowed
+    : MissionSharedFolderAccess.Refused;
+}
+
+/**
  * The machines a new mission's agents may use besides the lead's own. A lead
  * on this machine gets none: it runs inside this TUI, while agents on other
  * machines report to this machine's relay daemon, which does not hold the
  * session. Without Cloud Sync the lead could not list agents on other
- * machines, so the desktop offers none there either.
+ * machines, so the desktop offers none there either. Nor does a lead whose
+ * shared folder can only be a directory on its machine, which agents
+ * elsewhere can't reach, or may be, while the organization's settings can't
+ * be read.
  */
 export function getMissionLeadSnapshot({
   choice,
   machines,
   templates,
   userDefaults,
+  sharedFolders,
 }: {
   choice: MissionLeadChoice;
   machines: readonly MachineEntry[];
   templates: readonly MissionLeadEnvironment[];
-  /** Null for a user who never saved any; undefined until read. */
-  userDefaults: UserMissionDefaultSettings | null | undefined;
+  /**
+   * Null for a user who never saved any; undefined until read. Each
+   * environment machine launches at its saved size.
+   */
+  userDefaults: UserMissionDefaultSettingsWithSizes | null | undefined;
+  /** Undefined until read. */
+  sharedFolders: MissionSharedFolderAccess | undefined;
 }): MissionMachineSnapshot {
   if (
     choice.kind === MissionMachineTargetKind.Local ||
-    !canListMissionSessionsElsewhere()
+    !canListMissionSessionsElsewhere() ||
+    sharedFolders !== MissionSharedFolderAccess.Allowed
   ) {
     return EMPTY_MISSION_MACHINE_SNAPSHOT;
   }
@@ -225,12 +261,28 @@ export function getMissionLeadSnapshot({
   });
 }
 
-/** One line saying where the mission's agents can run. */
-export function getMissionAgentMachinesSummary(
-  choice: MissionLeadChoice,
-  snapshot: MissionMachineSnapshot
-): string {
+/**
+ * One line saying where the mission's agents can run, for the snapshot
+ * {@link getMissionLeadSnapshot} built with the same `sharedFolders`.
+ */
+export function getMissionAgentMachinesSummary({
+  choice,
+  snapshot,
+  sharedFolders,
+}: {
+  choice: MissionLeadChoice;
+  snapshot: MissionMachineSnapshot;
+  /** Undefined until read, when a lead elsewhere waits for it. */
+  sharedFolders: MissionSharedFolderAccess | undefined;
+}): string {
   const t = getI18n().t;
+  if (sharedFolders === MissionSharedFolderAccess.Refused) {
+    return t('common:newMission.agentsOneMachine');
+  }
+  // No other machine is offered for any lead until the settings load.
+  if (sharedFolders === MissionSharedFolderAccess.Unreadable) {
+    return t('common:newMission.agentsOrgSettingsUnreadable');
+  }
   if (choice.kind === MissionMachineTargetKind.Local) {
     // Leads on other machines can only use other machines for agents when
     // sessions can be listed across machines.
@@ -266,24 +318,29 @@ export function getMissionAgentMachinesSummary(
   return `${summary} ${t('common:newMission.changeInDefaults')}`;
 }
 
-/** The tags that make a new session the lead of its own Missions 2.0 mission. */
-function getMissionLeadTags(
+/**
+ * The tags that make a new session the lead of its own Missions 2.0 mission,
+ * with the user's Workstreams ambient mode default.
+ */
+async function getMissionLeadTags(
   sessionId: string,
-  { machines, defaultMachineLabel }: MissionMachineSnapshot
+  { machines, defaultMachineLabel }: MissionMachineSnapshot,
+  orchestratorMachineName?: string
 ) {
-  return upsertMissionV2SessionTag(undefined, {
-    metadata: {
-      kind: MissionV2SessionKind.Orchestrator,
-      missionId: sessionId,
-      ...(machines.length > 0 && { machines }),
-      ...(defaultMachineLabel !== undefined && { defaultMachineLabel }),
-    },
-  });
-}
-
-/** Stable identity of a choice, for list keys. */
-export function missionLeadChoiceKey(choice: MissionLeadChoice): string {
-  return missionMachineTargetKey(missionLeadTarget(choice));
+  return [
+    ...upsertMissionV2SessionTag(undefined, {
+      metadata: {
+        kind: MissionV2SessionKind.Orchestrator,
+        missionId: sessionId,
+        ...(machines.length > 0 && { machines }),
+        ...(defaultMachineLabel !== undefined && { defaultMachineLabel }),
+        ...(orchestratorMachineName !== undefined && {
+          orchestratorMachineName,
+        }),
+      },
+    }),
+    ...(await readWorkstreamAmbientModeTags()),
+  ];
 }
 
 /**
@@ -433,6 +490,17 @@ async function readMissionLeadAutonomy(
   return (await controller.getDefaultSettings({ cwd })).autonomyLevel;
 }
 
+/** This machine's computer name, unset when it is not a registered computer. */
+async function getRegisteredLocalMachineName(): Promise<string | undefined> {
+  const inventory = getMachineInventory();
+  // Before the first load this machine reads as unregistered.
+  await inventory.ensureLoaded();
+  const local = inventory
+    .getState()
+    .machines.find(({ id }) => id === LOCAL_MACHINE_ID);
+  return local?.computer ? local.name : undefined;
+}
+
 /**
  * Readies the chosen machine and its folder: wakes a computer, or creates a
  * fresh one from a template. A template computer that never got its session
@@ -449,14 +517,19 @@ async function prepareMissionLeadMachine({
   'sessionId' | 'choice' | 'cwd' | 'connectMachine' | 'onProgress'
 >): Promise<{
   machineId: string;
+  /** Unset for an unregistered machine, which the lead names itself. */
+  machineName?: string;
   cwd: string;
   autonomyLevel: AutonomyLevel | undefined;
+  /** The fresh computer's launch, for a template choice. */
+  launch?: TemplateComputerLaunch;
 }> {
   const t = getI18n().t;
   if (choice.kind === MissionMachineTargetKind.Local) {
     const leadCwd = cwd ?? getAgentWorkingDirectory();
     return {
       machineId: LOCAL_MACHINE_ID,
+      machineName: await getRegisteredLocalMachineName(),
       cwd: leadCwd,
       autonomyLevel: await readMissionLeadAutonomy(LOCAL_MACHINE_ID, leadCwd),
     };
@@ -473,16 +546,17 @@ async function prepareMissionLeadMachine({
     const leadCwd = cwd ?? getDefaultComputerWorkingDirectory(machine.computer);
     return {
       machineId: machine.id,
+      machineName: machine.name,
       cwd: leadCwd,
       autonomyLevel: await readMissionLeadAutonomy(machine.id, leadCwd),
     };
   }
-  // Unlisted, as the desktop creates it, but kept when idle: this computer
-  // holds the mission's working state, so a dormant mission stays resumable.
+  // Unlisted, as the desktop creates it. Not marked keepWhenIdle: the idle
+  // Computer GC already gives a computer running a live orchestrator a longer,
+  // bounded threshold, and the mark would exempt it forever.
   const launch = new TemplateComputerLaunch({
     templateId: choice.template.id,
     name: `mission-${sessionId}`,
-    keepWhenIdle: true,
   });
   try {
     onProgress(
@@ -501,25 +575,16 @@ async function prepareMissionLeadMachine({
     const leadCwd = getComputerStartFolder(computer);
     return {
       machineId: computer.id,
+      // The computer is named after the session; the user picked the template.
+      machineName: choice.template.name,
       cwd: leadCwd,
       autonomyLevel: await readMissionLeadAutonomy(computer.id, leadCwd),
+      launch,
     };
   } catch (error) {
     await cleanupTemplateLaunch(launch, sessionId);
     throw error;
   }
-}
-
-/**
- * A new lead is a mission entry, so `hide_missions` blocks it even when New
- * Mission opened before the gate turned on. Turns of a running mission check
- * only {@link assertMissionV2Access}, so the gate never interrupts them.
- */
-function assertMissionLeadEntryAllowed(): void {
-  if (areMissionsHidden()) {
-    throw new MetaError(MISSIONS_HIDDEN_ENTRY_ERROR);
-  }
-  assertMissionV2Access({ tuiEntry: true });
 }
 
 /**
@@ -532,11 +597,15 @@ function assertMissionLeadEntryAllowed(): void {
  * created private only when it is created with a given id.
  */
 export async function prepareLocalMissionLeadSession() {
-  assertMissionLeadEntryAllowed();
+  await assertMissionV2Access({ tuiEntry: true });
   const sessionId = generateUUID();
   return {
     sessionId,
-    tags: getMissionLeadTags(sessionId, EMPTY_MISSION_MACHINE_SNAPSHOT),
+    tags: await getMissionLeadTags(
+      sessionId,
+      EMPTY_MISSION_MACHINE_SNAPSHOT,
+      await getRegisteredLocalMachineName()
+    ),
     privacyLevel: SessionPrivacyLevel.Private,
     initialSettings: { interactionMode: DroidInteractionMode.Mission },
   };
@@ -562,18 +631,21 @@ export async function startMissionLeadSession({
   onProgress,
 }: StartMissionLeadSessionParams): Promise<void> {
   const t = getI18n().t;
-  assertMissionLeadEntryAllowed();
-  const { machineId, cwd, autonomyLevel } = await prepareMissionLeadMachine({
-    sessionId,
-    choice,
-    cwd: chosenCwd,
-    connectMachine,
-    onProgress,
-  });
+  await assertMissionV2Access({ tuiEntry: true });
+  const { machineId, machineName, cwd, autonomyLevel, launch } =
+    await prepareMissionLeadMachine({
+      sessionId,
+      choice,
+      cwd: chosenCwd,
+      connectMachine,
+      onProgress,
+    });
   onProgress(t('common:newMission.progressStarting'));
   const adapter = getTuiDaemonAdapter();
+  const tags = await getMissionLeadTags(sessionId, snapshot, machineName);
   // A failed start may still have reached the daemon, so a template computer
-  // is kept from here on rather than deleted under a session that started.
+  // is kept from here on rather than deleted under a session that started,
+  // unless the daemon client refused the start before sending it.
   try {
     await adapter.initializeTuiSession({
       sessionId,
@@ -587,7 +659,7 @@ export async function startMissionLeadSession({
       // its transcript private from the tag alone, but Cloud Sync only gets
       // an explicit level.
       privacyLevel: SessionPrivacyLevel.Private,
-      tags: getMissionLeadTags(sessionId, snapshot),
+      tags,
       ...(worktree && {
         worktree: {
           ...worktree,
@@ -596,7 +668,9 @@ export async function startMissionLeadSession({
       }),
     });
   } catch (error) {
-    if (choice.kind === MissionMachineTargetKind.Template) {
+    if (launch && error instanceof WorkstreamMachineSizesUnsupportedError) {
+      await cleanupTemplateLaunch(launch, sessionId);
+    } else if (launch) {
       logWarn(
         '[Missions] Kept the mission lead computer after a failed start',
         {

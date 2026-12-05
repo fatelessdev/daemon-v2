@@ -1,21 +1,17 @@
 import { Option } from 'commander';
 
+import { TuiDisplay } from '@factory/common/cli';
+
 import {
+  makeSettingsOption,
   markLaunchPath,
   readHomePath,
-  readTrimmedHomePath,
 } from '@/utils/commanderParsers';
 
 /** The TUI startup options, which the root program and `resume` both accept. */
 export function makeTuiOptions(): Option[] {
   return [
-    markLaunchPath(
-      new Option(
-        '--settings <path>',
-        'Path to runtime settings file merged for this process only'
-      ),
-      readTrimmedHomePath
-    ),
+    makeSettingsOption(),
     new Option(
       '--append-system-prompt <text>',
       'Append custom text to the end of the system prompt'
@@ -50,5 +46,9 @@ export function makeTuiOptions(): Option[] {
       '--disable-builtin-skills',
       'Disable Factory-provided builtin skills'
     ),
+    // Hidden while fullscreen ships behind its gate.
+    new Option('--tui <display>', 'Display for this session only')
+      .choices(Object.values(TuiDisplay))
+      .hideHelp(),
   ];
 }

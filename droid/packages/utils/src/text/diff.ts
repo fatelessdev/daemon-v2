@@ -3,7 +3,11 @@ import { diff3Merge } from 'node-diff3';
 
 import { logException } from '@factory/logging';
 
-import type { TextMergeInput, TextMergeResult } from './types';
+import type {
+  TextMergeConflict,
+  TextMergeInput,
+  TextMergeResult,
+} from './types';
 
 /** A replacement is the minimal line diff only when no lines can match. */
 export function hasNoCommonDiffLines(
@@ -136,6 +140,8 @@ export function mergeText({
   remote,
   maxLines,
   maxLinePairs,
+  preferOnConflict,
+  acceptIdenticalChanges = false,
 }: TextMergeInput): TextMergeResult {
   if (
     !Number.isSafeInteger(maxLines) ||
@@ -168,11 +174,40 @@ export function mergeText({
     // Identical conflict regions can hide distinct deletions among repeated lines.
     excludeFalseConflicts: false,
   });
-  if (regions.some((region) => region.conflict !== undefined))
-    return { kind: 'conflict', work };
-  return {
-    kind: 'clean',
-    text: regions.flatMap((region) => region.ok ?? []).join(''),
-    work,
-  };
+  const parts: string[] = [];
+  const conflicts: TextMergeConflict[] = [];
+  for (const region of regions) {
+    if (region.conflict === undefined) {
+      parts.push((region.ok ?? []).join(''));
+      continue;
+    }
+    const localText = region.conflict.a.join('');
+    const remoteText = region.conflict.b.join('');
+    if (preferOnConflict === undefined) {
+      if (
+        acceptIdenticalChanges &&
+        localText !== '' &&
+        localText === remoteText
+      ) {
+        parts.push(localText);
+        continue;
+      }
+      return { kind: 'conflict', work };
+    }
+    // With false conflicts kept, a region both sides changed identically is
+    // still reported as a conflict; taking the preferred side displaces
+    // nothing there, so it is not listed.
+    if (localText !== remoteText) {
+      conflicts.push({
+        base: region.conflict.o.join(''),
+        local: localText,
+        remote: remoteText,
+      });
+    }
+    parts.push(localText);
+  }
+  const text = parts.join('');
+  return conflicts.length > 0
+    ? { kind: 'clean', text, work, conflicts }
+    : { kind: 'clean', text, work };
 }

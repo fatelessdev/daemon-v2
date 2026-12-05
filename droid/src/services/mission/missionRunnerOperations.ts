@@ -9,6 +9,7 @@ import { logInfo, logWarn, Metric, Metrics } from '@factory/logging';
 
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
 import { MissionRunner } from '@/services/mission/MissionRunner';
 import { requeueFeatureIfInProgress } from '@/services/mission/requeueFeatureIfInProgress';
@@ -28,30 +29,40 @@ const inFlightPauseOperations = new Map<string, Promise<void>>();
 // interrupt during the wait still lands in Paused, without making a
 // planning-idle AwaitingInput mission pausable.
 const awaitingUserResponseSessions = new Map<string, number>();
+const missionStateTransitions = new Map<string, Promise<unknown>>();
 
 function isAwaitingUserResponse(baseSessionId: string): boolean {
   return (awaitingUserResponseSessions.get(baseSessionId) ?? 0) > 0;
 }
 
-/** @returns true when this was the last outstanding wait for the session. */
-function restoreAwaitingUserResponseMarker(baseSessionId: string): boolean {
-  const count = awaitingUserResponseSessions.get(baseSessionId) ?? 0;
-  if (count <= 1) {
-    awaitingUserResponseSessions.delete(baseSessionId);
-    return true;
+// Serialize user-wait and pause transitions with their state-file writes.
+// User waits and runner.pause() stay outside the chain.
+async function transitionMissionState<T>(
+  baseSessionId: string,
+  transition: () => Promise<T>
+): Promise<T> {
+  const previous =
+    missionStateTransitions.get(baseSessionId) ?? Promise.resolve();
+  const pending = previous.then(transition, transition);
+  missionStateTransitions.set(baseSessionId, pending);
+  try {
+    return await pending;
+  } finally {
+    if (missionStateTransitions.get(baseSessionId) === pending) {
+      missionStateTransitions.delete(baseSessionId);
+    }
   }
-  awaitingUserResponseSessions.set(baseSessionId, count - 1);
-  return false;
 }
 
 /**
  * @returns the mission base session id when the current process is a mission
- * orchestrator session, undefined otherwise.
+ * orchestrator session, undefined otherwise. A side chat carries main's
+ * orchestrator tags but must leave main's mission state alone.
  */
 function getOrchestratorMissionBaseSessionId(): string | undefined {
   const sessionService = getSessionService();
   const tags = sessionService.getCurrentSessionTags?.() ?? [];
-  if (!isMissionOrchestratorSession(tags)) {
+  if (!isMissionOrchestratorSession(tags) || isSideChatSession()) {
     return undefined;
   }
   const baseSessionId =
@@ -69,27 +80,29 @@ async function flipMissionToAwaitingUserInput(): Promise<string | undefined> {
     if (!baseSessionId) {
       return undefined;
     }
-    const missionFileService = getMissionFileService(baseSessionId);
-    if (!(await missionFileService.missionExists())) {
-      return undefined;
-    }
-    const state = await missionFileService.readState();
-    if (state?.state !== MissionState.OrchestratorTurn) {
-      return undefined;
-    }
-    awaitingUserResponseSessions.set(
-      baseSessionId,
-      (awaitingUserResponseSessions.get(baseSessionId) ?? 0) + 1
-    );
-    try {
-      await missionFileService.updateState({
-        state: MissionState.AwaitingInput,
-      });
-    } catch (error) {
-      restoreAwaitingUserResponseMarker(baseSessionId);
-      throw error;
-    }
-    return baseSessionId;
+    return await transitionMissionState(baseSessionId, async () => {
+      const count = awaitingUserResponseSessions.get(baseSessionId) ?? 0;
+      // Prompts open at the same time share the wait. Only 0 -> 1 writes it.
+      if (count > 0) {
+        awaitingUserResponseSessions.set(baseSessionId, count + 1);
+        return baseSessionId;
+      }
+      const missionFileService = getMissionFileService(baseSessionId);
+      const state = await missionFileService.readState();
+      if (state?.state !== MissionState.OrchestratorTurn) {
+        return undefined;
+      }
+      awaitingUserResponseSessions.set(baseSessionId, 1);
+      try {
+        await missionFileService.updateState({
+          state: MissionState.AwaitingInput,
+        });
+      } catch (error) {
+        awaitingUserResponseSessions.delete(baseSessionId);
+        throw error;
+      }
+      return baseSessionId;
+    });
   } catch (error) {
     logWarn(
       '[MissionRunner] Failed to flip mission to AwaitingInput for user response wait',
@@ -102,17 +115,22 @@ async function flipMissionToAwaitingUserInput(): Promise<string | undefined> {
 async function restoreMissionAfterUserResponse(
   baseSessionId: string
 ): Promise<void> {
-  if (!restoreAwaitingUserResponseMarker(baseSessionId)) {
-    return;
-  }
   try {
-    const missionFileService = getMissionFileService(baseSessionId);
-    const state = await missionFileService.readState();
-    if (state?.state === MissionState.AwaitingInput) {
-      await missionFileService.updateState({
-        state: MissionState.OrchestratorTurn,
-      });
-    }
+    await transitionMissionState(baseSessionId, async () => {
+      const count = awaitingUserResponseSessions.get(baseSessionId)!;
+      if (count > 1) {
+        awaitingUserResponseSessions.set(baseSessionId, count - 1);
+        return;
+      }
+      awaitingUserResponseSessions.delete(baseSessionId);
+      const missionFileService = getMissionFileService(baseSessionId);
+      const state = await missionFileService.readState();
+      if (state?.state === MissionState.AwaitingInput) {
+        await missionFileService.updateState({
+          state: MissionState.OrchestratorTurn,
+        });
+      }
+    });
   } catch (error) {
     logWarn(
       '[MissionRunner] Failed to restore mission state after user response',
@@ -369,115 +387,109 @@ export async function pauseMissionRunner(baseSessionId: string): Promise<void> {
     if (runner) {
       // Runner's pause() method handles state update and log entry
       await runner.pause();
+    }
 
-      // If the runner was not actively running, pause() is a no-op.
-      // Fall through to the file-based fallback so between-worker states
-      // (e.g. OrchestratorTurn) can still be paused.
-      const stateAfterRunnerPause = await missionFileService.readState();
-      if (stateAfterRunnerPause?.state === MissionState.Paused) {
+    await transitionMissionState(baseSessionId, async () => {
+      // Fallback: if the runner isn't started (or has already exited), we still want
+      // interrupt_session to reliably transition a running mission into a paused
+      // state so the UI can re-enable chat.
+      const exists = await missionFileService.missionExists();
+      if (!exists) {
         return;
       }
-    }
 
-    // Fallback: if the runner isn't started (or has already exited), we still want
-    // interrupt_session to reliably transition a running mission into a paused
-    // state so the UI can re-enable chat.
-    const exists = await missionFileService.missionExists();
-    if (!exists) {
-      return;
-    }
+      const state = await missionFileService.readState();
+      if (!state) {
+        return;
+      }
 
-    const state = await missionFileService.readState();
-    if (!state) {
-      return;
-    }
+      // A mission interrupted mid-planning has no run to pause or resume, so it
+      // moves to AwaitingInput (idle, waiting for the user) instead of Paused.
+      // The next user turn transitions it back to Planning (ensurePlanningState).
+      if (state.state === MissionState.Planning) {
+        await missionFileService.updateState({
+          state: MissionState.AwaitingInput,
+        });
+        return;
+      }
 
-    // A mission interrupted mid-planning has no run to pause or resume, so it
-    // moves to AwaitingInput (idle, waiting for the user) instead of Paused.
-    // The next user turn transitions it back to Planning (ensurePlanningState).
-    if (state.state === MissionState.Planning) {
-      await missionFileService.updateState({
-        state: MissionState.AwaitingInput,
-      });
-      return;
-    }
+      // Only pause mission states that can transition into a user-paused state.
+      // AwaitingInput is pausable only while an orchestrator turn is blocked on
+      // a user response (see withMissionAwaitingUserInput); a planning-idle
+      // AwaitingInput mission has no run to pause.
+      if (
+        state.state !== MissionState.Initializing &&
+        state.state !== MissionState.Running &&
+        state.state !== MissionState.OrchestratorTurn &&
+        !(
+          state.state === MissionState.AwaitingInput &&
+          isAwaitingUserResponse(baseSessionId)
+        )
+      ) {
+        return;
+      }
 
-    // Only pause mission states that can transition into a user-paused state.
-    // AwaitingInput is pausable only while an orchestrator turn is blocked on
-    // a user response (see withMissionAwaitingUserInput); a planning-idle
-    // AwaitingInput mission has no run to pause.
-    if (
-      state.state !== MissionState.Initializing &&
-      state.state !== MissionState.Running &&
-      state.state !== MissionState.OrchestratorTurn &&
-      !(
-        state.state === MissionState.AwaitingInput &&
-        isAwaitingUserResponse(baseSessionId)
-      )
-    ) {
-      return;
-    }
+      const inProgressFeature = await missionFileService.getInProgressFeature();
+      const currentFeatureId = inProgressFeature?.id ?? null;
+      const currentWorkerSessionId =
+        getWorkerSessionIdForFeature(inProgressFeature);
 
-    const inProgressFeature = await missionFileService.getInProgressFeature();
-    const currentFeatureId = inProgressFeature?.id ?? null;
-    const currentWorkerSessionId =
-      getWorkerSessionIdForFeature(inProgressFeature);
-
-    if (currentWorkerSessionId) {
-      try {
-        // Best-effort: do not await daemon RPC here. If the daemon is wedged,
-        // awaiting can hang the CLI and prevent the mission from being marked Paused.
-        void Promise.resolve(
-          getTuiDaemonAdapter().interruptSession(currentWorkerSessionId)
-        ).catch((error) => {
+      if (currentWorkerSessionId) {
+        try {
+          // Best-effort: do not await daemon RPC here. If the daemon is wedged,
+          // awaiting can hang the CLI and prevent the mission from being marked Paused.
+          void Promise.resolve(
+            getTuiDaemonAdapter().interruptSession(currentWorkerSessionId)
+          ).catch((error) => {
+            logWarn(
+              '[pauseMissionRunner] Failed to interrupt worker session (async)',
+              {
+                workerSessionId: currentWorkerSessionId,
+                cause: error,
+              }
+            );
+          });
+        } catch (error) {
           logWarn(
-            '[pauseMissionRunner] Failed to interrupt worker session (async)',
+            '[pauseMissionRunner] Failed to interrupt worker session (sync)',
             {
               workerSessionId: currentWorkerSessionId,
               cause: error,
             }
           );
-        });
-      } catch (error) {
-        logWarn(
-          '[pauseMissionRunner] Failed to interrupt worker session (sync)',
-          {
+        }
+
+        try {
+          await missionFileService.appendProgressLog({
+            timestamp: new Date().toISOString(),
+            type: ProgressLogEntryType.WorkerPaused,
+            workerSessionId: currentWorkerSessionId,
+            featureId: currentFeatureId ?? undefined,
+          });
+        } catch (error) {
+          logWarn('[pauseMissionRunner] Failed to log WorkerPaused', {
             workerSessionId: currentWorkerSessionId,
             cause: error,
-          }
-        );
+          });
+        }
       }
 
       try {
         await missionFileService.appendProgressLog({
           timestamp: new Date().toISOString(),
-          type: ProgressLogEntryType.WorkerPaused,
-          workerSessionId: currentWorkerSessionId,
-          featureId: currentFeatureId ?? undefined,
+          type: ProgressLogEntryType.MissionPaused,
         });
       } catch (error) {
-        logWarn('[pauseMissionRunner] Failed to log WorkerPaused', {
-          workerSessionId: currentWorkerSessionId,
+        logWarn('[pauseMissionRunner] Failed to log MissionPaused', {
           cause: error,
         });
+        throw error;
       }
-    }
 
-    try {
-      await missionFileService.appendProgressLog({
-        timestamp: new Date().toISOString(),
-        type: ProgressLogEntryType.MissionPaused,
+      // Set state to paused — feature/worker tracking lives in features.json
+      await missionFileService.updateState({
+        state: MissionState.Paused,
       });
-    } catch (error) {
-      logWarn('[pauseMissionRunner] Failed to log MissionPaused', {
-        cause: error,
-      });
-      throw error;
-    }
-
-    // Set state to paused — feature/worker tracking lives in features.json
-    await missionFileService.updateState({
-      state: MissionState.Paused,
     });
   })();
 

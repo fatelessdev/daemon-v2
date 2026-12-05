@@ -16,7 +16,7 @@ import {
 import {
   delegateSelectAggregation,
   delegateSelectAggregationTemporality,
-} from '@/telemetry/customer/DelegatingMetricExporter';
+} from '@factory/logging/node';
 
 import type { ExportResult } from '@opentelemetry/core';
 

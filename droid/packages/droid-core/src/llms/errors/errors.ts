@@ -1,6 +1,8 @@
 import { LogMetadata } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
+import { ChatFailureReason } from '../../core/enums';
+import { LanguageModelFinishReason } from '../../streaming/enums';
 import {
   DEFAULT_STREAMING_ERROR_MESSAGE,
   LLM_THROTTLING_ERROR_MESSAGE,
@@ -13,13 +15,15 @@ import {
   LLM_CONTENT_MODERATION_ERROR_MESSAGE,
   LLM_CONTEXT_LIMIT_ERROR_MESSAGE,
   LLM_EMPTY_RESPONSE_DIAGNOSTIC,
+  LLM_EMPTY_RESPONSE_CUT_OFF_ERROR_MESSAGE,
   LLM_EMPTY_RESPONSE_ERROR_MESSAGE,
+  LLM_EMPTY_RESPONSE_OUTPUT_BUDGET_ERROR_MESSAGE,
   LLM_OUTPUT_DEGENERATION_ERROR_MESSAGE,
   LLM_HOST_DURATION_LIMIT_ERROR_MESSAGE,
+  LLM_GATEWAY_LONG_RESPONSE_RESET_ERROR_MESSAGE,
 } from './constants';
-import { ChatFailureReason } from '../../core/enums';
 
-import type { LanguageModelFinishReason } from '../../streaming/enums';
+import type { LlmHttpFailureFacts, LlmSentModel } from './types';
 import type { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 
 /**
@@ -28,14 +32,18 @@ import type { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
  */
 export class LLMError extends MetaError {
   /**
-   * Diagnostic text attached to an error but kept out of `message`, `stack`,
-   * and JSON serialization so the logging pipeline never sees it. Keyed on
-   * any `Error`, not just `LLMError`: a Bedrock credential failure is an
-   * `AuthenticationError` whose AWS profile name belongs here.
+   * Diagnostics kept out of `message`, `stack`, and JSON serialization.
+   * Text remains local-only; only the bounded HTTP facts and the sent model
+   * may reach turn telemetry. Keyed on any `Error`, including credential
+   * failures.
    */
-  private static readonly localDiagnosticMessages = new WeakMap<
+  private static readonly localDiagnostics = new WeakMap<
     Error,
-    string
+    {
+      message?: string;
+      httpFailureFacts?: LlmHttpFailureFacts;
+      sentModel?: LlmSentModel;
+    }
   >();
 
   private isRetryable: boolean = false;
@@ -97,14 +105,45 @@ export class LLMError extends MetaError {
    * (transcript notices, exec stdout), never telemetry.
    */
   static getLocalDiagnosticMessage(error: Error): string {
-    return LLMError.localDiagnosticMessages.get(error) ?? error.message;
+    return LLMError.localDiagnostics.get(error)?.message ?? error.message;
   }
 
   static withLocalDiagnosticMessage<T extends Error>(
     error: T,
     message: string
   ): T {
-    LLMError.localDiagnosticMessages.set(error, message);
+    LLMError.localDiagnostics.set(error, {
+      ...LLMError.localDiagnostics.get(error),
+      message,
+    });
+    return error;
+  }
+
+  static getHttpFailureFacts(error: Error): LlmHttpFailureFacts | undefined {
+    return LLMError.localDiagnostics.get(error)?.httpFailureFacts;
+  }
+
+  static withHttpFailureFacts<T extends Error>(
+    error: T,
+    httpFailureFacts: LlmHttpFailureFacts
+  ): T {
+    LLMError.localDiagnostics.set(error, {
+      ...LLMError.localDiagnostics.get(error),
+      httpFailureFacts,
+    });
+    return error;
+  }
+
+  /** The model the failed send was for, when the sender recorded it. */
+  static getSentModel(error: Error): LlmSentModel | undefined {
+    return LLMError.localDiagnostics.get(error)?.sentModel;
+  }
+
+  static withSentModel<T extends Error>(error: T, sentModel: LlmSentModel): T {
+    LLMError.localDiagnostics.set(error, {
+      ...LLMError.localDiagnostics.get(error),
+      sentModel,
+    });
     return error;
   }
 
@@ -186,15 +225,49 @@ export class LLMRequestTooLargeError extends LLMError {
   }
 }
 export class LLMStreamError extends LLMError {
-  constructor({ cause }: { cause?: unknown } = {}) {
+  constructor({
+    cause,
+    retryable = true,
+    humanReadableMessage = LLM_PROVIDER_ERROR_MESSAGE,
+  }: {
+    cause?: unknown;
+    retryable?: boolean;
+    humanReadableMessage?: string;
+  } = {}) {
     super({
       reason: ChatFailureReason.StreamError,
-      isRetryable: true,
-      humanReadableMessage: LLM_PROVIDER_ERROR_MESSAGE,
+      isRetryable: retryable,
+      humanReadableMessage,
       cause,
     });
     this.name = 'LLMStreamError';
     Object.setPrototypeOf(this, LLMStreamError.prototype);
+  }
+}
+
+/**
+ * An OpenAI-compatible gateway reported that its own HTTP/2 connection to the
+ * upstream provider reset mid-response. Retried like any stream failure,
+ * except once an attempt has streamed past the replay cost cap in
+ * `classifyStreamErrorAtHostLimit`, where a retry would regenerate and bill
+ * the whole response again.
+ */
+export class LLMGatewayStreamResetError extends LLMStreamError {
+  constructor({
+    afterLongResponse = false,
+    cause,
+  }: { afterLongResponse?: boolean; cause?: unknown } = {}) {
+    super({
+      cause,
+      ...(afterLongResponse
+        ? {
+            retryable: false,
+            humanReadableMessage: LLM_GATEWAY_LONG_RESPONSE_RESET_ERROR_MESSAGE,
+          }
+        : {}),
+    });
+    this.name = 'LLMGatewayStreamResetError';
+    Object.setPrototypeOf(this, LLMGatewayStreamResetError.prototype);
   }
 }
 
@@ -240,6 +313,8 @@ export class ResponsesWsTransportError extends LLMError {
 
   public readonly transportReason:
     | 'connect_failed'
+    /** A turn stopped waiting for a handshake that is still in progress. */
+    | 'connect_pending'
     | 'socket_closed'
     | 'idle_timeout'
     | 'authorization_rejected'
@@ -501,7 +576,7 @@ export class LLMEmptyResponseError extends LLMError {
     super({
       reason: ChatFailureReason.EmptyResponse,
       isRetryable: retryable,
-      humanReadableMessage: LLM_EMPTY_RESPONSE_ERROR_MESSAGE,
+      humanReadableMessage: LLMEmptyResponseError.messageFor(stopReason),
       internalMessage: LLM_EMPTY_RESPONSE_DIAGNOSTIC,
       metadata: {
         // LogMetadata schema: `reason` = mapped finish reason of the empty
@@ -521,6 +596,21 @@ export class LLMEmptyResponseError extends LLMError {
     this.emptyAttempts = emptyAttempts;
     this.modelId = modelId;
     Object.setPrototypeOf(this, LLMEmptyResponseError.prototype);
+  }
+
+  private static messageFor(
+    stopReason: LanguageModelFinishReason | undefined
+  ): string {
+    if (stopReason === LanguageModelFinishReason.Length) {
+      return LLM_EMPTY_RESPONSE_OUTPUT_BUDGET_ERROR_MESSAGE;
+    }
+    if (
+      stopReason === undefined ||
+      stopReason === LanguageModelFinishReason.Unknown
+    ) {
+      return LLM_EMPTY_RESPONSE_CUT_OFF_ERROR_MESSAGE;
+    }
+    return LLM_EMPTY_RESPONSE_ERROR_MESSAGE;
   }
 
   /** Mapped finish reason of the empty stream, when the provider sent one. */

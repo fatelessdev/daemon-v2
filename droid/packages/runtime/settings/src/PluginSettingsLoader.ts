@@ -1,12 +1,11 @@
 import * as path from 'path';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { KnownMarketplacePluginSourceSchema } from '@factory/common/settings';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarnOnce, Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 
-import { SettingsOrigin } from './enums';
-import { SettingsPaths } from './SettingsPaths';
 import { getFlag } from '../../feature-flags/src';
 import {
   PLUGIN_SCOPE_PRECEDENCE,
@@ -14,22 +13,32 @@ import {
 } from '../../plugins/src/constants';
 import { getMarketplaceNameFromSource } from '../../plugins/src/getMarketplaceNameFromSource';
 import {
-  areMarketplaceSourcesEqual,
   getMarketplaceSourceIdentityHash,
   hasTrustedMarketplaceRegistration,
   isInstalledPluginProvenanceTrusted,
+  isMarketplaceSourceAllowed,
+  isMarketplaceSourceAllowedBy,
   isStableLocalMarketplaceSource,
+  MarketplaceService,
 } from '../../plugins/src/MarketplaceService';
 import { parsePluginId } from '../../plugins/src/pluginId';
+import { getExternalPluginSource } from '../../plugins/src/PluginInstaller';
 import { PluginLoader } from '../../plugins/src/PluginLoader';
 import {
   areMarketplaceNamesEquivalent,
   PluginRegistry,
 } from '../../plugins/src/PluginRegistry';
 import { expandTilde } from '../../shell/src';
+import { SettingsOrigin } from './enums';
+import { SettingsPaths } from './SettingsPaths';
 
 import type {
+  MarketplaceRegistration,
+  PluginLoadWarning,
+} from '../../plugins/src/types';
+import type {
   ConfiguredMarketplace,
+  MarketplaceManifestIndex,
   MarketplaceSettingsLevel,
   PluginEnablement,
   PluginEnablementDecision,
@@ -39,9 +48,10 @@ import type {
   PluginSettingsLoadResult,
   ResolvedMarketplaceConfiguration,
 } from './types';
-import type { PluginLoadWarning } from '../../plugins/src/types';
 import type {
+  InstalledPluginEntry,
   InstalledPluginsRegistry,
+  MarketplacePluginEntry,
   MarketplaceSource,
   Settings,
 } from '@factory/common/settings';
@@ -164,7 +174,7 @@ export function resolveConfiguredMarketplaces(
   const strictLevelIndex = strictLevel ? validLevels.indexOf(strictLevel) : -1;
   const strictSourcesByName = new Map<
     string,
-    { source: MarketplaceSource; hasStableSource: boolean }
+    Array<{ source: MarketplaceSource; hasStableSource: boolean }>
   >();
   const allowedSources: MarketplaceSource[] | undefined = strictLevel
     ? []
@@ -186,8 +196,11 @@ export function resolveConfiguredMarketplaces(
       );
       const name = getMarketplaceNameFromSource(resolved);
       const hasStableSource = isStableLocalMarketplaceSource(source);
-      if (!getMarketplaceMapEntry(strictSourcesByName, name)) {
-        strictSourcesByName.set(name, { source: resolved, hasStableSource });
+      const sameName = getMarketplaceMapEntry(strictSourcesByName, name)?.[1];
+      if (sameName) {
+        sameName.push({ source: resolved, hasStableSource });
+      } else {
+        strictSourcesByName.set(name, [{ source: resolved, hasStableSource }]);
       }
       if (!getMarketplaceMapEntry(sources, name)) {
         sources.set(name, { source: resolved, scope: level, hasStableSource });
@@ -230,24 +243,30 @@ export function resolveConfiguredMarketplaces(
       settings.general?.extraKnownMarketplaces ?? {}
     )) {
       if (getMarketplaceMapEntry(configured, name)) continue;
-      const strictOverride =
+      const declaredSource = resolveConfiguredMarketplaceSource(
+        config.source,
+        folderPath,
+        workingDirectory
+      );
+      const strictEntries =
         levelIndex >= strictLevelIndex
           ? getMarketplaceMapEntry(strictSourcesByName, name)?.[1]
           : undefined;
-      const source =
-        strictOverride?.source ??
-        resolveConfiguredMarketplaceSource(
-          config.source,
-          folderPath,
-          workingDirectory
-        );
-      const hasStableSource = strictOverride
-        ? strictOverride.hasStableSource
-        : isStableLocalMarketplaceSource(config.source);
+      // Any same-name entry that admits the declared source keeps the declared
+      // spelling and ref, which is what an add of that source registers.
+      const admittingEntry = strictEntries?.find((entry) =>
+        isMarketplaceSourceAllowedBy(entry.source, declaredSource)
+      );
+      const strictOverride = admittingEntry ? undefined : strictEntries?.[0];
+      const strictEntry = admittingEntry ?? strictOverride;
+      const source = strictOverride?.source ?? declaredSource;
+      const hasStableSource =
+        strictEntry?.hasStableSource ??
+        isStableLocalMarketplaceSource(config.source);
       if (
         allowedSources &&
         !allowedSources.some((allowed) =>
-          areMarketplaceSourcesEqual(allowed, source)
+          isMarketplaceSourceAllowedBy(allowed, source)
         )
       ) {
         continue;
@@ -262,7 +281,11 @@ export function resolveConfiguredMarketplaces(
         ? PLUGIN_SCOPE_PRECEDENCE.indexOf(existingSource[1].scope)
         : -1;
       const candidateRank = PLUGIN_SCOPE_PRECEDENCE.indexOf(level);
-      if (
+      if (admittingEntry && existingSource) {
+        // The admitted spelling is what registers, so provenance checks it,
+        // while the strict entry keeps its scope and stability.
+        sources.set(existingSource[0], { ...existingSource[1], source });
+      } else if (
         !existingSource ||
         (candidateRank !== -1 &&
           (existingRank === -1 || candidateRank < existingRank))
@@ -289,6 +312,7 @@ export function resolveConfiguredMarketplaces(
     sources,
     strictPolicyEnabled: strictLevel !== undefined && !strictPolicyUnresolvable,
     strictPolicyUnresolvable,
+    allowedSources,
   };
 }
 
@@ -297,8 +321,14 @@ type RevocationReason =
   | 'marketplace-not-configured'
   | 'marketplace-not-org-configured'
   | 'marketplace-registration-untrusted'
-  | 'marketplace-source-changed';
+  | 'marketplace-source-changed'
+  | 'plugin-source-not-allowed'
+  | 'plugin-source-unverified';
 
+type ExternalSourceDenial = Extract<
+  RevocationReason,
+  'plugin-source-not-allowed' | 'plugin-source-unverified'
+>;
 // Rendered next to the plugin in the plugins UI, so each one has to say what to
 // do about it without naming internals.
 const REVOCATION_MESSAGES: Record<RevocationReason, string> = {
@@ -312,7 +342,86 @@ const REVOCATION_MESSAGES: Record<RevocationReason, string> = {
     'Blocked: the marketplace registered on this machine does not match the one configured for it. Re-add the marketplace to repair the registration.',
   'marketplace-source-changed':
     'Blocked: the marketplace it was installed from now points somewhere else. Reinstall the plugin to pick up the new source.',
+  'plugin-source-not-allowed':
+    "Blocked: your organization doesn't allow the repository this plugin installs from. Ask an administrator to allow it.",
+  'plugin-source-unverified':
+    'Blocked: its marketplace no longer lists this plugin, or its catalog could not be read, so where it installs from cannot be checked. Update the marketplace or reinstall the plugin.',
 };
+/**
+ * A registered marketplace's manifest plugins by name, first entry winning, or
+ * null when the marketplace or its manifest is missing.
+ */
+export async function indexMarketplaceManifest(
+  service: MarketplaceService,
+  registration: MarketplaceRegistration | null | undefined
+): Promise<MarketplaceManifestIndex | null> {
+  const manifest =
+    registration && (await service.getMarketplaceManifest(registration.name));
+  if (!registration || !manifest) return null;
+  const plugins = new Map<string, MarketplacePluginEntry>();
+  for (const plugin of manifest.plugins) {
+    if (!plugins.has(plugin.name)) plugins.set(plugin.name, plugin);
+  }
+  return { marketplace: registration.entry, plugins };
+}
+
+/**
+ * Install's external-source check against the marketplace's current entry
+ * for the plugin, or the reason it fails. Without a readable manifest that
+ * still lists the plugin there is no source to check, and strict policy
+ * reads an input it cannot verify as a denial rather than a pass.
+ */
+async function checkManifestSource(
+  allowlist: readonly MarketplaceSource[],
+  index: MarketplaceManifestIndex | null,
+  pluginId: string
+): Promise<ExternalSourceDenial | null> {
+  const pluginName = parsePluginId(pluginId)?.pluginName;
+  const info = pluginName ? index?.plugins.get(pluginName) : undefined;
+  if (!index || !info) return 'plugin-source-unverified';
+  if (typeof info.source === 'string') return null;
+  const known = KnownMarketplacePluginSourceSchema.safeParse(info.source);
+  if (!known.success) return 'plugin-source-not-allowed';
+  const external = await getExternalPluginSource(known.data, index.marketplace);
+  return external === null || isMarketplaceSourceAllowed(allowlist, external)
+    ? null
+    : 'plugin-source-not-allowed';
+}
+
+/**
+ * The installed entries whose artifact source install's external-source check
+ * still admits, so removing that source from the allowlist revokes cached
+ * copies too. An entry records the source it was cloned from; older entries
+ * fall back to the manifest check. `denial` names why nothing was admitted.
+ */
+async function filterAllowedExternalSources(
+  allowlist: readonly MarketplaceSource[],
+  readManifestIndex: () => Promise<MarketplaceManifestIndex | null>,
+  pluginId: string,
+  entries: readonly InstalledPluginEntry[]
+): Promise<{
+  entries: InstalledPluginEntry[];
+  denial: ExternalSourceDenial | null;
+}> {
+  const manifestDenial = entries.some(
+    ({ externalSource }) => externalSource === undefined
+  )
+    ? await checkManifestSource(allowlist, await readManifestIndex(), pluginId)
+    : null;
+  const admitted = entries.filter(({ externalSource }) =>
+    externalSource === undefined
+      ? manifestDenial === null
+      : externalSource === null ||
+        isMarketplaceSourceAllowed(allowlist, externalSource)
+  );
+  return {
+    entries: admitted,
+    denial:
+      admitted.length > 0
+        ? null
+        : (manifestDenial ?? 'plugin-source-not-allowed'),
+  };
+}
 
 function filterInstalledPlugins(
   installed: InstalledPluginsRegistry,
@@ -378,6 +487,7 @@ export class PluginSettingsLoader {
     configuredMarketplaces,
     strictPolicyEnabled,
     strictPolicyUnresolvable,
+    allowedSources,
   }: PluginSettingsLoadOptions): Promise<PluginSettingsLoadResult> {
     const registry = this.getUserPluginRegistry();
     const installed =
@@ -428,6 +538,28 @@ export class PluginSettingsLoader {
           'Revoked enabled plugin failing marketplace provenance',
           { reason, state: scope }
         );
+      };
+
+      const service = new MarketplaceService(registry, undefined);
+      // Older entries without a recorded source each fall back to their
+      // marketplace manifest, so it is read once per marketplace per load,
+      // keyed by the registration's own name so plugin IDs that spell the
+      // marketplace differently share the read.
+      const manifestIndexes = new Map<
+        string,
+        Promise<MarketplaceManifestIndex | null>
+      >();
+      const readManifestIndex = (marketplaceName: string) => {
+        const registration = registered.find(({ name }) =>
+          areMarketplaceNamesEquivalent(name, marketplaceName)
+        );
+        const key = registration?.name ?? marketplaceName;
+        let index = manifestIndexes.get(key);
+        if (!index) {
+          index = indexMarketplaceManifest(service, registration);
+          manifestIndexes.set(key, index);
+        }
+        return index;
       };
 
       for (const [pluginId, installedEntries] of Object.entries(
@@ -490,13 +622,25 @@ export class PluginSettingsLoader {
         );
         if (entries.length === 0) {
           revoke(pluginId, 'marketplace-source-changed');
-        } else {
-          filtered.plugins[pluginId] = entries;
+          continue;
         }
+        const allowed = strictPolicyEnabled
+          ? await filterAllowedExternalSources(
+              allowedSources ?? [],
+              () => readManifestIndex(marketplaceName),
+              pluginId,
+              entries
+            )
+          : { entries, denial: null };
+        if (allowed.denial) {
+          revoke(pluginId, allowed.denial);
+          continue;
+        }
+        filtered.plugins[pluginId] = allowed.entries;
       }
     }
 
-    const loader = new PluginLoader();
+    const loader = new PluginLoader(registry);
     const result = await loader.loadAllInstalledPlugins(filtered, scope);
 
     return {

@@ -19,17 +19,21 @@ import {
   RequestTimeoutError,
   WebSocketConnectionError,
   type AggregatableDroidEvent,
+  type DispatchAdmission,
   type FactoryDaemonConfig,
   type PendingAskUserRequest as DaemonPendingAskUserRequest,
   type PendingPermission,
   type PendingPickOptionsRequest as DaemonPendingPickOptionsRequest,
+  type SessionTagsUpdate,
 } from '@factory/daemon-sdk';
+import { type ActivityStore } from '@factory/daemon-sdk/activity';
 import {
   ConnectionFailureError,
   ConnectionFailureReason,
   SessionNotFoundError,
 } from '@factory/daemon-sdk/session';
 import {
+  DaemonDroidMethod,
   DaemonSpecificNotificationType,
   LOCAL_MACHINE_ID,
   MachineType,
@@ -45,12 +49,15 @@ import {
   type DaemonGetDefaultSettingsResult,
   type DaemonSessionArchiveStateChangedNotificationParams,
   type DaemonSessionNotificationParams,
+  type DaemonSubmitMcpAuthCodeRequest,
+  type DaemonSubmitMcpAuthErrorRequest,
   type DaemonWorktreeBranchChangedNotificationParams,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   DroidWorkingState,
   DecompSessionType,
   SessionNotificationType,
+  type AskUserResult,
   type QueuePlacement,
   type InitializeSessionResult,
   type ListMcpServersResult,
@@ -60,9 +67,11 @@ import {
   type McpToolInfo,
   type PickOptionsResult,
   type ResolveQueuedUserMessageParams,
+  type SessionStartCause,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
+  getStartedByTopLevelSessionId,
   SessionOrigin,
   type SessionLocation,
   type SessionSource,
@@ -72,6 +81,7 @@ import {
   MessageRole,
   MessageVisibility,
   type DocumentSource,
+  type MessageAuthor,
   type MessageSender,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
@@ -95,6 +105,7 @@ import {
   isMissionV2OrchestratorSession,
 } from '@factory/utils/session';
 
+import { getClientRequestAttribution } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
 import {
   convertAttachmentsToBase64Images,
@@ -115,7 +126,9 @@ import { getCloudSyncService } from '@/services/CloudSyncService';
 import {
   buildSameProcessDaemonConnection,
   createSameProcessDaemonClient,
+  getTuiSameProcessConnectionOptions,
 } from '@/services/daemon/createSameProcessDaemonClient';
+import { RemoteMcpOAuthRelay } from '@/services/daemon/RemoteMcpOAuthRelay';
 import {
   applySettingsSnapshotToStore,
   getCurrentSessionSettingsSnapshot,
@@ -131,10 +144,12 @@ import type {
   SessionSettingsStoreSnapshot,
   TuiSessionWorktreeRequest,
 } from '@/services/daemon/types';
+import { DroidScreenSwitches } from '@/services/droids-view/DroidScreenSwitches';
 import {
   getDroidEligibility,
   getDroidPullRequest,
   isDroidsViewEnabled,
+  readSubagentInvocation,
 } from '@/services/droids-view/droidState';
 import { DroidsViewRegistry } from '@/services/droids-view/DroidsViewRegistry';
 import {
@@ -150,20 +165,33 @@ import type {
   DroidStartFailure,
   RemoteSessionLoad,
 } from '@/services/droids-view/types';
+import {
+  getExecuteShellSearchDialect,
+  getShellSearchDialectForPlatform,
+} from '@/services/ExecRuntimeConfigService';
+import { setLocalHookDisplayStoreLookup } from '@/services/hook-utils';
 import { clearChatPrefixSnapshot } from '@/services/local-signals/chatPrefixCacheContext';
 import { MachineReadinessError } from '@/services/machines/errors';
 import type { MachineInventory } from '@/services/machines/MachineInventory';
+import type { McpAuthRequiredInfo } from '@/services/mcp/types';
 import { upsertMissionSessionTag } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
+import { getCliClientCapabilities } from '@/telemetry/system/cliClientSurface';
 import type { ImageAttachment, UserMessageContentBlock } from '@/types/types';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
 import { SettingsModelChangeOrigin } from '@/utils/enums';
 import { resolveQueuePlacement } from '@/utils/messageUtils';
-import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
+import { openBrowser } from '@/utils/openBrowser';
+import {
+  getShutdownCoordinator,
+  startsRefused,
+} from '@/utils/shutdownCoordinator';
 import { traceStartupDaemonConnect } from '@/utils/startupLatency';
 import { classifyStartupProcess } from '@/utils/startupProcess';
 import { assertValidStructuredOutputFormat } from '@/utils/structuredOutput';
+
+import type { ShellSearchDialect } from '@factory/utils/shell';
 
 type SessionNotificationHandler = (
   notification: DaemonSessionNotificationParams['notification']
@@ -182,6 +210,12 @@ type PickOptionsRequestHandler = (
 ) => void | Promise<void>;
 
 type DisconnectHandler = (code: number, reason: string) => void;
+
+/** A user stop in flight for a droid. */
+interface DroidStop {
+  /** Hands the prompts the stop drains back to the composer that sent them. */
+  handsBackQueue: boolean;
+}
 
 interface TuiDaemonAdapterOptions {
   daemonConnection?: DroidAgentDaemonConnection;
@@ -210,12 +244,6 @@ const DISABLE_TUI_SESSION_INACTIVITY_TIMEOUT = (() => {
   });
   return value === undefined || value === '';
 })();
-
-// Upper bound on idle session render copies cached in the TUI process. Active,
-// loading, and actively-working sessions are never evicted; idle cached
-// sessions re-hydrate from the daemon on view. Lower than the library default
-// to bound idle RAM after browsing many sessions.
-const CLI_SESSION_CACHE_CAPACITY = 8;
 
 // Max number of most-recent messages the CLI/TUI requests when loading a session
 // snapshot. Kept modest since the local render surface streams live history from
@@ -290,6 +318,8 @@ interface PendingRemoteDroidReload {
  */
 const LOCAL_CONTROLLER_AGGREGATED_EVENTS: readonly AggregatableDroidEvent[] = [
   DroidEvent.SessionNotification,
+  DroidEvent.SessionSettingsUpdated,
+  DroidEvent.QueuedMessagesDiscarded,
   DroidEvent.PermissionResolved,
   DroidEvent.AskUserRequested,
   DroidEvent.AskUserResolved,
@@ -301,6 +331,58 @@ const LOCAL_CONTROLLER_AGGREGATED_EVENTS: readonly AggregatableDroidEvent[] = [
   DroidEvent.McpAuthCompleted,
   DroidEvent.CronStateChanged,
 ];
+
+/**
+ * The requests that make a session host start a session, a turn or an
+ * agent-backed generation, or that send or import a session. Resolving a
+ * queued message is one: moving it in the queue can start its turn on a
+ * loaded host with no other request. Creating a loop is one, whether or not
+ * it asks to run now: one that does fires its first prompt at once. Setting
+ * a goal is one: the host sends the goal's prompt as the session's next turn
+ * each time its agent stops on its own, with no other request.
+ * `run_automation` is not one: it only resolves the automation, and the
+ * requests that then start its session are in this list.
+ */
+const START_METHODS: ReadonlySet<string> = new Set([
+  DaemonDroidMethod.INITIALIZE_SESSION,
+  DaemonDroidMethod.LOAD_SESSION,
+  DaemonDroidMethod.ADD_USER_MESSAGE,
+  DaemonDroidMethod.ADMIT_SESSION_EVENT,
+  DaemonDroidMethod.RESOLVE_QUEUED_USER_MESSAGE,
+  DaemonDroidMethod.FORK_SESSION,
+  DaemonDroidMethod.COMPACT_SESSION,
+  DaemonDroidMethod.EXECUTE_REWIND,
+  DaemonDroidMethod.DISPATCH_AUTOMATION_RUN,
+  DaemonDroidMethod.CREATE_CRON,
+  DaemonDroidMethod.CREATE_SESSION_GOAL,
+  DaemonDroidMethod.GENERATE_SEMANTIC_DIFF,
+  DaemonDroidMethod.START_PULL_REQUEST_LAYER_MANIFEST_GENERATION,
+  DaemonDroidMethod.SEND_SESSION,
+  DaemonDroidMethod.IMPORT_SESSION,
+]);
+
+/**
+ * The going-away admission of the TUI's own same-process client and of the
+ * clients of remote machines: once starts are refused, no start method is
+ * sent. No agent shares a TUI's client. An agent's own remote clients install
+ * it too, and it is asked in the agent's context at each dispatch, so they
+ * are admitted.
+ */
+export function admitUnlessGoingAway(method: string): boolean {
+  return !(START_METHODS.has(method) && startsRefused());
+}
+
+type DaemonTransportMode = 'parent' | 'ipc-child' | 'async-task';
+
+/**
+ * How an agent reaches its daemon: over the connection of the daemon core
+ * that hosts it in its own process, over the IPC channel of the daemon that
+ * spawned this process, or to a daemon core this process embeds for itself.
+ */
+function daemonTransportMode(hostedInProcess: boolean): DaemonTransportMode {
+  if (hostedInProcess) return 'async-task';
+  return typeof process.send === 'function' ? 'ipc-child' : 'parent';
+}
 
 /**
  * TuiDaemonAdapter bridges the DaemonSessionController API to the
@@ -387,7 +469,7 @@ export class TuiDaemonAdapter {
 
   private readonly missionStateManager = new MultiMissionStateManager();
 
-  private readonly transportMode: 'parent' | 'ipc-child' | 'async-task';
+  private readonly transportMode: DaemonTransportMode;
 
   private readonly daemonConnection: DroidAgentDaemonConnection | undefined;
 
@@ -395,10 +477,16 @@ export class TuiDaemonAdapter {
 
   private readonly daemonSessionCloses = new Map<
     string,
-    Promise<DaemonSessionController>
+    { closing: Promise<DaemonSessionController>; deletesForkFiles: boolean }
   >();
 
   private readonly remoteInterruptsInFlight = new Set<string>();
+
+  /**
+   * Whether the exit's local load-joining interrupt is still awaiting its
+   * load or its interrupt RPC; see `closeOnExit`.
+   */
+  private exitInterruptHoldsClose = false;
 
   /**
    * Remote sessions the Droids view may not list, keyed to their machine so
@@ -433,6 +521,15 @@ export class TuiDaemonAdapter {
   // than the adapter is constructed.
   private droidsView: DroidsViewRegistry | null = null;
 
+  /** Switches the conversation on screen; puts a session closed on it back. */
+  readonly screenSwitches = new DroidScreenSwitches();
+
+  /**
+   * The user stops in flight per droid, whether or not the view lists it.
+   * Stops can overlap, so each ends only its own entry.
+   */
+  private readonly droidStops = new Map<string, Set<DroidStop>>();
+
   /**
    * Missions 2.0 participants the user can switch between, by session id, to
    * `LOCAL_MACHINE_ID` or the computer running them. Filled from the mission
@@ -452,14 +549,21 @@ export class TuiDaemonAdapter {
     PendingRemoteDroidReload
   >();
 
+  /**
+   * Receives MCP OAuth redirects in this machine's browser for sessions on
+   * other machines, whose own loopback listener the browser cannot reach.
+   */
+  private readonly mcpOAuthRelay = new RemoteMcpOAuthRelay({
+    submitCode: (params) => this.submitMcpAuthCode(params),
+    submitError: (params) => this.submitMcpAuthError(params),
+  });
+
   constructor(caller: string, options: TuiDaemonAdapterOptions = {}) {
     this.caller = caller;
     this.daemonConnection = options.daemonConnection;
-    this.transportMode = this.daemonConnection
-      ? 'async-task'
-      : TuiDaemonAdapter.shouldUseIpcTransport()
-        ? 'ipc-child'
-        : 'parent';
+    this.transportMode = daemonTransportMode(
+      this.daemonConnection !== undefined
+    );
 
     const config: FactoryDaemonConfig = {
       machineId: LOCAL_MACHINE_ID,
@@ -494,6 +598,10 @@ export class TuiDaemonAdapter {
       supportsTerminalRestoreOnLoad: false,
       disableInactivityTimeout: DISABLE_TUI_SESSION_INACTIVITY_TIMEOUT,
       defaultMessageLimit: CLI_LOAD_SESSION_MESSAGE_LIMIT,
+      // An agent's own client is no client of the sessions it opens.
+      ...(this.transportMode === 'parent' && {
+        clientCapabilities: getCliClientCapabilities(),
+      }),
       hydrateChildSessionsOnAvailable: this.transportMode === 'parent',
       ...(this.transportMode === 'parent'
         ? {
@@ -506,9 +614,7 @@ export class TuiDaemonAdapter {
     };
 
     this.controller = new DaemonSessionController({
-      sessionStateManager: new MultiSessionStateManager({
-        maxCapacity: CLI_SESSION_CACHE_CAPACITY,
-      }),
+      sessionStateManager: new MultiSessionStateManager(),
       config,
       daemonClient: this.createDaemonClient(config),
       missionStateManager: this.missionStateManager,
@@ -542,8 +648,16 @@ export class TuiDaemonAdapter {
   private subscribeAggregatedControllerEvents(): void {
     this.controllerEvents.on(
       DroidEvent.SessionNotification,
-      (_machineId, params) => {
+      (machineId, params) => {
+        this.trackRemoteMcpOAuth(machineId, params);
         this.dispatchSessionNotification(params);
+      }
+    );
+    this.controllerEvents.on(
+      DroidEvent.McpAuthCompleted,
+      (machineId, { sessionId, serverName, outcome }) => {
+        if (!toRemoteMachineId(machineId)) return;
+        this.mcpOAuthRelay.complete(sessionId, serverName, outcome);
       }
     );
     // Remote-only by construction: external permissions need the replay
@@ -602,6 +716,61 @@ export class TuiDaemonAdapter {
     );
   }
 
+  private trackRemoteMcpOAuth(
+    machineId: string,
+    {
+      sessionId,
+      notification,
+    }: Pick<DaemonSessionNotificationParams, 'sessionId' | 'notification'>
+  ): void {
+    const remoteMachineId = toRemoteMachineId(machineId);
+    if (
+      !remoteMachineId ||
+      notification.type !== SessionNotificationType.MCP_AUTH_REQUIRED
+    ) {
+      return;
+    }
+    // A daemon redirecting a flow here skips opening a browser itself, and
+    // it only announces flows a user started.
+    if (
+      this.mcpOAuthRelay.track(
+        {
+          sessionId,
+          machineId: remoteMachineId,
+          serverName: notification.serverName,
+          state: notification.state,
+        },
+        notification.authUrl
+      )
+    ) {
+      void openBrowser(notification.authUrl, { sensitive: true });
+    }
+  }
+
+  /**
+   * Opens a session's pending MCP authorization page that its notification
+   * did not deliver, first waiting for the redirect here when the session is
+   * on another machine.
+   */
+  openMcpAuthorization(
+    sessionId: string,
+    pending: McpAuthRequiredInfo
+  ): Promise<boolean> {
+    const machineId = this.getRemoteDroidMachineId(sessionId);
+    if (machineId) {
+      this.mcpOAuthRelay.track(
+        {
+          sessionId,
+          machineId,
+          serverName: pending.serverName,
+          state: pending.state,
+        },
+        pending.authUrl
+      );
+    }
+    return openBrowser(pending.authUrl, { sensitive: true });
+  }
+
   /**
    * The adapter's controller-event fan-in. RemoteComputerDaemonService
    * attaches each remote computer's controller here so remote events flow
@@ -630,7 +799,10 @@ export class TuiDaemonAdapter {
         closeSession: (sessionId, machineId) =>
           this.closeSession(sessionId, toRemoteMachineId(machineId)),
         isForegroundSession: (sessionId) =>
-          getSessionService().getCurrentSessionId() === sessionId,
+          this.screenSwitches.isOnScreen(sessionId, () =>
+            getSessionService().getCurrentSessionId()
+          ),
+        isDroidStopping: (sessionId) => this.isDroidStopping(sessionId),
         subscribeToArchiveState: (listener) => {
           const handler = (
             _machineId: string,
@@ -839,12 +1011,12 @@ export class TuiDaemonAdapter {
     );
   }
 
-  isDroidSubagent(sessionId: string): boolean {
-    return this.droidsView?.isChild(sessionId) ?? false;
+  getDroidParentSessionId(sessionId: string): string | undefined {
+    return this.droidsView?.getParentSessionId(sessionId);
   }
 
   isDroidStopping(sessionId: string): boolean {
-    return this.droidsView?.isStopping(sessionId) ?? false;
+    return this.droidStops.has(sessionId);
   }
 
   /**
@@ -859,8 +1031,30 @@ export class TuiDaemonAdapter {
     );
   }
 
-  setDroidStopping(sessionId: string, stopping: boolean): void {
-    this.droidsView?.setStopping(sessionId, stopping);
+  /**
+   * Whether a stop in flight discards the session's queue on purpose, so the
+   * prompts it drains must not come back to a composer. One such stop is
+   * enough: a stop that hands the queue back cannot undo another's discard.
+   */
+  stopDiscardsQueue(sessionId: string): boolean {
+    for (const stop of this.droidStops.get(sessionId) ?? []) {
+      if (!stop.handsBackQueue) return true;
+    }
+    return false;
+  }
+
+  /** Marks a user stop in flight; the returned function ends it. */
+  startDroidStop(sessionId: string, stop: DroidStop): () => void {
+    const entry = { ...stop };
+    const stops = this.droidStops.get(sessionId) ?? new Set<DroidStop>();
+    stops.add(entry);
+    this.droidStops.set(sessionId, stops);
+    this.droidsView?.publishStopping(sessionId);
+    return () => {
+      if (!stops.delete(entry)) return;
+      if (stops.size === 0) this.droidStops.delete(sessionId);
+      this.droidsView?.publishStopping(sessionId);
+    };
   }
 
   /**
@@ -878,8 +1072,13 @@ export class TuiDaemonAdapter {
     await controller.archiveSession(sessionId, { force });
   }
 
-  async unarchiveSession(sessionId: string): Promise<void> {
-    const controller = await this.controllerForSession(sessionId);
+  /**
+   * Restores an archived session through its machine's daemon, the mirror of
+   * {@link archiveSession}. `machineId` routes a lead this TUI never loaded,
+   * such as an archived mission on another computer.
+   */
+  async unarchiveSession(sessionId: string, machineId?: string): Promise<void> {
+    const controller = await this.controllerForSession(sessionId, machineId);
     await controller.unarchiveSession(sessionId);
   }
 
@@ -1089,7 +1288,8 @@ export class TuiDaemonAdapter {
    * retried once with the same request and message ids, so a lost
    * acknowledgement can never start the task twice. If the retry also fails
    * without a definitive rejection, the message may already be running, so
-   * the droid stays listed and open for the user to check.
+   * the droid stays listed and open for the user to check. When both sends
+   * are cancelled, the task was never sent, and the start fails.
    *
    * The droid is listed before `prepare` runs, so connecting to its machine
    * shows on its row; `prepare` returns settings that replace the requested
@@ -1154,7 +1354,12 @@ export class TuiDaemonAdapter {
         try {
           await this.sendTuiMessage(message);
         } catch (retryError) {
-          if (TuiDaemonAdapter.isDefinitiveRejection(retryError)) {
+          if (
+            TuiDaemonAdapter.isDefinitiveRejection(retryError) ||
+            // A send is cancelled only before its frame goes out.
+            (error instanceof OperationCanceledError &&
+              retryError instanceof OperationCanceledError)
+          ) {
             throw retryError;
           }
           outcome = DroidStartOutcome.Unconfirmed;
@@ -1177,13 +1382,17 @@ export class TuiDaemonAdapter {
           });
         });
       }
-      let failure = error;
+      let cleanupMessage: string | undefined;
       try {
         await options.onStartFailure?.();
       } catch (cleanupError) {
-        failure = new MetaError(
-          `${error instanceof Error ? error.message : String(error)}\n${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-          { cause: error }
+        cleanupMessage =
+          cleanupError instanceof Error
+            ? cleanupError.message
+            : String(cleanupError);
+        logWarn(
+          '[Daemon] Could not clean up after a droid that failed to start',
+          { sessionId, cause: cleanupError }
         );
       }
       if (options.keepFailedRow) {
@@ -1192,12 +1401,20 @@ export class TuiDaemonAdapter {
         registry.accept(sessionId, message.text);
         registry.failStart(
           sessionId,
-          TuiDaemonAdapter.describeStartFailure(failure)
+          cleanupMessage === undefined
+            ? TuiDaemonAdapter.describeStartFailure(error)
+            : {
+                kind: DroidStartFailureKind.Error,
+                message: `${error instanceof Error ? error.message : String(error)}\n${cleanupMessage}`,
+                // What the cleanup left behind is still there to retry on.
+                retryable: true,
+              }
         );
       } else {
         registry.forget(sessionId);
       }
-      throw failure;
+      // Thrown as it is: only the row reads both reasons as text.
+      throw error;
     } finally {
       registry.setStarting(sessionId, false);
       Metrics.addToCounter(Metric.DROIDS_VIEW_DROID_START_COUNT, 1, {
@@ -1295,10 +1512,12 @@ export class TuiDaemonAdapter {
         machineType: MachineType.Local,
         requestTimeout: config.requestTimeout,
         transport: new IpcDaemonClientTransport(),
+        getRequestAttribution: getClientRequestAttribution,
       });
     }
 
     if (this.daemonConnection) {
+      // An agent's own client: never refused a start, so it has no admission.
       const connection = this.daemonConnection;
       const { client } = createSameProcessDaemonClient({
         connect: () =>
@@ -1311,7 +1530,6 @@ export class TuiDaemonAdapter {
           caller: connection.caller,
           sourceSessionId: connection.sourceSessionId,
           tracingMetadata: connection.tracingMetadata,
-          requestAttribution: connection.requestAttribution,
           interactive: connection.interactive,
         },
       });
@@ -1329,6 +1547,8 @@ export class TuiDaemonAdapter {
         return this.sameProcessConnectionPromise;
       },
       requestTimeout: config.requestTimeout,
+      connection: getTuiSameProcessConnectionOptions(),
+      admitRequest: admitUnlessGoingAway,
     });
     return client;
   }
@@ -1337,11 +1557,14 @@ export class TuiDaemonAdapter {
     try {
       const settingsService = getSettingsService();
       const { interactionMode, autonomyLevel } =
-        resolveInteractionSettingsWithLegacyFallback({
-          interactionMode: settingsService.getInteractionMode(),
-          autonomyLevel: settingsService.getAutonomyLevel(),
-          autonomyMode: settingsService.getAutonomyMode(),
-        });
+        resolveInteractionSettingsWithLegacyFallback(
+          {
+            interactionMode: settingsService.getInteractionMode(),
+            autonomyLevel: settingsService.getAutonomyLevel(),
+            autonomyMode: settingsService.getAutonomyMode(),
+          },
+          settingsService.getMaxAutonomyLevel()
+        );
       applySettingsSnapshotToStore(this.getSsm().getDefaultSettingsStore(), {
         modelId: settingsService.getModel(),
         reasoningEffort: settingsService.getReasoningEffort(),
@@ -1403,10 +1626,6 @@ export class TuiDaemonAdapter {
       sessionId,
       getCurrentSessionSettingsSnapshot()
     );
-  }
-
-  private static shouldUseIpcTransport(): boolean {
-    return typeof process.send === 'function';
   }
 
   private getSsm(): MultiSessionStateManager {
@@ -1512,7 +1731,9 @@ export class TuiDaemonAdapter {
       caller: this.caller,
       isConnected: this.connected,
     });
-
+    // Torn down at once: the exit hook runs this under a deadline, which a
+    // switch still loading must not use up. Nothing shows after it lands.
+    void this.screenSwitches.dispose();
     if (this.connected) {
       const controller = this.controller;
       this.unregisterLocalControllerEvents?.();
@@ -1547,10 +1768,30 @@ export class TuiDaemonAdapter {
     }
     this.remoteDroidReloads.clear();
     this.remoteLoadResults.clear();
+    this.mcpOAuthRelay.close();
     this.droidsView?.dispose();
     this.droidsView = null;
     this.delegatedConnectionManager = null;
     return sameProcessShutdown;
+  }
+
+  /**
+   * The exit's close. It waits for the exit's turn cancellation, bounded by
+   * that stage, in exactly one case: the exit's own interrupt
+   * (`interruptSessionForExit`) joined the stopped session's in-flight load
+   * on the local daemon and is still awaiting that load or its interrupt
+   * RPC. Closing then would reject the load and shut the registry that
+   * still has to admit its worker, or close a worker the registry does not
+   * interrupt itself (one with a pending elicitation), so the interrupt could
+   * never reach it. Everything else closes on schedule: an exit whose session
+   * was already loaded (its interrupt left when the exit began), and any
+   * other caller's interrupt, whatever it waits on.
+   */
+  async closeOnExit(): Promise<void> {
+    if (this.exitInterruptHoldsClose) {
+      await getShutdownCoordinator().waitForTurnCancellation();
+    }
+    await this.close();
   }
 
   private teardownSameProcessHandle(): Promise<void> {
@@ -1568,25 +1809,39 @@ export class TuiDaemonAdapter {
   /**
    * The worker acknowledges a second close at once while the first close's
    * SessionEnd hooks still run, and the daemon then tears the worker down
-   * under them, so a session that is already closing is joined.
+   * under them, so a session that is already closing is joined. The closes
+   * in flight here are this TUI's; their SESSION_CLOSED is no other closer's.
+   * A joiner asking for side-chat fork files to go that the joined close
+   * keeps closes again once it settles; closing a closed session only runs
+   * the cleanup asked for.
    */
-  private closeDaemonSession(
+  private async closeDaemonSession(
     sessionId: string,
-    machineId?: string
+    machineId?: string,
+    options?: Parameters<DaemonSessionController['closeSession']>[1]
   ): Promise<DaemonSessionController> {
     const inFlight = this.daemonSessionCloses.get(sessionId);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      const controller = await inFlight.closing;
+      if (!options?.deleteBtwForkFiles || inFlight.deletesForkFiles) {
+        return controller;
+      }
+      return await this.closeDaemonSession(sessionId, machineId, options);
+    }
     const closing = (async () => {
       const controller =
         this.getDelegatedController(sessionId, machineId) ??
         (await this.ensureConnected());
-      await controller.closeSession(sessionId);
+      await controller.closeSession(sessionId, options);
       return controller;
     })().finally(() => {
       this.daemonSessionCloses.delete(sessionId);
     });
-    this.daemonSessionCloses.set(sessionId, closing);
-    return closing;
+    this.daemonSessionCloses.set(sessionId, {
+      closing,
+      deletesForkFiles: options?.deleteBtwForkFiles === true,
+    });
+    return await closing;
   }
 
   /**
@@ -1636,6 +1891,44 @@ export class TuiDaemonAdapter {
         void Promise.resolve(handler(params.notification)).catch(() => {});
       }
     }
+    // A close this TUI makes puts the session back itself, once settled. A
+    // close reported from elsewhere puts back a session this host's ledger
+    // runs as a Task child: a Task executor closing its child and another
+    // client closing that child look the same here, so both are undone.
+    if (
+      params.notification.type ===
+        DaemonSpecificNotificationType.SESSION_CLOSED &&
+      !this.daemonSessionCloses.has(params.sessionId) &&
+      readSubagentInvocation(params.sessionId) !== undefined
+    ) {
+      this.reopenIfOnScreen(params.sessionId);
+    }
+  }
+
+  // A droid the view listed on another machine lost its listing with its
+  // close, so its switch is readied by routing it there again.
+  private reopenIfOnScreen(sessionId: string, remoteMachineId?: string): void {
+    const archived =
+      getSessionService().getCurrentSessionId() === sessionId &&
+      getSessionService().getCurrentSessionArchivedAt() !== undefined;
+    // The daemon no longer loads an archived session: it stays closed.
+    if (archived) return;
+    this.screenSwitches
+      .sessionClosed(
+        sessionId,
+        remoteMachineId
+          ? async () => {
+              this.remoteDerivedSessions.set(sessionId, remoteMachineId);
+              return true;
+            }
+          : undefined
+      )
+      .catch((error: unknown) => {
+        logWarn('[Daemon] Could not put the closed session back on screen', {
+          sessionId,
+          cause: error,
+        });
+      });
   }
 
   /**
@@ -1704,9 +1997,9 @@ export class TuiDaemonAdapter {
       for (const handler of handlers) {
         void Promise.resolve(handler(request)).catch(() => {});
       }
-    } else if (this.isMissionSession(request.sessionId)) {
+    } else if (this.hasOwnSurface(request.sessionId)) {
       logInfo(
-        '[Daemon] Leaving mission session ask-user request pending (no local handler)',
+        '[Daemon] Leaving ask-user request pending for a session with its own surface (no local handler)',
         { requestId: request.requestId, sessionId: request.sessionId }
       );
     } else if (this.leavesDroidPromptPending(request.sessionId)) {
@@ -1717,6 +2010,13 @@ export class TuiDaemonAdapter {
     } else if (!this.hasLoadedSession(request.sessionId)) {
       logInfo(
         '[Daemon] Leaving ask-user request pending for a session not loaded here (no local handler)',
+        { requestId: request.requestId, sessionId: request.sessionId }
+      );
+    } else if (request.blocking === false) {
+      // The agent never waits on a queued set, and a cancel would record the
+      // user dismissing it.
+      logInfo(
+        '[Daemon] Leaving queued ask-user request pending (no local handler)',
         { requestId: request.requestId, sessionId: request.sessionId }
       );
     } else {
@@ -1737,31 +2037,19 @@ export class TuiDaemonAdapter {
   }
 
   /**
-   * Whether the session is a Missions 2.0 participant, orchestrator or agent.
-   * Every participant has its own surface (its chat in the desktop or an
-   * attached terminal). An adapter inside another participant only loaded
-   * this session to spawn or message it, so answering a prompt here would
+   * Whether the session has its own surface (its chat in the desktop or an
+   * attached terminal): a Missions 2.0 participant, or a session a top-level
+   * session started for the user. An adapter inside another session only
+   * loaded this one to start or message it, so answering a prompt here would
    * cancel it before that surface shows it.
    */
-  private isMissionSession(sessionId: string): boolean {
+  private hasOwnSurface(sessionId: string): boolean {
+    const tags =
+      this.getSsm().getSessionManager(sessionId)?.getStore().getTags() ??
+      undefined;
     return (
-      getMissionV2SessionTagPointer(
-        this.getSsm().getSessionManager(sessionId)?.getStore().getTags() ??
-          undefined
-      ) !== undefined
-    );
-  }
-
-  /**
-   * Whether the session is a Missions 2.0 participant: tagged as one, or
-   * opened as one on its machine. A session listed on another machine that
-   * opened like a participant without the Droids view may be anything.
-   */
-  isMissionParticipant(sessionId: string): boolean {
-    return (
-      this.isMissionSession(sessionId) ||
-      (this.missionSessions.has(sessionId) &&
-        !this.joinedWithoutDroidsView.has(sessionId))
+      getMissionV2SessionTagPointer(tags) !== undefined ||
+      getStartedByTopLevelSessionId(tags ?? []) !== undefined
     );
   }
 
@@ -1776,7 +2064,7 @@ export class TuiDaemonAdapter {
   private leavesDroidPromptPending(sessionId: string): boolean {
     return Boolean(
       (this.droidsView?.owns(sessionId) &&
-        !this.droidsView.isChild(sessionId)) ||
+        this.droidsView.getParentSessionId(sessionId) === undefined) ||
       this.missionSessions.has(sessionId) ||
       this.getRemoteDroidMachineId(sessionId)
     );
@@ -1821,9 +2109,9 @@ export class TuiDaemonAdapter {
           });
         });
       }
-    } else if (this.isMissionSession(sessionId)) {
+    } else if (this.hasOwnSurface(sessionId)) {
       logInfo(
-        '[Daemon] Leaving mission session pick-options request pending (no local handler)',
+        '[Daemon] Leaving pick-options request pending for a session with its own surface (no local handler)',
         { requestId, sessionId }
       );
     } else if (this.leavesDroidPromptPending(sessionId)) {
@@ -1919,9 +2207,8 @@ export class TuiDaemonAdapter {
   /**
    * The controller for a session's per-session calls. Only droids the Droids
    * view lists and mission participants on another machine go there; every
-   * other session keeps the local daemon, including remote Task subagents,
-   * whose cached machine these calls have never used. `explicitMachineId`
-   * routes a droid the view lists from another client.
+   * other session keeps the local daemon. `explicitMachineId` routes a droid
+   * the view lists from another client.
    */
   private async controllerForSession(
     sessionId: string,
@@ -2000,25 +2287,9 @@ export class TuiDaemonAdapter {
   ): Promise<void> {
     const manager = this.delegatedConnectionManager;
     if (!manager) return;
-    const controller = manager.getDaemonConnection(machineId);
-    try {
-      await manager.verifyConnection(machineId);
-      return;
-    } catch (error) {
-      // A daemon that answers with an error is still reachable.
-      if (!this.isConnectionLossFailure(error, machineId)) return;
-      logWarn('[Daemon] Remote link did not answer; reconnecting', {
-        machineId,
-        cause: error,
-      });
+    if (await manager.dropIfUnresponsive(machineId)) {
+      await inventory.ensureReady(machineId);
     }
-    if (
-      manager.hasMachine(machineId) &&
-      manager.getDaemonConnection(machineId) === controller
-    ) {
-      manager.removeMachine(machineId);
-    }
-    await inventory.ensureReady(machineId);
   }
 
   /**
@@ -2174,22 +2445,7 @@ export class TuiDaemonAdapter {
     runtimeSettingsPath?: string;
     tags?: Array<{ name: string; metadata?: Record<string, string> }>;
   }): Promise<string> {
-    const controller = await this.ensureConnected();
-    const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
-
-    const sessionId = uuidv4();
-    controller
-      .getSessionStateManager()
-      .markSessionLoading(sessionId, LOCAL_MACHINE_ID);
-    const missionTags = upsertMissionSessionTag(params.tags, {
-      role: DecompSessionType.Worker,
-      missionId: params.baseSessionId,
-    });
-
-    const result: InitializeSessionResult = await controller.initializeSession({
-      token,
-      machineId: LOCAL_MACHINE_ID,
-      sessionId,
+    const { sessionId } = await this.initializeSession({
       cwd: params.cwd,
       modelId: params.modelId,
       autonomyLevel: params.autonomyLevel,
@@ -2197,7 +2453,10 @@ export class TuiDaemonAdapter {
       reasoningEffort: params.reasoningEffort,
       inactivityTimeoutMs: params.inactivityTimeoutMs,
       runtimeSettingsPath: params.runtimeSettingsPath,
-      tags: missionTags,
+      tags: upsertMissionSessionTag(params.tags, {
+        role: DecompSessionType.Worker,
+        missionId: params.baseSessionId,
+      }),
       autoRejectPermissionRequests: true,
       ...(getSessionService().areBuiltinSkillsDisabled()
         ? { disableBuiltinSkills: true }
@@ -2206,14 +2465,11 @@ export class TuiDaemonAdapter {
       sessionSource: getSessionService().getSessionSource(),
       sessionLocation: getSessionService().getSessionLocation(),
     });
-
     this.missionStateManager.associateSessionWithMission(
-      result.sessionId,
+      sessionId,
       params.baseSessionId
     );
-    this.activeDaemonSessionIds.add(result.sessionId);
-
-    return result.sessionId;
+    return sessionId;
   }
 
   async initializeSession(
@@ -2221,7 +2477,7 @@ export class TuiDaemonAdapter {
       Parameters<DaemonSessionController['initializeSession']>[0],
       'token' | 'machineId'
     >
-  ): Promise<string> {
+  ): Promise<InitializeSessionResult> {
     const controller = await this.ensureConnected();
     const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
 
@@ -2245,26 +2501,32 @@ export class TuiDaemonAdapter {
     }
 
     this.activeDaemonSessionIds.add(result.sessionId);
-    return result.sessionId;
+    return result;
   }
 
   /**
-   * Send a user message to a session.
+   * Send a user message to a session. A `beforeDispatch` that returns false
+   * withdraws it and rejects with `OperationCanceledError`; see
+   * {@link DispatchAdmission}.
    */
-  async addUserMessage(params: {
-    sessionId: string;
-    messageId?: string;
-    requestId?: string;
-    text: string;
-    content?: UserMessageContentBlock[];
-    images?: ImageAttachment[];
-    imagePaths?: string[];
-    queuePlacement?: QueuePlacement;
-    role?: MessageRole;
-    visibility?: MessageVisibility;
-    /** Mission peer that authored the message; absent for the human. */
-    sender?: MessageSender;
-  }): Promise<void> {
+  async addUserMessage(
+    params: DispatchAdmission & {
+      sessionId: string;
+      messageId?: string;
+      requestId?: string;
+      text: string;
+      content?: UserMessageContentBlock[];
+      images?: ImageAttachment[];
+      imagePaths?: string[];
+      queuePlacement?: QueuePlacement;
+      role?: MessageRole;
+      visibility?: MessageVisibility;
+      /** Mission peer that authored the message; absent for the human. */
+      sender?: MessageSender;
+      /** Person a Task child's prompt is attributed to; see AddUserMessage. */
+      author?: MessageAuthor;
+    }
+  ): Promise<void> {
     await this.sendTuiMessage(params);
   }
 
@@ -2285,9 +2547,9 @@ export class TuiDaemonAdapter {
     return await controller.listOpenedSessions();
   }
 
-  /** Authoritative active process membership for local or remote Task recovery. */
-  async listOpenedSessionIds(machineId?: string): Promise<string[]> {
-    return (await this.listOpenedSessions(machineId)).map(
+  /** Authoritative active process membership for Task recovery. */
+  async listOpenedSessionIds(): Promise<string[]> {
+    return (await this.listOpenedSessions()).map(
       (session) => session.sessionId
     );
   }
@@ -2296,7 +2558,30 @@ export class TuiDaemonAdapter {
    * Interrupt a running session. Sessions owned by another machine's daemon
    * (remote-computer subagents) are routed to that machine's controller.
    */
-  async interruptSession(sessionId: string, machineId?: string): Promise<void> {
+  interruptSession(sessionId: string, machineId?: string): Promise<void> {
+    return this.interrupt(sessionId, machineId, false);
+  }
+
+  /**
+   * The exit's interrupt of the session it stops. It is the one interrupt
+   * `closeOnExit` holds the exit's daemon close for: when it joins that
+   * session's in-flight load on the local daemon, the close waits for this
+   * whole interrupt, its load join, its interrupt RPC, and the turn
+   * completion it waits for after them, bounded by the turn-cancellation
+   * stage. It waits whenever `exitInterruptHoldsClose` is still set as the
+   * close begins; that flag is cleared once the interrupt RPC settles, so an
+   * exit whose RPC already answered closes on schedule, as an already loaded
+   * session does.
+   */
+  interruptSessionForExit(sessionId: string): Promise<void> {
+    return this.interrupt(sessionId, undefined, true);
+  }
+
+  private async interrupt(
+    sessionId: string,
+    machineId: string | undefined,
+    forExit: boolean
+  ): Promise<void> {
     const delegatedController = this.getDelegatedController(
       sessionId,
       machineId
@@ -2307,51 +2592,58 @@ export class TuiDaemonAdapter {
     if (delegatedController) this.remoteInterruptsInFlight.add(sessionId);
     // An interrupt before an in-flight load finishes can miss the worker.
     // Join only an existing load; cancellation must never start one.
-    if (controller.isSessionLoadInFlight(sessionId)) {
-      try {
-        await controller.ensureSessionLoaded(sessionId);
-      } catch (error) {
-        if (delegatedController)
-          this.remoteInterruptsInFlight.delete(sessionId);
-        if (error instanceof OperationCanceledError) return;
-        throw error;
-      }
-    }
-    const sessionManager = controller
-      .getSessionStateManager()
-      .getSessionManager(sessionId);
-    const waitForTurnCompletion =
-      sessionManager?.getDroidWorkingState() !== undefined &&
-      sessionManager.getDroidWorkingState() !== DroidWorkingState.Idle;
-
-    const { promise: turnCompletion, resolve: resolveTurnCompletion } =
-      Promise.withResolvers<void>();
-    const unsubscribe = waitForTurnCompletion
-      ? this.subscribeToSessionNotifications(sessionId, (notification) => {
-          if (
-            (notification.type ===
-              SessionNotificationType.DROID_WORKING_STATE_CHANGED &&
-              notification.newState === DroidWorkingState.Idle) ||
-            notification.type ===
-              DaemonSpecificNotificationType.SESSION_PROCESS_EXITED
-          ) {
-            resolveTurnCompletion();
-          }
-        })
-      : undefined;
-
+    const joinsLoad = controller.isSessionLoadInFlight(sessionId);
+    const holdsExitClose = joinsLoad && forExit && !delegatedController;
+    if (holdsExitClose) this.exitInterruptHoldsClose = true;
+    let turnCompletion: (() => Promise<void>) | undefined;
+    let unsubscribe: (() => void) | undefined;
     try {
+      try {
+        if (joinsLoad) {
+          try {
+            await controller.ensureSessionLoaded(sessionId);
+          } catch (error) {
+            if (error instanceof OperationCanceledError) return;
+            throw error;
+          }
+        }
+        const sessionManager = controller
+          .getSessionStateManager()
+          .getSessionManager(sessionId);
+        if (
+          sessionManager?.getDroidWorkingState() !== undefined &&
+          sessionManager.getDroidWorkingState() !== DroidWorkingState.Idle
+        ) {
+          const turnCompleted = Promise.withResolvers<void>();
+          unsubscribe = this.subscribeToSessionNotifications(
+            sessionId,
+            (notification) => {
+              if (
+                (notification.type ===
+                  SessionNotificationType.DROID_WORKING_STATE_CHANGED &&
+                  notification.newState === DroidWorkingState.Idle) ||
+                notification.type ===
+                  DaemonSpecificNotificationType.SESSION_PROCESS_EXITED
+              ) {
+                turnCompleted.resolve();
+              }
+            }
+          );
+          turnCompletion = () =>
+            sessionManager.getDroidWorkingState() === DroidWorkingState.Idle
+              ? Promise.resolve()
+              : turnCompleted.promise;
+        }
+        await controller.interruptSession(sessionId);
+      } finally {
+        if (holdsExitClose) this.exitInterruptHoldsClose = false;
+      }
       // The child droid acknowledges an interactive interrupt promptly, while
       // durable tool cleanup continues. Keep this public adapter's historical
-      // contract stronger: callers may treat settlement as the safe boundary
-      // for a follow-up prompt, rewind, compaction, or session replacement.
-      await controller.interruptSession(sessionId);
-      if (
-        waitForTurnCompletion &&
-        sessionManager.getDroidWorkingState() !== DroidWorkingState.Idle
-      ) {
-        await turnCompletion;
-      }
+      // contract stronger by also waiting for the turn to end: callers may
+      // treat this method's settlement as the safe boundary for a follow-up
+      // prompt, rewind, compaction, or session replacement.
+      await turnCompletion?.();
     } finally {
       unsubscribe?.();
       if (delegatedController) this.remoteInterruptsInFlight.delete(sessionId);
@@ -2370,14 +2662,24 @@ export class TuiDaemonAdapter {
    * controller; the state cleanup below applies to them too since all
    * controllers share the MultiSessionStateManager.
    */
-  async closeSession(sessionId: string, machineId?: string): Promise<void> {
+  async closeSession(
+    sessionId: string,
+    machineId?: string,
+    options?: Parameters<DaemonSessionController['closeSession']>[1]
+  ): Promise<void> {
+    const remoteMachineId =
+      toRemoteMachineId(machineId) ?? this.getRemoteDroidMachineId(sessionId);
     // A load already in flight can't be stopped; the reload closes the
     // session again once it lands.
     const reload = this.remoteDroidReloads.get(sessionId);
     if (reload?.running) reload.closedWhileRunning = true;
     // A queued retry would load the session again after its parent stopped it.
     this.forgetRemoteDroidSnapshot(sessionId);
-    const controller = await this.closeDaemonSession(sessionId, machineId);
+    const controller = await this.closeDaemonSession(
+      sessionId,
+      machineId,
+      options
+    );
     this.activeDaemonSessionIds.delete(sessionId);
     this.droidsView?.forget(sessionId);
     this.remoteDerivedSessions.delete(sessionId);
@@ -2401,6 +2703,7 @@ export class TuiDaemonAdapter {
         cause: err instanceof Error ? err.message : String(err),
       });
     }
+    this.reopenIfOnScreen(sessionId, remoteMachineId);
   }
 
   /**
@@ -2413,7 +2716,7 @@ export class TuiDaemonAdapter {
   private async ensureSessionLoaded(
     controller: DaemonSessionController,
     sessionId: string,
-    beforeDispatch?: () => boolean
+    beforeDispatch?: DispatchAdmission['beforeDispatch']
   ): Promise<void> {
     await (beforeDispatch
       ? controller.ensureSessionLoaded(sessionId, { beforeDispatch })
@@ -2422,26 +2725,28 @@ export class TuiDaemonAdapter {
   }
 
   /**
-   * Load an existing session.
+   * Load an existing session. A `beforeDispatch` is asked again before each
+   * load RPC, retries included, because a load can resume tools; see
+   * {@link DispatchAdmission}.
    */
-  async loadSession(params: {
-    sessionId: string;
-    machineId?: string;
-    agentTurnOutcomeTurnId?: string;
-    loadAllMessages?: boolean;
-    skipPermissionsUnsafe?: boolean;
-    runtimeSettingsPath?: string;
-    autoRejectPermissionRequests?: boolean;
-    disableBuiltinSkills?: boolean;
-    structuredOutputFormat?: OutputFormat | null;
-    sessionOriginHint?: SessionOrigin;
-    sessionSource?: SessionSource;
-    sessionLocation?: SessionLocation;
-    /** Passive reloads must not wake a computer. */
-    background?: boolean;
-    /** Rechecked immediately before each load RPC, which can resume tools. */
-    beforeDispatch?: () => boolean;
-  }): Promise<LoadSessionResult> {
+  async loadSession(
+    params: DispatchAdmission & {
+      sessionId: string;
+      machineId?: string;
+      agentTurnOutcomeTurnId?: string;
+      loadAllMessages?: boolean;
+      skipPermissionsUnsafe?: boolean;
+      runtimeSettingsPath?: string;
+      autoRejectPermissionRequests?: boolean;
+      disableBuiltinSkills?: boolean;
+      structuredOutputFormat?: OutputFormat | null;
+      sessionOriginHint?: SessionOrigin;
+      sessionSource?: SessionSource;
+      sessionLocation?: SessionLocation;
+      /** Passive reloads must not wake a computer. */
+      background?: boolean;
+    }
+  ): Promise<LoadSessionResult> {
     try {
       return await this.loadSessionOnce(params);
     } catch (error) {
@@ -2482,6 +2787,12 @@ export class TuiDaemonAdapter {
     const disableBuiltinSkills =
       params.disableBuiltinSkills ??
       (getSessionService().areBuiltinSkillsDisabled() ? true : undefined);
+    // The session's daemon takes its redirect URI from each load; carrying
+    // this machine's on every remote load keeps it current across new
+    // controllers and a rebound port.
+    const mcpOAuthCallbackUri = delegatedController
+      ? await this.mcpOAuthRelay.getCallbackUri()
+      : undefined;
     const {
       machineId: _machineId,
       background: _background,
@@ -2519,6 +2830,7 @@ export class TuiDaemonAdapter {
       ...(params.sessionLocation !== undefined && {
         sessionLocation: params.sessionLocation,
       }),
+      ...(mcpOAuthCallbackUri && { mcpOAuthCallbackUri }),
     });
     this.activeDaemonSessionIds.add(params.sessionId);
     if (!delegatedController) {
@@ -2736,6 +3048,8 @@ export class TuiDaemonAdapter {
         store.getInclusiveTokenUsage() ?? loaded.inclusiveTokenUsage,
       lastCallTokenUsage:
         store.getLastCallTokenUsage() ?? loaded.lastCallTokenUsage,
+      contextUsageRatio:
+        store.getContextUsageRatio() ?? loaded.contextUsageRatio,
       hasOlderMessages: manager.getHasOlderMessages(),
     };
   }
@@ -2974,12 +3288,13 @@ export class TuiDaemonAdapter {
   async reloadSessionForCurrentCwd(
     sessionId: string
   ): Promise<LoadSessionResult> {
-    const controller = await this.ensureConnected();
     // Close-for-respawn: the same session is re-loaded right below, so the
     // daemon must not reap it as an abandoned empty draft (a fresh session
     // with no persisted user message would otherwise be deleted here and the
     // reload would fail with SessionNotFoundError, stranding the TUI).
-    await controller.closeSession(sessionId, { preserveEmptyDraft: true });
+    const controller = await this.closeDaemonSession(sessionId, undefined, {
+      preserveEmptyDraft: true,
+    });
     this.activeDaemonSessionIds.delete(sessionId);
     // Restarting the same TUI session: origin is the TUI surface, which the
     // reload re-derives the source from (source is never persisted).
@@ -3024,7 +3339,9 @@ export class TuiDaemonAdapter {
     disableBuiltinSkills?: boolean;
     toolExecutionMode?: ToolExecutionMode;
     allowSubagentsInScripts?: boolean;
+    fusion?: boolean;
     worktree?: TuiSessionWorktreeRequest;
+    startCause?: SessionStartCause;
     /**
      * Started ahead of its first message, for the Droids view composer to
      * read the machine's skills and commands: it isn't listed as a droid and
@@ -3043,19 +3360,24 @@ export class TuiDaemonAdapter {
       if (readiness) await readiness;
     }
     const controller = await this.controllerForMachine(remoteMachineId);
-    const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
-    const disableBuiltinSkills =
-      params.disableBuiltinSkills ||
-      getSessionService().areBuiltinSkillsDisabled();
-    const organizationId =
-      (await getActiveOrganizationId(getRuntimeAuthConfig())) ?? undefined;
-
+    // The session's store exists with the requested settings before the
+    // auth and organization lookups, which can outlast the user's next
+    // change: seeding after them would roll that newer change back.
     const sessionStateManager = controller.getSessionStateManager();
+    const existingManager = sessionStateManager.getSessionManager(sessionId);
+    const existingLoadState = existingManager
+      ? sessionStateManager.getSessionLoadState(sessionId)
+      : null;
     sessionStateManager.markSessionLoading(sessionId, machineId);
+    const claimedRevision = sessionStateManager.getLoadStateRevision(sessionId);
     this.applyInitialSettingsToSessionStore(
       sessionId,
       TuiDaemonAdapter.getInitialSettingsSnapshot(params)
     );
+    const disableBuiltinSkills =
+      params.disableBuiltinSkills ||
+      getSessionService().areBuiltinSkillsDisabled();
+
     const missionId =
       params.decompSessionType === DecompSessionType.Orchestrator
         ? (params.decompMissionId ?? sessionId)
@@ -3069,8 +3391,10 @@ export class TuiDaemonAdapter {
         : params.tags;
 
     const { worktree } = params;
-    const request: Parameters<typeof controller.initializeSession>[0] = {
-      token,
+    const request: Omit<
+      Parameters<typeof controller.initializeSession>[0],
+      'token' | 'organizationId'
+    > = {
       machineId,
       cwd: params.cwd,
       modelId: params.modelId,
@@ -3087,6 +3411,7 @@ export class TuiDaemonAdapter {
       ...(params.allowSubagentsInScripts !== undefined && {
         allowSubagentsInScripts: params.allowSubagentsInScripts,
       }),
+      ...(params.fusion !== undefined && { fusion: params.fusion }),
       ...(disableBuiltinSkills ? { disableBuiltinSkills: true } : {}),
       // A daemon on another machine keeps its inactivity timeout: nothing
       // there closes the session when this TUI goes away.
@@ -3102,13 +3427,13 @@ export class TuiDaemonAdapter {
           : SessionOrigin.CliTui,
       // The child derives the structured source from the origin hint above.
       sessionSource: undefined,
-      organizationId,
       tags,
       ...(params.title !== undefined && { title: params.title }),
       ...(params.privacyLevel !== undefined && {
         privacyLevel: params.privacyLevel,
       }),
       sessionId,
+      ...(params.startCause && { startCause: params.startCause }),
       ...(worktree && {
         worktree: true,
         worktreeLifecycle: worktree.lifecycle,
@@ -3116,11 +3441,44 @@ export class TuiDaemonAdapter {
         ...(worktree.newBranch && { worktreeNewBranch: worktree.newBranch }),
       }),
     };
-    const result = worktree
-      ? await controller.initializeSession(request, {
-          timeout: WORKTREE_INITIALIZE_SESSION_TIMEOUT_MS,
-        })
-      : await controller.initializeSession(request);
+    let result: InitializeSessionResult;
+    try {
+      const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
+      const organizationId =
+        (await getActiveOrganizationId(getRuntimeAuthConfig())) ?? undefined;
+      const mcpOAuthCallbackUri = remoteMachineId
+        ? await this.mcpOAuthRelay.getCallbackUri()
+        : undefined;
+      const fullRequest = {
+        ...request,
+        token,
+        organizationId,
+        ...(mcpOAuthCallbackUri && { mcpOAuthCallbackUri }),
+      };
+      result = worktree
+        ? await controller.initializeSession(fullRequest, {
+            timeout: WORKTREE_INITIALIZE_SESSION_TIMEOUT_MS,
+          })
+        : await controller.initializeSession(fullRequest);
+    } catch (error) {
+      // Release the registration this call made and has no confirmation for:
+      // a Loading entry is never evicted and counts as an active user of its
+      // machine, while a store that existed before this call keeps its state.
+      // A load that claimed the session meanwhile (a resume of the same
+      // session hydrating its history) advanced the revision and owns the
+      // session now, so nothing of it goes back. A timed-out RPC may still
+      // have created the session on the daemon; that is not reconciled here.
+      if (
+        sessionStateManager.getLoadStateRevision(sessionId) === claimedRevision
+      ) {
+        if (!existingManager) {
+          sessionStateManager.removeSession(sessionId);
+        } else if (existingLoadState === SessionLoadState.NotLoaded) {
+          sessionStateManager.markSessionNotLoaded(sessionId);
+        }
+      }
+      throw error;
+    }
     if (missionId) {
       this.missionStateManager.associateSessionWithMission(
         result.sessionId,
@@ -3180,25 +3538,28 @@ export class TuiDaemonAdapter {
   /**
    * Send a user message to the TUI session with full options (images, files, etc.).
    * Only explicit submissions carry a source; shared automated callers omit it.
+   * A `beforeDispatch` that returns false withdraws the message and rejects
+   * with `OperationCanceledError`; see {@link DispatchAdmission}.
    */
-  async sendTuiMessage(params: {
-    sessionId: string;
-    messageId?: string;
-    text: string;
-    content?: UserMessageContentBlock[];
-    images?: ImageAttachment[];
-    imagePaths?: string[];
-    files?: DocumentSource[];
-    requestId?: string;
-    skipAgentLoop?: boolean;
-    queuePlacement?: QueuePlacement;
-    userMessageSource?: SessionOrigin;
-    role?: MessageRole;
-    visibility?: MessageVisibility;
-    sender?: MessageSender;
-    /** Return false if the submission lost ownership before dispatch. */
-    beforeDispatch?: () => boolean;
-  }): Promise<void> {
+  async sendTuiMessage(
+    params: DispatchAdmission & {
+      sessionId: string;
+      messageId?: string;
+      text: string;
+      content?: UserMessageContentBlock[];
+      images?: ImageAttachment[];
+      imagePaths?: string[];
+      files?: DocumentSource[];
+      requestId?: string;
+      skipAgentLoop?: boolean;
+      queuePlacement?: QueuePlacement;
+      userMessageSource?: SessionOrigin;
+      role?: MessageRole;
+      visibility?: MessageVisibility;
+      sender?: MessageSender;
+      author?: MessageAuthor;
+    }
+  ): Promise<void> {
     const controller = await this.controllerForSession(
       params.sessionId,
       undefined,
@@ -3236,10 +3597,17 @@ export class TuiDaemonAdapter {
       ...(params.role && { role: params.role }),
       ...(params.visibility && { visibility: params.visibility }),
       ...(params.sender && { sender: params.sender }),
+      ...(params.author && { author: params.author }),
     };
 
-    if (params.beforeDispatch?.() === false) return;
-    if (params.requestId) {
+    if (params.beforeDispatch) {
+      await controller.addUserMessage(
+        params.sessionId,
+        addUserMessageParams,
+        params.requestId,
+        { beforeDispatch: params.beforeDispatch }
+      );
+    } else if (params.requestId) {
       await controller.addUserMessage(
         params.sessionId,
         addUserMessageParams,
@@ -3308,10 +3676,7 @@ export class TuiDaemonAdapter {
   async respondToAskUser(params: {
     requestId: string;
     sessionId: string;
-    result: {
-      cancelled?: boolean;
-      answers: Array<{ index: number; question: string; answer: string }>;
-    };
+    result: AskUserResult;
   }): Promise<void> {
     const machineId = this.getSsm().askUserRequests.getPendingAskUserRequest(
       params.requestId
@@ -3356,19 +3721,21 @@ export class TuiDaemonAdapter {
    * Propagates local UI setting changes (model, reasoning effort, interaction mode,
    * autonomy level, spec mode settings, tags) to the daemon so subsequent messages use them.
    */
-  async updateSessionSettings(params: {
-    sessionId: string;
-    modelId?: string;
-    reasoningEffort?: ReasoningEffort;
-    interactionMode?: DroidInteractionMode;
-    autonomyLevel?: AutonomyLevel;
-    specModeModelId?: string | null;
-    specModeReasoningEffort?: ReasoningEffort | null;
-    missionSettings?: MissionModelSettings;
-    tags?: import('@factory/droid-sdk-core/protocol/session').SessionTag[];
-    enabledToolIds?: string[];
-    compactionThresholdCheckEnabled?: boolean;
-  }): Promise<void> {
+  async updateSessionSettings(
+    params: {
+      sessionId: string;
+      modelId?: string;
+      reasoningEffort?: ReasoningEffort;
+      interactionMode?: DroidInteractionMode;
+      autonomyLevel?: AutonomyLevel;
+      specModeModelId?: string | null;
+      specModeReasoningEffort?: ReasoningEffort | null;
+      missionSettings?: MissionModelSettings;
+      enabledToolIds?: string[];
+      compactionThresholdCheckEnabled?: boolean;
+      fusion?: boolean;
+    } & SessionTagsUpdate
+  ): Promise<void> {
     const controller = await this.controllerForSession(
       params.sessionId,
       undefined,
@@ -3425,7 +3792,12 @@ export class TuiDaemonAdapter {
   ): Promise<void> {
     const settingsService = getSettingsService();
 
-    if (params.modelId !== undefined) {
+    if (params.fusion) {
+      settingsService.setFusionAsDefault({
+        origin: SettingsModelChangeOrigin.DefaultSettings,
+        reasoningEffort: params.reasoningEffort,
+      });
+    } else if (params.modelId !== undefined) {
       settingsService.setModel(params.modelId, {
         reasoningEffort: params.reasoningEffort,
         origin: SettingsModelChangeOrigin.DefaultSettings,
@@ -3440,14 +3812,19 @@ export class TuiDaemonAdapter {
       params.interactionMode !== undefined ||
       params.autonomyLevel !== undefined
     ) {
+      // Uncapped: the half this change leaves alone is saved as the user set
+      // it, and readers cap it to the org maximum.
       const { interactionMode, autonomyLevel } =
-        resolveInteractionSettingsWithLegacyFallback({
-          interactionMode:
-            params.interactionMode ?? settingsService.getInteractionMode(),
-          autonomyLevel:
-            params.autonomyLevel ?? settingsService.getAutonomyLevel(),
-          autonomyMode: settingsService.getAutonomyMode(),
-        });
+        resolveInteractionSettingsWithLegacyFallback(
+          {
+            interactionMode:
+              params.interactionMode ?? settingsService.getInteractionMode(),
+            autonomyLevel:
+              params.autonomyLevel ?? settingsService.getAutonomyLevel(),
+            autonomyMode: settingsService.getAutonomyMode(),
+          },
+          undefined
+        );
       settingsService.setInteractionSettings(
         interactionMode ?? DroidInteractionMode.Auto,
         autonomyLevel ?? AutonomyLevel.Off
@@ -3578,6 +3955,42 @@ export class TuiDaemonAdapter {
     return result;
   }
 
+  /**
+   * Whether the droid that forks this session for a side chat refuses writes
+   * there. The local daemon runs this binary, so only a session on another
+   * machine's daemon, which can be older, depends on that daemon's report.
+   */
+  supportsReadOnlySideChats(sessionId: string): boolean {
+    const machineId = this.getRemoteDroidMachineId(sessionId);
+    if (!machineId) return true;
+    let controller: DaemonSessionController | null;
+    try {
+      controller = this.getDelegatedController(sessionId, machineId);
+    } catch {
+      // Its machine is disconnected, so nothing reports the capability.
+      return false;
+    }
+    return (
+      controller === null ||
+      controller.getMachineInfo()?.supportsReadOnlySideChats === true
+    );
+  }
+
+  /**
+   * The shell a session's Execute commands run in, which decides which of
+   * them draw as searches. A session on another machine runs in that
+   * machine's shell, read from its last report so a dropped connection keeps
+   * it; a machine that never reported its platform reads as POSIX.
+   */
+  getShellSearchDialect(sessionId: string): ShellSearchDialect {
+    const machineId = this.findRemoteMachineId(sessionId);
+    if (!machineId) return getExecuteShellSearchDialect();
+    return getShellSearchDialectForPlatform(
+      this.delegatedConnectionManager?.getLastKnownMachineInfo(machineId)
+        ?.platform
+    );
+  }
+
   async forkSession(
     sessionId: string,
     options?: Parameters<DaemonSessionController['forkSession']>[1]
@@ -3612,6 +4025,20 @@ export class TuiDaemonAdapter {
   }
 
   /**
+   * A page of a loaded session's history older than `cursor`, from its
+   * owning daemon, projected as its load's pages are.
+   */
+  async getOlderMessagesPage(
+    params: Parameters<DaemonSessionController['getOlderMessagesPage']>[0]
+  ): ReturnType<DaemonSessionController['getOlderMessagesPage']> {
+    const controller = await this.controllerForSession(
+      params.sessionId,
+      this.findRemoteMachineId(params.sessionId)
+    );
+    return await controller.getOlderMessagesPage(params);
+  }
+
+  /**
    * Get the underlying DaemonSessionController for direct event subscription.
    * Returns null if not connected.
    */
@@ -3625,6 +4052,11 @@ export class TuiDaemonAdapter {
    */
   getSessionStateManager(): MultiSessionStateManager {
     return this.getSsm();
+  }
+
+  /** Shared with every remote controller, which feed the same manager. */
+  getActivityStore(): ActivityStore {
+    return this.getSsm().getActivityStore();
   }
 
   getMissionStateManager(): MultiMissionStateManager {
@@ -3658,6 +4090,19 @@ export class TuiDaemonAdapter {
    */
   reachesHostingDaemon(): boolean {
     return this.transportMode !== 'parent';
+  }
+
+  /**
+   * Whether the daemon that hosts this session for the adapter is a core in
+   * this process: its own, or the one an agent this process hosts is bound
+   * to. Either ends with the process. The daemon that spawned an IPC child,
+   * and another machine's, outlive it.
+   */
+  hostsInThisProcess(sessionId: string): boolean {
+    return (
+      this.transportMode !== 'ipc-child' &&
+      !this.getRemoteDroidMachineId(sessionId)
+    );
   }
 
   /**
@@ -3795,6 +4240,21 @@ export class TuiDaemonAdapter {
   }
 
   /**
+   * Tells the mission's orchestrator, on its machine, a person's title for one
+   * of its agents. `machineId` routes to the orchestrator's machine.
+   */
+  async recordMissionAgentTitle(
+    params: { missionId: string; agentSessionId: string; title: string },
+    machineId?: string
+  ): Promise<{ recorded: boolean }> {
+    const controller = await this.controllerForSession(
+      params.missionId,
+      machineId
+    );
+    return await controller.recordMissionAgentTitle(params);
+  }
+
+  /**
    * Fetch the /context window usage breakdown for a session via the daemon.
    * The same RPC the web/desktop clients use, so the TUI and remote surfaces
    * share one path through the daemon's JSON-RPC layer.
@@ -3822,6 +4282,30 @@ export class TuiDaemonAdapter {
   ): Promise<string[]> {
     const controller = await this.controllerForSession(sessionId);
     return controller.searchFiles(sessionId, options);
+  }
+
+  /**
+   * Reads a file, as base64, on the machine that runs a remote session. Never
+   * falls back to the local daemon, which would read this machine's disk.
+   * `timeoutMs` bounds the whole call.
+   */
+  async readRemoteSessionFile(
+    sessionId: string,
+    machineId: string,
+    filePath: string,
+    timeoutMs: number
+  ) {
+    const controller = this.getDelegatedController(sessionId, machineId);
+    if (!controller) {
+      throw new MetaError('Remote session machine is not connected', {
+        sessionId,
+        machineId,
+      });
+    }
+    return controller.getWorkspaceFileContent(
+      { sessionId, filePath, encoding: 'base64' },
+      { timeout: timeoutMs }
+    );
   }
 
   async listSkills(
@@ -4058,31 +4542,32 @@ export class TuiDaemonAdapter {
     return controller.clearMcpAuth({ sessionId, serverName });
   }
 
-  async submitMcpAuthCode(
-    sessionId: string,
-    serverName: string,
-    code: string,
-    state: string
-  ): Promise<{ success: boolean }> {
-    const controller = await this.controllerForSession(sessionId);
-    return controller.submitMcpAuthCode({ sessionId, serverName, code, state });
+  async submitMcpAuthCode({
+    machineId,
+    ...params
+  }: DaemonSubmitMcpAuthCodeRequest['params'] & {
+    machineId?: string;
+  }): Promise<{ success: boolean }> {
+    const controller = await this.controllerForSession(
+      params.sessionId,
+      machineId,
+      true
+    );
+    return controller.submitMcpAuthCode(params);
   }
 
-  async submitMcpAuthError(
-    sessionId: string,
-    serverName: string,
-    error: string,
-    state: string,
-    errorDescription?: string
-  ): Promise<{ success: boolean }> {
-    const controller = await this.controllerForSession(sessionId);
-    return controller.submitMcpAuthError({
-      sessionId,
-      serverName,
-      error,
-      errorDescription,
-      state,
-    });
+  async submitMcpAuthError({
+    machineId,
+    ...params
+  }: DaemonSubmitMcpAuthErrorRequest['params'] & {
+    machineId?: string;
+  }): Promise<{ success: boolean }> {
+    const controller = await this.controllerForSession(
+      params.sessionId,
+      machineId,
+      true
+    );
+    return controller.submitMcpAuthError(params);
   }
 }
 
@@ -4107,8 +4592,52 @@ const asyncTaskDaemonAdapterDescriptor = createAgentServiceDescriptor({
 // coordinator's hook-chain safety net fires.
 const ADAPTER_SHUTDOWN_HOOK_TIMEOUT_MS = 6_000;
 
+/** The adapter `getTuiDaemonAdapter` would return, if it already exists. */
+function findTuiDaemonAdapter(): TuiDaemonAdapter | null {
+  const scope = getAgentRuntimeScope();
+  if (scope?.daemonConnection) {
+    return scope.findService(asyncTaskDaemonAdapterDescriptor) ?? null;
+  }
+  return singletonInstance;
+}
+
+function findLocalHookDisplayStore(sessionId: string) {
+  return findTuiDaemonAdapter()
+    ?.getSessionStateManager()
+    .getSessionManager(sessionId)
+    ?.getStore();
+}
+
+/**
+ * Whether this agent reaches a daemon that hosts it, rather than a daemon
+ * core this process embeds for itself. Only a hosting daemon's session
+ * registry outlives this agent, so only its membership can prove that a
+ * recorded child session exited. Answered from what decides the transport of
+ * the adapter `getTuiDaemonAdapter` returns here, so asking makes no adapter.
+ * A scope still awaiting its daemon connection is one a daemon core hosts.
+ */
+export function agentReachesHostingDaemon(): boolean {
+  const scope = getAgentRuntimeScope();
+  return (
+    daemonTransportMode(
+      scope?.daemonConnection !== undefined ||
+        scope?.awaitsDaemonConnection === true
+    ) !== 'parent'
+  );
+}
+
 export function getTuiDaemonAdapter(): TuiDaemonAdapter {
-  if (getAgentRuntimeScope()?.daemonConnection) {
+  // Every adapter is created through this function, so hook dispatch can read
+  // display stores from the first adapter on, and never makes one itself.
+  setLocalHookDisplayStoreLookup(findLocalHookDisplayStore);
+  const scope = getAgentRuntimeScope();
+  // A runtime built ahead of its session has no link yet; falling through to
+  // the process-wide adapter would stand up a parent-mode daemon core inside
+  // the daemon and attribute the work to nobody.
+  if (scope?.awaitsDaemonConnection) {
+    throw new MetaError('Async-task daemon connection is not bound yet');
+  }
+  if (scope?.daemonConnection) {
     const scoped = getAgentScopedService(asyncTaskDaemonAdapterDescriptor);
     if (scoped) {
       return scoped;
@@ -4121,7 +4650,7 @@ export function getTuiDaemonAdapter(): TuiDaemonAdapter {
       getShutdownCoordinator().registerHook(
         'tui-daemon-adapter-disconnect',
         async () => {
-          await singletonInstance?.close();
+          await singletonInstance?.closeOnExit();
         },
         {
           priority: SHUTDOWN_HOOK_PRIORITY.Default,
@@ -4142,6 +4671,10 @@ export async function rotateTuiDaemonAuthenticationContext(): Promise<void> {
   // dropped as queued under another organization.
   void getCloudSyncService().flush();
   const adapter = singletonInstance;
+  // A switch holding the screen shows its session first, so the session it
+  // attaches is closed with the rest, and no render binds the next adapter's
+  // screen while the old one still switches.
+  await adapter?.screenSwitches.dispose();
   singletonInstance = null;
   if (adapter) {
     await adapter.closeActiveSessionsAndDisconnect();

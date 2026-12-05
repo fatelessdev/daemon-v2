@@ -19,7 +19,11 @@ import {
 } from '@/services/space-sync/api';
 import {
   TRANSCRIPT_PAUSE_MS,
+  TRANSCRIPT_READ_ATTEMPTS,
+  TRANSCRIPT_READ_CHUNK_BYTES,
+  TRANSCRIPT_READ_GROWTH_BYTES,
   TRANSCRIPT_STOP_RESERVE_BYTES,
+  TRANSCRIPT_SUMMARY_SAMPLE_BYTES,
   TRANSCRIPT_SYNC_EVENT_TYPE,
 } from '@/services/space-sync/constants';
 import {
@@ -41,6 +45,213 @@ function splitCompleteRecords(content: string): string[] {
   return complete ? complete.slice(0, -1).split('\n') : [];
 }
 
+/** Index of the first record to send: the last published one, resent. */
+function firstSentIndex(publishedSequence: bigint): number {
+  return publishedSequence > 0 ? Number(publishedSequence) - 1 : 0;
+}
+
+/**
+ * The complete records of a JSONL transcript file from index `from` on, in
+ * one pass over the file. Records before it are only counted by their LF
+ * bytes, never decoded or kept. Decoding each LF-terminated run of bytes on
+ * its own matches decoding the whole file: UTF-8 never uses the LF byte
+ * inside a character, so every LF is a decoder sync point and an invalid
+ * sequence, decoded as U+FFFD, never spans one; a resent record thus keeps
+ * its bytes. Re-reading the tail at offsets found while counting would
+ * pick up the wrong bytes whenever an earlier line is rewritten in place in
+ * between, as `rewriteSessionSummaryLine` does; `readConsistentTail` brackets
+ * this read to catch that. `first` is `from`, or the record count when the
+ * file holds fewer, so the file holds `first + records.length` records.
+ */
+async function readRecordsFrom(
+  path: string,
+  from: number,
+  sizeHint: number
+): Promise<{ first: number; records: string[] }> {
+  const handle = await fs.promises.open(path, 'r');
+  try {
+    const buffer = Buffer.alloc(
+      Math.min(
+        TRANSCRIPT_READ_CHUNK_BYTES,
+        sizeHint + TRANSCRIPT_READ_GROWTH_BYTES
+      )
+    );
+    const records: string[] = [];
+    let count = 0;
+    // Bytes of the current record read so far, copied out of the reused
+    // buffer; at end of file they are a trailing partial line.
+    let pending: Buffer[] = [];
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      // Only an empty read is end of file; a short one is not.
+      if (bytesRead === 0) break;
+      const chunk = buffer.subarray(0, bytesRead);
+      let offset = 0;
+      while (count < from) {
+        const lf = chunk.indexOf(0x0a, offset);
+        if (lf === -1) break;
+        count += 1;
+        offset = lf + 1;
+      }
+      if (count < from) continue;
+      const kept = chunk.subarray(offset);
+      const lastLf = kept.lastIndexOf(0x0a);
+      if (lastLf === -1) {
+        if (kept.length > 0) pending.push(Buffer.from(kept));
+        continue;
+      }
+      pending.push(kept.subarray(0, lastLf + 1));
+      for (const record of splitCompleteRecords(
+        Buffer.concat(pending).toString('utf8')
+      )) {
+        records.push(record);
+      }
+      pending = [];
+      const rest = kept.subarray(lastLf + 1);
+      if (rest.length > 0) pending.push(Buffer.from(rest));
+    }
+    return { first: count, records };
+  } finally {
+    await handle.close();
+  }
+}
+
+/** A transcript's first line: its bytes, and whether it is the summary row. */
+type FirstLine = { bytes: number; summary: boolean };
+
+/** Whether a complete line is the session's summary row, the row a write rewrites. */
+function isSummaryLine(line: Buffer): boolean {
+  try {
+    const parsed: unknown = JSON.parse(line.toString('utf8'));
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      Reflect.get(parsed, 'type') === 'session_start'
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A transcript's first line: the line a session rewrites in place when the
+ * title or working directory changes, under `${path}.events.lock`, a lock a
+ * reader must never take. Only its length shifts the bytes after it, so only
+ * its length is measured. The read is `readRecordsFrom`'s, not
+ * `readFirstJsonlLine`'s: that helper ends on a short read, which would let
+ * two samples of a long line disagree. Its text is read too, to tell a
+ * transcript from a legacy file whose summary sits below a preamble, since a
+ * rewrite of that later line is invisible here. A line longer than one sample
+ * is counted as the summary: a summary that long is reachable with a title
+ * and cwd, while no transcript opens with a preamble that long, so this only
+ * chooses the guarded read that the longer case needs. `undefined` while the
+ * file has no complete first line.
+ */
+async function firstLine(path: string): Promise<FirstLine | undefined> {
+  const handle = await fs.promises.open(path, 'r');
+  try {
+    const buffer = Buffer.alloc(TRANSCRIPT_SUMMARY_SAMPLE_BYTES);
+    const first = await handle.read(buffer, 0, buffer.length, null);
+    if (first.bytesRead === 0) return undefined;
+    const newline = buffer.subarray(0, first.bytesRead).indexOf(0x0a);
+    if (newline !== -1) {
+      return {
+        bytes: newline + 1,
+        summary: isSummaryLine(buffer.subarray(0, newline)),
+      };
+    }
+    let bytes = first.bytesRead;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) return undefined;
+      const end = buffer.subarray(0, bytesRead).indexOf(0x0a);
+      if (end !== -1) return { bytes: bytes + end + 1, summary: true };
+      bytes += bytesRead;
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * `read` the file at `path`, run only between two equal first-line lengths: a
+ * different length moves every byte after that line, so what the read saw is
+ * not the file's, while a length-preserving rewrite leaves every offset in
+ * place. A read that never sees one stable line is refused rather than
+ * returned, so the caller's next attempt reads again. `sampled` is a sample
+ * the caller has already taken, so it pays for one only when it needs one.
+ */
+async function readStable<T>(
+  path: string,
+  sampled: FirstLine | undefined,
+  read: (file: string) => Promise<T>
+): Promise<T> {
+  let before = sampled;
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await read(path);
+    const after = await firstLine(path);
+    if (after?.bytes === before?.bytes) return result;
+    if (attempt === TRANSCRIPT_READ_ATTEMPTS) {
+      throw new MetaError('The transcript changed while it was being read', {
+        reason: 'transcript_changed',
+      });
+    }
+    before = after;
+  }
+}
+
+/** `read` the file at `path`, run only between two equal first-line lengths. */
+export async function readWhileStable<T>(
+  path: string,
+  read: (file: string) => Promise<T>
+): Promise<T> {
+  return await readStable(path, await firstLine(path), read);
+}
+
+/**
+ * The transcript's whole record list, in one `readFile`, at `first` 0.
+ *
+ * `readFile` loops over chunks, so a rewrite landing mid-read can still tear a
+ * record here. What it cannot do is start decoding in the wrong place:
+ * `readRecordsFrom` counts the line breaks before `from` as it streams, and a
+ * rewrite of an earlier line moves every byte after it, so that count lands
+ * mid-record and the records after it are spliced from two versions. With
+ * `from` 0 there is no prefix to count. That is why a preamble file, whose
+ * rewritten row `firstLine` does not sample, takes this read: it keeps the
+ * exposure every publish had before this change instead of the tail read's.
+ */
+async function readWhole(
+  path: string
+): Promise<{ first: number; records: string[] }> {
+  const file = await fs.promises.readFile(path);
+  return { first: 0, records: splitCompleteRecords(file.toString('utf8')) };
+}
+
+/**
+ * The transcript's records from `from` on.
+ *
+ * The tail read is sound only while the row a write rewrites is the row
+ * `firstLine` samples. That holds for every transcript this CLI writes, whose
+ * summary is line 1, and there the read runs between two equal lengths. A
+ * legacy file keeps its summary below a preamble (`allowPreamble`), and its
+ * summary line, not line 1, is what a write replaces; sampling line 1 cannot
+ * see that, so the tail read of such a file stitches two versions of it. Those
+ * files keep the read every publish made before this change, `readWhole`,
+ * which is one `readFile` of the file: it leaves that shape's exposure as it
+ * was instead of making it worse.
+ */
+async function readConsistentTail(
+  path: string,
+  from: number,
+  sizeHint: number
+): Promise<{ first: number; records: string[] }> {
+  const sampled = await firstLine(path);
+  if (sampled && !sampled.summary) return await readWhole(path);
+  return await readStable(path, sampled, (stablePath) =>
+    readRecordsFrom(stablePath, from, sizeHint)
+  );
+}
+
 function recordBytes(record: string): number {
   return Buffer.byteLength(`${record}\n`, 'utf8');
 }
@@ -49,23 +260,27 @@ function recordBytes(record: string): number {
  * Splits records into append batches that start at the last published
  * record. Resending that record makes the server verify that the local prefix
  * still matches before accepting new records. Record N is sequence N.
- * `prepare` runs only on records that are sent.
+ * `records` holds the transcript's records from index `first` on, so the
+ * transcript holds `first + records.length` records. `prepare` runs only on
+ * records that are sent.
  */
 function planRecordBatches(
   records: readonly string[],
+  first: number,
   publishedSequence: bigint,
   prepare: (record: string, sequence: number) => string
 ): TranscriptBatch[] {
-  if (BigInt(records.length) < publishedSequence) {
+  const count = first + records.length;
+  if (BigInt(count) < publishedSequence) {
     throw new MetaError(
-      `The local transcript has ${records.length} records, but ${publishedSequence} are already published`,
+      `The local transcript has ${count} records, but ${publishedSequence} are already published`,
       { reason: 'local_transcript_behind' }
     );
   }
-  if (BigInt(records.length) === publishedSequence) return [];
+  if (BigInt(count) === publishedSequence) return [];
 
   const batches: TranscriptBatch[] = [];
-  let batchStart = publishedSequence > 0 ? Number(publishedSequence) - 1 : 0;
+  let batchStart = firstSentIndex(publishedSequence);
   let batchRecords: string[] = [];
   let batchBytes = 0;
   const flush = () => {
@@ -78,8 +293,8 @@ function planRecordBatches(
     batchRecords = [];
     batchBytes = 0;
   };
-  for (let index = batchStart; index < records.length; index += 1) {
-    const record = prepare(records[index] ?? '', index + 1);
+  for (let index = batchStart; index < count; index += 1) {
+    const record = prepare(records[index - first] ?? '', index + 1);
     const size = recordBytes(record);
     if (
       batchRecords.length === CONTEXT_SESSION_BATCH_MAX_RECORDS ||
@@ -121,6 +336,7 @@ export function planTranscriptBatches(
 ): TranscriptBatch[] {
   return planRecordBatches(
     splitCompleteRecords(content),
+    0,
     publishedSequence,
     rejectInvalidRecord
   );
@@ -171,16 +387,20 @@ function publishableDroidRecord(record: string, sequence: number): string {
   });
 }
 
-/** Bytes the server holds for records `from` + 1 through `to`, as they are published. */
+/**
+ * Bytes the server holds for records `from` + 1 through `to`, as they are
+ * published. `records` holds the transcript's records from index `first` on.
+ */
 function publishedBytes(
   records: readonly string[],
+  first: number,
   from: number,
   to: number
 ): number {
   let bytes = 0;
   for (let index = from; index < to; index += 1) {
     bytes += recordBytes(
-      publishableDroidRecord(records[index] ?? '', index + 1)
+      publishableDroidRecord(records[index - first] ?? '', index + 1)
     );
   }
   return bytes;
@@ -192,7 +412,7 @@ function transcriptSyncNote(
   time: string
 ): string {
   if (reason === TranscriptSyncReason.SizeLimit) {
-    return `This transcript reached the shared folder's size limit at ${time} and stops updating here.`;
+    return `This transcript reached the Shared File Space's size limit at ${time} and stops updating here.`;
   }
   return state === TranscriptSyncState.Resumed
     ? `Cloud Sync was turned back on at ${time}; this transcript updates again, including what was written while it was off.`
@@ -221,9 +441,9 @@ export function createTranscriptSyncRecord(
 }
 
 /**
- * How many records the transcript has through its last `paused` line, or 0
- * when its latest `transcript_sync` line is not one. Lines before a paused
- * line were written while Cloud Sync was on.
+ * How many of `records` come through the last `paused` line among them, or 0
+ * when the latest `transcript_sync` line among them is not one. Lines before
+ * a paused line were written while Cloud Sync was on.
  */
 function recordsThroughLastPause(records: readonly string[]): number {
   for (let index = records.length - 1; index >= 0; index -= 1) {
@@ -443,16 +663,22 @@ export class TranscriptPublisher {
         (await this.ensureRegistered(sessionId, transcript.parentSessionId));
       if (publishedSequence === undefined)
         return TranscriptPublishResult.WaitingForParent;
-      const file = await fs.promises.readFile(transcript.path);
-      // Invalid UTF-8 decodes to U+FFFD, which keeps the output deterministic.
-      const content = file
-        .subarray(0, file.lastIndexOf(0x0a) + 1)
-        .toString('utf8');
-      let records = splitCompleteRecords(content);
       const start = Number(publishedSequence);
+      // Summing the bytes the server holds needs every record, but only on
+      // the first publish in this process. After it, the records before the
+      // last published one, which is resent, are only counted.
+      const read = await readConsistentTail(
+        transcript.path,
+        known?.bytes === undefined ? 0 : firstSentIndex(publishedSequence),
+        stat.size
+      );
+      const { first } = read;
+      let { records } = read;
       if (throughLastPause) {
+        // A transcript_sync line before the records read precedes the last
+        // published record, so it leaves nothing new to publish either way.
         records = records.slice(0, recordsThroughLastPause(records));
-        if (records.length <= start) {
+        if (first + records.length <= start) {
           this.published.set(sessionId, {
             size: stat.size,
             mtimeMs: stat.mtimeMs,
@@ -465,19 +691,21 @@ export class TranscriptPublisher {
       }
       const heldBytes =
         known?.bytes ??
-        (records.length >= start ? publishedBytes(records, 0, start) : 0);
+        (first + records.length >= start
+          ? publishedBytes(records, first, 0, start)
+          : 0);
       // The copy ends with a line saying it stopped, in room kept for it,
       // before the server would refuse the next record for good.
       let room =
         this.maxSessionBytes - TRANSCRIPT_STOP_RESERVE_BYTES - heldBytes;
       let reachesLimit = false;
-      for (let index = start; index < records.length; index += 1) {
+      for (let index = start; index < first + records.length; index += 1) {
         const size = recordBytes(
-          publishableDroidRecord(records[index] ?? '', index + 1)
+          publishableDroidRecord(records[index - first] ?? '', index + 1)
         );
         if (size > room) {
           records = [
-            ...records.slice(0, index),
+            ...records.slice(0, index - first),
             createTranscriptSyncRecord(
               TranscriptSyncState.Stopped,
               TranscriptSyncReason.SizeLimit
@@ -490,6 +718,7 @@ export class TranscriptPublisher {
       }
       const batches = planRecordBatches(
         records,
+        first,
         publishedSequence,
         publishableDroidRecord
       );
@@ -503,7 +732,7 @@ export class TranscriptPublisher {
         sent += 1;
       }
       const bytes =
-        heldBytes + publishedBytes(records, start, Number(lastSequence));
+        heldBytes + publishedBytes(records, first, start, Number(lastSequence));
       if (reachesLimit && sent === batches.length) {
         this.stop(
           sessionId,

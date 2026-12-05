@@ -1,13 +1,56 @@
+import { OperationCanceledError } from '@factory/daemon-sdk';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException } from '@factory/logging';
 
 import { StartNewSessionOptions } from '@/commands/_helpers/types';
-import { CommandResult } from '@/commands/types';
+import { CommandContext, CommandResult } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { getPrService } from '@/services/PrService';
 import { getSessionService } from '@/services/SessionService';
-import { clearTerminal } from '@/utils/clearTerminal';
+
+/**
+ * What /new, /clear and a /logout that stays signed in tell the user about
+ * the session they start. The part of `run` handed to `showProgress` runs
+ * under the "Starting new session..." banner. Whatever `run` throws is
+ * logged, unless it is a cancellation, and told to the user once.
+ */
+export async function withSessionStartFeedback(
+  context: Pick<
+    CommandContext,
+    'addEphemeralSystemMessage' | 'setIsStartingNewSession'
+  >,
+  commandName: string,
+  run: (
+    showProgress: <T>(start: () => Promise<T>) => Promise<T>
+  ) => Promise<void>
+): Promise<void> {
+  try {
+    await run(async (start) => {
+      context.setIsStartingNewSession?.(true);
+      try {
+        return await start();
+      } finally {
+        context.setIsStartingNewSession?.(false);
+      }
+    });
+  } catch (error) {
+    // A cancellation is not a fault: a TUI that is going away cancels the
+    // start.
+    if (!(error instanceof OperationCanceledError)) {
+      logException(error, 'Failed to start new session command', {
+        command: commandName,
+      });
+    }
+    context.addEphemeralSystemMessage(
+      getI18n().t('commands:slashMessages.errorCreatingSession'),
+      {
+        messageType: MessageType.SystemNotification,
+        visibility: MessageVisibility.UserOnly,
+      }
+    );
+  }
+}
 
 export async function runStartNewSessionCommand({
   context,
@@ -20,15 +63,12 @@ export async function runStartNewSessionCommand({
     addEphemeralSystemMessage,
     clearHistory,
     clearSummary,
-    clearTerminal: clearInkTerminal,
-    forceUIRefresh,
     confirmScheduledTaskLeave,
     busyInterruptConfirmed,
     createSession,
-    setIsStartingNewSession,
   } = context;
 
-  try {
+  await withSessionStartFeedback(context, commandName, async (showProgress) => {
     const scheduledTaskLeaveWarning = {
       actionKey: commandName,
       repeatInstruction: scheduledTaskLeaveRepeatInstruction,
@@ -45,14 +85,13 @@ export async function runStartNewSessionCommand({
       confirmScheduledTaskLeave &&
       !confirmScheduledTaskLeave(scheduledTaskLeaveWarning)
     ) {
-      return { handled: true };
+      return;
     }
 
     // Session-end hooks and daemon session creation can take a while; the
     // banner is the user's only signal that the command is progressing and
     // not stuck. Set after the leave-confirm so a cancel never flashes it.
-    setIsStartingNewSession?.(true);
-    try {
+    const started = await showProgress(async () => {
       if (preCreate) {
         await preCreate();
       }
@@ -63,18 +102,22 @@ export async function runStartNewSessionCommand({
       });
 
       if (createSession) {
+        const replacedSessionId = getSessionService().getCurrentSessionId();
         const newSessionId = await createSession({
           skipScheduledTaskLeaveWarning,
           scheduledTaskLeaveWarning,
           preserveSessionSettings,
+          startCause: replacedSessionId
+            ? { source: 'clear', previousSessionId: replacedSessionId }
+            : { source: 'startup' },
         });
         if (!newSessionId) {
-          return { handled: true };
+          return false;
         }
       }
-    } finally {
-      setIsStartingNewSession?.(false);
-    }
+      return true;
+    });
+    if (!started) return;
 
     void getPrService().refresh();
 
@@ -93,28 +136,7 @@ export async function runStartNewSessionCommand({
         visibility: MessageVisibility.UserOnly,
       }
     );
+  });
 
-    setTimeout(() => {
-      // Prefer the Ink-aware clear from the command context so Ink's
-      // incremental-rendering cache is invalidated before the terminal clear.
-      (clearInkTerminal ?? clearTerminal)();
-      if (forceUIRefresh) {
-        forceUIRefresh();
-      }
-    }, 50);
-
-    return { handled: true };
-  } catch (error) {
-    logException(error, 'Failed to start new session command', {
-      command: commandName,
-    });
-    addEphemeralSystemMessage(
-      getI18n().t('commands:slashMessages.errorCreatingSession'),
-      {
-        messageType: MessageType.SystemNotification,
-        visibility: MessageVisibility.UserOnly,
-      }
-    );
-    return { handled: true };
-  }
+  return { handled: true };
 }

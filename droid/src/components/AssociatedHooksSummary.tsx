@@ -1,12 +1,17 @@
 import { Box, Text } from 'ink';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { getHookHeaderWidth } from '@/components/HookCommandLine';
 import {
   countHookResults,
+  drawsHookSummary,
   formatCompactHookOutputLine,
-  shouldHideHookGroupFromChatView,
 } from '@/components/hookDisplayUtils';
-import { HOOK_HEADER_NAME } from '@/components/hooks/constants';
+import {
+  HOOK_HEADER_NAME,
+  HOOK_LEFT_MARGIN,
+  HOOK_LIST_MARGIN_LEFT,
+} from '@/components/hooks/constants';
 import { ToolHeader } from '@/components/tools/ToolHeader';
 import { HookExecutionStatus } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
@@ -15,7 +20,7 @@ import type { AssociatedHookExecution } from '@/types/types';
 
 interface AssociatedHooksSummaryProps {
   hooks: readonly AssociatedHookExecution[];
-  contentWidth?: number;
+  contentWidth: number;
 }
 
 function countByStatus(hooks: readonly AssociatedHookExecution[]): {
@@ -78,18 +83,26 @@ function getFailedOutputLines(
       continue;
     }
     for (const result of hook.hookResults ?? []) {
-      if (result.exitCode === 0) {
-        continue;
+      if (result.error) {
+        lines.push(result.error);
       }
-      const output = result.stderr.trim() || result.stdout.trim();
-      if (!output) {
-        continue;
-      }
-      lines.push(output);
     }
   }
 
   return lines;
+}
+
+/**
+ * Rows `AssociatedHooksSummary` draws for `hooks`: its summary row and a
+ * row for each failed hook's error, or none while it draws nothing.
+ */
+export function getAssociatedHooksSummaryRows(
+  hooks: readonly AssociatedHookExecution[] | undefined
+): number {
+  if (!drawsHookSummary(hooks, getSettingsService().getShowHookOutput())) {
+    return 0;
+  }
+  return 1 + getFailedOutputLines(hooks ?? []).length;
 }
 
 /**
@@ -105,13 +118,7 @@ export function AssociatedHooksSummary({
   hooks,
   contentWidth,
 }: AssociatedHooksSummaryProps) {
-  if (!hooks || hooks.length === 0) {
-    return null;
-  }
-  if (!getSettingsService().getShowHookOutput()) {
-    return null;
-  }
-  if (shouldHideHookGroupFromChatView(hooks)) {
+  if (getAssociatedHooksSummaryRows(hooks) === 0) {
     return null;
   }
 
@@ -139,9 +146,8 @@ export function AssociatedHooksSummary({
   }
 
   const failedOutputLines = getFailedOutputLines(hooks);
-  const failedOutputWidth = contentWidth
-    ? Math.max(20, contentWidth - 4)
-    : undefined;
+  const failedOutputMargin = HOOK_LEFT_MARGIN + HOOK_LIST_MARGIN_LEFT;
+  const failedOutputWidth = Math.max(0, contentWidth - failedOutputMargin);
   const headerLabel = [
     `${eventLabel}${total > 1 ? ` (${total})` : ''}`,
     countSegments.length > 0 ? `→ ${countSegments.join(', ')}` : undefined,
@@ -150,11 +156,12 @@ export function AssociatedHooksSummary({
     .join(' ');
 
   const summaryLine = (
-    <Box marginLeft={3}>
+    <Box marginLeft={HOOK_LEFT_MARGIN}>
       <ToolHeader
         toolName={HOOK_HEADER_NAME}
         headerLabel={headerLabel}
         isPending={executing > 0}
+        contentWidth={getHookHeaderWidth(contentWidth)}
         nameColor={COLORS.hookBadgeBg}
         pendingBaseColor={COLORS.hookBadgeBg}
       />
@@ -169,7 +176,7 @@ export function AssociatedHooksSummary({
     <Box flexDirection="column">
       {summaryLine}
       {failedOutputLines.map((line, index) => (
-        <Box key={`${index}-${line}`} marginLeft={4}>
+        <Box key={`${index}-${line}`} marginLeft={failedOutputMargin}>
           <Text color={COLORS.error}>
             {formatCompactHookOutputLine(line, failedOutputWidth)}
           </Text>

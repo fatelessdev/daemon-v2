@@ -36,36 +36,59 @@ import {
   orderSlashCommandsForMenu,
 } from '@/commands/slashCommandMenuGroups';
 import { type SlashCommandMenuGroupBlock } from '@/commands/types';
-import { filterVisibleSlashCommands } from '@/commands/visibility';
+import {
+  filterVisibleSlashCommands,
+  getTypedOutHiddenCommands,
+} from '@/commands/visibility';
 import { ChatFileSuggestions } from '@/components/chat/chat-file-suggestions';
 import { CommandSuggestions } from '@/components/chat/CommandSuggestions';
-import { DEFAULTS, TEXT_RANGES_PROP_TYPE } from '@/components/chat/constants';
+import { DEFAULTS, PROMPT_TOKENS_PROP_TYPE } from '@/components/chat/constants';
+import { PromptTokenKind } from '@/components/chat/enums';
 import { ImageAttachment } from '@/components/chat/ImageAttachment';
 import {
-  clipTextRanges,
+  clipPromptTokens,
+  findPromptTokens,
   HighlightedText,
-  sameTextRanges,
-} from '@/components/chat/skillTokenHighlight';
+  promptTokenStyle,
+  samePromptTokens,
+} from '@/components/chat/promptTokenHighlight';
 import { COLORS } from '@/components/chat/themedColors';
 import {
   ChatInputProps,
   FileSuggestion,
   ChatInputApi,
-  type TextRange,
+  type PromptToken,
 } from '@/components/chat/types';
 import {
   measureRenderedInputRegion,
   resolveChatInputMaxVisibleRows,
   resolveInputFrameLayout,
 } from '@/components/chat/viewportBudget';
-import { toDisplayColumn } from '@/components/common/inputLayout';
+import {
+  toBufferColumn,
+  toDisplayColumn,
+} from '@/components/common/inputLayout';
+import type { MouseTargetPoint } from '@/components/common/types';
+import { useMouseTarget } from '@/components/common/useMouseTarget';
 import { SelectableList } from '@/components/SelectableList';
 import type { SelectableListItem } from '@/components/types';
 // Keyboard-handling hook
 import { useKeypressProvider } from '@/contexts/KeypressProvider';
 import { getEnv, getRuntimeAuthConfig } from '@/environment';
 import { useFeatureFlagValue } from '@/feature-flags/hooks';
-import type { ChatKeyboardSuggestionSelection } from '@/hooks/types';
+import {
+  condenseComposerPastes,
+  expandComposerPastes,
+  selectComposerBashMode,
+  selectComposerPastes,
+  toDraftRange,
+  useComposerDraftField,
+  useComposerStore,
+} from '@/hooks/composerStore';
+import type {
+  ChatKeyboardSuggestionSelection,
+  SentComposerText,
+} from '@/hooks/types';
 import { useChatKeyboardInput } from '@/hooks/useChatKeyboardInput';
 import { useImageAttachments } from '@/hooks/useImageAttachments';
 import { useMountEffect } from '@/hooks/useMountEffect';
@@ -85,11 +108,14 @@ import {
 } from '@/utils/chatDraftAttachments';
 import {
   extractSlashCommandToken,
-  findSkillTokens,
   getSkillNames,
   matchSlashCommandToken,
 } from '@/utils/commandMatching';
-import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
+import {
+  expandTabStops,
+  displayWidth as getDisplayWidth,
+  RowCutter,
+} from '@/utils/displayWidth';
 import {
   getQueryLengthBucket,
   getResultCountBucket,
@@ -114,10 +140,6 @@ const PROMPT_SYMBOLS = {
 
 const BELOW_INPUT_HINT_SEPARATOR = ' · ';
 
-const isWindows = isWindowsLike();
-
-const inputFrameLayout = resolveInputFrameLayout(isWindows);
-
 const LINE_COLORS = {
   prompt: {
     normal: COLORS.primary,
@@ -128,6 +150,30 @@ const LINE_COLORS = {
     muted: COLORS.text.muted,
   },
 } as const;
+
+/**
+ * Whether submission reads a draft for @ tags: a prompt, or a command that
+ * turns its text into one (a skill, a custom command, `/loop <prompt>`). A
+ * shell command, and any other command, gets its text as typed. Read from
+ * the sent text, since a collapsed paste can hold the command; the scanned
+ * text reads as a command exactly when the sent text does, and only a
+ * command's lookup needs the whole sent text (a long one names no command).
+ */
+function draftReadsTags(
+  scanned: SentComposerText,
+  pastes: ReadonlyMap<string, string>,
+  isBashMode: boolean
+): boolean {
+  if (isBashMode) return false;
+  if (!isSlashCommandInput(scanned.text)) return true;
+  const commandText = expandComposerPastes(scanned.draft, pastes)
+    .text.trim()
+    .slice(1);
+  return (
+    !commandRegistry.getCommand(commandText) ||
+    commandRegistry.hasDeferredPromptResolver(commandText)
+  );
+}
 
 function renderableText(text: string): string {
   return sanitizeTerminalDisplayText(text, { stripSgr: true });
@@ -289,11 +335,27 @@ export function resolveChatInputDisplayPlaceholder({
   return placeholder || randomPlaceholder || '';
 }
 
+const ignorePress = () => {};
+
+/** The prompt before an input's first row; Windows names the mode ahead of it. */
+function getFirstLinePromptSymbol(
+  isBashMode: boolean,
+  isBashExecuting: boolean,
+  hasWindowsModeLabel: boolean
+): string {
+  // Behind a Windows mode label, the label's `>` stands in for the shell's.
+  if (hasWindowsModeLabel) return PROMPT_SYMBOLS.spec;
+  if (isBashMode) {
+    return isBashExecuting ? PROMPT_SYMBOLS.executing : PROMPT_SYMBOLS.bash;
+  }
+  return PROMPT_SYMBOLS.normal;
+}
+
 // Optimized cursor line component to minimize DOM operations
 function CursorLineComponent({
   text,
   cursorCol,
-  skillRanges,
+  tokens,
   color,
   dim,
   isTerminalFocused,
@@ -301,7 +363,7 @@ function CursorLineComponent({
 }: {
   text: string;
   cursorCol: number;
-  skillRanges: readonly TextRange[];
+  tokens: readonly PromptToken[];
   color?: string;
   dim?: boolean;
   isTerminalFocused?: boolean;
@@ -312,7 +374,7 @@ function CursorLineComponent({
     return (
       <HighlightedText
         text={text}
-        ranges={skillRanges}
+        tokens={tokens}
         color={color}
         dim={dim || isFocused === false}
         formatSegment={renderableText}
@@ -321,7 +383,7 @@ function CursorLineComponent({
   }
 
   const atCursor = text.charAt(cursorCol) || ' ';
-  const isCursorOnSkill = skillRanges.some(
+  const cursorToken = tokens.find(
     ({ start, end }) => cursorCol >= start && cursorCol < end
   );
 
@@ -329,17 +391,20 @@ function CursorLineComponent({
     <>
       <HighlightedText
         text={text.substring(0, cursorCol)}
-        ranges={clipTextRanges(skillRanges, 0, cursorCol)}
+        tokens={clipPromptTokens(tokens, 0, cursorCol)}
         color={color}
         dim={dim}
         formatSegment={renderableText}
       />
-      <Text inverse color={isCursorOnSkill ? COLORS.primary : undefined}>
+      <Text
+        inverse
+        color={cursorToken && promptTokenStyle(cursorToken.kind).color}
+      >
         {renderableText(atCursor) || ' '}
       </Text>
       <HighlightedText
         text={text.substring(cursorCol + 1)}
-        ranges={clipTextRanges(skillRanges, cursorCol + 1, text.length)}
+        tokens={clipPromptTokens(tokens, cursorCol + 1, text.length)}
         color={color}
         dim={dim}
         formatSegment={renderableText}
@@ -351,7 +416,7 @@ function CursorLineComponent({
 CursorLineComponent.propTypes = {
   text: PropTypes.string.isRequired,
   cursorCol: PropTypes.number.isRequired,
-  skillRanges: TEXT_RANGES_PROP_TYPE,
+  tokens: PROMPT_TOKENS_PROP_TYPE,
   color: PropTypes.string,
   dim: PropTypes.bool,
   isTerminalFocused: PropTypes.bool,
@@ -365,8 +430,8 @@ interface InputLineProps {
   index: number;
   isCurrentLine: boolean;
   cursorCol: number;
-  /** Skill token spans, relative to this display line. */
-  skillRanges: readonly TextRange[];
+  /** Prompt token spans, relative to this display line. */
+  tokens: readonly PromptToken[];
   isEmpty: boolean;
   displayPlaceholder: string;
   isBashMode: boolean;
@@ -386,7 +451,7 @@ function InputLineComponent({
   index,
   isCurrentLine,
   cursorCol,
-  skillRanges,
+  tokens,
   isEmpty,
   displayPlaceholder,
   isBashMode,
@@ -399,35 +464,49 @@ function InputLineComponent({
   modePromptColor,
   commandHints,
 }: InputLineProps) {
+  const isWindows = isWindowsLike();
   const isFirstLine = index === 0;
   const commandHintText = isFirstLine
     ? commandHints?.[line.toLowerCase()]
     : undefined;
-  const lineText = isEmpty && isFirstLine ? displayPlaceholder : line;
+  const rawText = isEmpty && isFirstLine ? displayPlaceholder : line;
+  // The row draws as sibling <Text> pieces cut at the cursor and prompt
+  // tokens, and Ink expands a tab from the start of its own piece. Expanded
+  // from the row's start here, tabs land on the stops the row was measured
+  // with.
+  const lineText = expandTabStops(rawText);
+  const toShownOffset = (offset: number) =>
+    lineText === rawText
+      ? offset
+      : expandTabStops(rawText.slice(0, offset)).length;
 
   // Pre-calculate colors and symbols
   const promptColor = isBashMode
     ? LINE_COLORS.prompt.bash
     : (modePromptColor ?? LINE_COLORS.prompt.normal);
   const isPlaceholder = isEmpty && isFirstLine;
-  const lineSkillRanges = isPlaceholder ? [] : skillRanges;
+  const lineTokens = isPlaceholder
+    ? []
+    : lineText === rawText
+      ? tokens
+      : tokens.map((token) => ({
+          ...token,
+          start: toShownOffset(token.start),
+          end: toShownOffset(token.end),
+        }));
 
+  // A theme with no mode color hides the label.
+  const hasWindowsModeLabel = Boolean(modeLabel && modeFrameColor && isWindows);
   const promptSymbol = isFirstLine
-    ? isBashMode
-      ? isBashExecuting
-        ? PROMPT_SYMBOLS.executing
-        : PROMPT_SYMBOLS.bash
-      : modeLabel && isWindows
-        ? PROMPT_SYMBOLS.spec
-        : PROMPT_SYMBOLS.normal
+    ? getFirstLinePromptSymbol(isBashMode, isBashExecuting, hasWindowsModeLabel)
     : PROMPT_SYMBOLS.continuation;
 
   return (
     <Box key={stableKey} width="100%">
-      {modeLabel && modeFrameColor && isWindows && isFirstLine ? (
+      {hasWindowsModeLabel && isFirstLine ? (
         <>
           <Text color={modeFrameColor}>{modeLabel} </Text>
-          <Text color={promptColor}>&gt; </Text>
+          <Text color={promptColor}>{promptSymbol}</Text>
         </>
       ) : (
         <Text color={promptColor}>{promptSymbol}</Text>
@@ -435,7 +514,7 @@ function InputLineComponent({
       {!isCurrentLine ? (
         <HighlightedText
           text={lineText}
-          ranges={lineSkillRanges}
+          tokens={lineTokens}
           dim={isPlaceholder || !isFocused}
           formatSegment={renderableText}
         />
@@ -443,15 +522,15 @@ function InputLineComponent({
         // Optimized cursor line rendering
         <CursorLine
           text={lineText}
-          cursorCol={cursorCol}
-          skillRanges={lineSkillRanges}
+          cursorCol={toShownOffset(cursorCol)}
+          tokens={lineTokens}
           dim={isPlaceholder}
           isTerminalFocused={isTerminalFocused}
           isFocused={isFocused}
         />
       )}
       {commandHintText && isCurrentLine && (
-        <Text dimColor>{commandHintText}</Text>
+        <Text color={COLORS.text.muted}>{commandHintText}</Text>
       )}
     </Box>
   );
@@ -462,7 +541,7 @@ InputLineComponent.propTypes = {
   index: PropTypes.number.isRequired,
   isCurrentLine: PropTypes.bool.isRequired,
   cursorCol: PropTypes.number.isRequired,
-  skillRanges: TEXT_RANGES_PROP_TYPE,
+  tokens: PROMPT_TOKENS_PROP_TYPE,
   isEmpty: PropTypes.bool.isRequired,
   displayPlaceholder: PropTypes.string.isRequired,
   isBashMode: PropTypes.bool.isRequired,
@@ -482,7 +561,7 @@ const InputLine = React.memo(InputLineComponent, (prevProps, nextProps) => {
   if (!prevProps.isCurrentLine && !nextProps.isCurrentLine) {
     return (
       prevProps.line === nextProps.line &&
-      sameTextRanges(prevProps.skillRanges, nextProps.skillRanges) &&
+      samePromptTokens(prevProps.tokens, nextProps.tokens) &&
       prevProps.index === nextProps.index &&
       prevProps.isCurrentLine === nextProps.isCurrentLine &&
       prevProps.isEmpty === nextProps.isEmpty &&
@@ -514,8 +593,7 @@ export function ChatInput({
   terminalHeight,
   workingDirectory = getAgentWorkingDirectory(),
   isFocused = true,
-  onOpenHelp,
-  isBashMode = false,
+  navigation,
   isBashExecuting = false,
   isSessionRunning = false,
   isAgentActive = false,
@@ -535,18 +613,18 @@ export function ChatInput({
   initialCursorPosition,
   suggestInitialValueOnMount = false,
   onInputChange,
+  onDraftEdited,
   onCursorPositionChange,
   onWarning,
   onCopied,
   interactionMode,
   isMissionActive = false,
+  hasPendingQueuedQuestions = false,
   isMissionV2 = false,
   missionV2Kind,
   missionTitle,
   onDownArrowAtBottom,
   onUpArrowAtTop,
-  onEmptyLeft,
-  onDroidsViewShortcut,
   hiddenCommands,
   searchFiles,
   skills,
@@ -556,14 +634,26 @@ export function ChatInput({
   onQueuedMessagesReviewShortcut,
   onPullQueuedMessageShortcut,
   onCommandMenuVisibilityChange,
-  draftAttachments: controlledDraftAttachments,
-  setDraftAttachments: setControlledDraftAttachments,
-  draftPastedBlocksRef,
+  onMenuVisibilityChange,
+  composerStore,
+  promptStash,
 }: ChatInputProps) {
   const { t } = useTranslation('common');
+  const isWindows = isWindowsLike();
+  const inputFrameLayout = resolveInputFrameLayout(isWindows);
 
   // Get terminal focus state from KeypressProvider
   const { isTerminalFocused } = useKeypressProvider();
+
+  const store = useComposerStore(composerStore, () => ({
+    text: initialValue,
+    cursor: Math.max(
+      0,
+      Math.min(initialCursorPosition ?? 0, initialValue.length)
+    ),
+  }));
+  const isBashMode = useComposerDraftField(store, selectComposerBashMode);
+  const pastes = useComposerDraftField(store, selectComposerPastes);
 
   // Get random placeholder text only for the first message
   const randomPlaceholder = useRandomPlaceholder(
@@ -574,7 +664,7 @@ export function ChatInput({
   // Check feature flags for command visibility
   const isLinkWorkEnabled = useFeatureFlagValue(FactoryFeatureFlags.LinkWork);
   const isAgentEffectivenessReportFeatureEnabled = useFeatureFlagValue(
-    FactoryFeatureFlags.AgentEffectivenessReport
+    FactoryFeatureFlags.AdvancedAnalytics
   );
   const [
     isAgentEffectivenessReportVisible,
@@ -629,17 +719,24 @@ export function ChatInput({
         isAgentEffectivenessReportVisible,
         isMissionActive,
         isTokenUsageVisible: canViewTokenUsage(),
+        hasPendingQueuedQuestions,
       }).filter((command) => !hiddenCommands?.includes(command.name))
     );
   }, [
     isLinkWorkEnabled,
     isAgentEffectivenessReportVisible,
     isMissionActive,
+    hasPendingQueuedQuestions,
     commandCatalog.commands,
     hiddenCommands,
     skills,
     customCommands,
   ]);
+
+  const typedOutHiddenCommands = useMemo(
+    () => getTypedOutHiddenCommands(hiddenCommands, hasPendingQueuedQuestions),
+    [hiddenCommands, hasPendingQueuedQuestions]
+  );
 
   // Suggestions state
   const [suggestions, setSuggestionsState] = useState<FileSuggestion[]>([]);
@@ -648,24 +745,42 @@ export function ChatInput({
   const [showCommands, setShowCommandsState] = useState(false);
   const [filteredCommands, setFilteredCommandsState] =
     useState(availableCommands);
+  const [enterSelects, setEnterSelectsState] = useState(true);
+  const [isLoadingSuggestions, setIsLoadingSuggestionsState] = useState(false);
   const autocompleteStateRef = useRef({
     showSuggestions,
     showCommands,
     suggestions,
     filteredCommands,
+    enterSelects,
+    isLoadingSuggestions,
   });
   autocompleteStateRef.current = {
     showSuggestions,
     showCommands,
     suggestions,
     filteredCommands,
+    enterSelects,
+    isLoadingSuggestions,
   };
+  const onMenuVisibilityChangeRef = useRef(onMenuVisibilityChange);
+  onMenuVisibilityChangeRef.current = onMenuVisibilityChange;
+  const menuVisibleRef = useRef(false);
+  // Every menu below the input changes through here, so the host hears of
+  // each one from a single check, in the same update that draws it.
   const updateAutocompleteState = useCallback(
     (next: Partial<typeof autocompleteStateRef.current>) => {
-      autocompleteStateRef.current = {
-        ...autocompleteStateRef.current,
-        ...next,
-      };
+      const state = { ...autocompleteStateRef.current, ...next };
+      autocompleteStateRef.current = state;
+      const menuVisible =
+        state.showCommands ||
+        (state.showSuggestions
+          ? state.suggestions.length > 0
+          : state.isLoadingSuggestions);
+      if (menuVisible !== menuVisibleRef.current) {
+        menuVisibleRef.current = menuVisible;
+        onMenuVisibilityChangeRef.current?.(menuVisible);
+      }
     },
     []
   );
@@ -680,6 +795,20 @@ export function ChatInput({
     (value: boolean) => {
       updateAutocompleteState({ showSuggestions: value });
       setShowSuggestionsState(value);
+    },
+    [updateAutocompleteState]
+  );
+  const setEnterSelects = useCallback(
+    (value: boolean) => {
+      updateAutocompleteState({ enterSelects: value });
+      setEnterSelectsState(value);
+    },
+    [updateAutocompleteState]
+  );
+  const setIsLoadingSuggestions = useCallback(
+    (value: boolean) => {
+      updateAutocompleteState({ isLoadingSuggestions: value });
+      setIsLoadingSuggestionsState(value);
     },
     [updateAutocompleteState]
   );
@@ -703,6 +832,9 @@ export function ChatInput({
     () => () => {
       if (autocompleteStateRef.current.showCommands) {
         onCommandMenuVisibilityChangeRef.current?.(false);
+      }
+      if (menuVisibleRef.current) {
+        onMenuVisibilityChangeRef.current?.(false);
       }
     },
     []
@@ -728,8 +860,12 @@ export function ChatInput({
   // - loadingTimerRef: delays showing loading indicator to avoid flicker
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
   const fileSuggestionsRequestIdRef = useRef(0);
+  // The mention the open file menu, or the lookup in flight, was made for.
+  const fileLookupMentionRef = useRef<{
+    startIndex: number;
+    closedTag: boolean;
+  } | null>(null);
   const loadingTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
 
   // Also invalidates the lookup in flight, whose result would otherwise reopen
   // the menu after the cursor left the @ token and make Enter pick, not submit.
@@ -744,7 +880,7 @@ export function ChatInput({
       loadingTimerRef.current = null;
     }
     setIsLoadingSuggestions(false);
-  }, []);
+  }, [setIsLoadingSuggestions]);
 
   // Dismissing also drops the lookup in flight; hiding alone would let its
   // result reopen the menu, and Enter would pick a file instead of submitting.
@@ -765,12 +901,12 @@ export function ChatInput({
     clearDraftAttachmentsStateOnly,
     deleteDraftImageFiles,
     setDraftAttachments,
+    getDraftAttachments,
     getDraftRevision,
   } = useImageAttachments({
     currentModel,
     onWarning,
-    draftAttachments: controlledDraftAttachments,
-    setDraftAttachments: setControlledDraftAttachments,
+    composerStore: store,
   });
   const { height: observedTerminalHeight } = useTerminalDimensions();
 
@@ -806,25 +942,40 @@ export function ChatInput({
   // drafts' files: the agent keeps its own copies, and a draft the user
   // started while this submission was in flight must survive.
   const restoreRejectedDraftRef = useRef<
-    ((text: string, attachments: ChatDraftAttachments) => boolean) | undefined
+    | ((text: string, attachments: ChatDraftAttachments, id: number) => boolean)
+    | undefined
   >(undefined);
   // The draft an unconfirmed send handed back, and that send's message IDs.
   const unsentDraftRef = useRef<
-    { text: string; draftRevision: number; ids: UserMessageIds } | undefined
+    | {
+        draftId: number;
+        text: string;
+        draftRevision: number;
+        ids: UserMessageIds;
+      }
+    | undefined
   >(undefined);
   const handleSubmit = useCallback(
     async (text: string, options?: ChatSubmitOptions) => {
       if (!onSubmit) return;
 
-      const attachments = draftAttachments;
+      // Read the store, not this render's copy: keys handled before the next
+      // render may have changed the draft's attachments.
+      const attachments = getDraftAttachments();
       const hasAttachments = hasChatDraftAttachments(attachments);
       const unsent = unsentDraftRef.current;
       unsentDraftRef.current = undefined;
-      // Any edit makes this a new message, which needs its own IDs.
+      // Any edit, or another draft taking the composer, makes this a new
+      // message, which needs its own IDs.
       const unsentIds =
-        unsent?.text === text && unsent.draftRevision === getDraftRevision()
+        unsent?.draftId === store.getState().active.id &&
+        unsent.text === text &&
+        unsent.draftRevision === getDraftRevision()
           ? unsent.ids
           : undefined;
+      // A take-back for what the draft held finds it again if it comes back.
+      const submittedId = store.getState().active.id;
+      store.renew();
 
       if (hasAttachments) {
         clearDraftAttachmentsStateOnly();
@@ -834,18 +985,21 @@ export function ChatInput({
       let settled = false;
       let restored = false;
       const restoreDraft = (ids?: UserMessageIds) => {
-        // The submitted attachment files are deleted once this settles, and
-        // attachments added while the send was pending are a newer draft.
+        // The submitted attachment files are deleted once this settles.
+        // Without a shelf, attachments added while the send was pending are a
+        // newer draft the restore must not replace; with one, it parks them.
         if (
           !restored &&
           !settled &&
-          getDraftRevision() === submittedDraftRevision
+          (promptStash || getDraftRevision() === submittedDraftRevision)
         ) {
           restored =
-            restoreRejectedDraftRef.current?.(text, attachments) ?? false;
+            restoreRejectedDraftRef.current?.(text, attachments, submittedId) ??
+            false;
         }
         if (restored && ids) {
           unsentDraftRef.current = {
+            draftId: store.getState().active.id,
             text,
             draftRevision: getDraftRevision(),
             ids,
@@ -873,18 +1027,23 @@ export function ChatInput({
         if (accepted === false && restoreDraftOnRejectedSubmit) restoreDraft();
       } finally {
         settled = true;
-        if (attachments.images.length > 0 && !restored) {
-          await deleteDraftImageFiles(attachments.images);
+        if (!restored) {
+          store.retire(submittedId);
+          if (attachments.images.length > 0) {
+            await deleteDraftImageFiles(attachments.images);
+          }
         }
       }
     },
     [
       onSubmit,
-      draftAttachments,
+      getDraftAttachments,
       clearDraftAttachmentsStateOnly,
       getDraftRevision,
       deleteDraftImageFiles,
       restoreDraftOnRejectedSubmit,
+      promptStash,
+      store,
     ]
   );
 
@@ -953,8 +1112,12 @@ export function ChatInput({
     viewport,
     setInput,
     setCursorPosition,
+    getLiveDraft,
+    cancelHeldEnter,
     editorGuidance,
     focusInput,
+    resetEscapeSequence,
+    clearInput,
     vimMode,
   } = useChatKeyboardInput({
     showSuggestions,
@@ -970,11 +1133,10 @@ export function ChatInput({
     onEscape,
     onRewindShortcut,
     isFocused: isFocused && !isBashExecuting,
-    onOpenHelp,
+    navigation,
     filteredCommands,
     availableCommands,
-    hiddenCommands,
-    isBashMode,
+    hiddenCommands: typedOutHiddenCommands,
     onBashSubmit,
     onModeToggle,
     onAutonomyLevelCycle,
@@ -984,41 +1146,43 @@ export function ChatInput({
     onToggleBashMode,
     handleImagePaste,
     handleImageFilePathPaste,
-    draftAttachments,
     clearDraftAttachments,
-    draftPastedBlocksRef,
+    composerStore: store,
+    promptStash,
     onWarning,
     onCopied,
-    initialValue,
-    initialCursorPosition,
     onInputChange,
+    onDraftEdited,
     onCursorPositionChange,
     onEditorInputApplied: applyEditorInputToActiveInput,
     width,
     firstLineInset,
     onDownArrowAtBottom,
     onUpArrowAtTop,
-    onEmptyLeft,
-    onDroidsViewShortcut,
     onQueuedMessagesReviewShortcut,
     onPullQueuedMessageShortcut,
     maxVisibleRows: maxVisibleInputRows,
   });
-  restoreRejectedDraftRef.current = (text, attachments) => {
-    let restored = false;
-    setInput((current) => {
-      if (current) return current;
-      restored = true;
-      return text;
+  restoreRejectedDraftRef.current = (text, attachments, id) => {
+    if (promptStash) {
+      promptStash.handBack({ text, attachments, id });
+      return true;
+    }
+    const restored = store.restoreUnsent({
+      id,
+      text,
+      cursor: text.length,
+      pastes: new Map(),
+      attachments,
+      isBashMode: false,
     });
     if (!restored) return false;
-    setCursorPosition(text.length);
+    // A take-back that waited for this draft may have changed it.
+    const { text: restoredText, cursor } = store.getState().active;
+    onCursorPositionChange?.(cursor);
     // The submit marked this text as already reported; report it again so
     // the parent's copy of the draft is not left empty.
-    onInputChange?.(text);
-    if (hasChatDraftAttachments(attachments)) {
-      setDraftAttachments(attachments);
-    }
+    onInputChange?.(restoredText);
     return true;
   };
 
@@ -1088,14 +1252,11 @@ export function ChatInput({
         setCursorPosition(value.length);
       },
       setDraftAttachments,
-      appendInput: (text: string) => {
-        const next = input ? `${input}\n\n${text}` : text;
-        setInput(next);
-        setCursorPosition(next.length);
-      },
-      getInput: () => input,
+      getInput: () => getLiveDraft().input,
       closeSuggestions: closeAutocompleteMenus,
       focusInput,
+      resetEscapeSequence,
+      clearInput,
     };
     inputApiRef.current = api;
     return () => {
@@ -1103,20 +1264,26 @@ export function ChatInput({
     };
   }, [
     inputApiRef,
-    input,
+    getLiveDraft,
     setInput,
     setCursorPosition,
     setDraftAttachments,
     closeAutocompleteMenus,
     focusInput,
+    resetEscapeSequence,
+    clearInput,
   ]);
 
   // Handle suggestions state updates in keyboard handler
   // Implements debouncing (120ms) and stale-result protection for file suggestions
   const updateSuggestions = useCallback(
     async (newInput?: string, newCursorPosition?: number) => {
-      const textToCheck = newInput ?? input;
-      const positionToCheck = newCursorPosition ?? cursorPosition;
+      // Effects call this without arguments after a commit whose render
+      // snapshot may already trail keys handled since, so the omitted draft
+      // is the live one, never the snapshot.
+      const liveDraft = getLiveDraft();
+      const textToCheck = newInput ?? liveDraft.input;
+      const positionToCheck = newCursorPosition ?? liveDraft.cursorPosition;
 
       // Check for slash commands (optional) - these are instant (no debounce needed)
       if (!disableSlashCommands) {
@@ -1128,7 +1295,7 @@ export function ChatInput({
         // submits it instead of the nearest visible match.
         const namesHiddenCommand =
           commandToken?.kind === 'command' &&
-          (hiddenCommands?.includes(commandToken.query.toLowerCase()) ||
+          (typedOutHiddenCommands?.includes(commandToken.query.toLowerCase()) ||
             !isCliSurfaceAvailable(commandToken.query, getRuntimeAuthConfig));
         if (commandToken !== null && !namesHiddenCommand) {
           const commandQuery = commandToken.query;
@@ -1183,105 +1350,129 @@ export function ChatInput({
       setCommandMenuGroupBlock(undefined);
 
       if (!disableFileSuggestions) {
-        if (
-          ChatFileSuggestions.isInPathContext({
-            text: textToCheck,
-            cursorPosition: positionToCheck,
-          })
-        ) {
-          const extraction = ChatFileSuggestions.extractPathQuery({
-            text: textToCheck,
-            cursorPosition: positionToCheck,
-          });
-          if (extraction) {
-            // Cancel any pending debounce timer before starting a new one
-            if (debounceTimerRef.current) {
-              clearTimeout(debounceTimerRef.current);
-            }
-
-            const doFetch = () => {
-              const suggestionsStart = performance.now();
-              // Increment request ID for stale-result protection
-              const myRequestId = ++fileSuggestionsRequestIdRef.current;
-
-              // Start delayed loading indicator (200ms) to avoid flicker
-              if (loadingTimerRef.current) {
-                clearTimeout(loadingTimerRef.current);
-              }
-              loadingTimerRef.current = setTimeout(() => {
-                // Only show loading if this request is still current
-                if (myRequestId === fileSuggestionsRequestIdRef.current) {
-                  setIsLoadingSuggestions(true);
-                }
-              }, DEFAULTS.FILE_SUGGESTIONS_LOADING_DELAY_MS);
-
-              // Perform the async file suggestions fetch
-              void fileSuggestions
-                .getSuggestions(extraction.pathQuery)
-                .then((fileSuggestionsList) => {
-                  recordInputLatency(
-                    Metric.CLI_TUI_FILE_SUGGESTION_LATENCY,
-                    performance.now() - suggestionsStart,
-                    {
-                      inputKind: 'at',
-                      outcome: 'ready',
-                      queryLengthBucket: getQueryLengthBucket(
-                        extraction.pathQuery
-                      ),
-                      resultCountBucket: getResultCountBucket(
-                        fileSuggestionsList.length
-                      ),
-                    }
-                  );
-                  // Stale-result guard: only update state if this is still the latest request
-                  if (myRequestId === fileSuggestionsRequestIdRef.current) {
-                    // Clear loading state
-                    if (loadingTimerRef.current) {
-                      clearTimeout(loadingTimerRef.current);
-                      loadingTimerRef.current = null;
-                    }
-                    setIsLoadingSuggestions(false);
-
-                    setSuggestions(fileSuggestionsList);
-                    setSelectedSuggestionIndex(0);
-                    setShowSuggestions(fileSuggestionsList.length > 0);
-                  }
-                });
-            };
-
-            // Bare @ should open immediately; non-empty queries are debounced
-            // to coalesce rapid typing.
-            if (!extraction.pathQuery) {
-              doFetch();
-            } else {
-              debounceTimerRef.current = setTimeout(
-                doFetch,
-                DEFAULTS.FILE_SUGGESTIONS_DEBOUNCE_MS
-              );
-            }
-
-            return;
+        const { pastes: draftPastes, isBashMode: draftIsBashMode } =
+          store.getState().active;
+        const sent = condenseComposerPastes(textToCheck, draftPastes);
+        const readsTags = draftReadsTags(sent, draftPastes, draftIsBashMode);
+        const extraction = ChatFileSuggestions.extractPathQuery({
+          sent,
+          cursorPosition: positionToCheck,
+          readsTags,
+        });
+        if (extraction) {
+          // Whether a menu takes Enter is fixed by the mention it was fetched
+          // for, so a menu or lookup must not cross into or out of a closed
+          // quoted tag, or Enter acts for the wrong mention.
+          const previous = fileLookupMentionRef.current;
+          if (
+            previous &&
+            (previous.closedTag || extraction.closedTag) &&
+            (previous.startIndex !== extraction.startIndex ||
+              previous.closedTag !== extraction.closedTag)
+          ) {
+            cancelFileSuggestionLookup();
+            setShowSuggestions(false);
+            setSuggestions([]);
           }
+          fileLookupMentionRef.current = {
+            startIndex: extraction.startIndex,
+            closedTag: extraction.closedTag,
+          };
+
+          // Cancel any pending debounce timer before starting a new one
+          if (debounceTimerRef.current) {
+            clearTimeout(debounceTimerRef.current);
+          }
+
+          const doFetch = () => {
+            const suggestionsStart = performance.now();
+            // Increment request ID for stale-result protection
+            const myRequestId = ++fileSuggestionsRequestIdRef.current;
+
+            // Start delayed loading indicator (200ms) to avoid flicker
+            if (loadingTimerRef.current) {
+              clearTimeout(loadingTimerRef.current);
+            }
+            loadingTimerRef.current = setTimeout(() => {
+              // Only show loading if this request is still current
+              if (myRequestId === fileSuggestionsRequestIdRef.current) {
+                setIsLoadingSuggestions(true);
+              }
+            }, DEFAULTS.FILE_SUGGESTIONS_LOADING_DELAY_MS);
+
+            // Perform the async file suggestions fetch
+            void fileSuggestions
+              .getSuggestions(extraction.pathQuery, readsTags, extraction.draft)
+              .then((fileSuggestionsList) => {
+                recordInputLatency(
+                  Metric.CLI_TUI_FILE_SUGGESTION_LATENCY,
+                  performance.now() - suggestionsStart,
+                  {
+                    inputKind: 'at',
+                    outcome: 'ready',
+                    queryLengthBucket: getQueryLengthBucket(
+                      extraction.pathQuery
+                    ),
+                    resultCountBucket: getResultCountBucket(
+                      fileSuggestionsList.length
+                    ),
+                  }
+                );
+                // Stale-result guard: only update state if this is still the latest request
+                if (myRequestId === fileSuggestionsRequestIdRef.current) {
+                  if (loadingTimerRef.current) {
+                    clearTimeout(loadingTimerRef.current);
+                    loadingTimerRef.current = null;
+                  }
+
+                  // A closed quoted tag is a finished mention: Enter sends it,
+                  // as with no menu, and Tab drills into it.
+                  setEnterSelects(!extraction.closedTag);
+                  setSuggestions(fileSuggestionsList);
+                  setSelectedSuggestionIndex(0);
+                  setShowSuggestions(fileSuggestionsList.length > 0);
+                  // After the matches, so the host never hears the loading
+                  // line's rows freed just before the matches take them.
+                  setIsLoadingSuggestions(false);
+                }
+              });
+          };
+
+          // Bare @ should open immediately; non-empty queries are debounced
+          // to coalesce rapid typing.
+          if (!extraction.pathQuery) {
+            doFetch();
+          } else {
+            debounceTimerRef.current = setTimeout(
+              doFetch,
+              DEFAULTS.FILE_SUGGESTIONS_DEBOUNCE_MS
+            );
+          }
+
+          return;
         }
       }
 
       // Not in any suggestion context - clear everything
       cancelFileSuggestionLookup();
+      fileLookupMentionRef.current = null;
       setSuggestions([]);
       setShowSuggestions(false);
     },
     [
-      input,
-      cursorPosition,
+      getLiveDraft,
       fileSuggestions,
       cancelFileSuggestionLookup,
       availableCommands,
-      hiddenCommands,
+      typedOutHiddenCommands,
       commandCatalog.status,
       commandsNotice,
       disableSlashCommands,
       disableFileSuggestions,
       setShowCommands,
+      setEnterSelects,
+      setIsLoadingSuggestions,
+      store,
     ]
   );
 
@@ -1293,17 +1484,21 @@ export function ChatInput({
       cursorPosition: currentCursorPosition,
     }: ChatKeyboardSuggestionSelection) => {
       cancelFileSuggestionLookup();
+      const { pastes: draftPastes, isBashMode: draftIsBashMode } =
+        store.getState().active;
+      const sent = condenseComposerPastes(currentInput, draftPastes);
       const result = ChatFileSuggestions.completeFilePath({
-        text: currentInput,
+        sent,
         cursorPosition: currentCursorPosition,
         selectedSuggestion: suggestion,
+        readsTags: draftReadsTags(sent, draftPastes, draftIsBashMode),
       });
       setInput(result.newText);
       setCursorPosition(result.newCursorPosition);
       setShowSuggestions(false);
       setSuggestions([]);
     },
-    [setInput, setCursorPosition, cancelFileSuggestionLookup]
+    [setInput, setCursorPosition, cancelFileSuggestionLookup, store]
   );
 
   updateSuggestionsRef.current = updateSuggestions;
@@ -1322,7 +1517,12 @@ export function ChatInput({
   // here. Mount-only on purpose: a later catalog publication must not reopen a
   // menu the user has since dismissed.
   useMountEffect(() => {
-    if (!suggestInitialValueOnMount || initialValue.length === 0) return;
+    if (
+      !suggestInitialValueOnMount ||
+      store.getState().active.text.length === 0
+    ) {
+      return;
+    }
     void updateSuggestionsRef.current?.();
   });
 
@@ -1366,7 +1566,8 @@ export function ChatInput({
       '/btw ': t('chatInput.btwHint'),
       '/bug ': t('chatInput.bugHint'),
       '/rename ': t('chatInput.renameHint'),
-      '/compress ': t('chatInput.compressHint'),
+      '/compact ': t('chatInput.compactHint'),
+      '/compress ': t('chatInput.compactHint'),
       '/create-skill ': t('chatInput.createSkillHint'),
       '/cwd ': t('chatInput.cwdHint'),
       '/language ': t('chatInput.languageHint'),
@@ -1380,10 +1581,19 @@ export function ChatInput({
     () => getSkillNames(availableCommands),
     [availableCommands]
   );
-  const skillRanges = useMemo(
-    () => (isBashMode ? [] : findSkillTokens(input, skillNames)),
-    [input, isBashMode, skillNames]
-  );
+  const promptTokens = useMemo(() => {
+    if (isBashMode) return [];
+    // Found in text that reads like the text submission sends, so a quote
+    // inside a collapsed paste opens or closes a tag here too.
+    const sent = condenseComposerPastes(input, pastes);
+    const tokens = findPromptTokens(sent.text, skillNames).flatMap((token) => {
+      const shown = toDraftRange(sent, token);
+      return shown ? [{ ...token, ...shown }] : [];
+    });
+    return draftReadsTags(sent, pastes, isBashMode)
+      ? tokens
+      : tokens.filter(({ kind }) => kind !== PromptTokenKind.FileMention);
+  }, [input, isBashMode, pastes, skillNames]);
   const modeColor = isMissionV2
     ? COLORS.missionV2
     : isSpecMode
@@ -1408,7 +1618,7 @@ export function ChatInput({
   const windowsTitleLine =
     isWindows && modeLabel && composerTitle ? (
       <Box width="100%">
-        <Text color={modeColor} dimColor wrap="truncate-end">
+        <Text color={modeColor} wrap="truncate-end">
           {`${modeLabel} · ${composerTitle}`}
         </Text>
       </Box>
@@ -1430,28 +1640,70 @@ export function ChatInput({
           index,
           stableKey,
           isCurrentLine: index === cursorLine,
-          skillRanges: clipTextRanges(
-            skillRanges,
+          tokens: clipPromptTokens(
+            promptTokens,
             bufferStart,
             bufferStart + bufferText.length
-          ).map(({ start, end }) => ({
-            start: toDisplayColumn(line, bufferText, start),
-            end: toDisplayColumn(line, bufferText, end),
+          ).map((token) => ({
+            ...token,
+            start: toDisplayColumn(line, bufferText, token.start),
+            end: toDisplayColumn(line, bufferText, token.end),
           })),
         };
       }),
-    [displayLines, lineMapping, cursorLine, viewport.hiddenAbove, skillRanges]
+    [displayLines, lineMapping, cursorLine, viewport.hiddenAbove, promptTokens]
+  );
+
+  // A click on a row of the draft puts the cursor on the clicked cell, or
+  // at the row's end past its text. The press still starts a selection.
+  const placeCursorAt = ({ column, row }: MouseTargetPoint) => {
+    const index =
+      row - (windowsTitleLine ? 1 : 0) - (viewport.hiddenAbove > 0 ? 1 : 0);
+    const line = displayLines[index];
+    const lineMap = lineMapping[index];
+    if (line === undefined || lineMap === undefined) return;
+    // Mirrors the label InputLine draws: only on the buffer's first row.
+    const hasWindowsModeLabel =
+      Boolean(modeLabel && modeColor && isWindows) &&
+      viewport.hiddenAbove === 0;
+    const promptWidth =
+      index === 0
+        ? getDisplayWidth(
+            getFirstLinePromptSymbol(
+              isBashMode,
+              isBashExecuting,
+              hasWindowsModeLabel
+            )
+          ) + (hasWindowsModeLabel ? firstLineInset : 0)
+        : PROMPT_SYMBOLS.continuation.length;
+    // `goesOn` keeps a character wider than the clicked width out of the
+    // cut, so a click on the right half of a row's first wide character
+    // lands before it, as it does for later wide characters.
+    const target = column - promptWidth;
+    const cutter = new RowCutter(line);
+    if (target > 0) cutter.cut(target, true);
+    const position =
+      lineMap.bufferStart +
+      toBufferColumn(line, lineMap.bufferText, cutter.end);
+    cancelHeldEnter();
+    setCursorPosition(position);
+    void updateSuggestionsRef.current?.(getLiveDraft().input, position);
+  };
+  // Registered even when it can't take the cursor, so a click on the draft
+  // is never taken for a click on a link typed in it.
+  const inputTargetRef = useMouseTarget(
+    isFocused && !isBashExecuting ? placeCursorAt : ignorePress
   );
 
   const inputLines = linesWithKeys.map(
-    ({ line, index, stableKey, isCurrentLine, skillRanges: lineRanges }) => (
+    ({ line, index, stableKey, isCurrentLine, tokens: lineTokens }) => (
       <InputLine
         key={stableKey}
         line={line}
         index={index}
         isCurrentLine={isCurrentLine}
         cursorCol={cursorCol}
-        skillRanges={lineRanges}
+        tokens={lineTokens}
         isEmpty={isEmpty}
         displayPlaceholder={displayPlaceholder}
         isBashMode={isBashMode}
@@ -1470,7 +1722,7 @@ export function ChatInput({
   const topViewportIndicatorLine = viewport.isViewported ? (
     <Box key="input-viewport-hidden-above" width="100%">
       {viewport.hiddenAbove > 0 ? (
-        <Text dimColor>
+        <Text color={COLORS.text.muted}>
           {t('chatInput.moreAbove', { count: viewport.hiddenAbove })}
         </Text>
       ) : null}
@@ -1479,7 +1731,7 @@ export function ChatInput({
   const bottomViewportIndicatorLine = viewport.isViewported ? (
     <Box key="input-viewport-hidden-below" width="100%">
       {viewport.hiddenBelow > 0 ? (
-        <Text dimColor>
+        <Text color={COLORS.text.muted}>
           {t('chatInput.moreBelow', { count: viewport.hiddenBelow })}
         </Text>
       ) : null}
@@ -1497,14 +1749,14 @@ export function ChatInput({
   // more rows than `measureRenderedInputRegion` reports.
   const belowInputRowLine = belowInputRow ? (
     <Box paddingLeft={PROMPT_SYMBOLS.continuation.length}>
-      <Text dimColor wrap="truncate-end">
+      <Text color={COLORS.text.muted} wrap="truncate-end">
         {belowInputRow}
       </Text>
     </Box>
   ) : null;
   const vimModeLine = vimMode ? (
     <Box paddingLeft={PROMPT_SYMBOLS.continuation.length}>
-      <Text dimColor wrap="truncate-end">
+      <Text color={COLORS.text.muted} wrap="truncate-end">
         {vimMode === VimMode.Normal
           ? t('chatInput.vimNormal')
           : t('chatInput.vimInsert')}
@@ -1543,7 +1795,7 @@ export function ChatInput({
             width={width}
             paddingX={1}
           >
-            <Box flexDirection="column" width="100%">
+            <Box flexDirection="column" width="100%" ref={inputTargetRef}>
               {inputFrameLines}
               {belowInputRowLine}
               {vimModeLine}
@@ -1560,7 +1812,7 @@ export function ChatInput({
           paddingTop={windowsTitleLine ? 0 : inputFrameLayout.paddingY}
           paddingBottom={inputFrameLayout.paddingY}
         >
-          <Box flexDirection="column" width="100%">
+          <Box flexDirection="column" width="100%" ref={inputTargetRef}>
             {windowsTitleLine}
             {inputFrameLines}
             {belowInputRowLine}
@@ -1578,7 +1830,11 @@ export function ChatInput({
             fileDisplay: suggestion.fileDisplay,
           }))}
           selectedIndex={selectedSuggestionIndex}
-          helpText={t('chatInput.navigationHint')}
+          helpText={t(
+            enterSelects
+              ? 'chatInput.navigationHint'
+              : 'chatInput.navigationHintEnterSends'
+          )}
           width={width}
         />
       )}
@@ -1586,7 +1842,9 @@ export function ChatInput({
       {/* Loading indicator for file suggestions (appears after 200ms delay to avoid flicker) */}
       {isLoadingSuggestions && !showSuggestions && (
         <Box paddingLeft={2}>
-          <Text dimColor>{t('chatInput.loadingSuggestions')}</Text>
+          <Text color={COLORS.text.muted}>
+            {t('chatInput.loadingSuggestions')}
+          </Text>
         </Box>
       )}
 

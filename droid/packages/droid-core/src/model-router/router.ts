@@ -2,7 +2,7 @@ import { logException } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
 import { ClassifierSource } from './constants';
-import { buildFallbackOptions, resolveFallbackRoutingReason } from './selector';
+import { buildFallbackDecision } from './selector';
 
 import type {
   CandidateModel,
@@ -16,9 +16,9 @@ import type {
 
 /**
  * On any classifier/selector failure, emits a fallback decision
- * pointed at the first caller-supplied candidate. Callers must
- * pre-filter candidates by org policy so the fallback never lands on
- * an out-of-policy model.
+ * pointed at the first caller-supplied candidate, with the rest as ordered
+ * fallbacks. Callers must pre-filter candidates by org policy so the
+ * fallback never lands on an out-of-policy model.
  */
 export class Router implements ModelRouter {
   private readonly classifier: TurnClassifier;
@@ -62,14 +62,16 @@ export class Router implements ModelRouter {
     } catch (error) {
       logException(
         error,
-        '[Model-Router] Classifier/selector failed; falling back to first candidate',
+        '[Model-Router] Classifier/selector failed; using deterministic fallback',
         { sessionId: signals.sessionId }
       );
       return {
-        options: buildFallbackOptions(
-          'Classifier unavailable; falling back to first candidate',
-          this.candidates[0]
-        ),
+        ...buildFallbackDecision({
+          rationale:
+            'Classifier unavailable; falling back to the first candidate that can take this turn',
+          candidates: this.candidates,
+          requiresVision: signals.hasImages,
+        }),
         eligibleCandidateIds: this.candidates.map(
           (candidate) => candidate.modelId
         ),
@@ -79,7 +81,6 @@ export class Router implements ModelRouter {
           source: ClassifierSource.Fallback,
         },
         sessionId: signals.sessionId,
-        reason: resolveFallbackRoutingReason(this.candidates),
       };
     }
   }

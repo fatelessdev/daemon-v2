@@ -6,10 +6,7 @@ import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import { MC_COLORS } from '@/components/mission-control/constants';
 import { convertHistoryMessagesToUIItems } from '@/components/mission-control/utils/sessionStoreTranscript';
-import {
-  CompactMessageEntry,
-  CompactToolEntry,
-} from '@/components/mission-control/views/CompactTranscriptEntries';
+import { CompactTranscriptItems } from '@/components/mission-control/views/CompactTranscriptEntries';
 import { MissionWorkerActivityStatus } from '@/components/mission-control/views/MissionWorkerActivityStatus';
 import { useSessionMessages } from '@/hooks/useSessionMessages';
 import { ensureSessionLoadedForPreview } from '@/services/daemon/ensureSessionLoadedForPreview';
@@ -89,23 +86,12 @@ export function ActiveWorkerPreview({
           {t('common:missionControl.noWorkerActivity')}
         </Text>
       ) : uiItems.length > 0 ? (
-        uiItems.map((item) =>
-          item.kind === 'message' ? (
-            <CompactMessageEntry
-              key={item.data.id}
-              message={item.data}
-              contentWidth={contentWidth}
-              linesPerEntry={linesPerEntry}
-            />
-          ) : (
-            <CompactToolEntry
-              key={item.data.id}
-              tool={item.data}
-              contentWidth={contentWidth}
-              linesPerEntry={linesPerEntry}
-            />
-          )
-        )
+        <CompactTranscriptItems
+          items={uiItems}
+          contentWidth={contentWidth}
+          linesPerEntry={linesPerEntry}
+          animateRunningTools={isLive}
+        />
       ) : null}
     </Box>
   );

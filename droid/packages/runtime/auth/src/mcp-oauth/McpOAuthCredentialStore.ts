@@ -1,11 +1,18 @@
 import crypto from 'crypto';
-import * as fs from 'fs/promises';
+import { closeSync, constants, fstatSync, openSync } from 'fs';
 import * as path from 'path';
 
+import { McpOAuthServerCredentialSchema } from '@factory/common/mcp-oauth';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
+import {
+  acquireFileLock,
+  releaseFileLock,
+  withFileLock,
+} from '../../../file-lock/src';
+import { sameFileIdentity } from '../../../file-lock/src/fs';
 import {
   MCP_OAUTH_FILE_DATA_FILE_NAME,
   MCP_OAUTH_FILE_KEY_FILE_NAME,
@@ -13,17 +20,18 @@ import {
 import { EncryptedMcpOAuthFileStore } from './EncryptedMcpOAuthFileStore';
 import {
   McpOAuthCredentialStorageSchema,
-  McpOAuthServerCredentialSchema,
-  type McpOAuthClientInformation,
   type McpOAuthCredentialEntry,
   type McpOAuthCredentialStorage,
-  type McpOAuthServerCredential,
 } from './schema';
-import {
-  acquireFileLock,
-  releaseFileLock,
-  withFileLock,
-} from '../storage/common/fileLock';
+
+import type { FileIdentity } from '../../../file-lock/src/types';
+import type {
+  McpOAuthClientInformation,
+  McpOAuthServerCredential,
+  McpOAuthServerCredentialSnapshot,
+  OverwriteMcpOAuthServerCredentialIfCurrentInput,
+  OverwriteMcpOAuthServerCredentialInput,
+} from '@factory/common/mcp-oauth';
 
 // Held across the refresh POST; dead owners are reclaimed immediately.
 const MCP_OAUTH_REFRESH_LOCK_OPTIONS = {
@@ -31,20 +39,6 @@ const MCP_OAUTH_REFRESH_LOCK_OPTIONS = {
   staleMs: 30_000,
   reclaimStaleWhileAlive: false,
 } as const;
-
-interface OverwriteMcpOAuthServerCredentialInput {
-  credential: McpOAuthServerCredential;
-  allowUnreadable?: boolean;
-}
-
-interface OverwriteMcpOAuthServerCredentialIfCurrentInput extends OverwriteMcpOAuthServerCredentialInput {
-  expectedRevision: number;
-}
-
-interface McpOAuthServerCredentialSnapshot {
-  credential?: McpOAuthServerCredential;
-  revision: number;
-}
 
 type StorageReadMode =
   | 'best-effort-read'
@@ -145,9 +139,30 @@ function toCredentialEntry(
 }
 
 interface StorageSnapshot {
-  mtimeNs: bigint;
-  size: bigint;
-  data: McpOAuthCredentialStorage;
+  identity: FileIdentity;
+  data: Promise<McpOAuthCredentialStorage>;
+}
+
+/** The data file opened for reading with its identity, or null when missing. */
+function openIfExists(
+  filePath: string
+): { fd: number; identity: FileIdentity } | null {
+  let fd: number;
+  try {
+    // O_NONBLOCK keeps a FIFO at the path from blocking the event loop.
+    fd = openSync(filePath, constants.O_RDONLY + (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if (getErrorCode(error) === 'ENOENT') {
+      return null;
+    }
+    throw error;
+  }
+  try {
+    return { fd, identity: fstatSync(fd, { bigint: true }) };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -240,7 +255,7 @@ export class McpOAuthCredentialStore {
 
   private readonly writeLockPath: string;
 
-  /** Parsed snapshot of the data file, keyed by its stat fingerprint. */
+  /** Parsed snapshot of the data file, keyed by its identity. */
   private cachedSnapshot: StorageSnapshot | null = null;
 
   constructor(storageDir: string) {
@@ -300,9 +315,10 @@ export class McpOAuthCredentialStore {
   }
 
   private async readStorage(
-    mode: StorageReadMode = 'strict-update'
+    mode: StorageReadMode,
+    fd?: number
   ): Promise<McpOAuthCredentialStorage> {
-    const raw = await this.fileStore.load();
+    const raw = await this.fileStore.load(fd);
     if (!raw) {
       if (mode === 'strict-update' && (await this.fileStore.exists())) {
         throw new MetaError('Failed to update unreadable MCP OAuth storage');
@@ -332,35 +348,44 @@ export class McpOAuthCredentialStore {
   /**
    * Reads never take a lock: the data and key files are written atomically
    * (temp file + rename), so a reader always sees a complete payload, and
-   * unreadable content already degrades to "missing credentials". A stat
-   * fingerprint caches the parsed snapshot so the per-request token reads
-   * issued by the MCP SDK do not re-decrypt an unchanged file.
+   * unreadable content already degrades to "missing credentials". The data
+   * file's identity keys a cached parsed snapshot so the per-request token
+   * reads issued by the MCP SDK do not re-decrypt an unchanged file.
+   *
+   * Concurrent cold reads share one decrypt: the snapshot is cached while its
+   * read is in flight, and that read holds the data file open until it
+   * settles. An open file keeps its inode, so no save can reuse the inode
+   * number while callers can still join, and a caller whose open file matches
+   * the snapshot is reading the very file the snapshot decrypts.
    */
   private async load(): Promise<McpOAuthCredentialStorage> {
-    const stats = await fs
-      .stat(this.dataPath, { bigint: true })
-      .catch((error: unknown) => {
-        if (getErrorCode(error) === 'ENOENT') {
-          return null;
-        }
-        throw error;
-      });
-    if (!stats) {
+    const file = openIfExists(this.dataPath);
+    if (!file) {
       this.cachedSnapshot = null;
       return emptyStorage();
     }
 
-    if (
-      this.cachedSnapshot &&
-      this.cachedSnapshot.mtimeNs === stats.mtimeNs &&
-      this.cachedSnapshot.size === stats.size
-    ) {
-      return this.cachedSnapshot.data;
+    const cached = this.cachedSnapshot;
+    if (cached && sameFileIdentity(cached.identity, file.identity)) {
+      closeSync(file.fd);
+      return await cached.data;
     }
 
-    const data = await this.readStorage('best-effort-read');
-    this.cachedSnapshot = { mtimeNs: stats.mtimeNs, size: stats.size, data };
-    return data;
+    const snapshot: StorageSnapshot = {
+      identity: file.identity,
+      data: this.readStorage('best-effort-read', file.fd).finally(() => {
+        closeSync(file.fd);
+      }),
+    };
+    this.cachedSnapshot = snapshot;
+    try {
+      return await snapshot.data;
+    } catch (error) {
+      if (this.cachedSnapshot === snapshot) {
+        this.cachedSnapshot = null;
+      }
+      throw error;
+    }
   }
 
   /**

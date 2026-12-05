@@ -1,3 +1,4 @@
+import { countImagesInMessage } from '@factory/droid-core/llms/client/image-limits';
 import { resolveSignatureRecoveryRawAnchorIndex } from '@factory/droid-core/llms/client/message-preparation';
 import {
   FactoryDroidMessage,
@@ -9,28 +10,49 @@ import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { logException, logInfo } from '@factory/logging';
 import {
   approxTokensFromChars,
+  resolveModelId,
   usesNeutralTranscriptSerialization,
 } from '@factory/utils/llm';
+import { shouldBeVisibleToLLM } from '@factory/utils/messages';
+import {
+  buildCustomModelId,
+  findCustomModel,
+  resolveEffectiveModelId,
+} from '@factory/utils/models';
 
-import { isMcpAuthReminder } from '@/exec/mcpStatusHandler';
+import { isMcpAuthReminder } from '@/exec/mcpAuthReminder';
 import {
   attachExistingSummary,
-  injectedSummary,
+  attachedSummaryMessage,
   isInjectedSummaryMessage,
+  resolveSummarySuffixStart,
+  summaryAnchorIndices,
 } from '@/hooks/compaction/CompactionManager';
 import { CompactionSummaryKind } from '@/hooks/compaction/enums';
 import {
   prepareRetainedLists,
   stripLegacySkillsBlocks,
 } from '@/hooks/compaction/retention';
-import { toLastSummaryMeta } from '@/hooks/compaction/summaryMeta';
+import {
+  prepareCompactionSummary,
+  toLastSummaryMeta,
+} from '@/hooks/compaction/summaryMeta';
 import type { LastSummaryMeta } from '@/hooks/compaction/types';
+import { modelSupportsImages } from '@/models/config';
 import { getEffectiveToolExecutionMode } from '@/repl/settings';
 import { projectScriptRunsAsDirectToolCalls } from '@/repl/toolExecutionMode';
+import {
+  anchorSummaryInRequestHistory,
+  findRequestAnchor,
+  isSentInRequest,
+  projectRequestHistory,
+} from '@/services/requestHistory';
 import { getSessionService } from '@/services/SessionService';
+import { getSettingsService } from '@/services/SettingsService';
 import { markPendingCompactionRosterAnnouncement } from '@/services/task-invocations/compactionContext';
 import { isConnectivityReminder } from '@/tools/executors/client/connectors/format';
 import { sanitizeSystemRemindersForCompaction } from '@/utils/dynamicContextReminderSanitizer';
+import { resolveActiveModel } from '@/utils/modelUtils';
 import { getSystemInfo, isSupersedableReminder } from '@/utils/systemInfo';
 import { SystemInfo } from '@/utils/types';
 
@@ -49,24 +71,133 @@ export async function getLatestSummaryMetaFromSession(
 }
 
 /**
- * Whether the latest compaction summary already covers all of `messages`,
- * i.e. its anchor is the final entry. Resolved through `anchorId`, not the
- * stored index: callers pass collapsed/filtered views, so a stale
- * `anchorIndex` reads "anchored" too early — skipping a provider-switch
- * serialization that should have run. An anchor id absent from `messages`
- * returns false (serializing again is redundant, skipping is not); the index
- * fallback only serves legacy summaries persisted before anchor ids existed.
+ * Whether the latest compaction summary already covers every row the next
+ * request would send for `messages`, i.e. its anchor is
+ * {@link findRequestAnchor}'s. Resolved through `anchorId`, not the stored
+ * index: callers pass collapsed/filtered views, so a stale `anchorIndex`
+ * reads "anchored" too early — skipping a provider-switch serialization that
+ * should have run. A different anchor id returns false (serializing again is
+ * redundant, skipping is not); the index fallback only serves legacy
+ * summaries persisted before anchor ids existed. `toolExecutionMode` must be
+ * the mode of the serialization this check guards: the request history, and
+ * so the anchor, differs between modes.
  */
 export function isAnchoredAtLastMessage(
   lastSummary: LastSummaryMeta | undefined,
-  messages: readonly Pick<FactoryDroidMessage, 'id'>[]
+  messages: readonly FactoryDroidMessage[],
+  toolExecutionMode: ToolExecutionMode
 ): boolean {
   if (!lastSummary) return false;
   if (messages.length === 0) return false;
   if (lastSummary.anchorId) {
-    return messages[messages.length - 1]?.id === lastSummary.anchorId;
+    return (
+      findRequestAnchor(messages, toolExecutionMode)?.id ===
+      lastSummary.anchorId
+    );
   }
   return lastSummary.anchorIndex >= messages.length - 1;
+}
+
+/** The tool execution mode `destinationModelId` will run with in this session. */
+export function resolveDestinationToolExecutionMode(
+  destinationModelId: string
+): ToolExecutionMode {
+  return getEffectiveToolExecutionMode(
+    getSessionService().resolveToolExecutionModeForModel(destinationModelId)
+  );
+}
+
+/**
+ * Whether moving from `writerId` (the history's writer; unknown when none)
+ * to `modelId` loses an image the history after `lastSummary` would send:
+ * the writer reads images and `modelId` cannot. What it is sent: a DirectOnly
+ * request also carries images a Script run kept in its hidden nested rows,
+ * and a summary anchored on a row the projection drops moves to one it keeps.
+ */
+export function hasUnreadableRetainedImages(
+  messages: readonly FactoryDroidMessage[],
+  lastSummary: LastSummaryMeta | undefined,
+  writerId: string | undefined,
+  modelId: string
+): boolean {
+  if (
+    writerId === modelId ||
+    (writerId !== undefined && !modelSupportsImages(writerId)) ||
+    modelSupportsImages(modelId) ||
+    !messages.some((message) => countImagesInMessage(message) > 0)
+  ) {
+    return false;
+  }
+  const mode = resolveDestinationToolExecutionMode(modelId);
+  const request = projectRequestHistory(messages, mode);
+  const summary =
+    lastSummary &&
+    anchorSummaryInRequestHistory(lastSummary, messages, mode, request);
+  return request
+    .slice(resolveSummarySuffixStart(request, summary))
+    .some((message) => countImagesInMessage(message) > 0);
+}
+
+/** Stands in for a reply's model that no longer resolves; it matches no API. */
+const UNRESOLVED_REPLY_MODEL = 'unknown';
+
+/**
+ * The model whose format the history after `lastSummary` is in: the one that
+ * wrote the newest reply past it that requests carry (an alias reads as its current
+ * id; replies that record no model are skipped). One that no longer resolves
+ * (a custom id no configured model carries, an unknown id) reads as `'unknown'`,
+ * which matches no API and keeps its raw id out of logs.
+ */
+export function findHistoryWriter(
+  messages: readonly FactoryDroidMessage[],
+  lastSummary: LastSummaryMeta | null | undefined
+): string | undefined {
+  const start = resolveSummarySuffixStart(messages, lastSummary);
+  let modelId: string | undefined;
+  for (let i = messages.length - 1; i >= start && !modelId; i--) {
+    const message = messages[i]!;
+    if (message.role === MessageRole.Assistant && isSentInRequest(message))
+      modelId = message.modelId;
+  }
+  if (modelId === undefined) return undefined;
+  // Only the same model, under its id or its former position id; never a
+  // sibling found by display or model name.
+  const custom = findCustomModel(
+    modelId,
+    getSettingsService().getCustomModels()
+  );
+  return custom &&
+    (custom.id === modelId ||
+      buildCustomModelId(custom.displayName, custom.index) === modelId)
+    ? modelId
+    : (resolveModelId(modelId) ?? UNRESOLVED_REPLY_MODEL);
+}
+
+/** The writer for the next request; `'unknown'` (converts) when history
+ * another model wrote, or no reply yet, holds an image the active model
+ * cannot read. */
+export function findRequestWriter(
+  messages: readonly FactoryDroidMessage[],
+  lastSummary: LastSummaryMeta | undefined
+): string | undefined {
+  const writer = findHistoryWriter(messages, lastSummary);
+  // A reply that records no model (older transcripts) is not a lost writer:
+  // its history stays, as before replies recorded their model.
+  if (
+    writer === undefined &&
+    messages
+      .slice(resolveSummarySuffixStart(messages, lastSummary))
+      .some(
+        (message) =>
+          message.role === MessageRole.Assistant && isSentInRequest(message)
+      )
+  ) {
+    return undefined;
+  }
+  const target = resolveActiveModel(getSessionService());
+  return hasUnreadableRetainedImages(messages, lastSummary, writer, target)
+    ? UNRESOLVED_REPLY_MODEL
+    : writer;
 }
 
 export function splitProviderSwitchHistoryForActiveTurn(
@@ -169,6 +300,7 @@ function summaryForTranscript(summary: LastSummaryMeta): LastSummaryMeta {
     text: stripLegacySkillsBlocks(summary.text),
     retainedSkills: undefined,
     retainedImages: undefined,
+    retainedSpec: undefined,
   };
 }
 
@@ -193,16 +325,22 @@ export async function serializeAndPersistForProviderSwitch(
      */
     destinationModelId: string;
     /**
-     * Tool execution mode the destination model runs with. Defaults to the
-     * mode the session resolves for `destinationModelId`; a switch inside a
-     * turn passes the turn's mode, which stays fixed until the turn ends.
+     * Tool execution mode the destination model runs with. Defaults to
+     * {@link resolveDestinationToolExecutionMode}; a switch inside a turn
+     * passes the turn's mode, which stays fixed until the turn ends.
      */
     toolExecutionMode?: ToolExecutionMode;
   }
 ): Promise<LastSummaryMeta | undefined> {
   const { sessionId, messages, destinationModelId, unfilteredMessages } =
     params;
-  if (messages.length === 0) return undefined;
+  // The serialized transcript is frozen, so show Script runs the way the
+  // destination model will see live history.
+  const toolExecutionMode =
+    params.toolExecutionMode ??
+    resolveDestinationToolExecutionMode(destinationModelId);
+  const anchor = findRequestAnchor(messages, toolExecutionMode);
+  if (!anchor) return undefined;
 
   // `modelId` = destination (consumer of the serialized transcript);
   // `previousModelId` = the session's model when serialization ran. On the
@@ -237,7 +375,7 @@ export async function serializeAndPersistForProviderSwitch(
   // serialization) to avoid re-serializing the entire history.
   const latestEvent =
     await sessionService.loadLatestCompactionSummary(sessionId);
-  const latest = latestEvent ? toLastSummaryMeta(latestEvent) : undefined;
+  const stored = latestEvent ? toLastSummaryMeta(latestEvent) : undefined;
 
   // The first user message usually carries the environment and workspace-state
   // snapshots that we also reinject after the serialized transcript; strip
@@ -246,9 +384,30 @@ export async function serializeAndPersistForProviderSwitch(
     ? stripInitialUserSnapshotRemindersFromMessages(messages)
     : messages;
 
+  // Cut at the previous boundary in the view the destination model sees, as
+  // request assembly does: a Script batch the stored rows place before that
+  // boundary can be shown after it.
+  const modelView =
+    toolExecutionMode === ToolExecutionMode.DirectOnly
+      ? [
+          ...projectScriptRunsAsDirectToolCalls(sanitizedMessages, {
+            omitNestedSourceRows: true,
+          }),
+        ]
+      : sanitizedMessages;
+  // That view can lack a stored anchor the transcript holds.
+  const latest =
+    stored && !modelView.some((message) => message.id === stored.anchorId)
+      ? anchorSummaryInRequestHistory(
+          stored,
+          unfilteredMessages ?? messages,
+          toolExecutionMode
+        )
+      : stored;
+
   const messagesWithSummary = latest
     ? attachExistingSummary({
-        messages: sanitizedMessages,
+        messages: modelView,
         lastSummary: {
           ...summaryForTranscript(latest),
           // Do not include system info from prior summary either to avoid
@@ -258,7 +417,7 @@ export async function serializeAndPersistForProviderSwitch(
           systemInfoText: undefined,
         },
       })
-    : sanitizedMessages;
+    : modelView;
 
   const retainedLists = await prepareRetainedLists({
     sessionService,
@@ -266,43 +425,52 @@ export async function serializeAndPersistForProviderSwitch(
     messages: unfilteredMessages ?? messages,
   });
 
-  // The serialized transcript is frozen, so show Script runs the way the
-  // destination model will see live history.
-  const toolExecutionMode =
-    params.toolExecutionMode ??
-    getEffectiveToolExecutionMode(
-      getSessionService().resolveToolExecutionModeForModel(destinationModelId)
-    );
-  const messagesForDestination =
-    toolExecutionMode === ToolExecutionMode.DirectOnly
-      ? [
-          ...projectScriptRunsAsDirectToolCalls(messagesWithSummary, {
-            omitNestedSourceRows: true,
-          }),
-        ]
-      : messagesWithSummary;
-
   // Strip transient connectivity reminders after the summary boundary is
   // attached so a stale snapshot is never baked into the summary
   const messagesToSerialize = sanitizeSystemRemindersForCompaction(
-    stripPerTurnStatusReminderBlocks(messagesForDestination),
+    stripPerTurnStatusReminderBlocks(messagesWithSummary),
     unfilteredMessages
-  );
+  )
+    // Text only the user sees is never sent to a model, so it is not
+    // written for one. A user-only row that holds a tool call or a result
+    // stays: a Script run's nested rows are stored that way, and so is the
+    // record of a call settled without running, which a request sends as
+    // that call's result.
+    .filter(
+      (message) =>
+        shouldBeVisibleToLLM(message) ||
+        message.content.some(
+          (block) =>
+            block.type === MessageContentBlockType.ToolUse ||
+            block.type === MessageContentBlockType.ToolResult
+        )
+    );
 
   // This serialization becomes the first context the destination provider
   // sees, so its transcript dialect must be safe for that provider's
   // classifiers.
   const serializedText = serializeConversation(messagesToSerialize, {
-    neutralLabels: usesNeutralTranscriptSerialization(destinationModelId),
+    neutralLabels: usesNeutralTranscriptSerialization(
+      resolveEffectiveModelId(
+        destinationModelId,
+        getSettingsService().getCustomModels()
+      )
+    ),
   });
   const serializedTokens = approxTokensFromChars(serializedText.length);
 
-  // Anchor at the last message
-  const anchorIndex = messages.length - 1;
-  const anchorId = messages[anchorIndex]?.id;
+  const { id: anchorId, index: anchorIndex } = anchor;
 
   // Save as a compaction summary
-  const { id, systemInfoText } = sessionService.saveCompactionSummary({
+  const commitSummary = await prepareCompactionSummary({
+    sessionService,
+    sessionId,
+    workingTokenLimit:
+      getSettingsService().getCompactionTokenLimitForModel(destinationModelId),
+    history: unfilteredMessages ?? messages,
+    previousSummary: stored,
+  });
+  const saved = commitSummary({
     summaryText: serializedText,
     summaryTokens: serializedTokens,
     summaryKind: CompactionSummaryKind.ProviderSwitchSerialization,
@@ -310,7 +478,7 @@ export async function serializeAndPersistForProviderSwitch(
       id: anchorId,
       index: anchorIndex,
     },
-    removedCount: messages.length,
+    removedCount: anchor.sentCount,
     systemInfo,
     retainedLists,
   });
@@ -318,7 +486,7 @@ export async function serializeAndPersistForProviderSwitch(
   // Reminder sanitization replaces the active-subagents roster with the
   // omission placeholder inside the serialized text, and the anchor leaves no
   // suffix holding the original, so the boundary owes a fresh announcement.
-  markPendingCompactionRosterAnnouncement(sessionId, id);
+  markPendingCompactionRosterAnnouncement(sessionId, saved.id);
 
   const durationMs = performance.now() - startTime;
   logInfo('[Compaction] Provider switch serialization complete', {
@@ -334,25 +502,16 @@ export async function serializeAndPersistForProviderSwitch(
     isByok,
   });
 
-  return {
-    id,
-    text: serializedText,
-    anchorId,
-    anchorIndex,
-    tokens: serializedTokens,
-    removedCount: messages.length,
-    systemInfo,
-    systemInfoText,
-    summaryKind: CompactionSummaryKind.ProviderSwitchSerialization,
-    ...retainedLists,
-  };
+  return saved;
 }
 
 /**
- * Persists a recovery serialization boundary after a successful thinking
- * signature retry. The cleaned view (with bad signatures already stripped)
- * is serialized and saved as a compaction summary so subsequent turns
- * load the clean boundary instead of the corrupted JSONL history.
+ * Persists a recovery serialization boundary for a thinking signature error.
+ * Recovery saves it before the retry is sent, whenever stripping removed a
+ * block, so it stays whether or not the retry succeeds. The cleaned view (with
+ * every signed payload already stripped) is serialized and saved as a
+ * compaction summary so subsequent turns load the clean boundary instead of
+ * the corrupted JSONL history.
  *
  * Takes the already-cleaned historyWithSummary (which has any prior
  * compaction summary attached and head-truncated) rather than re-loading
@@ -395,7 +554,7 @@ export async function serializeForSignatureRecovery(
   const history = lastSummary
     ? cleanedHistoryWithSummary.map((message) =>
         isInjectedSummaryMessage(message)
-          ? injectedSummary(summaryForTranscript(lastSummary))
+          ? attachedSummaryMessage(summaryForTranscript(lastSummary))
           : message
       )
     : cleanedHistoryWithSummary;
@@ -409,14 +568,26 @@ export async function serializeForSignatureRecovery(
     ),
     {
       neutralLabels: usesNeutralTranscriptSerialization(
-        sessionService.getModel()
+        resolveEffectiveModelId(
+          sessionService.getModel(),
+          getSettingsService().getCustomModels()
+        )
       ),
     }
   );
   const serializedTokens = approxTokensFromChars(serializedText.length);
   const anchorIndex = rawHistoryLength - 1;
 
-  const { id } = sessionService.saveCompactionSummary({
+  const commitSummary = await prepareCompactionSummary({
+    sessionService,
+    sessionId,
+    workingTokenLimit: getSettingsService().getCompactionTokenLimitForModel(
+      sessionService.getModel()
+    ),
+    history: fullHistory,
+    previousSummary: lastSummary,
+  });
+  const saved = commitSummary({
     summaryText: serializedText,
     summaryTokens: serializedTokens,
     summaryKind: CompactionSummaryKind.ProviderSwitchSerialization,
@@ -430,7 +601,7 @@ export async function serializeForSignatureRecovery(
 
   // Same sanitization as the provider-switch path: the roster this boundary
   // serializes away has to be announced again against the new summary.
-  markPendingCompactionRosterAnnouncement(sessionId, id);
+  markPendingCompactionRosterAnnouncement(sessionId, saved.id);
 
   logInfo('[Compaction] Persisted signature recovery serialization boundary', {
     type: 'signature_recovery',
@@ -440,16 +611,7 @@ export async function serializeForSignatureRecovery(
     adjustedIndex: anchorIndex,
   });
 
-  return {
-    id,
-    text: serializedText,
-    anchorId,
-    anchorIndex,
-    tokens: serializedTokens,
-    removedCount: rawHistoryLength,
-    summaryKind: CompactionSummaryKind.ProviderSwitchSerialization,
-    ...retainedLists,
-  };
+  return saved;
 }
 
 export function persistSignatureRecoveryBoundary(
@@ -472,10 +634,30 @@ export function persistSignatureRecoveryBoundary(
     lastStrippedMessageIndex,
     lastSummary,
   } = params;
+  // A stored result can be followed by synthetic Script batches. Close over
+  // every result/synthetic run reattachment would skip, without changing the reader.
+  let lastSerializedMessageIndex = lastStrippedMessageIndex;
+  if (lastSerializedMessageIndex !== undefined) {
+    while (true) {
+      const next: number =
+        resolveSummarySuffixStart(cleanedHistoryWithSummary, {
+          anchorIndex: lastSerializedMessageIndex,
+        }) - 1;
+      if (next <= lastSerializedMessageIndex) break;
+      lastSerializedMessageIndex = next;
+    }
+  }
+  // Synthetic rows serialize with their preceding stored row, never as a raw anchor.
+  const lastStoredMessageIndex =
+    lastSerializedMessageIndex === undefined
+      ? undefined
+      : summaryAnchorIndices(cleanedHistoryWithSummary)[
+          lastSerializedMessageIndex
+        ];
   const rawAnchorIndex = resolveSignatureRecoveryRawAnchorIndex({
     rawHistory,
     cleanedHistoryWithSummary,
-    lastStrippedMessageIndex,
+    lastStrippedMessageIndex: lastStoredMessageIndex,
     lastSummary,
   });
   const anchorIndex = rawAnchorIndex ?? rawHistory.length - 1;
@@ -484,8 +666,8 @@ export function persistSignatureRecoveryBoundary(
   return serializeForSignatureRecovery(sessionService, {
     sessionId,
     cleanedHistoryWithSummary:
-      lastStrippedMessageIndex !== undefined
-        ? cleanedHistoryWithSummary.slice(0, lastStrippedMessageIndex + 1)
+      lastSerializedMessageIndex !== undefined
+        ? cleanedHistoryWithSummary.slice(0, lastSerializedMessageIndex + 1)
         : cleanedHistoryWithSummary,
     unfilteredMessages: rawHistory,
     fullHistory,

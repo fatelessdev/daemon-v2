@@ -1,22 +1,13 @@
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { MissionV2SessionKind } from '@factory/common/session';
 import {
   askUserTool,
-  proposeWorkstreamTool,
-  decisionModelTool,
-  generateDroidCliTool,
-  generateImageTool,
-  getAgentEffectivenessUsageTool,
+  connectAppTool,
   exitSpecModeTool,
-  fetchUrlTool,
   HUMAN_INPUT_TOOL_IDS,
+  listSettingsTool,
+  messageUserTool,
   proposeMissionTool,
+  requestAttentionTool,
   scriptCliTool,
-  slackArchiveCodeChannelTool,
-  slackCreateOrUpdateCodeChannelTool,
-  slackListChannelsTool,
-  slackPostFileTool,
-  slackPostMessageTool,
   structuredOutputCliTool,
   stageSettingsChangesTool,
   taskCliTool,
@@ -25,13 +16,6 @@ import {
   upgradeSessionModelCliTool,
   waitForScriptCliTool,
   webSearchTool,
-  spawnAgentTool,
-  listAgentsTool,
-  sendMessageTool,
-  interruptAgentTool,
-  renameAgentTool,
-  archiveAgentTool,
-  createListenerTool,
 } from '@factory/droid-core/tools/definitions';
 import { UPGRADE_SESSION_MODEL_TOOL_ID } from '@factory/droid-core/tools/definitions/cli';
 import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
@@ -42,27 +26,22 @@ import {
   getCachedPrincipalKind,
   getCustomerPremOrigin,
 } from '@factory/runtime/auth';
-import { getFlag } from '@factory/runtime/feature-flags';
 import { isRouterModel, resolveFileEditToolProfile } from '@factory/utils/llm';
 import { findCustomModel } from '@factory/utils/models';
 import {
   getMissionSessionRoleFromTags,
-  getMissionV2SessionTagMetadata,
-  hasMissionV2SessionTag,
   hasRemoteDelegationsSessionTag,
-  getListenerId,
+  hasMissionV2SessionTag,
   hasSubagentSessionTag,
-  isListenerSession,
+  isMissionV2OrchestratorSession,
 } from '@factory/utils/session';
 
-import { getEnv, getRuntimeAuthConfig } from '@/environment';
+import { getRuntimeAuthConfig } from '@/environment';
 import { getTuiModelConfig } from '@/models/config';
 import { isSessionModelUpgradeUsable } from '@/models/sessionModelUpgrade';
+import { getEffectiveToolExecutionMode } from '@/repl/settings';
+import { resolveToolExecutionMode } from '@/repl/toolExecutionMode';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
-import {
-  isMissionsV2FlagEnabled,
-  isMissionsV2SharedContextEnabled,
-} from '@/services/mission/missionV2Access';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { ToolExecutionSurface } from '@/utils/toolAvailability/enums';
@@ -77,21 +56,22 @@ import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 const TOP_LEVEL_SCRIPT_TOOL_NAMES = new Set([
   askUserTool.llmId,
-  proposeWorkstreamTool.llmId,
   scriptCliTool.llmId,
   waitForScriptCliTool.llmId,
   exitSpecModeTool.llmId,
   proposeMissionTool.llmId,
-  spawnAgentTool.llmId,
-  listAgentsTool.llmId,
-  sendMessageTool.llmId,
-  interruptAgentTool.llmId,
-  renameAgentTool.llmId,
-  archiveAgentTool.llmId,
-  createListenerTool.llmId,
+  // A MessageUser post and a RequestAttention request are read back from
+  // their top-level call in the transcript, which a call made inside Script
+  // does not leave.
+  messageUserTool.llmId,
+  requestAttentionTool.llmId,
   upgradeSessionModelCliTool.llmId,
   structuredOutputCliTool.llmId,
   stageSettingsChangesTool.llmId,
+]);
+const SCRIPT_CARRIER_TOOL_IDS = new Set([
+  scriptCliTool.id,
+  waitForScriptCliTool.id,
 ]);
 const TOP_LEVEL_SUBAGENT_CONTROL_TOOL_NAMES = new Set([
   taskOutputCliTool.llmId,
@@ -132,25 +112,38 @@ export function isToolNameAvailableOnExecutionSurface({
   return toolName !== taskCliTool.llmId || policy.allowSubagentsInScripts;
 }
 
-// Tools that depend entirely on the Factory backend (search / integration /
-// LLM-proxy APIs) with no local fallback. They can never succeed under
-// airgap, so hide them from the LLM instead of failing at execution time.
-const AIRGAP_BLOCKED_TOOL_IDS = new Set<string>([
-  fetchUrlTool.id,
-  webSearchTool.id,
-  slackPostFileTool.id,
-  slackPostMessageTool.id,
-  slackCreateOrUpdateCodeChannelTool.id,
-  slackArchiveCodeChannelTool.id,
-  slackListChannelsTool.id,
-  getAgentEffectivenessUsageTool.id,
-  generateDroidCliTool.id,
-  generateImageTool.id,
-  decisionModelTool.id,
-]);
+/**
+ * Whether a catalog of `catalogToolNames` lets the model call `toolName`:
+ * on the direct surface, or on the Script surface while Script, its carrier,
+ * is in the catalog.
+ */
+export function isToolCallableInCatalog({
+  toolName,
+  catalogToolNames,
+  policy,
+}: {
+  toolName: string;
+  catalogToolNames: ReadonlySet<string>;
+  policy: ToolExecutionSurfacePolicy;
+}): boolean {
+  if (!catalogToolNames.has(toolName)) return false;
+  return (
+    isToolNameAvailableOnExecutionSurface({
+      toolName,
+      surface: ToolExecutionSurface.Direct,
+      policy,
+    }) ||
+    (catalogToolNames.has(scriptCliTool.llmId) &&
+      isToolNameAvailableOnExecutionSurface({
+        toolName,
+        surface: ToolExecutionSurface.Script,
+        policy,
+      }))
+  );
+}
 
 // Remote-delegated sessions (Slack, Linear, Jira, Teams, Droid API) must run
-// autonomously: the human-input tools (AskUser, ProposeWorkstream) block the
+// autonomously: the human-input tools (AskUser) block the
 // run on a user round-trip and ExitSpecMode blocks on plan approval. Prompt
 // guidance alone is not enforced, so these tools are disabled at the
 // enablement layer whenever the session carries the `remote-delegations` tag. The backend stamps the tag
@@ -162,32 +155,21 @@ const DELEGATION_BLOCKED_TOOL_IDS = new Set<string>([
   exitSpecModeTool.id,
 ]);
 
-// ProposeWorkstream is part of the Software Factory V2 creation flow, which
-// runs inside Missions 2.0 sessions only. Listeners replace that flow with
-// CreateListener wherever listeners run, which needs the shared folder.
-function isProposeWorkstreamEnabledForSession(): boolean {
-  return (
-    isMissionsV2FlagEnabled() &&
-    getFlag(FactoryFeatureFlags.SoftwareFactoryV2) &&
-    !(
-      getFlag(FactoryFeatureFlags.Listeners) &&
-      isMissionsV2SharedContextEnabled()
-    ) &&
-    hasMissionV2SessionTag(getSessionService().getCurrentSessionTags())
-  );
-}
-
-// A listener hands every item to an agent the orchestrator spawns;
-// a spec of its own would block its polling turns on an approval nobody is
-// waiting to give. Agents handling its items still propose specs.
-function isCurrentSessionListener(): boolean {
-  if (!getFlag(FactoryFeatureFlags.Listeners)) return false;
-  const sessionService = getSessionService();
-  const tags = sessionService.getCurrentSessionTags();
-  if (getListenerId(tags) === undefined) return false;
-  const sessionId = sessionService.getCurrentSessionId();
-  return sessionId !== null && isListenerSession(sessionId, tags);
-}
+// Only the desktop and web clients send a settings catalog. The origin is
+// fixed when the session is created or loaded, so the tools array does not
+// change with which message arrived last. Workstreams sessions other than
+// agents (see sessionToolPredicate) always offer these tools: agent reports
+// and orchestrator messages reload them under another surface, and a tools
+// array that followed the origin would rewrite the prompt cache on each of
+// them. Without a catalog the executors refuse.
+const APP_SURFACE_TOOL_IDS = new Set<string>([
+  listSettingsTool.id,
+  stageSettingsChangesTool.id,
+]);
+const APP_SURFACE_SESSION_ORIGINS = new Set<SessionOrigin | undefined>([
+  SessionOrigin.Desktop,
+  SessionOrigin.Web,
+]);
 
 /**
  * Subagents and mission workers are driven by another agent, and a
@@ -210,17 +192,13 @@ function isUnattendedSession(tags: SessionTag[] | undefined): boolean {
 export function isTodoWriteEnabledForSession(
   tags: SessionTag[] | undefined = getSessionService().getCurrentSessionTags()
 ): boolean {
-  return (
-    !isUnattendedSession(tags) &&
-    getMissionV2SessionTagMetadata(tags)?.kind !==
-      MissionV2SessionKind.Orchestrator
-  );
+  return !isUnattendedSession(tags) && !isMissionV2OrchestratorSession(tags);
 }
 
 /**
  * Whether anyone could answer a question this session asks: remote
  * delegations, unattended sessions, and sessions started with AskUser
- * disabled (one-shot exec, automation and Software Factory runs) have no
+ * disabled (one-shot exec and automation runs) have no
  * respondent, and a session can disable the AskUser tool without disabling
  * anything else. Unlike `canSessionAskUser`, this omits the TUI-origin
  * check: daemon sessions opened from desktop or web clients can answer
@@ -276,12 +254,11 @@ export function evaluateToolEnabled(
   { modelId, modelProvider, fileEditToolProfile }: ToolModelContext,
   options: {
     enabledToolIds?: string[];
+    /** Mode requested for a session that does not exist yet. */
+    toolExecutionMode?: ToolExecutionMode;
   } = {}
 ): ToolEnablementResult {
-  if (
-    AIRGAP_BLOCKED_TOOL_IDS.has(tool.id) &&
-    getRuntimeAuthConfig().airgapEnabled
-  ) {
+  if (tool.backendOnly && getRuntimeAuthConfig().airgapEnabled) {
     return { enabled: false, modelProvider };
   }
 
@@ -315,13 +292,12 @@ export function evaluateToolEnabled(
   }
 
   if (
-    tool.id === proposeWorkstreamTool.id &&
-    !isProposeWorkstreamEnabledForSession()
+    APP_SURFACE_TOOL_IDS.has(tool.id) &&
+    !hasMissionV2SessionTag(getSessionService().getCurrentSessionTags()) &&
+    !APP_SURFACE_SESSION_ORIGINS.has(
+      getSessionService().getCurrentSessionOrigin()
+    )
   ) {
-    return { enabled: false, modelProvider };
-  }
-
-  if (tool.id === exitSpecModeTool.id && isCurrentSessionListener()) {
     return { enabled: false, modelProvider };
   }
 
@@ -361,6 +337,26 @@ export function evaluateToolEnabled(
     };
   }
 
+  // Script follows the session's tool execution mode, which the session
+  // resolves from its model when it is created. Exec selects tools before it
+  // creates the session, while the session service still reports direct
+  // tools, so until a session exists, resolve the mode session creation will:
+  // the requested mode, else the one set before the session existed.
+  if (SCRIPT_CARRIER_TOOL_IDS.has(tool.id)) {
+    const sessionService = getSessionService();
+    if (sessionService.getCurrentSessionId() === null) {
+      const mode = getEffectiveToolExecutionMode(
+        resolveToolExecutionMode({
+          modelId,
+          override:
+            options.toolExecutionMode ??
+            sessionService.getToolExecutionModeOverride(),
+        })
+      );
+      return { enabled: mode !== ToolExecutionMode.DirectOnly, modelProvider };
+    }
+  }
+
   const flag = tool.isToolEnabled;
   if (typeof flag === 'boolean') {
     return { enabled: flag, modelProvider };
@@ -384,7 +380,6 @@ export function evaluateToolEnabled(
         cliDroidMode: droidRuntime.getDroidMode(),
         askUserToolEnabled: true,
         enabledToolIds,
-        enableReadinessReport: getEnv().extras.enableReadinessReport,
         principalKind: getCachedPrincipalKind(),
       });
 
@@ -399,4 +394,18 @@ export function evaluateToolEnabled(
   }
 
   return { enabled: true, modelProvider };
+}
+
+/**
+ * Whether the current session can hand the user a connector link: ConnectApp
+ * is enabled for this session and not disabled for it. Exec, automation, and
+ * service-account sessions cannot, so guidance there must not point at it.
+ */
+export function canSessionConnectApps(modelId: string): boolean {
+  // ConnectApp's id and llmId are the same name, so one check covers both.
+  return (
+    !getSessionService().getDisabledToolIds().includes(connectAppTool.id) &&
+    evaluateToolEnabled(connectAppTool, resolveToolModelContext(modelId))
+      .enabled
+  );
 }

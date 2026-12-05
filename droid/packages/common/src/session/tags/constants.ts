@@ -1,30 +1,20 @@
 export const SESSION_TAG_MISSION_ORCHESTRATOR = 'mission-orchestrator';
 export const SESSION_TAG_MISSION_WORKER = 'mission-worker';
 export const MISSION_SESSION_TAG = 'mission-session';
-/** Wizard-derived machine label; it is the `target` value the orchestrator's model uses. */
-export const MISSION_MACHINE_LABEL_MAX_LENGTH = 40;
-export const MISSION_MACHINE_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9 _.-]*$/;
-/** Repos, resources and purpose of a machine, written by the user in the wizard. */
-export const MISSION_MACHINE_DESCRIPTION_MAX_LENGTH = 2000;
-/**
- * Reserved `target` label for the machine the orchestrator itself runs on.
- * That machine is never listed in the tag's `machines`, so the model needs a
- * fixed name to address it once another machine is the default target.
- * Derived labels that would equal it (ignoring case) get a numeric suffix.
- */
-export const MISSION_ORCHESTRATOR_MACHINE_LABEL = 'orchestrator';
 /**
  * Names of the Computers a Missions 2.0 run provisions from a template:
  * `mission-<sessionId>` for the orchestrator (the wizard) and
  * `mission-agent-<sessionId>` for an agent (the CLI); both ids are UUIDs.
  * Exact UUID forms, so a user's own `mission-control` machine never matches.
  * Only the one-time unlisting migration identifies mission Computers by name;
- * the idle Computer GC keeps an orchestrator by its `keepWhenIdle` field.
+ * the idle Computer GC asks Prem whether a live orchestrator runs on one.
  */
 export const MISSION_ORCHESTRATOR_COMPUTER_NAME_PATTERN =
   /^mission-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MISSION_AGENT_COMPUTER_NAME_PATTERN =
   /^mission-agent-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Prefix of an agent's Computer name, which ends with the agent's session id. */
+export const MISSION_AGENT_COMPUTER_NAME_PREFIX = 'mission-agent-';
 export const SESSION_TAG_SUBAGENT = 'subagent';
 /** Every `droid exec` session, so automation stays out of the normal list. */
 export const SESSION_TAG_EXEC = 'exec';
@@ -34,6 +24,13 @@ export const SESSION_TAG_EXEC = 'exec';
  * Missing or unrecognized policies preserve the user's notification preferences.
  */
 export const SESSION_TAG_NOTIFICATION_POLICY = 'notification-policy';
+/**
+ * Per-session ambient mode override, stamped at creation from the creator's
+ * ambient defaults and copied onto workstream agents. `metadata.mode: 'off'`
+ * makes Droid answer every message. Missing or unrecognized modes follow the
+ * org's `multiplayer_ambient_mode` config; the tag can never turn ambient on.
+ */
+export const SESSION_TAG_AMBIENT_MODE = 'ambient-mode';
 export const SESSION_TAG_BTW_FORK = 'btw-fork';
 /**
  * A session kept out of cloud session sync and Local Signals: no remote
@@ -43,6 +40,13 @@ export const SESSION_TAG_BTW_FORK = 'btw-fork';
  * listed session the user can resume.
  */
 export const SESSION_TAG_LOCAL_ONLY = 'local-only';
+/**
+ * Read-only permission policy: every permission prompt is cancelled instead of
+ * forwarded, so no approver can widen what the session may do. Stamped on
+ * read-only subagents and on /btw side-chat forks; promoting a side chat
+ * removes it together with `btw-fork`.
+ */
+export const SESSION_TAG_READ_ONLY = 'read-only';
 export const SESSION_TAG_AUTOMATION = 'automation';
 /**
  * Stamped by the backend on a session it starts on one of an Environment's
@@ -51,6 +55,18 @@ export const SESSION_TAG_AUTOMATION = 'automation';
  * when the viewer's Computers list leaves the Computer out.
  */
 export const SESSION_TAG_SANDBOX_ENVIRONMENT = 'sandbox-environment';
+/** Forks may copy the tag, but metadata.sessionId still names the original setup session. */
+export const SESSION_TAG_ENVIRONMENT_SETUP = 'factory-environment-setup';
+/**
+ * Marks a session that works for an automation run without being the run:
+ * a Task subagent or a Mission agent the run spawned, at any depth. The
+ * file-tool guard on `memory/` and the memory tools' lookup of the run's
+ * own automation treat it as the run named by `metadata.automationId` (and
+ * `metadata.automationUuid` when known); `metadata.runSessionId` is the run
+ * session it works for. Deliberately not the `automation` tag itself, which would
+ * list the session as a run in run history and state backfill.
+ */
+export const SESSION_TAG_AUTOMATION_RUN_CONTEXT = 'automation-run-context';
 export const SESSION_TAG_REMOTE_DELEGATIONS = 'remote-delegations';
 /**
  * Marks a session started from an Agent Readiness signal's Remediate action.
@@ -60,41 +76,27 @@ export const SESSION_TAG_REMOTE_DELEGATIONS = 'remote-delegations';
  * remote launch path cannot set a readiness `sessionSource`.
  */
 export const SESSION_TAG_READINESS_REMEDIATION = 'readiness-remediation';
-export const SESSION_TAG_SOFTWARE_FACTORY_WORKSTREAM_CREATION =
-  'software-factory-workstream-creation';
-export const SESSION_TAG_SOFTWARE_FACTORY_TEAM_CREATION =
-  'software-factory-team-creation';
 export const SESSION_TAG_SOFTWARE_FACTORY_WORKER = 'software-factory-worker';
-/** Task skill context only; does not confer a creation role or worker identity. */
-export const SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT =
-  'software-factory-subagent';
 /**
  * Stamped on every Task subagent under a Missions v2 session, at any depth, so
- * the whole Task tree stays on the computer of the mission session that
- * started it. Confers no mission role.
+ * the whole Task tree gets the workstream guidance, such as its PR-comment
+ * rules. Confers no mission role.
  */
 export const SESSION_TAG_MISSION_V2_SUBAGENT = 'mission-v2-subagent';
-/**
- * Stamped alongside `software-factory-worker` when the pool dispatches a
- * skills-template regeneration rather than a change. It exists because that
- * session has to re-run the builtin creation skill, which is otherwise offered
- * only to the interactive creation session; the worker tag it carries beside
- * this one is what keeps it grouped, filtered, and attributed like every other
- * worker run.
- */
-export const SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION =
-  'software-factory-skills-regeneration';
 export const SESSION_TAG_SOFTWARE_FACTORY_REVIEW = 'software-factory-review';
-export const SESSION_TAG_SOFTWARE_FACTORY_MANAGEMENT =
-  'software-factory-management';
 export const SESSION_TAG_SOFTWARE_FACTORY_AUTOMATION =
   'software-factory-automation';
-export const SESSION_TAG_SOFTWARE_FACTORY_CHAT = 'software-factory-chat';
-/** Routes a session launched from "Create dataset" to the dataset-create skill. */
+/**
+ * Marked sessions the retired dataset chat launched from "Create dataset".
+ * Nothing stamps it anymore; it stays so those persisted sessions keep their
+ * evaluation classification and sidebar label.
+ */
 export const SESSION_TAG_DATASET_CREATION = 'dataset-creation';
 /**
- * Routes a session launched from "New version" to the dataset-update skill.
- * `metadata.baseReference` is the `factory:<name>@<version>` it builds on.
+ * Marked sessions the retired dataset chat launched from "New version", with
+ * `metadata.baseReference` naming the `factory:<name>@<version>` base.
+ * Nothing stamps it anymore; kept for the same reason as
+ * `SESSION_TAG_DATASET_CREATION`.
  */
 export const SESSION_TAG_DATASET_UPDATE = 'dataset-update';
 /**
@@ -105,8 +107,6 @@ export const SESSION_TAG_DATASET_UPDATE = 'dataset-update';
 export const SESSION_TAG_EVALUATION_TRIAL = 'evaluation-trial';
 /** Supplies pull request context to a review chat session. */
 export const SESSION_TAG_PULL_REQUEST_REVIEW = 'pull-request-review';
-/** Identifies sessions launched by the CI pull request risk judge. */
-export const SESSION_TAG_RISK_ASSESSMENT = 'riskAssessment';
 /**
  * Marks a session that runs a code or security review. droid-action stamps
  * it on every `droid exec` of its review pipeline, with the pass, platform
@@ -118,26 +118,6 @@ export const SESSION_TAG_RISK_ASSESSMENT = 'riskAssessment';
  */
 export const SESSION_TAG_CODE_REVIEW = 'code-review';
 export const CODE_REVIEW_SOURCE_BUILTIN_SKILL = 'builtin-skill';
-
-/**
- * Prefix of the original deterministic Software Factory chat session id seed,
- * `${prefix}${organizationId}:${userId}`, hashed with `uuidv5(seed, uuidv5.URL)`
- * by both the frontend (to open the chat) and the backend (to recognize the
- * caller's own chat without a session lookup). Kept here so the two sides
- * cannot drift. Clearing chat adds a nonce to the seed and stores the new
- * session id in the user's organization profile.
- */
-export const SOFTWARE_FACTORY_CHAT_SESSION_ID_SEED_PREFIX = 'sf-chat:';
-
-/**
- * Every Software Factory chat session id is a UUID v5: the deterministic id
- * above and every cleared-chat id are both `uuidv5` outputs. The backend
- * resolves connector requests to the chat's delegation service account only
- * for ids matching this pattern, so a client may share caller-identity
- * connector state only across session ids that do not match it.
- */
-export const SOFTWARE_FACTORY_CHAT_SESSION_ID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /**
  * Stamped alongside `remote-delegations` when the backend spine enrolls a

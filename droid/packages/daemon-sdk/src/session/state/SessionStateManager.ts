@@ -2,72 +2,78 @@ import {
   DaemonSpecificNotificationType,
   DaemonTerminalEvent,
   SessionLoadState,
+  type DaemonGetMessageBlocksResult,
   type DaemonSessionNotificationParams,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { TerminalStatus } from '@factory/droid-sdk-core/protocol/daemon';
 import {
+  DROID_RUNNING_STATES,
   DroidErrorType,
+  DroidIdleActivity,
   McpStatus,
   SessionNotificationType,
   DroidWorkingState,
   ToolExecutionLifecyclePhase,
+  decodeDisplayState,
+  decodeWorkingState,
+  getHandedBackRequestIds,
   settleToolExecutionLifecyclePhase,
   type AvailableModelConfig,
+  type DiscardedQueuedMessage,
+  type DroidDisplayState,
+  type ErrorNotification,
   type McpServerStatusInfo,
+  type SettingsUpdatedNotification,
+  type WorkingStateActivity,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import {
+  applySessionTagPatch,
+  type SessionTagPatch,
+} from '@factory/droid-sdk-core/protocol/session';
 import {
   MessageContentBlockType,
   MessageRole,
+  type ScriptOracleState,
+  type ToolResultBlock,
+  type ToolUseBlock,
+  type ContentBlock,
+  type DocumentBlock,
+  type FactoryDroidMessage,
+  type ImageBlock,
+  type RuntimeContentBlock,
+  type StreamingThinkingBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   AutonomyLevel,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
 
-import { QueuedUserMessageKind, SessionStateEvent } from './enums';
-import {
-  isDaemonQueuedMessageKind,
-  isPendingConnectionMessageKind,
-} from './queuedUserMessageHelpers';
-import {
-  canonicalizeSessionMessages,
-  isTranscriptSidebandMessage,
-  SessionStore,
-} from './SessionStore';
-import {
-  getLatestTodoWriteToolUse,
-  getTodoListFromToolUse,
-  isTodoWriteToolUse,
-} from './todoState';
 import { filterMessagesForUI, logError, logInfo, logWarn } from '../../deps';
 import { deriveMcpStatusFromSummary } from '../mcpStatus';
 import { resolveInteractionSettings } from '../utils/resolveInteractionSettings';
+import { QueuedUserMessageKind, SessionStateEvent } from './enums';
+import { SessionQueue } from './SessionQueue';
+import {
+  canonicalizeSessionMessages,
+  isTranscriptSidebandMessage,
+  isUserOnlySystemMessage,
+  SessionStore,
+} from './SessionStore';
+import { SessionTerminals } from './SessionTerminals';
+import { SessionTodoTracker } from './todoState';
 
-import type { TerminalMetadata } from '../types';
-import type { QueuedUserMessageState, SessionTodoList } from './types';
-import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import type { TerminalMetadata, TerminalSerializedState } from '../types';
 import type {
-  ToolResultBlock,
-  ToolUseBlock,
-  ContentBlock,
-  FactoryDroidMessage,
-  StreamingTextBlock,
-  StreamingThinkingBlock,
-} from '@factory/droid-sdk-core/protocol/sessionV2';
-
-const PROCESSED_REQUEST_ID_CACHE_LIMIT = 500;
-
-// Decode the compatibility detail once; the session owns only its working state.
-export function decodeWorkingState(
-  state: DroidWorkingState,
-  activity?: DroidWorkingState.Authenticating
-): DroidWorkingState {
-  return activity &&
-    (state === DroidWorkingState.Thinking ||
-      state === DroidWorkingState.StreamingAssistantMessage)
-    ? activity
-    : state;
-}
+  PauseAfterEscOptions,
+  QueuedMessagesHandBackNotice,
+  QueuedMessageViewer,
+  QueuedUserMessageState,
+  SessionLoad,
+  SessionPromptAnswer,
+  SessionTodoList,
+  TerminalExit,
+} from './types';
 
 // Shared across managers so a session removed and re-created cannot present a
 // revision an earlier holder already saw.
@@ -81,6 +87,239 @@ let lastLoadStateRevision = 0;
 interface OptimisticMessageEntry {
   leadingOrder?: number;
   messages: FactoryDroidMessage[];
+}
+
+/**
+ * Settings a client sets with a settings command and the daemon reports back
+ * in SETTINGS_UPDATED, as the store holds them: `null` is a cleared field.
+ */
+type SessionSettingsFields = {
+  modelId?: string | null;
+  reasoningEffort?: string | null;
+  interactionMode?: DroidInteractionMode | null;
+  autonomyLevel?: AutonomyLevel | null;
+  specModeModelId?: string | null;
+  specModeReasoningEffort?: string | null;
+  missionSettings?: Parameters<SessionStore['setMissionSettings']>[0];
+  tags?: ReturnType<SessionStore['getTags']>;
+  compactionThresholdCheckEnabled?: boolean | null;
+};
+type SessionSettingsField = keyof SessionSettingsFields;
+const SESSION_SETTINGS_FIELDS = [
+  'modelId',
+  'reasoningEffort',
+  'interactionMode',
+  'autonomyLevel',
+  'specModeModelId',
+  'specModeReasoningEffort',
+  'missionSettings',
+  'tags',
+  'compactionThresholdCheckEnabled',
+] as const satisfies readonly SessionSettingsField[];
+
+type SessionSettingsValue =
+  Required<SessionSettingsFields>[SessionSettingsField];
+
+/** A tags command sends the whole list or a patch by tag name. */
+type SettingCommandValue = SessionSettingsValue | SessionTagPatch;
+
+/**
+ * A field with settings commands from this client that the daemon has not
+ * answered, oldest first. `daemonValue` is what the daemon holds meanwhile;
+ * the store shows it with the commands overlaid in order. A field with no
+ * pending command shows the daemon's value in the store itself. The daemon
+ * runs settings commands concurrently, so each command retires on its own
+ * answer or response, never on another command's.
+ *
+ * `value` is what the command sent and is what the daemon applied if the
+ * command succeeds. `precedence` is the part of it the store still shows
+ * ahead of the daemon's value: all of it at first, less whatever a later
+ * command for the field succeeded with (a mission or tag patch keeps its
+ * other keys), none once fully superseded. A superseded command stays
+ * pending until its own outcome.
+ *
+ * `reportedAfterBegin`: a report with no request id mentioned the field after
+ * the command began. Current daemons answer every command with a report
+ * tagged by its request id, so a response with no answer only happens with a
+ * daemon that predates tagging; such a daemon reports what it applied
+ * (clamping included) before it responds, and that report is the best
+ * evidence of the command's result. A report tagged with any request id,
+ * this client's or another's, describes that request and never counts.
+ */
+type PendingSetting = {
+  daemonValue: SessionSettingsValue;
+  commands: {
+    requestId: string;
+    value: SettingCommandValue;
+    precedence: SettingCommandValue | undefined;
+    reportedAfterBegin: boolean;
+  }[];
+};
+
+type SettingPatch =
+  | SessionTagPatch
+  | Exclude<Extract<SessionSettingsValue, object>, readonly unknown[]>;
+
+/** A cached row with no seq, which follows every chain row up to `afterSeq`. */
+type UnconfirmedRow = { message: FactoryDroidMessage; afterSeq: number };
+
+/**
+ * Inserts each unconfirmed row after the chain rows whose seq is at most its
+ * `afterSeq`. Both inputs ascend: the chain by seq, unconfirmed rows by
+ * `afterSeq` in cache order.
+ */
+function insertUnconfirmedRows(
+  persistedChain: readonly FactoryDroidMessage[],
+  unconfirmed: readonly UnconfirmedRow[]
+): FactoryDroidMessage[] {
+  const merged: FactoryDroidMessage[] = [];
+  let next = 0;
+  for (const message of persistedChain) {
+    while (
+      message.seq !== undefined &&
+      next < unconfirmed.length &&
+      unconfirmed[next]!.afterSeq < message.seq
+    ) {
+      merged.push(unconfirmed[next]!.message);
+      next += 1;
+    }
+    merged.push(message);
+  }
+  for (; next < unconfirmed.length; next += 1) {
+    merged.push(unconfirmed[next]!.message);
+  }
+  return merged;
+}
+
+/** Mission settings and tag patch commands carry only the changed keys. */
+function isSettingPatch(value: SettingCommandValue): value is SettingPatch {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Only a tags command carries a tag patch. */
+function isTagPatch(
+  field: SessionSettingsField,
+  command: SettingCommandValue
+): command is SessionTagPatch {
+  return field === 'tags' && isSettingPatch(command);
+}
+
+/** A patch overlays the daemon's value by key; any other value replaces it. */
+function overlaySetting(
+  field: SessionSettingsField,
+  base: SessionSettingsValue,
+  command: SettingCommandValue
+): SessionSettingsValue {
+  if (isTagPatch(field, command)) {
+    return applySessionTagPatch(
+      Array.isArray(base) ? base : undefined,
+      command
+    );
+  }
+  return isSettingPatch(base) && isSettingPatch(command)
+    ? { ...base, ...command }
+    : command;
+}
+
+/**
+ * The part of an older tag patch a later one leaves: the later patch covers
+ * the metadata keys it names, and a removal on either side covers the whole
+ * tag.
+ */
+function subtractTagPatch(
+  older: SessionTagPatch,
+  newer: SessionTagPatch
+): SessionTagPatch {
+  const covering = new Map(Object.entries(newer));
+  const remaining: SessionTagPatch = {};
+  for (const [name, change] of Object.entries(older)) {
+    const covered = covering.get(name);
+    if (covered === undefined) {
+      remaining[name] = change;
+      continue;
+    }
+    if (change === null || covered === null) continue;
+    const keys = Object.entries(change).filter(
+      ([key]) => !Object.hasOwn(covered, key)
+    );
+    if (keys.length > 0) remaining[name] = Object.fromEntries(keys);
+  }
+  return remaining;
+}
+
+/**
+ * A command succeeded, so the `olderCount` commands before it lose precedence
+ * for what it covered: an older patch keeps the keys it did not cover, a tag
+ * patch down to its metadata keys; anything else keeps nothing.
+ */
+function supersedeOlderCommands(
+  field: SessionSettingsField,
+  commands: PendingSetting['commands'],
+  olderCount: number,
+  succeeded: SettingCommandValue
+): void {
+  for (const older of commands.slice(0, olderCount)) {
+    if (
+      older.precedence === undefined ||
+      !isSettingPatch(older.precedence) ||
+      !isSettingPatch(succeeded)
+    ) {
+      older.precedence = undefined;
+      continue;
+    }
+    let remaining: SettingPatch;
+    if (isTagPatch(field, older.precedence) && isTagPatch(field, succeeded)) {
+      remaining = subtractTagPatch(older.precedence, succeeded);
+    } else {
+      remaining = { ...older.precedence };
+      for (const key of Object.keys(succeeded)) {
+        Reflect.deleteProperty(remaining, key);
+      }
+    }
+    older.precedence =
+      Object.keys(remaining).length === 0 ? undefined : remaining;
+  }
+}
+
+function effectiveSetting(
+  field: SessionSettingsField,
+  { daemonValue, commands }: PendingSetting
+): SessionSettingsValue {
+  return commands.reduce<SessionSettingsValue>(
+    (value, { precedence }) =>
+      precedence === undefined
+        ? value
+        : overlaySetting(field, value, precedence),
+    daemonValue
+  );
+}
+
+/** The store holds reasoning efforts as strings; only enum values are reported. */
+function reportedReasoningEffort(
+  value: string | null
+): ReasoningEffort | undefined {
+  return Object.values(ReasoningEffort).find((effort) => effort === value);
+}
+
+/**
+ * A SETTINGS_UPDATED notification's command fields as the store holds them.
+ * Spec mode and mission fields are always present when set, so their absence
+ * clears them; every other field is absent when it did not change.
+ */
+function settingsFieldsFromNotification(
+  settings: SettingsUpdatedNotification['settings']
+): SessionSettingsFields {
+  return {
+    modelId: settings.modelId,
+    reasoningEffort: settings.reasoningEffort,
+    interactionMode: settings.interactionMode,
+    autonomyLevel: settings.autonomyLevel,
+    specModeModelId: settings.specModeModelId ?? null,
+    specModeReasoningEffort: settings.specModeReasoningEffort ?? null,
+    missionSettings: settings.missionSettings ?? null,
+    tags: settings.tags,
+    compactionThresholdCheckEnabled: settings.compactionThresholdCheckEnabled,
+  };
 }
 
 // Notification types that indicate the agent has made progress or terminally
@@ -105,19 +344,152 @@ const LLM_RETRY_CLEARING_NOTIFICATION_TYPES: ReadonlySet<
   SessionNotificationType.ERROR,
 ]);
 
+type StreamingBlockType =
+  | MessageContentBlockType.Text
+  | MessageContentBlockType.Thinking;
+
+const isOpenBlock = (
+  block: RuntimeContentBlock
+): block is Extract<RuntimeContentBlock, { type: StreamingBlockType }> =>
+  (block.type === MessageContentBlockType.Text ||
+    block.type === MessageContentBlockType.Thinking) &&
+  block.isStreaming === true;
+
+/**
+ * Whether `block` is the in-flight text of a load snapshot from a daemon
+ * that strips `isStreaming` when it serves a live session: every daemon
+ * released before `RuntimeContentBlockSchema` carried the flag. Such a
+ * block has no flag at all, where a current daemon writes `true` or
+ * `false`. Serves desktop, web and the TUI against a daemon not yet
+ * updated; delete with the last such daemon.
+ */
+const isFlaglessText = (block: RuntimeContentBlock): boolean =>
+  block.type === MessageContentBlockType.Text && !('isStreaming' in block);
+
+/** How long a thinking block has streamed, from the start time it carries. */
+const thinkingDurationMs = (
+  block: StreamingThinkingBlock
+): number | undefined =>
+  block.startedAtMs === undefined
+    ? undefined
+    : Math.max(0, Date.now() - block.startedAtMs);
+
 const isToolResultBlock = (block: ContentBlock): block is ToolResultBlock =>
   block.type === MessageContentBlockType.ToolResult;
 
-// Helper to detect abort errors from user interruption
-const isAbortError = (message: string): boolean => {
-  const lower = message.toLowerCase();
+const isAttachmentBlock = (
+  block: ContentBlock
+): block is ImageBlock | DocumentBlock =>
+  block.type === MessageContentBlockType.Image ||
+  block.type === MessageContentBlockType.Document;
+
+/** Whether display projection emptied this block's payload. */
+function hasElidedPayload(block: ContentBlock): boolean {
   return (
-    lower.includes('aborted') ||
-    lower.includes('request was aborted') ||
-    lower.includes('aborterror') ||
-    lower.includes('apiuseraborterror')
+    (isAttachmentBlock(block) || isToolResultBlock(block)) &&
+    block.elided !== undefined
   );
-};
+}
+
+const utf8Encoder = new TextEncoder();
+
+// `elided.bytes` is the UTF-8 size of the payload projection emptied: an
+// attachment's base64 data, or a tool result's content as serialized JSON.
+function attachmentPayloadBytes(
+  block: ImageBlock | DocumentBlock
+): number | undefined {
+  return block.source.type === 'base64'
+    ? utf8Encoder.encode(block.source.data).byteLength
+    : undefined;
+}
+
+function toolResultPayloadBytes(block: ToolResultBlock): number | undefined {
+  if (block.content === undefined) return undefined;
+  return utf8Encoder.encode(
+    typeof block.content === 'string'
+      ? block.content
+      : JSON.stringify(block.content)
+  ).byteLength;
+}
+
+/** Whether `full` is the unelided block that projection turned into `elided`. */
+function isHydrationOf(elided: ContentBlock, full: ContentBlock): boolean {
+  if (hasElidedPayload(full)) return false;
+  if (isAttachmentBlock(elided)) {
+    return (
+      isAttachmentBlock(full) &&
+      full.type === elided.type &&
+      elided.elided !== undefined &&
+      attachmentPayloadBytes(full) === elided.elided.bytes
+    );
+  }
+  if (
+    !isToolResultBlock(elided) ||
+    !isToolResultBlock(full) ||
+    full.toolUseId !== elided.toolUseId
+  ) {
+    return false;
+  }
+  return (
+    elided.elided !== undefined &&
+    toolResultPayloadBytes(full) === elided.elided.bytes
+  );
+}
+
+/**
+ * Keep blocks the client already hydrated when a newer display projection of
+ * the same message elides them again, so visible attachments do not refetch.
+ */
+function keepHydratedBlocks(
+  message: FactoryDroidMessage,
+  previous: FactoryDroidMessage | undefined
+): FactoryDroidMessage {
+  if (!previous) return message;
+  let content: ContentBlock[] | undefined;
+  message.content.forEach((block, index) => {
+    const previousBlock = previous.content[index];
+    if (
+      previousBlock !== undefined &&
+      hasElidedPayload(block) &&
+      isHydrationOf(block, previousBlock)
+    ) {
+      content ??= [...message.content];
+      content[index] = previousBlock;
+    }
+  });
+  return content ? { ...message, content } : message;
+}
+
+/**
+ * The oracle's rows reach a Script's tool-use block out of band of the
+ * model's own blocks, so a block that replaces it (a streamed input update,
+ * or the final message for the streamed one) carries the rows over.
+ */
+function keepScriptOracles(
+  content: ContentBlock[],
+  previous: readonly ContentBlock[] | undefined
+): ContentBlock[] {
+  const oracles = new Map<string, ScriptOracleState>();
+  for (const block of previous ?? []) {
+    if (block.type === MessageContentBlockType.ToolUse && block.scriptOracle) {
+      oracles.set(block.id, block.scriptOracle);
+    }
+  }
+  if (oracles.size === 0) return content;
+  return content.map((block) => {
+    const scriptOracle =
+      block.type === MessageContentBlockType.ToolUse && !block.scriptOracle
+        ? oracles.get(block.id)
+        : undefined;
+    return scriptOracle ? { ...block, scriptOracle } : block;
+  });
+}
+
+// Helper to detect abort errors from user interruption
+const isUserAbort = (error: ErrorNotification['error']): boolean =>
+  error?.name === 'AbortError' ||
+  // The provider SDKs' abort class sets no name beyond "Error".
+  error?.message === 'Request was aborted.';
 
 /**
  * SessionStateManager handles complex business logic and mutations
@@ -134,18 +506,11 @@ export class SessionStateManager {
 
   private streamingMessageIds: Set<string> = new Set();
 
-  // SSM is the source of truth for all queued prompts in this session.
-  // Queue entries explicitly distinguish local post-Esc deferrals from
-  // daemon-accepted discardable queue entries while preserving FIFO order.
-  private queuedMessages: Map<string, QueuedUserMessageState> = new Map();
+  private readonly queue: SessionQueue;
 
-  // Daemon-backed entries that were still queued when the transport closed.
-  // They stay visible, but the next load trusts the daemon's queue for them
-  // instead of resubmitting, since the daemon may have drained or deleted them
-  // while this client could not hear about it.
-  private transportInterruptedQueuedRequestIds: Set<string> = new Set();
+  private readonly terminals: SessionTerminals;
 
-  private processedMessageRequestIds: Set<string> = new Set();
+  private readonly todos: SessionTodoTracker;
 
   /**
    * Ids of the real messages that replaced a leading optimistic card. The
@@ -158,7 +523,11 @@ export class SessionStateManager {
 
   // Track tool messages that arrived before their parent assistant message
   // Key: toolUseId, Value: tool result message
-  private orphanedToolMessages: Map<string, FactoryDroidMessage> = new Map();
+  /** Results that arrived before their call, by call id, with their carrier. */
+  private orphanedToolResults = new Map<
+    string,
+    { messageId: string; toolResult: ToolResultBlock }
+  >();
 
   // Track the pending assistant message created from TOOL_CALL notifications.
   // TOOL_CALL notifications arrive individually before the authoritative
@@ -166,188 +535,142 @@ export class SessionStateManager {
   // and replace it when CREATE_MESSAGE arrives.
   private pendingAssistantMessageId: string | null = null;
 
+  /** Oracle rows whose Script block has not arrived yet, by Script tool use id. */
+  private readonly pendingScriptOracles = new Map<string, ScriptOracleState>();
+
+  /**
+   * The live oracle rows that arrived while a load was pending, with the
+   * revision each arrived at. A load replaces the blocks they were applied
+   * to, so rows newer than its start are applied again over its snapshot. A
+   * row is kept until no pending load began before it, so a session with no
+   * load pending keeps none.
+   */
+  private readonly liveScriptOracles = new Map<
+    string,
+    { oracle: ScriptOracleState; revision: number }
+  >();
+
+  private readonly pendingLoads = new Set<SessionLoad>();
+
+  private liveRevision = 0;
+
   private droidWorkingState: DroidWorkingState = DroidWorkingState.Idle;
+
+  // Set by worker reports alone (apply/hydrate). They clear it too, and so do
+  // an unload and a session settled as finished. A local transition such as
+  // the Idle an ERROR forces never clears it, so a late error cannot hide
+  // work the worker still owes; the worker's next report settles it.
+  private idleActivity: DroidIdleActivity | undefined;
+
+  // The turn startStreamingForTurn is streaming for, until a frame naming it
+  // ends that stream or a running state replaces it.
+  private anticipatedTurnId: string | undefined;
 
   private droidWorkingStateChangedAtMs = Date.now();
 
+  // The user's latest decision on a prompt this session surfaced. Unset until
+  // one is made here, so a reload leaves the time to what the transcript
+  // persists.
+  private lastPromptAnswer: SessionPromptAnswer | undefined;
+
   // Bumped whenever a live DROID_WORKING_STATE_CHANGED notification is
-  // processed. Session load captures this after the load RPC resolves and
-  // skips applying the load-response working-state sample if it advanced,
-  // since the live notification is strictly fresher.
+  // processed, and when a turn ends. A load captures it before its request
+  // and drops its answer's working state if it advanced, since the live word
+  // is fresher; a resting answer is still applied after turns that only
+  // ended (idleActivityRevision).
   private workingStateRevision = 0;
+
+  // Advanced at every write of idleActivity: a worker report, a load's sample,
+  // an unload, a session settled as finished. A turn's end writes none, so a
+  // load can tell turns that ended from a newer word about what is owed.
+  private idleActivityRevision = 0;
 
   // Track whether the last notification was a streaming text/thinking delta
   // so we can flush pending throttled notifications when transitioning to
   // a discrete event type.
   private lastNotificationWasStreamingDelta = false;
 
-  private thinkingBlockStartTimes: Map<string, number> = new Map();
+  // Per message, the content index each producer block index streams into.
+  private streamingBlockContentIndices: Map<string, Map<number, number>> =
+    new Map();
 
-  private thinkingBlockContentIndices: Map<string, number> = new Map();
-
-  private getThinkingBlockKey(messageId: string, blockIndex: number): string {
-    return `${messageId}:${blockIndex}`;
-  }
-
-  private rememberThinkingBlockContentIndex(
+  private rememberStreamingBlock(
     messageId: string,
     blockIndex: number,
     contentIndex: number
   ): void {
-    this.thinkingBlockContentIndices.set(
-      this.getThinkingBlockKey(messageId, blockIndex),
-      contentIndex
-    );
+    const contentIndices =
+      this.streamingBlockContentIndices.get(messageId) ?? new Map();
+    contentIndices.set(blockIndex, contentIndex);
+    this.streamingBlockContentIndices.set(messageId, contentIndices);
   }
 
-  private getMappedThinkingBlockContentIndex(
+  /**
+   * The content index of the block a producer block index streams into. An
+   * index seen for the first time adopts the message's open block of its type
+   * that no other index claims: a live session's load snapshot carries the
+   * in-flight reply with its open blocks, and the deltas that follow continue
+   * them. Text without one adopts the message's final block when it is
+   * {@link isFlaglessText} and unclaimed: an older daemon's snapshot of the
+   * text it is streaming. Thinking never does, so a new producer index cannot
+   * join completed reasoning and inherit its signature.
+   */
+  private resolveStreamingBlock(
     messageId: string,
     blockIndex: number,
-    content: ContentBlock[]
+    type: StreamingBlockType,
+    content: readonly ContentBlock[]
   ): number | undefined {
-    const key = this.getThinkingBlockKey(messageId, blockIndex);
-    const contentIndex = this.thinkingBlockContentIndices.get(key);
-    if (
-      contentIndex !== undefined &&
-      content[contentIndex]?.type === MessageContentBlockType.Thinking
-    ) {
+    const contentIndices = this.streamingBlockContentIndices.get(messageId);
+    const contentIndex = contentIndices?.get(blockIndex);
+    if (contentIndex !== undefined && content[contentIndex]?.type === type) {
       return contentIndex;
     }
-
-    if (contentIndex !== undefined) {
-      this.thinkingBlockContentIndices.delete(key);
-    }
-
-    return undefined;
-  }
-
-  private findThinkingBlockContentIndexByOrdinal(
-    content: ContentBlock[],
-    blockIndex: number
-  ): number {
-    let thinkingBlockCount = 0;
-    for (let i = 0; i < content.length; i++) {
-      if (content[i]?.type === MessageContentBlockType.Thinking) {
-        if (thinkingBlockCount === blockIndex) {
-          return i;
-        }
-        thinkingBlockCount++;
+    const claimed = new Set(contentIndices?.values());
+    let open: number | undefined;
+    for (const [index, block] of content.entries()) {
+      if (block.type === type && isOpenBlock(block) && !claimed.has(index)) {
+        open = index;
       }
     }
-
-    return -1;
-  }
-
-  private clearThinkingBlockTracking(): void {
-    this.thinkingBlockStartTimes.clear();
-    this.thinkingBlockContentIndices.clear();
-  }
-
-  private getTrackedThinkingBlockIndexForContentIndex(
-    messageId: string,
-    contentIndex: number
-  ): number | undefined {
-    const keyPrefix = `${messageId}:`;
-    for (const [key, trackedContentIndex] of this.thinkingBlockContentIndices) {
-      if (!key.startsWith(keyPrefix) || trackedContentIndex !== contentIndex) {
-        continue;
-      }
-
-      const blockIndex = Number(key.slice(keyPrefix.length));
-      return Number.isNaN(blockIndex) ? undefined : blockIndex;
-    }
-
-    return undefined;
+    const last = content.length - 1;
+    const adopted =
+      open ??
+      (type === MessageContentBlockType.Text &&
+      last >= 0 &&
+      isFlaglessText(content[last]!) &&
+      !claimed.has(last)
+        ? last
+        : undefined);
+    if (adopted === undefined) return undefined;
+    this.rememberStreamingBlock(messageId, blockIndex, adopted);
+    return adopted;
   }
 
   private completeStreamingContentBlocks(options?: { silent?: boolean }): void {
     for (const message of this.store.getMessages()) {
-      let didUpdateMessage = false;
-      let thinkingBlockOrdinal = 0;
-      const content = message.content.map((block, contentIndex) => {
-        if (
-          block.type === MessageContentBlockType.Text &&
-          'isStreaming' in block &&
-          block.isStreaming === true
-        ) {
-          didUpdateMessage = true;
-          return {
-            ...block,
-            isStreaming: false,
-          } satisfies StreamingTextBlock;
+      if (!message.content.some(isOpenBlock)) continue;
+      const content = message.content.map((block): RuntimeContentBlock => {
+        if (!isOpenBlock(block)) return block;
+        if (block.type === MessageContentBlockType.Text) {
+          return { ...block, isStreaming: false };
         }
-
-        if (block.type === MessageContentBlockType.Thinking) {
-          const blockIndex =
-            this.getTrackedThinkingBlockIndexForContentIndex(
-              message.id,
-              contentIndex
-            ) ?? thinkingBlockOrdinal;
-          thinkingBlockOrdinal++;
-
-          if ('isStreaming' in block && block.isStreaming === true) {
-            didUpdateMessage = true;
-            const trackedDurationMs = this.resolveThinkingDurationMs(
-              message.id,
-              blockIndex
-            );
-            return {
-              ...block,
-              isStreaming: false,
-              ...(trackedDurationMs === undefined
-                ? {}
-                : { durationMs: trackedDurationMs }),
-            } satisfies StreamingThinkingBlock;
-          }
-        }
-
-        return block;
+        const durationMs = thinkingDurationMs(block);
+        return {
+          ...block,
+          isStreaming: false,
+          ...(durationMs === undefined ? {} : { durationMs }),
+        };
       });
-
-      if (didUpdateMessage) {
-        this.store.updateMessage(
-          message.id,
-          {
-            content,
-            updatedAt: Date.now(),
-          },
-          options
-        );
-      }
+      this.store.updateMessage(
+        message.id,
+        { content, updatedAt: Date.now() },
+        options
+      );
     }
 
     this.streamingMessageIds.clear();
-    this.clearThinkingBlockTracking();
-  }
-
-  private markThinkingBlockStarted(
-    messageId: string,
-    blockIndex: number
-  ): void {
-    const key = this.getThinkingBlockKey(messageId, blockIndex);
-    if (!this.thinkingBlockStartTimes.has(key)) {
-      this.thinkingBlockStartTimes.set(key, Date.now());
-    }
-  }
-
-  private getThinkingBlockStartedAtMs(
-    messageId: string,
-    blockIndex: number
-  ): number | undefined {
-    const key = this.getThinkingBlockKey(messageId, blockIndex);
-    return this.thinkingBlockStartTimes.get(key);
-  }
-
-  private resolveThinkingDurationMs(
-    messageId: string,
-    blockIndex: number
-  ): number | undefined {
-    const key = this.getThinkingBlockKey(messageId, blockIndex);
-    const startedAtMs = this.thinkingBlockStartTimes.get(key);
-    this.thinkingBlockStartTimes.delete(key);
-    return startedAtMs === undefined
-      ? undefined
-      : Math.max(0, Date.now() - startedAtMs);
+    this.streamingBlockContentIndices.clear();
   }
 
   private loadState: SessionLoadState = SessionLoadState.NotLoaded;
@@ -361,6 +684,12 @@ export class SessionStateManager {
   // anyone else changed the state since it last did.
   private loadStateRevision = 0;
 
+  // The revision of this session's last write of NotLoaded, 0 before the
+  // first. A later write of Loading or Loaded leaves it, so a holder of an
+  // earlier revision can tell the session was unloaded since, also once it is
+  // loaded again.
+  private notLoadedRevision = 0;
+
   private hasOlderMessages = false;
 
   /**
@@ -369,12 +698,6 @@ export class SessionStateManager {
    * message list because merged history may be re-sorted for display.
    */
   private olderMessagesCursor: string | undefined;
-
-  // Terminal registry: maps terminalId → write handler
-  // When a terminal is mounted, it registers a handler
-  // When unmounted, it unregisters and data gets buffered instead
-  private terminalWriteHandlers: Map<string, (data: string) => void> =
-    new Map();
 
   // Optimistic messages that are shown immediately before server confirmation
   // Key: requestId, Value: the optimistic message and where it belongs
@@ -396,36 +719,60 @@ export class SessionStateManager {
   // memoization instead.
   private readonly isProgressiveUiRenderingEnabled: boolean;
 
+  private readonly getQueueViewer: () => QueuedMessageViewer | undefined;
+
   // When non-null, limits how many messages are rendered (from the tail).
   // null means "show all" (fully expanded).
   private renderLimit: number | null = null;
 
   private static readonly INITIAL_UI_RENDER_LIMIT = 30;
 
-  private currentTodos: SessionTodoList | null = null;
-
-  // Index of TodoWrite tool-use blocks by tool-use id so todo state updates
-  // on tool results are O(1) instead of rescanning the whole transcript.
-  private todoToolUsesById: Map<string, ToolUseBlock> = new Map();
-
-  // Recency guard: tool-use ids are assigned monotonically increasing
-  // sequence numbers on first track, and currentTodos remembers the sequence
-  // that produced it, so a re-delivered success result for an older TodoWrite
-  // (notification replay, reconnect result overwrites) cannot regress the
-  // list to an earlier state.
-  private todoToolUseSequenceById: Map<string, number> = new Map();
-
-  private nextTodoToolUseSequence = 0;
-
-  private currentTodosSequence = -1;
+  private pendingSettings = new Map<SessionSettingsField, PendingSetting>();
 
   constructor(
     store: SessionStore,
-    options?: { enableProgressiveUiRendering?: boolean }
+    options?: {
+      enableProgressiveUiRendering?: boolean;
+      /** Who views a shared session's queue; absent for every other session. */
+      getQueueViewer?: () => QueuedMessageViewer | undefined;
+    }
   ) {
     this.store = store;
     this.isProgressiveUiRenderingEnabled =
       options?.enableProgressiveUiRendering ?? true;
+    this.getQueueViewer = options?.getQueueViewer ?? (() => undefined);
+    this.queue = new SessionQueue({
+      store,
+      getQueueViewer: () => this.getQueueViewer(),
+      dropOptimisticMessage: (requestId) =>
+        this.optimisticMessages.delete(requestId),
+      notifyOptimisticMessageWithdrawn: () =>
+        this.notifyOptimisticMessageWithdrawn(),
+    });
+    this.terminals = new SessionTerminals(store);
+    this.todos = new SessionTodoTracker(() =>
+      this.store.notify(SessionStateEvent.TodoListUpdated)
+    );
+  }
+
+  /** Whether the viewer queued this entry; always true outside shared sessions. */
+  isOwnQueuedMessage(message: Pick<QueuedUserMessageState, 'loaded'>): boolean {
+    return this.queue.isOwnQueuedMessage(message);
+  }
+
+  /**
+   * Whether a prompt the daemon handed back is the viewer's to restore. In a
+   * shared session the daemon hands every member the same notice, so only the
+   * client that queued or submitted the prompt takes it back.
+   */
+  isOwnHandedBackRequest(requestId: string | undefined): boolean {
+    if (requestId === undefined || this.getQueueViewer() === undefined) {
+      return true;
+    }
+    const queuedMessage = this.queue.getQueuedMessage(requestId);
+    return queuedMessage
+      ? this.isOwnQueuedMessage(queuedMessage)
+      : this.optimisticMessages.has(requestId);
   }
 
   setOptimisticAssistantBubbleId(id: string): void {
@@ -444,7 +791,7 @@ export class SessionStateManager {
   }
 
   getCurrentTodos(): SessionTodoList | null {
-    return this.currentTodos;
+    return this.todos.getCurrentTodos();
   }
 
   /**
@@ -469,14 +816,14 @@ export class SessionStateManager {
    * Handle incoming tool result notification.
    * Creates or updates a tool message with the result.
    *
-   * The messageId parameter indicates which tool message this result belongs to.
-   * Tool messages are separate from assistant messages and contain the execution results.
+   * The messageId parameter names the message that carries this result: a
+   * tool message, or a user message in an older transcript.
    */
   handleToolResultNotification(
     messageId: string,
     toolResult: ToolResultBlock
   ): void {
-    this.updateTodoStateForToolResult(toolResult);
+    this.todos.updateTodoStateForToolResult(toolResult);
     if (
       this.droidWorkingState !== DroidWorkingState.Authenticating &&
       !this.isScriptOwnedToolUse(toolResult.toolUseId)
@@ -484,13 +831,25 @@ export class SessionStateManager {
       this.updateDroidWorkingState(DroidWorkingState.ExecutingTool);
       this.store.notify(SessionStateEvent.WorkingStateChanged);
     }
+    this.placeToolResult(messageId, toolResult);
+  }
 
+  /**
+   * Puts a result on its carrier message: into it when the store holds it,
+   * else on a new tool message under the assistant message that made the
+   * call, else aside until that message arrives.
+   */
+  private placeToolResult(
+    messageId: string,
+    toolResult: ToolResultBlock
+  ): void {
     const existing = this.store.getMessage(messageId);
 
     if (existing) {
-      // Update existing tool message
-      if (existing.role !== MessageRole.Tool) {
-        logError('[Daemon] Tool result notification for non-tool message', {
+      // Results are carried by tool messages, and by user messages in older
+      // transcripts; an assistant message only issues calls.
+      if (existing.role === MessageRole.Assistant) {
+        logError('[Daemon] Tool result notification for an assistant message', {
           messageId,
           role: existing.role,
         });
@@ -551,18 +910,10 @@ export class SessionStateManager {
           }
         );
 
-        // Store in orphaned map with toolUseId as key
-        const orphanedMessage: FactoryDroidMessage = {
-          id: messageId,
-          role: MessageRole.Tool,
-          content: [toolResult],
-          parentId: undefined, // Will be set when assistant message arrives
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        };
-        this.orphanedToolMessages.set(toolResult.toolUseId, orphanedMessage);
-
-        // Don't add to store yet - will be added when parent is found
+        this.orphanedToolResults.set(toolResult.toolUseId, {
+          messageId,
+          toolResult,
+        });
         return;
       }
       logInfo('[Daemon] Tool result matched to assistant message', {
@@ -584,88 +935,109 @@ export class SessionStateManager {
     }
   }
 
-  private trackTodoToolUse(toolUse: ToolUseBlock): void {
-    if (!isTodoWriteToolUse(toolUse)) {
-      return;
-    }
-    this.todoToolUsesById.set(toolUse.id, toolUse);
-    if (!this.todoToolUseSequenceById.has(toolUse.id)) {
-      this.todoToolUseSequenceById.set(
-        toolUse.id,
-        this.nextTodoToolUseSequence++
-      );
-    }
-  }
-
-  private trackTodoToolUses(message: FactoryDroidMessage): void {
-    for (const block of message.content) {
-      if (block.type === MessageContentBlockType.ToolUse) {
-        this.trackTodoToolUse(block);
-      }
-    }
-  }
-
-  private updateTodoStateForToolResult(toolResult: ToolResultBlock): void {
-    if (toolResult.isError) {
-      return;
-    }
-
-    const toolUse = this.todoToolUsesById.get(toolResult.toolUseId);
-    if (!toolUse) {
-      return;
-    }
-
-    const sequence = this.todoToolUseSequenceById.get(toolUse.id) ?? -1;
-    if (sequence < this.currentTodosSequence) {
-      return;
-    }
-
-    const todoList = getTodoListFromToolUse(toolUse);
-    if (!todoList) {
-      return;
-    }
-
-    this.currentTodos = todoList;
-    this.currentTodosSequence = sequence;
-    this.store.notify(SessionStateEvent.TodoListUpdated);
-  }
-
-  private applyTodoStateFromMessage(message: FactoryDroidMessage): void {
-    this.trackTodoToolUses(message);
-    for (const block of message.content) {
-      if (block.type === MessageContentBlockType.ToolResult) {
-        this.updateTodoStateForToolResult(block);
-      }
-    }
-  }
-
   rebuildTodoStateFromMessages(messages: FactoryDroidMessage[]): void {
-    this.todoToolUsesById.clear();
-    this.todoToolUseSequenceById.clear();
-    this.nextTodoToolUseSequence = 0;
-    for (const message of messages) {
-      this.trackTodoToolUses(message);
-    }
-    const latestTodoToolUse = getLatestTodoWriteToolUse(messages);
-    this.currentTodos = latestTodoToolUse
-      ? getTodoListFromToolUse(latestTodoToolUse)
-      : null;
-    this.currentTodosSequence = latestTodoToolUse
-      ? (this.todoToolUseSequenceById.get(latestTodoToolUse.id) ?? -1)
-      : -1;
-    this.store.notify(SessionStateEvent.TodoListUpdated);
+    this.todos.rebuildTodoStateFromMessages(messages);
   }
 
   getDroidWorkingState(): DroidWorkingState {
     return this.droidWorkingState;
   }
 
+  /**
+   * The working state beside the refinement the worker last reported, as
+   * stored. The refinement outlives a local transition, so it means something
+   * only as {@link getDisplayState} decodes it.
+   */
+  getWorkingStateReport(): {
+    workingState: DroidWorkingState;
+    activity: DroidIdleActivity | undefined;
+  } {
+    return {
+      workingState: this.droidWorkingState,
+      activity: this.idleActivity,
+    };
+  }
+
+  /** The turn state, refined while Idle by what the worker still owes. */
+  getDisplayState(): DroidDisplayState {
+    return decodeDisplayState(this.droidWorkingState, this.idleActivity);
+  }
+
   getDroidWorkingStateChangedAtMs(): number {
     return this.droidWorkingStateChangedAtMs;
   }
 
+  /**
+   * The user's latest decision on a permission or question prompt this
+   * session surfaced, or `undefined` when none was made since this manager
+   * was created.
+   */
+  getLastPromptAnswer(): SessionPromptAnswer | undefined {
+    return this.lastPromptAnswer;
+  }
+
+  /**
+   * Record that a person just decided a prompt this session surfaced, which
+   * asked about `toolUseIds`. A session showing no message has no turn to
+   * place the decision in. `answeredAtMs` is given for a decision made
+   * earlier and only now delivered, which leaves in place a decision recorded
+   * since, or its own record from when it was made.
+   */
+  recordPromptAnswered(
+    toolUseIds: readonly string[],
+    answeredAtMs?: number
+  ): void {
+    const lastMessage = this.getDisplayMessages().at(-1);
+    if (!lastMessage) return;
+    if (
+      answeredAtMs !== undefined &&
+      this.lastPromptAnswer &&
+      answeredAtMs <= this.lastPromptAnswer.answeredAtMs
+    ) {
+      return;
+    }
+    this.lastPromptAnswer = {
+      answeredAtMs: answeredAtMs ?? Date.now(),
+      afterMessageId: lastMessage.id,
+      toolUseIds: [
+        ...new Set([
+          ...(this.lastPromptAnswer?.toolUseIds ?? []),
+          ...toolUseIds,
+        ]),
+      ],
+    };
+    this.store.notify(SessionStateEvent.PromptAnswered);
+  }
+
   getWorkingStateRevision(): number {
     return this.workingStateRevision;
+  }
+
+  getIdleActivityRevision(): number {
+    return this.idleActivityRevision;
+  }
+
+  /** Call before a load's first await; end it with endLoad in the load's finally. */
+  beginLoad(): SessionLoad {
+    const load = { revision: this.liveRevision };
+    this.pendingLoads.add(load);
+    return load;
+  }
+
+  hasPendingLoad(): boolean {
+    return this.pendingLoads.size > 0;
+  }
+
+  /** Release a load's hold on the live rows; ending it again does nothing. */
+  endLoad(load: SessionLoad): void {
+    this.pendingLoads.delete(load);
+    let oldest = Infinity;
+    for (const pending of this.pendingLoads) {
+      oldest = Math.min(oldest, pending.revision);
+    }
+    for (const [id, live] of this.liveScriptOracles) {
+      if (live.revision <= oldest) this.liveScriptOracles.delete(id);
+    }
   }
 
   /**
@@ -718,20 +1090,34 @@ export class SessionStateManager {
     return this.loadStateRevision;
   }
 
-  getHasOlderMessages(): boolean {
-    return this.hasOlderMessages;
+  /**
+   * The load-state revision of the last write of NotLoaded, 0 if there was
+   * none. Greater than a revision read earlier means the session was unloaded
+   * since that read, whatever its load state is now.
+   */
+  getNotLoadedRevision(): number {
+    return this.notLoadedRevision;
   }
 
-  setHasOlderMessages(hasOlderMessages: boolean): void {
-    this.hasOlderMessages = hasOlderMessages;
+  getHasOlderMessages(): boolean {
+    return this.hasOlderMessages;
   }
 
   getOlderMessagesCursor(): string | undefined {
     return this.olderMessagesCursor;
   }
 
-  setOlderMessagesCursor(cursor: string | undefined): void {
-    this.olderMessagesCursor = cursor;
+  /**
+   * Records a served page of the session's newest rows, in durable order.
+   * When older rows exist, the page's first row is the cursor for the next
+   * older page.
+   */
+  setOlderMessagesWindow(
+    messages: readonly { id: string }[],
+    hasOlderMessages: boolean
+  ): void {
+    this.hasOlderMessages = hasOlderMessages;
+    this.olderMessagesCursor = hasOlderMessages ? messages[0]?.id : undefined;
   }
 
   /**
@@ -745,197 +1131,136 @@ export class SessionStateManager {
     this.loadingWithoutOwner = false;
     lastLoadStateRevision += 1;
     this.loadStateRevision = lastLoadStateRevision;
-    if (
-      state === SessionLoadState.NotLoaded &&
-      options?.preserveWorkingState !== true &&
-      this.droidWorkingState !== DroidWorkingState.Idle
-    ) {
-      this.stopStreaming();
+    if (state === SessionLoadState.NotLoaded) {
+      this.notLoadedRevision = this.loadStateRevision;
+      // The worker is gone. A kept prompt state stays, but nothing the worker
+      // owed can still arrive, so the idle refinement goes either way. It
+      // goes first, so a running state does not show Waiting on its way to
+      // Idle.
+      this.recordReportedActivity(undefined);
+      if (
+        options?.preserveWorkingState !== true &&
+        this.droidWorkingState !== DroidWorkingState.Idle
+      ) {
+        this.stopStreaming();
+      }
     }
   }
 
   /**
-   * Handle streaming text updates for assistant messages.
-   * Creates the message if it doesn't exist, or appends to existing text.
+   * Write a delta's block into its message, creating the message on its first
+   * delta. Growing an open block is a streaming-path update; adding or
+   * reopening a block is structural.
    */
-  handleStreamingTextDelta(messageId: string, textDelta: string): void {
+  private writeStreamingBlock(
+    messageId: string,
+    blockIndex: number,
+    contentIndex: number | undefined,
+    block: RuntimeContentBlock | StreamingThinkingBlock
+  ): void {
     const message = this.store.getMessage(messageId);
-
     if (!message) {
-      // Create new assistant message with initial text
-      // Set parentId to the last message in the conversation
-      const lastMessage = this.store.getLastConversationMessage();
-
-      const textBlock: StreamingTextBlock = {
-        type: MessageContentBlockType.Text,
-        text: textDelta,
-        isStreaming: true,
-      };
-
-      const newMessage: FactoryDroidMessage = {
+      const now = Date.now();
+      this.rememberStreamingBlock(messageId, blockIndex, 0);
+      this.addMessage({
         id: messageId,
         role: MessageRole.Assistant,
-        content: [textBlock],
-        parentId: lastMessage?.id,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      this.addMessage(newMessage, { silent: true });
-    } else {
-      // Append to existing message
-      const updatedContent = [...message.content];
-
-      // Find the last text block to append to
-      let lastTextBlockIndex = -1;
-      for (let index = updatedContent.length - 1; index >= 0; index--) {
-        if (updatedContent[index]?.type === MessageContentBlockType.Text) {
-          lastTextBlockIndex = index;
-          break;
-        }
-      }
-
-      if (lastTextBlockIndex >= 0) {
-        // Append to existing text block
-        const existing = updatedContent[lastTextBlockIndex];
-        if (existing?.type === MessageContentBlockType.Text) {
-          updatedContent[lastTextBlockIndex] = {
-            ...existing,
-            text: existing.text + textDelta,
-          };
-        }
-      } else {
-        // No text block found, create a new one
-        const newBlock: StreamingTextBlock = {
-          type: MessageContentBlockType.Text,
-          text: textDelta,
-          isStreaming: true,
-        };
-        updatedContent.push(newBlock);
-      }
-
-      this.store.updateMessage(
-        messageId,
-        { content: updatedContent, updatedAt: Date.now() },
-        { silent: true }
-      );
+        content: [block],
+        parentId: this.store.getLastConversationMessage()?.id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      return;
     }
+
+    const content = [...message.content];
+    const previous =
+      contentIndex === undefined ? undefined : content[contentIndex];
+    const silent = previous !== undefined && isOpenBlock(previous);
+    if (contentIndex === undefined) {
+      this.rememberStreamingBlock(messageId, blockIndex, content.length);
+      content.push(block);
+    } else {
+      content[contentIndex] = block;
+    }
+    this.store.updateMessage(
+      messageId,
+      { content, updatedAt: Date.now() },
+      { silent }
+    );
   }
 
-  /**
-   * Handle streaming thinking updates for assistant messages.
-   * Creates the message if it doesn't exist, or appends to existing thinking block.
-   */
+  /** Grow the text block a producer block index streams into. */
+  handleStreamingTextDelta(
+    messageId: string,
+    blockIndex: number,
+    textDelta: string
+  ): void {
+    const content = this.store.getMessage(messageId)?.content ?? [];
+    const contentIndex = this.resolveStreamingBlock(
+      messageId,
+      blockIndex,
+      MessageContentBlockType.Text,
+      content
+    );
+    const block =
+      contentIndex === undefined ? undefined : content[contentIndex];
+    this.writeStreamingBlock(
+      messageId,
+      blockIndex,
+      contentIndex,
+      block?.type === MessageContentBlockType.Text
+        ? { ...block, text: block.text + textDelta, isStreaming: true }
+        : {
+            type: MessageContentBlockType.Text,
+            text: textDelta,
+            isStreaming: true,
+          }
+    );
+  }
+
+  /** Grow the thinking block a producer block index streams into. */
   handleStreamingThinkingDelta(
     messageId: string,
-    blockIndexOrDelta: number | string,
-    thinkingDelta?: string
+    blockIndex: number,
+    thinkingDelta: string
   ): void {
-    const blockIndex =
-      typeof blockIndexOrDelta === 'number' ? blockIndexOrDelta : 0;
-    const resolvedThinkingDelta =
-      typeof blockIndexOrDelta === 'string'
-        ? blockIndexOrDelta
-        : (thinkingDelta ?? '');
-    this.markThinkingBlockStarted(messageId, blockIndex);
-    const startedAtMs = this.getThinkingBlockStartedAtMs(messageId, blockIndex);
-
-    const message = this.store.getMessage(messageId);
-
-    if (!message) {
-      // Create new assistant message with initial thinking block
-      const lastMessage = this.store.getLastConversationMessage();
-
-      const thinkingBlock: StreamingThinkingBlock = {
-        type: MessageContentBlockType.Thinking,
-        thinking: resolvedThinkingDelta,
-        signature: '',
-        isStreaming: true,
-        supportsThinkingDuration: true,
-        ...(startedAtMs !== undefined && { startedAtMs }),
-      };
-
-      const newMessage: FactoryDroidMessage = {
-        id: messageId,
-        role: MessageRole.Assistant,
-        content: [thinkingBlock],
-        parentId: lastMessage?.id,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      this.rememberThinkingBlockContentIndex(messageId, blockIndex, 0);
-      this.addMessage(newMessage, { silent: true });
-    } else {
-      // Append to existing message
-      const updatedContent = [...message.content];
-
-      let lastThinkingBlockIndex = -1;
-      if (typeof blockIndexOrDelta === 'number') {
-        lastThinkingBlockIndex =
-          this.getMappedThinkingBlockContentIndex(
-            messageId,
-            blockIndex,
-            updatedContent
-          ) ?? -1;
-      } else {
-        for (let index = updatedContent.length - 1; index >= 0; index--) {
-          if (
-            updatedContent[index]?.type === MessageContentBlockType.Thinking
-          ) {
-            lastThinkingBlockIndex = index;
-            break;
+    const content = this.store.getMessage(messageId)?.content ?? [];
+    const contentIndex = this.resolveStreamingBlock(
+      messageId,
+      blockIndex,
+      MessageContentBlockType.Thinking,
+      content
+    );
+    const block =
+      contentIndex === undefined ? undefined : content[contentIndex];
+    const current: StreamingThinkingBlock | undefined =
+      block?.type === MessageContentBlockType.Thinking ? block : undefined;
+    const startedAtMs = Date.now();
+    this.writeStreamingBlock(
+      messageId,
+      blockIndex,
+      contentIndex,
+      current
+        ? {
+            ...current,
+            thinking: current.thinking + thinkingDelta,
+            supportsThinkingDuration: current.supportsThinkingDuration ?? true,
+            startedAtMs: current.startedAtMs ?? startedAtMs,
+            isStreaming: true,
           }
-        }
-      }
-
-      if (lastThinkingBlockIndex >= 0) {
-        // Append to existing thinking block
-        const existing = updatedContent[lastThinkingBlockIndex];
-        if (existing?.type === MessageContentBlockType.Thinking) {
-          const supportsThinkingDuration =
-            'supportsThinkingDuration' in existing &&
-            typeof existing.supportsThinkingDuration === 'boolean'
-              ? existing.supportsThinkingDuration
-              : true;
-          const updatedBlock: StreamingThinkingBlock = {
-            ...existing,
-            thinking: existing.thinking + resolvedThinkingDelta,
-            supportsThinkingDuration,
-            ...(startedAtMs !== undefined && { startedAtMs }),
-          };
-          updatedContent[lastThinkingBlockIndex] = updatedBlock;
-        }
-      } else {
-        // No thinking block found, create a new one
-        const newBlock: StreamingThinkingBlock = {
-          type: MessageContentBlockType.Thinking,
-          thinking: resolvedThinkingDelta,
-          signature: '',
-          isStreaming: true,
-          supportsThinkingDuration: true,
-          ...(startedAtMs !== undefined && { startedAtMs }),
-        };
-        if (typeof blockIndexOrDelta === 'number') {
-          this.rememberThinkingBlockContentIndex(
-            messageId,
-            blockIndex,
-            updatedContent.length
-          );
-        }
-        updatedContent.push(newBlock);
-      }
-
-      this.store.updateMessage(
-        messageId,
-        { content: updatedContent, updatedAt: Date.now() },
-        { silent: true }
-      );
-    }
+        : {
+            type: MessageContentBlockType.Thinking,
+            thinking: thinkingDelta,
+            signature: '',
+            isStreaming: true,
+            supportsThinkingDuration: true,
+            startedAtMs,
+          }
+    );
   }
 
-  /**
-   * Mark a streaming text block as complete (no longer streaming).
-   * Called when ASSISTANT_TEXT_COMPLETE notification is received.
-   */
+  /** Close the text block a producer block index streamed into. */
   handleTextBlockComplete(
     messageId: string,
     blockIndex: number,
@@ -943,56 +1268,26 @@ export class SessionStateManager {
   ): void {
     const message = this.store.getMessage(messageId);
     if (!message) return;
+    const contentIndex = this.resolveStreamingBlock(
+      messageId,
+      blockIndex,
+      MessageContentBlockType.Text,
+      message.content
+    );
+    if (contentIndex === undefined) return;
+    const block = message.content[contentIndex];
+    if (block?.type !== MessageContentBlockType.Text) return;
 
-    const updatedContent = [...message.content];
-    const indexedBlock = updatedContent[blockIndex];
-    if (indexedBlock?.type === MessageContentBlockType.Text) {
-      const streamingBlock: StreamingTextBlock = {
-        ...indexedBlock,
-        isStreaming: false,
-      };
-      updatedContent[blockIndex] = streamingBlock;
-      this.store.updateMessage(
-        messageId,
-        {
-          content: updatedContent,
-          updatedAt: Date.now(),
-        },
-        options
-      );
-      return;
-    }
-
-    let textBlockCount = 0;
-    for (let i = 0; i < updatedContent.length; i++) {
-      const block = updatedContent[i];
-      if (block?.type === MessageContentBlockType.Text) {
-        if (textBlockCount === blockIndex) {
-          const streamingBlock: StreamingTextBlock = {
-            ...block,
-            isStreaming: false,
-          };
-          updatedContent[i] = streamingBlock;
-          break;
-        }
-        textBlockCount++;
-      }
-    }
-
+    const content: RuntimeContentBlock[] = [...message.content];
+    content[contentIndex] = { ...block, isStreaming: false };
     this.store.updateMessage(
       messageId,
-      {
-        content: updatedContent,
-        updatedAt: Date.now(),
-      },
+      { content, updatedAt: Date.now() },
       options
     );
   }
 
-  /**
-   * Mark a streaming thinking block as complete (no longer streaming).
-   * Called when THINKING_TEXT_COMPLETE notification is received.
-   */
+  /** Close the thinking block a producer block index streamed into. */
   handleThinkingBlockComplete(
     messageId: string,
     blockIndex: number,
@@ -1001,56 +1296,89 @@ export class SessionStateManager {
   ): void {
     const message = this.store.getMessage(messageId);
     if (!message) return;
+    const contentIndex = this.resolveStreamingBlock(
+      messageId,
+      blockIndex,
+      MessageContentBlockType.Thinking,
+      message.content
+    );
+    if (contentIndex === undefined) return;
+    const block = message.content[contentIndex];
+    if (block?.type !== MessageContentBlockType.Thinking) return;
 
-    const updatedContent = [...message.content];
-    let targetContentIndex =
-      this.getMappedThinkingBlockContentIndex(
-        messageId,
-        blockIndex,
-        updatedContent
-      ) ?? -1;
-
-    if (targetContentIndex === -1) {
-      targetContentIndex = this.findThinkingBlockContentIndexByOrdinal(
-        updatedContent,
-        blockIndex
-      );
-      if (targetContentIndex !== -1) {
-        this.rememberThinkingBlockContentIndex(
-          messageId,
-          blockIndex,
-          targetContentIndex
-        );
-      }
-    }
-
-    if (targetContentIndex !== -1) {
-      const block = updatedContent[targetContentIndex];
-      if (block?.type === MessageContentBlockType.Thinking) {
-        const trackedDurationMs = this.resolveThinkingDurationMs(
-          messageId,
-          blockIndex
-        );
-        const resolvedDurationMs = durationMs ?? trackedDurationMs;
-        const streamingBlock: StreamingThinkingBlock = {
-          ...block,
-          isStreaming: false,
-          ...(resolvedDurationMs === undefined
-            ? {}
-            : { durationMs: resolvedDurationMs }),
-        };
-        updatedContent[targetContentIndex] = streamingBlock;
-      }
-    }
-
+    const resolvedDurationMs = durationMs ?? thinkingDurationMs(block);
+    const content: RuntimeContentBlock[] = [...message.content];
+    content[contentIndex] = {
+      ...block,
+      isStreaming: false,
+      ...(resolvedDurationMs === undefined
+        ? {}
+        : { durationMs: resolvedDurationMs }),
+    };
     this.store.updateMessage(
       messageId,
-      {
-        content: updatedContent,
-        updatedAt: Date.now(),
-      },
+      { content, updatedAt: Date.now() },
       options
     );
+  }
+
+  /**
+   * Record the oracle's rows on a Script's tool-use block, where the
+   * transcript reads them. Rows that arrive before the block are kept until
+   * the block does.
+   */
+  applyScriptOracle(scriptToolUseId: string, oracle: ScriptOracleState): void {
+    // Tool use ids can repeat across turns; the streaming Script is the newest.
+    for (const message of this.store.iterateMessagesNewestFirst()) {
+      for (
+        let blockIndex = message.content.length - 1;
+        blockIndex >= 0;
+        blockIndex--
+      ) {
+        const block = message.content[blockIndex]!;
+        if (
+          block.type !== MessageContentBlockType.ToolUse ||
+          block.id !== scriptToolUseId
+        ) {
+          continue;
+        }
+        const content = [...message.content];
+        content[blockIndex] = { ...block, scriptOracle: oracle };
+        this.store.updateMessage(message.id, { content }, { coalesce: true });
+        this.pendingScriptOracles.delete(scriptToolUseId);
+        return;
+      }
+    }
+    this.pendingScriptOracles.set(scriptToolUseId, oracle);
+  }
+
+  /**
+   * Apply the rows a load response carried, then every row that arrived live
+   * after the load began, which is newer.
+   */
+  hydrateScriptOracles(
+    loaded: Readonly<Record<string, ScriptOracleState>> | undefined,
+    load: SessionLoad
+  ): void {
+    const states = new Map(Object.entries(loaded ?? {}));
+    for (const [id, live] of this.liveScriptOracles) {
+      if (live.revision > load.revision) states.set(id, live.oracle);
+    }
+    for (const [id, oracle] of states) this.applyScriptOracle(id, oracle);
+  }
+
+  private receiveScriptOracle(
+    scriptToolUseId: string,
+    oracle: ScriptOracleState
+  ): void {
+    this.liveRevision += 1;
+    if (this.pendingLoads.size > 0) {
+      this.liveScriptOracles.set(scriptToolUseId, {
+        oracle,
+        revision: this.liveRevision,
+      });
+    }
+    this.applyScriptOracle(scriptToolUseId, oracle);
   }
 
   /**
@@ -1058,7 +1386,7 @@ export class SessionStateManager {
    * Tool uses typically appear in assistant messages.
    */
   handleToolUseNotification(messageId: string, toolUse: ToolUseBlock): void {
-    this.trackTodoToolUse(toolUse);
+    this.todos.trackTodoToolUse(toolUse);
     const message = this.store.getMessage(messageId);
 
     if (!message) {
@@ -1082,9 +1410,9 @@ export class SessionStateManager {
       let updatedContent: ContentBlock[];
       const isStreamingInputUpdate = existingIndex >= 0;
       if (isStreamingInputUpdate) {
-        // Update existing tool use
         updatedContent = [...message.content];
         updatedContent[existingIndex] = toolUse;
+        updatedContent = keepScriptOracles(updatedContent, message.content);
       } else {
         // Append new tool use
         updatedContent = [...message.content, toolUse];
@@ -1136,7 +1464,7 @@ export class SessionStateManager {
       // Overwrite with new results (they may be more complete)
       newResults.forEach((result) => {
         resultMap.set(result.toolUseId, result);
-        this.updateTodoStateForToolResult(result);
+        this.todos.updateTodoStateForToolResult(result);
       });
 
       this.store.updateMessage(toolMessage.id, {
@@ -1162,13 +1490,19 @@ export class SessionStateManager {
     autonomyLevel: AutonomyLevel | null;
     specModeModelId: string | null;
     specModeReasoningEffort: string | null;
+    fusion: boolean | undefined;
+    missionSettings: ReturnType<SessionStore['getMissionSettings']>;
+    compactionThresholdCheckEnabled: boolean | null;
     cwd: string | null;
     tags: ReturnType<SessionStore['getTags']>;
     artifacts: ReturnType<SessionStore['getArtifacts']>;
     migrationActive: boolean;
     migrationDirectory: string | null;
+    sharedFolderPath: string | null;
+    contentsCloudSync: boolean;
     hasPendingStandardRestore: boolean;
     sandbox: ReturnType<SessionStore['getSandbox']>;
+    availableModels: ReturnType<SessionStore['getAvailableModels']>;
   } {
     return {
       modelId: this.store.getModelId(),
@@ -1179,13 +1513,20 @@ export class SessionStateManager {
       autonomyLevel: this.store.getAutonomyLevel(),
       specModeModelId: this.store.getSpecModeModelId(),
       specModeReasoningEffort: this.store.getSpecModeReasoningEffort(),
+      fusion: this.store.getFusion(),
+      missionSettings: this.store.getMissionSettings(),
+      compactionThresholdCheckEnabled:
+        this.store.getCompactionThresholdCheckEnabled(),
       cwd: this.store.getCwd(),
       tags: this.store.getTags(),
       artifacts: this.store.getArtifacts(),
       migrationActive: this.store.getMigrationActive(),
       migrationDirectory: this.store.getMigrationDirectory(),
+      sharedFolderPath: this.store.getSharedFolderPath(),
+      contentsCloudSync: this.store.getContentsCloudSync(),
       hasPendingStandardRestore: this.store.getHasPendingStandardRestore(),
       sandbox: this.store.getSandbox(),
+      availableModels: this.store.getAvailableModels(),
     };
   }
 
@@ -1216,6 +1557,15 @@ export class SessionStateManager {
     if (snapshot.specModeReasoningEffort !== null) {
       this.store.setSpecModeReasoningEffort(snapshot.specModeReasoningEffort);
     }
+    if (snapshot.fusion !== undefined) {
+      this.store.setFusion(snapshot.fusion);
+    }
+    this.store.setMissionSettings(snapshot.missionSettings);
+    if (snapshot.compactionThresholdCheckEnabled !== null) {
+      this.store.setCompactionThresholdCheckEnabled(
+        snapshot.compactionThresholdCheckEnabled
+      );
+    }
     if (snapshot.cwd !== null) {
       this.store.setCwd(snapshot.cwd);
     }
@@ -1229,9 +1579,14 @@ export class SessionStateManager {
       snapshot.migrationActive,
       snapshot.migrationDirectory ?? undefined
     );
+    this.store.setSharedFolderPath(snapshot.sharedFolderPath);
+    this.store.setContentsCloudSync(snapshot.contentsCloudSync);
     this.store.setHasPendingStandardRestore(snapshot.hasPendingStandardRestore);
     if (snapshot.sandbox !== null) {
       this.store.setSandbox(snapshot.sandbox);
+    }
+    if (snapshot.availableModels !== null) {
+      this.store.restoreAvailableModels(snapshot.availableModels);
     }
   }
 
@@ -1249,7 +1604,8 @@ export class SessionStateManager {
     this.hasOlderMessages = false;
     this.olderMessagesCursor = undefined;
     this.pendingAssistantMessageId = null;
-    this.clearThinkingBlockTracking();
+    this.queue.forgetLegacyStop();
+    this.streamingBlockContentIndices.clear();
     // Rebuild todo state before setSession so its notify already reflects it.
     this.rebuildTodoStateFromMessages(canonicalMessages);
     this.store.setSession(sessionId, { messages: canonicalMessages });
@@ -1268,8 +1624,26 @@ export class SessionStateManager {
   /**
    * Load an existing session, potentially merging with cached state.
    * Stores all messages including system reminders - filtering happens at render time.
+   *
+   * `newestPage`: the messages are the session's newest rows, as a session
+   * load serves them, rather than an older page fetched from a cursor;
+   * `cachedMessageIdsAtRequest` lists the messages this store had when the
+   * load was requested. Whether older rows remain is what
+   * `setOlderMessagesWindow` recorded for this page. `fallbackTranscript` is
+   * the transcript a view showed while this store had none (the session's
+   * cloud copy or a device cache); its rows older than the page stay ahead of
+   * it, so the page merges into what the view showed instead of replacing it.
    */
-  loadSession(sessionId: string, rawMessages: FactoryDroidMessage[]): void {
+  loadSession(
+    sessionId: string,
+    loadedMessages: FactoryDroidMessage[],
+    options?: {
+      newestPage?: {
+        cachedMessageIdsAtRequest: ReadonlySet<string>;
+        fallbackTranscript?: readonly FactoryDroidMessage[];
+      };
+    }
+  ): void {
     const currentSessionId = this.store.getSessionId();
 
     if (currentSessionId === sessionId) {
@@ -1277,49 +1651,170 @@ export class SessionStateManager {
 
       // Snapshot pre-merge state for the optimistic-bubble cleanup below.
       const cachedMessagesBeforeMerge = this.store.getMessages();
+      const cachedMessagesById = new Map(
+        cachedMessagesBeforeMerge.map((message) => [message.id, message])
+      );
+      const fallbackTranscript = options?.newestPage?.fallbackTranscript ?? [];
+      const fallbackMessagesById = new Map(
+        fallbackTranscript.map((message) => [message.id, message])
+      );
+      // A fallback copy can hold blocks the page elides, and keeping them
+      // keeps those rows the size the view already showed.
+      const rawMessages = loadedMessages.map((message) =>
+        keepHydratedBlocks(
+          message,
+          cachedMessagesById.get(message.id) ??
+            fallbackMessagesById.get(message.id)
+        )
+      );
       const hadNoConfirmedMessagesBeforeMerge =
         cachedMessagesBeforeMerge.length === 0;
 
-      // Server messages in their canonical (file) order, with cached-only
-      // extras around them: sortMessagesBySeq keeps seq-less rows where the
-      // input put them. Cached rows that preceded the first row the server
-      // also returned are history older than a trailing page, so they stay
-      // ahead of it; the rest (e.g. unconfirmed rows) land after the
-      // persisted chain. Seq-less cached rows are common because a live
-      // session's load snapshot is served from memory without seq.
+      // Rows with a seq, from the server or the cache, form the persisted
+      // chain, ordered by seq alone. Cached rows ahead of the first row the
+      // server returned are older history and stay ahead of the page, seq or
+      // not. Any other cached row without a seq is unconfirmed: it is
+      // inserted after the sort, never through it, after the newest server
+      // row and every row the cache held before it. Inside the sort a
+      // seq-less row would inherit the seq of whichever row the input
+      // happened to put before it.
+      //
+      // Cached-only UserOnly system rows are client notices (e.g. TUI
+      // warnings) the daemon never received, so every reload omits them.
+      // Moving one below newer server rows reorders an already-printed
+      // transcript row, which forces the TUI to replay the whole transcript
+      // with the notice at the bottom, so each stays after the retained row
+      // it followed.
       const serverMessageIds = new Set(rawMessages.map((msg) => msg.id));
-      const leadingCachedCount = Math.max(
-        cachedMessagesBeforeMerge.findIndex((msg) =>
-          serverMessageIds.has(msg.id)
-        ),
-        0
+      // A newest page with older rows behind it that shares no row with what
+      // the cache held when the load was requested means the client missed
+      // more rows than the page holds, so rows it never received sit between
+      // those cached rows and the page. Kept, they would read as contiguous
+      // with the page (and, lacking seq, land below it); instead they are
+      // dropped and older history pages back in from the page's cursor. Rows
+      // that arrived while the load was in flight came from live
+      // notifications, so they stay and are placed like any other cached row.
+      const cachedAtRequest = options?.newestPage?.cachedMessageIdsAtRequest;
+      const dropsCacheAtRequest =
+        cachedAtRequest !== undefined &&
+        this.hasOlderMessages &&
+        rawMessages.length > 0 &&
+        !rawMessages.some((msg) => cachedAtRequest.has(msg.id));
+      const cachedMessages = dropsCacheAtRequest
+        ? cachedMessagesBeforeMerge.filter(
+            (msg) => !cachedAtRequest.has(msg.id)
+          )
+        : cachedMessagesBeforeMerge;
+      const olderHistory: FactoryDroidMessage[] = [];
+      const persistedOnlyInCache: FactoryDroidMessage[] = [];
+      const unconfirmed: UnconfirmedRow[] = [];
+      const noticesByAnchorId = new Map<string, FactoryDroidMessage[]>();
+      const newestServerSeq = rawMessages.reduce(
+        (highest, msg) => Math.max(highest, msg.seq ?? -1),
+        -1
       );
-      const cachedOnlyBefore = cachedMessagesBeforeMerge.slice(
-        0,
-        leadingCachedCount
+      let inOlderHistory = cachedMessages.some((msg) =>
+        serverMessageIds.has(msg.id)
       );
-      const cachedOnlyAfter = cachedMessagesBeforeMerge
-        .slice(leadingCachedCount)
-        .filter((msg) => !serverMessageIds.has(msg.id));
+      let anchorId: string | undefined;
+      let highestCachedSeq = -1;
+      for (const msg of cachedMessages) {
+        const afterSeq = Math.max(newestServerSeq, highestCachedSeq);
+        highestCachedSeq = Math.max(highestCachedSeq, msg.seq ?? -1);
+        if (serverMessageIds.has(msg.id)) {
+          inOlderHistory = false;
+          anchorId = msg.id;
+          continue;
+        }
+        if (anchorId !== undefined && isUserOnlySystemMessage(msg)) {
+          const anchored = noticesByAnchorId.get(anchorId) ?? [];
+          anchored.push(msg);
+          noticesByAnchorId.set(anchorId, anchored);
+          continue;
+        }
+        if (inOlderHistory) olderHistory.push(msg);
+        else if (msg.seq !== undefined) persistedOnlyInCache.push(msg);
+        else unconfirmed.push({ message: msg, afterSeq });
+        anchorId = msg.id;
+      }
+
+      // Fallback rows continue a page with older rows behind it only through
+      // a row both hold; without one, rows the client never saw could sit
+      // between them. History the store already holds wins over the fallback.
+      const firstSharedFallbackIndex = fallbackTranscript.findIndex((msg) =>
+        serverMessageIds.has(msg.id)
+      );
+      const fallbackHistory =
+        this.hasOlderMessages &&
+        olderHistory.length === 0 &&
+        firstSharedFallbackIndex > 0
+          ? fallbackTranscript
+              .slice(0, firstSharedFallbackIndex)
+              .filter((msg) => !cachedMessagesById.has(msg.id))
+          : [];
 
       const preserved = this.snapshotPreservedSettings();
 
-      // Clear messages and re-add in order (preserves sessionId and machineId)
-      this.store.clearMessages();
-      this.clearThinkingBlockTracking();
-      const mergedMessages = canonicalizeSessionMessages([
-        ...cachedOnlyBefore,
+      // Clear messages and re-add in order (preserves sessionId and machineId).
+      // An older page holds only history, so the running turn's state stays.
+      const keepLiveTurn = !options?.newestPage;
+      this.store.clearMessages({ keepLiveTurn });
+      this.streamingBlockContentIndices.clear();
+      const persistedChain = canonicalizeSessionMessages([
+        ...fallbackHistory,
+        ...olderHistory,
         ...rawMessages,
-        ...cachedOnlyAfter,
+        ...persistedOnlyInCache,
       ]);
+      const mergedMessages = insertUnconfirmedRows(
+        persistedChain,
+        unconfirmed
+      ).flatMap((msg) => {
+        const notices = noticesByAnchorId.get(msg.id);
+        return notices ? [msg, ...notices] : msg;
+      });
       // Rebuild todo state before setSession so its notify already reflects it.
       this.rebuildTodoStateFromMessages(mergedMessages);
-      this.store.setSession(sessionId, {
-        messages: mergedMessages,
-      });
+      this.store.setSession(
+        sessionId,
+        { messages: mergedMessages },
+        { keepLiveTurn: keepLiveTurn && !hadNoConfirmedMessagesBeforeMerge }
+      );
 
       this.restorePreservedSettings(preserved);
       this.setLoadState(SessionLoadState.Loaded);
+
+      // A prompt answered after a row the merge moved below rows first
+      // learned from this load, a later turn's among them, is placed by the
+      // kept row shown before it. A row that kept its place keeps the answer.
+      const promptAnswer = this.lastPromptAnswer;
+      const movedIds = new Set([
+        ...persistedOnlyInCache.map(({ id }) => id),
+        ...unconfirmed.map(({ message }) => message.id),
+      ]);
+      if (promptAnswer && movedIds.has(promptAnswer.afterMessageId)) {
+        const lastKeptBeforeAnswer = (
+          messages: readonly FactoryDroidMessage[]
+        ): FactoryDroidMessage | undefined =>
+          messages
+            .slice(
+              0,
+              messages.findIndex(({ id }) => id === promptAnswer.afterMessageId)
+            )
+            .filter(({ id }) => !movedIds.has(id))
+            .at(-1);
+        const shownBefore = lastKeptBeforeAnswer(cachedMessagesBeforeMerge);
+        if (
+          shownBefore &&
+          lastKeptBeforeAnswer(mergedMessages)?.id !== shownBefore.id
+        ) {
+          this.lastPromptAnswer = {
+            ...promptAnswer,
+            afterMessageId: shownBefore.id,
+          };
+          this.store.notify(SessionStateEvent.PromptAnswered);
+        }
+      }
 
       // Drop the stale optimistic assistant placeholder if a fresh
       // session (no cached messages pre-load) now has a real assistant
@@ -1335,13 +1830,47 @@ export class SessionStateManager {
       }
     } else {
       // Different session - replace entirely
-      this.initializeSession(sessionId, rawMessages);
+      this.initializeSession(sessionId, loadedMessages);
     }
 
     // Messages above reconcile server-wins; executing hook rows have no
     // server counterpart, so expired leases are terminalized here instead of
     // surviving the reload and pinning the transcript boundary (CLI-1124).
     this.store.reconcileStaleHookExecutions();
+  }
+
+  /**
+   * Apply blocks fetched by daemon.get_message_blocks. A block applies only
+   * where the message still holds an elided block of the same kind, so a
+   * late response never overwrites content that arrived another way.
+   */
+  replaceBlocks(blocks: DaemonGetMessageBlocksResult['blocks']): void {
+    const contentByMessageId = new Map<string, ContentBlock[]>();
+    for (const { messageId, blockIndex, block } of blocks) {
+      const content =
+        contentByMessageId.get(messageId) ??
+        this.store.getMessage(messageId)?.content;
+      const target = content?.[blockIndex];
+      if (
+        !content ||
+        !target ||
+        target.type !== block.type ||
+        !hasElidedPayload(target) ||
+        (isToolResultBlock(target) &&
+          isToolResultBlock(block) &&
+          target.toolUseId !== block.toolUseId)
+      ) {
+        continue;
+      }
+      const nextContent = contentByMessageId.has(messageId)
+        ? content
+        : [...content];
+      nextContent[blockIndex] = block;
+      contentByMessageId.set(messageId, nextContent);
+    }
+    for (const [messageId, content] of contentByMessageId) {
+      this.store.updateMessage(messageId, { content });
+    }
   }
 
   /**
@@ -1360,6 +1889,7 @@ export class SessionStateManager {
       // Common with streaming - the final message replaces the partial one
       let newMessage: FactoryDroidMessage = {
         ...message,
+        content: keepScriptOracles(message.content, existing.content),
         // Preserve parentId from existing message if not in new message
         parentId: incomingParentId ?? existing.parentId,
       };
@@ -1389,18 +1919,18 @@ export class SessionStateManager {
           // Merge tool results into the new message
           newMessage = {
             ...newMessage,
-            content: [...message.content, ...existingToolResults],
+            content: [...newMessage.content, ...existingToolResults],
           };
         }
       }
 
-      // Track TodoWrite tool uses before adopting orphaned tool messages so
-      // their results can resolve todo state against this message.
-      this.applyTodoStateFromMessage(newMessage);
-      if (newMessage.role === MessageRole.Assistant) {
-        this.adoptOrphanedToolMessages(newMessage);
-      }
+      // Track TodoWrite tool uses before adopting orphaned tool results so
+      // they can resolve todo state against this message.
+      this.todos.applyTodoStateFromMessage(newMessage);
       this.store.updateMessage(message.id, newMessage);
+      if (newMessage.role === MessageRole.Assistant) {
+        this.adoptOrphanedToolResults(newMessage);
+      }
     } else {
       // New message - ensure parentId is set
       const fallbackParentId = isTranscriptSidebandMessage(message)
@@ -1412,50 +1942,39 @@ export class SessionStateManager {
       };
 
       if (messageWithParent.role === MessageRole.Assistant) {
-        // Track TodoWrite tool uses before adopting orphaned tool messages so
-        // their results can resolve todo state against this message.
-        this.trackTodoToolUses(messageWithParent);
-        this.adoptOrphanedToolMessages(messageWithParent);
+        // Track TodoWrite tool uses before adopting orphaned tool results so
+        // they can resolve todo state against this message.
+        this.todos.trackTodoToolUses(messageWithParent);
       }
 
       this.addMessage(messageWithParent);
+      if (messageWithParent.role === MessageRole.Assistant) {
+        this.adoptOrphanedToolResults(messageWithParent);
+      }
     }
   }
 
   /**
-   * Adopt tool messages whose results arrived before this assistant message
-   * (or before its authoritative update) carried the matching tool use.
+   * Places the results that arrived before this assistant message (or before
+   * its authoritative update) carried their calls. Results sharing a carrier
+   * merge into it, as they would have on time.
    */
-  private adoptOrphanedToolMessages(
+  private adoptOrphanedToolResults(
     assistantMessage: FactoryDroidMessage
   ): void {
-    const adoptedOrphans: FactoryDroidMessage[] = [];
     for (const block of assistantMessage.content) {
-      if (block.type !== MessageContentBlockType.ToolUse) {
-        continue;
-      }
-      const orphanedMsg = this.orphanedToolMessages.get(block.id);
-      if (orphanedMsg) {
-        adoptedOrphans.push(orphanedMsg);
-        this.orphanedToolMessages.delete(block.id);
-      }
-    }
-
-    if (adoptedOrphans.length === 0) {
-      return;
-    }
-
-    logInfo('[Daemon] Adopting orphaned tool messages into assistant message', {
-      assistantMessageId: assistantMessage.id,
-      toolMessageIds: adoptedOrphans.map((m) => m.id),
-    });
-
-    adoptedOrphans.forEach((toolMsg) => {
-      this.addMessage({
-        ...toolMsg,
-        parentId: assistantMessage.id,
+      if (block.type !== MessageContentBlockType.ToolUse) continue;
+      const orphan = this.orphanedToolResults.get(block.id);
+      if (!orphan) continue;
+      this.orphanedToolResults.delete(block.id);
+      logInfo('[Daemon] Adopting orphaned tool result into assistant message', {
+        assistantMessageId: assistantMessage.id,
+        toolMessageId: orphan.messageId,
       });
-    });
+      // The call is tracked now, so a TodoWrite result resolves its list.
+      this.todos.updateTodoStateForToolResult(orphan.toolResult);
+      this.placeToolResult(orphan.messageId, orphan.toolResult);
+    }
   }
 
   /**
@@ -1509,6 +2028,8 @@ export class SessionStateManager {
   /**
    * Get all messages in the current session.
    * Returns messages ordered by parent-child relationships.
+   * A raw read: under a cutoff it holds the hidden anchor and the TodoWrite
+   * exchange kept before it, which `getDisplayMessages` leaves out.
    */
   getMessages(): FactoryDroidMessage[] {
     return this.store.getOrderedMessages();
@@ -1643,12 +2164,20 @@ export class SessionStateManager {
     // terminally fails. A fresh LLM_RETRY overwrites it (handled in its case);
     // passive notifications that can fire mid-backoff (title/mcp/heartbeat) are
     // intentionally excluded so the status survives until the next attempt.
-    if (LLM_RETRY_CLEARING_NOTIFICATION_TYPES.has(notification.type)) {
+    // A rename notice is a message too, but a person wrote it, not the agent.
+    const isSessionRenameNotice =
+      notification.type === SessionNotificationType.CREATE_MESSAGE &&
+      notification.message.sessionRename !== undefined;
+    if (
+      LLM_RETRY_CLEARING_NOTIFICATION_TYPES.has(notification.type) &&
+      !isSessionRenameNotice
+    ) {
       this.store.clearLlmRetryStatus();
     }
 
     switch (notification.type) {
       case SessionNotificationType.CREATE_MESSAGE: {
+        let movedPromptAnswer = false;
         // If there's a pending assistant message and this CREATE_MESSAGE is
         // the authoritative assistant message, replace the pending one.
         // CREATE_MESSAGE content ordering is always authoritative.
@@ -1665,7 +2194,8 @@ export class SessionStateManager {
           // to the real assistant ID, the conversation fallback could return
           // one of those tool results, making the assistant a child of its
           // own tool result.
-          const pendingParentId = this.store.getMessage(pendingId)?.parentId;
+          const pending = this.store.getMessage(pendingId);
+          const pendingParentId = pending?.parentId;
 
           // Re-parent any messages (e.g. tool results) that reference the
           // pending message so they point to the real assistant message ID
@@ -1680,33 +2210,54 @@ export class SessionStateManager {
 
           // Remove the pending message from the store
           this.store.removeMessage(pendingId);
+          // A prompt answered while the pending message was the last one
+          // shown is placed by the message that replaces it. A pending
+          // message a load dropped has no replacement to place it by.
+          if (pending && this.lastPromptAnswer?.afterMessageId === pendingId) {
+            this.lastPromptAnswer = {
+              ...this.lastPromptAnswer,
+              afterMessageId: notification.message.id,
+            };
+            movedPromptAnswer = true;
+          }
 
           // Inject the pending's parentId if the authoritative message
           // doesn't specify one, preventing the conversation fallback in
           // upsertMessage() from picking a re-parented tool message.
-          if (!notification.message.parentId && pendingParentId) {
-            notification.message = {
-              ...notification.message,
-              parentId: pendingParentId,
-            };
-          }
+          notification.message = {
+            ...notification.message,
+            content: keepScriptOracles(
+              notification.message.content,
+              pending?.content
+            ),
+            ...(!notification.message.parentId &&
+              pendingParentId && { parentId: pendingParentId }),
+          };
         }
 
         if (notification.requestId) {
-          // Static render consumers must not observe both placeholder and authoritative rows.
-          this.rememberProcessedMessageRequestId(notification.requestId);
-          this.clearQueuedMessage(notification.requestId);
+          // Static render consumers must not observe both placeholder and
+          // authoritative rows.
+          //
+          // The request id marks the request's own prompt. A notice about a
+          // request never carries one: retiring the id for it would make the
+          // hand-back that follows restore nothing.
+          this.queue.markRequestIdProcessed(notification.requestId);
+          this.queue.clearQueuedMessage(notification.requestId);
           this.rememberConfirmedLeadingMessage(
             notification.requestId,
             notification.message.id
           );
-          this.confirmOptimisticMessages(
+          this.confirmOptimisticExchangeMessage(
             notification.requestId,
             notification.message.id
           );
         }
 
         this.upsertMessage(notification.message);
+        if (movedPromptAnswer) {
+          this.store.notify(SessionStateEvent.PromptAnswered);
+        }
         break;
       }
 
@@ -1727,6 +2278,7 @@ export class SessionStateManager {
           ...(notification.respondedBy && {
             respondedBy: notification.respondedBy,
           }),
+          ...(notification.modelOnly && { modelOnly: true }),
         };
         this.handleToolResultNotification(notification.messageId, toolResult);
         this.store.markToolCompleted(notification.toolUseId);
@@ -1734,8 +2286,10 @@ export class SessionStateManager {
       }
 
       case SessionNotificationType.ERROR: {
+        // A hook stop's message is its author's reason, never a user abort.
+        const isHookStop = notification.error?.name === 'HookStopError';
         // Check if this is an abort error from user interruption
-        if (isAbortError(notification.message)) {
+        if (!isHookStop && isUserAbort(notification.error)) {
           // Log abort errors as info instead of exception
           logInfo('[Daemon] Execution aborted by user', {
             sessionId: params.sessionId,
@@ -1750,7 +2304,7 @@ export class SessionStateManager {
             sessionId: params.sessionId,
             type: notification.errorType,
             errorName: notification.error?.name,
-            message: notification.message,
+            ...(!isHookStop && { message: notification.message }),
           });
         }
         this.stopStreaming();
@@ -1765,8 +2319,11 @@ export class SessionStateManager {
           timeout: notification.timeoutSeconds,
         });
         // Inactivity cleanup closes the worker after this notice, and the
-        // worker kills its background processes as it exits.
+        // worker kills its background processes as it exits, and its queue
+        // and doc requests go with it.
         this.store.setBackgroundProcesses(null);
+        this.store.setQueueSnapshot(null);
+        this.store.setAttentionRequests([]);
         this.setLoadState(SessionLoadState.NotLoaded, {
           preserveWorkingState:
             options?.preserveWorkingStateOnInactive === true,
@@ -1781,8 +2338,19 @@ export class SessionStateManager {
           timestamp: notification.timestamp,
         });
         // A worker process kills its background processes as it exits. An
-        // in-process host leaves them running; the next load reports them.
+        // in-process host leaves them running; the next load reports them,
+        // and the queue and doc requests too.
         this.store.setBackgroundProcesses(null);
+        this.store.setQueueSnapshot(null);
+        this.store.setAttentionRequests([]);
+        // A hook still running when its host died never reports an outcome.
+        for (const execution of this.store.getHookExecutions()) {
+          if (execution.hookStatus === 'executing') {
+            this.store.updateHookExecution(execution.hookId, {
+              hookStatus: 'error',
+            });
+          }
+        }
         this.setLoadState(SessionLoadState.NotLoaded, {
           preserveWorkingState:
             options?.preserveWorkingStateOnInactive === true,
@@ -1809,24 +2377,15 @@ export class SessionStateManager {
       }
 
       case SessionNotificationType.CHILD_SESSION_AVAILABLE:
+      case SessionNotificationType.CHILD_SESSION_SETTLED:
         break;
 
-      case DaemonTerminalEvent.DATA: {
-        // Route DATA to registered handler (mounted terminal) or buffer (unmounted)
-        const handler = this.terminalWriteHandlers.get(notification.terminalId);
-
-        if (handler) {
-          // Terminal is mounted - write directly to xterm via registered handler
-          handler(notification.data);
-        } else {
-          // Terminal is unmounted - buffer the data
-          this.store.appendTerminalBufferedData(
-            notification.terminalId,
-            notification.data
-          );
-        }
+      case DaemonTerminalEvent.DATA:
+        this.terminals.writeTerminalData(
+          notification.terminalId,
+          notification.data
+        );
         break;
-      }
 
       case DaemonTerminalEvent.EXIT: {
         logInfo('[Daemon] Terminal exited:', {
@@ -1845,7 +2404,7 @@ export class SessionStateManager {
         const previousState = this.droidWorkingState;
 
         this.workingStateRevision += 1;
-        this.applyDroidWorkingState(newState);
+        this.applyDroidWorkingState(newState, notification.activity);
 
         logInfo('[Daemon] Droid working state changed', {
           sessionId: params.sessionId,
@@ -1859,8 +2418,11 @@ export class SessionStateManager {
       case SessionNotificationType.SESSION_COMPACTED: {
         // Null is authoritative: the agent reports it when the previous
         // compaction's anchor no longer resolves, and a stale boundary must
-        // not outlive the anchor that produced it.
-        this.store.setUiRenderCutoff(notification.visibleBoundaryMessageId);
+        // not outlive the anchor that produced it. An older worker omits the
+        // field, which reads as null too.
+        this.store.setUiRenderCutoff(
+          notification.hiddenThroughMessageId ?? null
+        );
         break;
       }
 
@@ -1869,42 +2431,21 @@ export class SessionStateManager {
           sessionId: params.sessionId,
           value: notification.selectedOption,
         });
-        // Resume streaming after permission is resolved
-        if (
-          this.droidWorkingState ===
-          DroidWorkingState.WaitingForToolConfirmation
-        ) {
-          this.startStreaming();
-        }
         break;
       }
 
       case SessionNotificationType.SETTINGS_UPDATED: {
-        const { settings } = notification;
-        // Update all settings that were provided
-        if (settings.modelId !== undefined) {
-          this.store.setModelId(settings.modelId);
-        }
-        if (settings.reasoningEffort !== undefined) {
-          this.store.setReasoningEffort(settings.reasoningEffort);
-        }
-        // Like spec fields below: present = active slot is routed,
-        // absent = not routed, so clear.
+        const settings = this.absorbDaemonSettings(notification);
+        // Like spec fields: present = active slot is routed, absent = not
+        // routed, so clear.
         this.store.setRoutedModelId(settings.routedModelId ?? null);
         this.store.setRoutedReasoningEffort(
           settings.routedReasoningEffort ?? null
         );
-        this.applyInteractionSettings(settings);
-        // Spec mode fields are always present in the notification:
-        // present = spec mode active, absent = spec mode not enabled.
-        this.store.setSpecModeModelId(settings.specModeModelId ?? null);
-        this.store.setSpecModeReasoningEffort(
-          settings.specModeReasoningEffort ?? null
-        );
-        this.store.setMissionSettings(settings.missionSettings ?? null);
-        if (settings.tags !== undefined) {
-          this.store.setTags(settings.tags);
-        }
+        this.applySettingsFields(settingsFieldsFromNotification(settings));
+        // Every notification carries fusion while the session can use it, so
+        // absent means Fusion is unavailable.
+        this.store.setFusion(settings.fusion);
         if (settings.artifacts !== undefined) {
           this.store.setArtifacts(settings.artifacts);
         }
@@ -1914,15 +2455,16 @@ export class SessionStateManager {
             settings.migrationDirectory
           );
         }
+        if (settings.sharedFolderPath !== undefined) {
+          this.store.setSharedFolderPath(settings.sharedFolderPath);
+        }
         if (settings.hasPendingStandardRestore !== undefined) {
           this.store.setHasPendingStandardRestore(
             settings.hasPendingStandardRestore
           );
         }
-        if (settings.compactionThresholdCheckEnabled !== undefined) {
-          this.store.setCompactionThresholdCheckEnabled(
-            settings.compactionThresholdCheckEnabled
-          );
+        if (settings.availableModels !== undefined) {
+          this.store.setAvailableModels(settings.availableModels);
         }
 
         // Each setter above calls notify(), but the throttle coalesces them.
@@ -1930,9 +2472,21 @@ export class SessionStateManager {
         // the trailing-edge flush includes the full batch of settings.
         this.store.notify(SessionStateEvent.SettingsUpdated);
 
+        // Custom model names are admin- and user-authored, so the pushed
+        // model list is logged only as a count. The migration and shared
+        // folder paths hold the user's home directory, so they are left out.
+        const {
+          availableModels,
+          migrationDirectory: _migrationDirectory,
+          sharedFolderPath: _sharedFolderPath,
+          ...loggedSettings
+        } = settings;
         logInfo('[Daemon] Settings updated', {
           sessionId: params.sessionId,
-          value: settings,
+          value: loggedSettings,
+          ...(availableModels !== undefined && {
+            count: availableModels.length,
+          }),
         });
         break;
       }
@@ -1980,6 +2534,7 @@ export class SessionStateManager {
         }
         this.handleStreamingTextDelta(
           notification.messageId,
+          notification.blockIndex,
           notification.textDelta
         );
         this.store.notifyStreamingChange();
@@ -2022,8 +2577,37 @@ export class SessionStateManager {
         const hadRetractedMessage = [...messageIds].some(
           (messageId) => this.store.getMessage(messageId) !== undefined
         );
+        // A prompt answered while a retracted message was the last one shown
+        // is placed by the message shown before it.
+        const promptAnswer = this.lastPromptAnswer;
+        const shown = this.getDisplayMessages();
+        // -1 when a load already dropped the message: nothing shown is known
+        // to precede the decision, so it keeps its place.
+        const anchorIndex =
+          promptAnswer && messageIds.has(promptAnswer.afterMessageId)
+            ? shown.findIndex(({ id }) => id === promptAnswer.afterMessageId)
+            : -1;
+        const shownBefore =
+          anchorIndex === -1
+            ? undefined
+            : shown
+                .slice(0, anchorIndex)
+                .filter(({ id }) => !messageIds.has(id))
+                .at(-1);
         for (const messageId of messageIds) {
           this.store.removeMessage(messageId);
+        }
+        if (promptAnswer && shownBefore) {
+          this.lastPromptAnswer = {
+            ...promptAnswer,
+            afterMessageId: shownBefore.id,
+          };
+          this.store.notify(SessionStateEvent.PromptAnswered);
+        }
+        // A retry reuses the message id, so stale stream-index mappings would
+        // append its text or notes to the wrong block.
+        for (const messageId of messageIds) {
+          this.streamingBlockContentIndices.delete(messageId);
         }
         if (!hadRetractedMessage) break;
         this.store.flushStreamingChanges();
@@ -2100,11 +2684,16 @@ export class SessionStateManager {
           ToolExecutionLifecyclePhase.StreamingInput,
           { notify: false }
         );
+        const pendingOracle = this.pendingScriptOracles.get(
+          notification.toolUse.id
+        );
+        this.pendingScriptOracles.delete(notification.toolUse.id);
         const toolUse: ToolUseBlock = {
           type: MessageContentBlockType.ToolUse,
           id: notification.toolUse.id,
           name: notification.toolUse.name,
           input: notification.toolUse.input,
+          ...(pendingOracle ? { scriptOracle: pendingOracle } : {}),
         };
 
         // Clear stale pending reference (e.g. from a previous turn that errored)
@@ -2167,6 +2756,13 @@ export class SessionStateManager {
         );
         break;
 
+      case SessionNotificationType.SCRIPT_ORACLE_CHANGED:
+        this.receiveScriptOracle(
+          notification.scriptToolUseId,
+          notification.oracle
+        );
+        break;
+
       case SessionNotificationType.MCP_AUTH_REQUIRED:
       case SessionNotificationType.MCP_AUTH_COMPLETED:
         // MCP OAuth auth URL notification - handled by FactoryDaemonClient event emission
@@ -2212,12 +2808,15 @@ export class SessionStateManager {
       }
 
       case SessionNotificationType.QUEUED_MESSAGES_DISCARDED:
-        if (notification.requestId) {
-          this.removeOptimisticMessage(notification.requestId);
+        for (const requestId of getHandedBackRequestIds(notification)) {
+          this.handBackOptimisticMessage(requestId);
         }
-        this.pauseDaemonQueuedMessagesAfterEsc(notification.requestId);
+        this.queue.handleQueuedMessagesDiscarded(notification);
         break;
-
+      case SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK:
+        this.handBackOptimisticMessage(notification.requestId);
+        this.queue.handBackDaemonQueuedMessage(notification.requestId);
+        break;
       case SessionNotificationType.STRUCTURED_OUTPUT:
         break;
 
@@ -2234,6 +2833,9 @@ export class SessionStateManager {
       case SessionNotificationType.SPEC_HANDOFF_SESSION_CREATED:
         // Routed to the client as an event by DaemonSessionController.
         break;
+      case SessionNotificationType.ASK_USER_RESOLVED:
+        // The prompt store is cleared by DaemonSessionController.
+        break;
 
       case SessionNotificationType.LLM_RETRY: {
         this.store.setLlmRetryStatus({
@@ -2248,6 +2850,22 @@ export class SessionStateManager {
         this.store.setBackgroundProcesses(snapshot);
         break;
       }
+      case SessionNotificationType.QUEUED_MESSAGES_CHANGED:
+        this.queue.handleQueuedMessagesChanged(notification.messages);
+        break;
+      case SessionNotificationType.ATTENTION_REQUESTS_CHANGED:
+        this.store.setAttentionRequests(notification.requests);
+        break;
+      case SessionNotificationType.USER_MESSAGE_SETTLED:
+        // DaemonSessionController ends its turn's anticipated stream.
+        this.queue.handleUserMessageSettled(notification.requestId);
+        break;
+      case SessionNotificationType.MESSAGE_REACTIONS_CHANGED:
+        this.store.setMessageReactionsForMessage(
+          notification.messageId,
+          notification.reactions
+        );
+        break;
       default: {
         // This ensures exhaustive checking of all notification types
         const exhaustiveCheck: never = notification;
@@ -2260,86 +2878,94 @@ export class SessionStateManager {
     this.lastNotificationWasStreamingDelta = isStreamingDelta;
   }
 
-  // ============ Terminal Management Methods ============
+  // ============ Terminals (SessionTerminals) ============
 
-  /**
-   * Set the active terminal ID
-   */
   setActiveTerminalId(terminalId: string | null): void {
-    this.store.setActiveTerminalId(terminalId);
+    this.terminals.setActiveTerminalId(terminalId);
   }
 
-  /**
-   * Get the active terminal ID
-   */
   getActiveTerminalId(): string | null {
-    return this.store.getActiveTerminalId();
+    return this.terminals.getActiveTerminalId();
   }
 
-  /**
-   * Add a new terminal to the session
-   */
   addTerminal(terminal: TerminalMetadata): void {
-    this.store.addTerminal(terminal);
+    this.terminals.addTerminal(terminal);
   }
 
-  /**
-   * Update terminal status
-   */
   updateTerminalStatus(terminalId: string, status: TerminalStatus): void {
-    this.store.updateTerminal(terminalId, { status });
+    this.terminals.updateTerminalStatus(terminalId, status);
   }
 
-  /**
-   * Mark terminal as exited
-   */
-  updateTerminalExit({
-    terminalId,
-    exitCode,
-    signal,
-  }: {
-    terminalId: string;
-    exitCode: number;
-    signal: string;
-  }): void {
-    this.store.updateTerminal(terminalId, {
-      status: TerminalStatus.DISCONNECTED,
-      exitCode,
-      signal,
-    });
+  /** See {@link SessionTerminals.updateTerminalExit}. */
+  updateTerminalExit(exit: TerminalExit): void {
+    this.terminals.updateTerminalExit(exit);
   }
 
-  /**
-   * Remove a terminal from the session
-   */
   removeTerminal(terminalId: string): void {
-    this.store.removeTerminal(terminalId);
+    this.terminals.removeTerminal(terminalId);
   }
 
-  /**
-   * Get terminal by ID
-   */
   getTerminal(terminalId: string): TerminalMetadata | undefined {
-    return this.store.getTerminal(terminalId);
+    return this.terminals.getTerminal(terminalId);
   }
 
-  /**
-   * Get all terminals
-   */
   getTerminals(): Map<string, TerminalMetadata> {
-    return this.store.getTerminals();
+    return this.terminals.getTerminals();
   }
 
   /** See {@link SessionStore.isRestoringTerminals}. */
   isRestoringTerminals(): boolean {
-    return this.store.isRestoringTerminals();
+    return this.terminals.isRestoringTerminals();
   }
 
   setRestoringTerminals(restoring: boolean): void {
-    this.store.setRestoringTerminals(restoring);
+    this.terminals.setRestoringTerminals(restoring);
+  }
+
+  /** See {@link SessionTerminals.registerTerminal}. */
+  registerTerminal(
+    terminalId: string,
+    writeHandler: (data: string) => void
+  ): void {
+    this.terminals.registerTerminal(terminalId, writeHandler);
+  }
+
+  /** See {@link SessionTerminals.unregisterTerminal}. */
+  unregisterTerminal(terminalId: string): void {
+    this.terminals.unregisterTerminal(terminalId);
+  }
+
+  /** See {@link SessionTerminals.storeTerminalState}. */
+  storeTerminalState(terminalId: string, state: TerminalSerializedState): void {
+    this.terminals.storeTerminalState(terminalId, state);
+  }
+
+  getTerminalSerializedState(
+    terminalId: string
+  ): TerminalSerializedState | undefined {
+    return this.terminals.getTerminalSerializedState(terminalId);
+  }
+
+  getTerminalBufferedData(terminalId: string): string | undefined {
+    return this.terminals.getTerminalBufferedData(terminalId);
+  }
+
+  /** See {@link SessionTerminals.clearTerminalBufferedData}. */
+  clearTerminalBufferedData(terminalId: string): void {
+    this.terminals.clearTerminalBufferedData(terminalId);
+  }
+
+  /** See {@link SessionTerminals.clearTerminalRestorationState}. */
+  clearTerminalRestorationState(terminalId: string): void {
+    this.terminals.clearTerminalRestorationState(terminalId);
   }
 
   private updateDroidWorkingState(newState: DroidWorkingState): void {
+    // Going idle is no sign the turn ran: a turn that fails before it starts
+    // goes idle on its error, and only its completion publishes that end.
+    if (newState !== DroidWorkingState.Idle) {
+      this.anticipatedTurnId = undefined;
+    }
     if (this.droidWorkingState === newState) {
       return;
     }
@@ -2359,14 +2985,25 @@ export class SessionStateManager {
 
   private transitionDroidWorkingState(
     newState: DroidWorkingState,
-    options?: { silent?: boolean }
+    options?: {
+      silent?: boolean;
+      /** Present for a worker report, which sets the idle refinement. */
+      report?: { activity: WorkingStateActivity | undefined };
+    }
   ): void {
     const previousState = this.droidWorkingState;
+    const previousDisplayState = this.getDisplayState();
     const transition = () => {
-      if (newState !== DroidWorkingState.Idle) {
-        // Any non-idle state means a turn is in flight, so a terminal reason
-        // from an earlier turn no longer describes the session.
+      if (newState !== previousState && DROID_RUNNING_STATES.has(newState)) {
+        // Entering a state that means agent work puts a turn in flight, so a
+        // terminal reason from an earlier turn no longer describes the
+        // session. A prompt left waiting after the turn is not new work. Nor
+        // is a report or a reload of the state the session is already in: it
+        // can follow the reason that state's own turn just published.
         this.store.clearAgentTurnCompletionReason();
+        if (previousState === DroidWorkingState.Idle) {
+          this.queue.forgetLegacyStop();
+        }
       }
 
       switch (newState) {
@@ -2393,6 +3030,9 @@ export class SessionStateManager {
         }
       }
       this.updateDroidWorkingState(newState);
+      if (options?.report) {
+        this.recordReportedActivity(options.report.activity, { silent: true });
+      }
     };
 
     if (options?.silent === true) {
@@ -2401,7 +3041,34 @@ export class SessionStateManager {
       transition();
     }
 
-    if (previousState !== this.droidWorkingState && options?.silent !== true) {
+    if (
+      previousDisplayState !== this.getDisplayState() &&
+      options?.silent !== true
+    ) {
+      this.store.flushNotify(SessionStateEvent.WorkingStateChanged);
+    }
+  }
+
+  /**
+   * Record the idle refinement a worker report carries, or drop it. This is
+   * no working-state transition, so a block still streaming stays open. A
+   * display state it changes is published, unless `silent` leaves that to a
+   * caller that publishes the change itself.
+   */
+  private recordReportedActivity(
+    activity: WorkingStateActivity | undefined,
+    options?: { silent?: boolean }
+  ): void {
+    const previousDisplayState = this.getDisplayState();
+    this.idleActivityRevision += 1;
+    this.idleActivity =
+      activity === DroidIdleActivity.AwaitingBackgroundWork
+        ? activity
+        : undefined;
+    if (
+      previousDisplayState !== this.getDisplayState() &&
+      options?.silent !== true
+    ) {
       this.store.flushNotify(SessionStateEvent.WorkingStateChanged);
     }
   }
@@ -2414,6 +3081,62 @@ export class SessionStateManager {
 
   stopStreaming(): void {
     this.transitionDroidWorkingState(DroidWorkingState.Idle);
+  }
+
+  /**
+   * Stream for a turn the daemon accepted but has not reported on yet. The
+   * stream is the client's guess until the worker speaks. A running state
+   * replaces it, whether a frame or a load reports it. A turn that reports
+   * no running state has the stream ended by the frame that names the turn:
+   * the completion of a turn that failed before it started, or the receipt
+   * of a request that ends with no turn, a resend of a finished turn or a
+   * queued prompt deleted before it ran ({@link endAnticipatedStream}).
+   */
+  startStreamingForTurn(turnId: string): void {
+    this.startStreaming();
+    this.anticipatedTurnId = turnId;
+  }
+
+  /**
+   * End the stream started for this turn, if it is still the client's guess.
+   * Returns whether it was, for the caller to publish the end: an error, a
+   * lost connection or a load may have stopped the stream without publishing
+   * it.
+   */
+  endAnticipatedStream(turnId: string): boolean {
+    if (this.anticipatedTurnId !== turnId) {
+      return false;
+    }
+    this.anticipatedTurnId = undefined;
+    this.stopStreaming();
+    return true;
+  }
+
+  /**
+   * Settle a turn that ended without this session's own stream saying so. It
+   * counts as a live working-state change, so a load that captured an older
+   * running snapshot cannot restore it. The idle refinement stays: a turn
+   * ending says nothing about what the worker still owes.
+   */
+  settleIdle(): void {
+    this.workingStateRevision += 1;
+    if (this.droidWorkingState !== DroidWorkingState.Idle) {
+      this.stopStreaming();
+    }
+  }
+
+  /**
+   * Settle a session that finished, on a terminal signal from outside its
+   * own stream. It counts as a live working-state change like
+   * {@link settleIdle}. A settled session owes nothing more, so the idle
+   * refinement goes too, as the activity store's row does.
+   */
+  settleFinished(): void {
+    this.workingStateRevision += 1;
+    this.recordReportedActivity(undefined);
+    if (this.droidWorkingState !== DroidWorkingState.Idle) {
+      this.stopStreaming();
+    }
   }
 
   setWaitingForConfirmation(): void {
@@ -2435,347 +3158,168 @@ export class SessionStateManager {
   }
 
   /**
-   * Apply a live DroidWorkingState value and notify subscribers when it changes.
+   * Apply a reported working state and notify subscribers when the display
+   * state changes.
    */
-  applyDroidWorkingState(newState: DroidWorkingState): void {
-    this.transitionDroidWorkingState(newState);
+  applyDroidWorkingState(
+    newState: DroidWorkingState,
+    activity?: WorkingStateActivity
+  ): void {
+    this.transitionDroidWorkingState(newState, { report: { activity } });
   }
 
   /**
-   * Hydrate a load-response working state before message publication without
-   * exposing an intermediate transcript/state pair to subscribers.
+   * Put the session where a load's answer says its worker is. A load says
+   * where the worker is, not that it just got there: the state already shown
+   * is no transition, so a block still streaming stays open, and only the
+   * idle refinement follows the answer.
+   *
+   * `hydrate` is the answer's first application, before message publication:
+   * it is silent, so subscribers see no intermediate transcript/state pair,
+   * and a running state replaces a stream the client anticipated, also when
+   * it equals the state shown. A rest does not: the frame that names the
+   * turn still publishes the stream's end. The controller publishes a rest
+   * that changed what the session shows right after the hydrate, when only
+   * turns ended since the load began, or else at the load's last stage.
+   *
+   * The load's later application publishes, and on the state already shown
+   * it leaves a stream anticipated since the hydrate to the frame that names
+   * its turn.
    */
-  hydrateDroidWorkingState(newState: DroidWorkingState): void {
-    this.transitionDroidWorkingState(newState, {
-      silent: true,
-    });
+  applyLoadedWorkingState(
+    workingState: DroidWorkingState,
+    activity: WorkingStateActivity | undefined,
+    options?: { hydrate?: boolean }
+  ): void {
+    const hydrate = options?.hydrate === true;
+    if (workingState !== this.droidWorkingState) {
+      this.transitionDroidWorkingState(workingState, {
+        silent: hydrate,
+        report: { activity },
+      });
+      return;
+    }
+    if (hydrate && workingState !== DroidWorkingState.Idle) {
+      this.anticipatedTurnId = undefined;
+    }
+    this.recordReportedActivity(activity, { silent: hydrate });
   }
 
-  /**
-   * Queue a user prompt in SSM for shared UI rendering and lifecycle handling.
-   * LocalDeferredAfterEsc entries are client-side deferred follow-ups whose
-   * FIFO head is restored once Esc cancellation fully settles.
-   * LocalPausedAfterEsc entries are post-Esc queue remainders that stay visible
-   * until explicit user action.
-   * LocalPendingConnection and LocalPendingConnectionEndOfLoop entries were
-   * submitted while the session's machine was reconnecting or the session was
-   * launching; the client sends them in order once the session loads, as
-   * steering and end-of-loop messages respectively.
-   * DaemonQueuedDiscardable entries are steering messages that may drain
-   * mid-loop; DaemonQueuedEndOfLoop entries are held until the active agent loop
-   * completes. Daemon-backed queue entries may be discarded on interrupt.
-   */
+  // ============ Queue (SessionQueue) ============
+
+  /** See {@link SessionQueue.queueUserMessage}. */
   queueUserMessage(
     requestId: string,
     content: ContentBlock[],
-    kind: QueuedUserMessageKind = QueuedUserMessageKind.DaemonQueuedDiscardable,
-    createdAt: number = Date.now()
+    kind?: QueuedUserMessageKind,
+    createdAt?: number
   ): void {
-    this.queueUserMessages([
-      {
-        requestId,
-        content,
-        kind,
-        createdAt,
-      },
-    ]);
+    this.queue.queueUserMessage(requestId, content, kind, createdAt);
   }
 
   queueUserMessages(messages: QueuedUserMessageState[]): void {
-    if (messages.length === 0) {
-      return;
-    }
-
-    let queuedAny = false;
-    let removedOptimistic = false;
-    for (const message of messages) {
-      if (this.processedMessageRequestIds.has(message.requestId)) {
-        continue;
-      }
-      removedOptimistic =
-        this.optimisticMessages.delete(message.requestId) || removedOptimistic;
-      this.queuedMessages.set(message.requestId, message);
-      this.transportInterruptedQueuedRequestIds.delete(message.requestId);
-      queuedAny = true;
-    }
-
-    if (!queuedAny) {
-      return;
-    }
-    if (removedOptimistic) {
-      this.store.notifyMessagesChanged();
-    }
-    this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
+    this.queue.queueUserMessages(messages);
   }
 
   replaceDaemonQueuedMessages(messages: QueuedUserMessageState[]): void {
-    const nextQueuedMessages = new Map<string, QueuedUserMessageState>();
-    let changed = false;
-    let removedOptimistic = false;
-    this.transportInterruptedQueuedRequestIds.clear();
-
-    for (const [requestId, queuedMessage] of this.queuedMessages.entries()) {
-      if (isDaemonQueuedMessageKind(queuedMessage.kind)) {
-        changed = true;
-        continue;
-      }
-      nextQueuedMessages.set(requestId, queuedMessage);
-    }
-
-    for (const message of messages) {
-      if (this.processedMessageRequestIds.has(message.requestId)) {
-        changed = true;
-        continue;
-      }
-      removedOptimistic =
-        this.optimisticMessages.delete(message.requestId) || removedOptimistic;
-      nextQueuedMessages.set(message.requestId, message);
-      if (this.queuedMessages.get(message.requestId) !== message) {
-        changed = true;
-      }
-    }
-
-    if (!changed && nextQueuedMessages.size === this.queuedMessages.size) {
-      return;
-    }
-
-    this.queuedMessages = nextQueuedMessages;
-    if (removedOptimistic) {
-      this.store.notifyMessagesChanged();
-      return;
-    }
-    this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
+    this.queue.replaceDaemonQueuedMessages(messages);
   }
 
-  private rememberProcessedMessageRequestId(requestId: string): void {
-    this.processedMessageRequestIds.delete(requestId);
-    this.processedMessageRequestIds.add(requestId);
-
-    while (
-      this.processedMessageRequestIds.size > PROCESSED_REQUEST_ID_CACHE_LIMIT
-    ) {
-      const oldestRequestId = this.processedMessageRequestIds
-        .values()
-        .next().value;
-      if (!oldestRequestId) {
-        break;
-      }
-      this.processedMessageRequestIds.delete(oldestRequestId);
-    }
-  }
-
-  /**
-   * Record that a user message requestId has been confirmed/processed so a
-   * late queueUserMessage for the same requestId is suppressed by
-   * queueUserMessages' guard. Mirrors the bookkeeping the CREATE_MESSAGE path
-   * already performs, for confirm paths that don't flow through a
-   * notification (e.g. text-based optimistic-submit reconcile on load).
-   */
+  /** See {@link SessionQueue.markRequestIdProcessed}. */
   markRequestIdProcessed(requestId: string): void {
-    this.rememberProcessedMessageRequestId(requestId);
+    this.queue.markRequestIdProcessed(requestId);
   }
 
-  /**
-   * Clear a specific queued message by requestId
-   */
+  /** See {@link SessionQueue.claimHandedBackRequest}. */
+  claimHandedBackRequest(requestId: string): boolean {
+    return this.queue.claimHandedBackRequest(requestId);
+  }
+
   clearQueuedMessage(requestId: string): void {
-    this.queuedMessages.delete(requestId);
-    this.transportInterruptedQueuedRequestIds.delete(requestId);
-    this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
+    this.queue.clearQueuedMessage(requestId);
   }
 
-  /**
-   * Keep daemon-backed entries visible after the transport closes, but mark
-   * them so the next load reconciles them against the daemon's queue rather
-   * than resubmitting them.
-   */
+  /** See {@link SessionQueue.markDaemonQueuedMessagesTransportInterrupted}. */
   markDaemonQueuedMessagesTransportInterrupted(): void {
-    for (const [requestId, queuedMessage] of this.queuedMessages.entries()) {
-      if (isDaemonQueuedMessageKind(queuedMessage.kind)) {
-        this.transportInterruptedQueuedRequestIds.add(requestId);
-      }
-    }
+    this.queue.markDaemonQueuedMessagesTransportInterrupted();
   }
 
   isQueuedMessageTransportInterrupted(requestId: string): boolean {
-    return this.transportInterruptedQueuedRequestIds.has(requestId);
+    return this.queue.isQueuedMessageTransportInterrupted(requestId);
   }
 
   getTransportInterruptedQueuedRequestIds(): ReadonlySet<string> {
-    return new Set(this.transportInterruptedQueuedRequestIds);
+    return this.queue.getTransportInterruptedQueuedRequestIds();
   }
 
   getQueuedMessages(): QueuedUserMessageState[] {
-    return Array.from(this.queuedMessages.values());
+    return this.queue.getQueuedMessages();
   }
 
   getQueuedMessage(requestId: string): QueuedUserMessageState | null {
-    return this.queuedMessages.get(requestId) ?? null;
+    return this.queue.getQueuedMessage(requestId);
   }
 
   dequeueQueuedMessage(
     kind?: QueuedUserMessageKind
   ): QueuedUserMessageState | null {
-    for (const [requestId, queuedMessage] of this.queuedMessages.entries()) {
-      if (kind && queuedMessage.kind !== kind) {
-        continue;
-      }
-
-      this.queuedMessages.delete(requestId);
-      this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
-      return queuedMessage;
-    }
-
-    return null;
+    return this.queue.dequeueQueuedMessage(kind);
   }
 
   dequeueQueuedMessages(
     kind?: QueuedUserMessageKind
   ): QueuedUserMessageState[] {
-    const queuedMessages: QueuedUserMessageState[] = [];
-
-    for (const [requestId, queuedMessage] of this.queuedMessages.entries()) {
-      if (kind && queuedMessage.kind !== kind) {
-        continue;
-      }
-
-      this.queuedMessages.delete(requestId);
-      queuedMessages.push(queuedMessage);
-    }
-
-    if (queuedMessages.length > 0) {
-      this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
-    }
-
-    return queuedMessages;
+    return this.queue.dequeueQueuedMessages(kind);
   }
 
   restoreQueuedMessageToFront(message: QueuedUserMessageState): void {
-    this.restoreQueuedMessagesToFront([message]);
+    this.queue.restoreQueuedMessageToFront(message);
   }
 
   restoreQueuedMessagesToFront(messages: QueuedUserMessageState[]): void {
-    if (messages.length === 0) {
-      return;
-    }
-
-    const restoredMessages = new Map<string, QueuedUserMessageState>();
-    for (const message of messages) {
-      restoredMessages.set(message.requestId, message);
-      this.queuedMessages.delete(message.requestId);
-    }
-
-    this.queuedMessages = new Map([
-      ...restoredMessages.entries(),
-      ...this.queuedMessages.entries(),
-    ]);
-    this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
+    this.queue.restoreQueuedMessagesToFront(messages);
   }
 
   clearQueuedMessages(
     kind?: QueuedUserMessageKind | QueuedUserMessageKind[]
   ): void {
-    if (!kind) {
-      if (this.queuedMessages.size === 0) {
-        return;
-      }
-      this.queuedMessages.clear();
-      this.transportInterruptedQueuedRequestIds.clear();
-      this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
-      return;
-    }
-
-    const kinds = new Set(Array.isArray(kind) ? kind : [kind]);
-    let removedAny = false;
-    for (const [requestId, queuedMessage] of this.queuedMessages.entries()) {
-      if (!kinds.has(queuedMessage.kind)) {
-        continue;
-      }
-      this.queuedMessages.delete(requestId);
-      this.transportInterruptedQueuedRequestIds.delete(requestId);
-      removedAny = true;
-    }
-
-    if (removedAny) {
-      this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
-    }
+    this.queue.clearQueuedMessages(kind);
   }
 
-  pauseDaemonQueuedMessagesAfterEsc(restoredRequestId?: string): void {
-    let changed = false;
-    const pausedQueue = new Map<string, QueuedUserMessageState>();
+  /** See {@link SessionQueue.resolveDiscardedQueuedMessages}. */
+  resolveDiscardedQueuedMessages(
+    notification: QueuedMessagesHandBackNotice
+  ): DiscardedQueuedMessage[] {
+    return this.queue.resolveDiscardedQueuedMessages(notification);
+  }
 
-    for (const [requestId, queuedMessage] of this.queuedMessages.entries()) {
-      const hasRestorableAttachment = queuedMessage.content.some(
-        (block) =>
-          block.type === MessageContentBlockType.Document ||
-          block.type === MessageContentBlockType.Image
-      );
+  /** See {@link SessionQueue.pauseDaemonQueuedMessagesAfterEsc}. */
+  pauseDaemonQueuedMessagesAfterEsc(options?: PauseAfterEscOptions): void {
+    this.queue.pauseDaemonQueuedMessagesAfterEsc(options);
+  }
 
-      if (requestId === restoredRequestId) {
-        changed = true;
-        if (hasRestorableAttachment) {
-          pausedQueue.set(requestId, {
-            ...queuedMessage,
-            kind: QueuedUserMessageKind.LocalPausedAfterEsc,
-          });
-        }
-        continue;
-      }
-
-      // Stop halts reconnect delivery too, so the rest of a pending-connection
-      // flush waits for the user like the daemon's queued remainder does.
-      if (isPendingConnectionMessageKind(queuedMessage.kind)) {
-        changed = true;
-        pausedQueue.set(requestId, {
-          ...queuedMessage,
-          kind: QueuedUserMessageKind.LocalPausedAfterEsc,
-        });
-        continue;
-      }
-
-      if (!isDaemonQueuedMessageKind(queuedMessage.kind)) {
-        pausedQueue.set(requestId, queuedMessage);
-        continue;
-      }
-
-      changed = true;
-      if (
-        queuedMessage.kind === QueuedUserMessageKind.DaemonQueuedDiscardable
-      ) {
-        if (hasRestorableAttachment) {
-          pausedQueue.set(requestId, {
-            ...queuedMessage,
-            kind: QueuedUserMessageKind.LocalPausedAfterEsc,
-          });
-        }
-        continue;
-      }
-
-      pausedQueue.set(requestId, {
-        ...queuedMessage,
-        kind: QueuedUserMessageKind.LocalPausedAfterEsc,
-      });
-    }
-
-    if (!changed) {
-      return;
-    }
-
-    this.queuedMessages = pausedQueue;
-    this.transportInterruptedQueuedRequestIds.clear();
-    this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
+  /** See {@link SessionQueue.pausePendingConnectionMessages}. */
+  pausePendingConnectionMessages(): void {
+    this.queue.pausePendingConnectionMessages();
   }
 
   clearQueue(): void {
-    this.queuedMessages.clear();
-    this.transportInterruptedQueuedRequestIds.clear();
-    this.store.notify(SessionStateEvent.QueuedMessagesUpdated);
+    this.queue.clearQueue();
+  }
+
+  /** Withdraws an idle submit the daemon handed back; see `restoreHandedBackSubmit`. */
+  private handBackOptimisticMessage(requestId: string): void {
+    const message = this.optimisticMessages.get(requestId)?.messages[0];
+    this.removeOptimisticMessage(requestId);
+    if (message) {
+      this.queue.restoreHandedBackSubmit(requestId, message);
+    }
   }
 
   private mergeOptimisticMessages(
     realMessages: FactoryDroidMessage[]
   ): FactoryDroidMessage[] {
+    if (this.optimisticMessages.size === 0) return realMessages;
     // Map insertion order is arrival order; wall-clock time never orders rows.
     const entries = Array.from(this.optimisticMessages.values());
     const historicalSystemMessages = entries
@@ -2855,14 +3399,17 @@ export class SessionStateManager {
   }
 
   /**
-   * Get messages filtered for UI display.
-   * Uses the canonical filterMessagesForUI utility to ensure consistent filtering.
-   * Includes optimistic messages that are pending server confirmation.
+   * Get messages filtered for UI display, including optimistic messages that
+   * are pending server confirmation.
+   *
+   * Every call returns a new array, while an unchanged message keeps its
+   * object identity. Store-mode readers re-read on any store version,
+   * including tool-progress and hook updates that change no message, and the
+   * new array is what wakes consumers deriving rows from it, so never cache
+   * the array by messages version.
    */
   getDisplayMessages(): FactoryDroidMessage[] {
-    const sorted = this.mergeOptimisticMessages(
-      filterMessagesForUI(this.store.getMessages())
-    );
+    const sorted = this.getDisplayMessagesBeforeLimit();
 
     // Progressive loading: show only the last N messages during initial render
     if (this.renderLimit !== null && sorted.length > this.renderLimit) {
@@ -2870,6 +3417,25 @@ export class SessionStateManager {
     }
 
     return sorted;
+  }
+
+  /**
+   * The rows the render limit counts: stored and optimistic rows, without the
+   * stored rows up to and including the anchor the cutoff hides through.
+   */
+  private getDisplayMessagesBeforeLimit(): FactoryDroidMessage[] {
+    const stored = this.store.getMessages();
+    const messages = this.mergeOptimisticMessages(filterMessagesForUI(stored));
+    const anchorMessageId = this.store.getHiddenThroughMessageId();
+    if (anchorMessageId === null) {
+      return messages;
+    }
+    const hiddenIds = new Set<string>();
+    for (const message of stored) {
+      hiddenIds.add(message.id);
+      if (message.id === anchorMessageId) break;
+    }
+    return messages.filter((message) => !hiddenIds.has(message.id));
   }
 
   /**
@@ -2921,7 +3487,7 @@ export class SessionStateManager {
   }
 
   /** Keeps the unconfirmed half of a staged exchange until it arrives. */
-  private confirmOptimisticMessages(
+  private confirmOptimisticExchangeMessage(
     requestId: string,
     messageId: string
   ): void {
@@ -2946,33 +3512,238 @@ export class SessionStateManager {
   }
 
   /**
-   * Remove optimistic message when confirmed or on error
+   * Drops an optimistic message the thread now holds for real. The message
+   * is still shown, so unlike a withdrawal this is not reported.
    */
-  removeOptimisticMessage(requestId: string): void {
+  confirmOptimisticMessage(requestId: string): void {
     if (this.optimisticMessages.delete(requestId)) {
       this.store.notifyMessagesChanged();
     }
   }
 
   /**
-   * Update session settings (model ID, reasoning effort, and autonomy level)
+   * Withdraws an optimistic message that will not be confirmed: a send that
+   * failed or was cancelled, a prompt the daemon handed back.
    */
-  updateSessionSettings(params: {
-    modelId?: string;
-    reasoningEffort?: string;
-    interactionMode?: DroidInteractionMode;
-    autonomyLevel?: AutonomyLevel;
-    tags?: ReturnType<SessionStore['getTags']>;
-  }): void {
-    if (params.modelId !== undefined) {
-      this.store.setModelId(params.modelId);
+  removeOptimisticMessage(requestId: string): void {
+    if (this.optimisticMessages.delete(requestId)) {
+      this.notifyOptimisticMessageWithdrawn();
     }
-    if (params.reasoningEffort !== undefined) {
-      this.store.setReasoningEffort(params.reasoningEffort);
+  }
+
+  /**
+   * Reports that an optimistic message left without being confirmed, after
+   * the thread update so a listener reads the thread without it. A client
+   * that prints messages where it cannot take them back redraws on this
+   * alone, so it is not folded into the thread update.
+   */
+  private notifyOptimisticMessageWithdrawn(): void {
+    this.store.notifyMessagesChanged();
+    this.store.notify(SessionStateEvent.OptimisticMessageWithdrawn);
+  }
+
+  /** Shows a settings command's values now; the daemon's answer carries `requestId`. */
+  beginLocalSettingsUpdate(
+    requestId: string,
+    {
+      tagPatch,
+      ...fields
+    }: SessionSettingsFields & { tagPatch?: SessionTagPatch }
+  ): void {
+    const stored = this.storeSettings;
+    const commands: { [F in SessionSettingsField]?: SettingCommandValue } =
+      tagPatch ? { ...fields, tags: tagPatch } : fields;
+    const effective: SessionSettingsFields = {};
+    for (const field of SESSION_SETTINGS_FIELDS) {
+      const value = commands[field];
+      if (value === undefined) continue;
+      const pending = this.pendingSettings.get(field) ?? {
+        daemonValue: stored[field],
+        commands: [],
+      };
+      pending.commands.push({
+        requestId,
+        value,
+        precedence: value,
+        reportedAfterBegin: false,
+      });
+      this.pendingSettings.set(field, pending);
+      Object.assign(effective, { [field]: effectiveSetting(field, pending) });
     }
-    this.applyInteractionSettings(params);
-    if (params.tags !== undefined) {
-      this.store.setTags(params.tags);
+    this.applySettingsFields(effective);
+  }
+
+  /**
+   * The command's response is in. Its answer normally released it already.
+   * One still pending that was accepted leaves the daemon holding its value
+   * unless an untagged report said otherwise; one that failed just releases.
+   * Returns the settings the store shows when settlement changed what it
+   * shows or what the daemon holds, so a silent acceptance is published.
+   */
+  settleLocalSettingsUpdate(
+    requestId: string,
+    accepted: boolean
+  ): SettingsUpdatedNotification['settings'] | undefined {
+    const effective: SessionSettingsFields = {};
+    let changed = false;
+    for (const [field, pending] of this.pendingSettings) {
+      const index = pending.commands.findIndex(
+        (c) => c.requestId === requestId
+      );
+      const command = pending.commands[index];
+      if (!command) continue;
+      pending.commands.splice(index, 1);
+      if (accepted) {
+        supersedeOlderCommands(field, pending.commands, index, command.value);
+        if (!command.reportedAfterBegin) {
+          pending.daemonValue = overlaySetting(
+            field,
+            pending.daemonValue,
+            command.value
+          );
+          changed = true;
+        }
+      }
+      if (command.precedence !== undefined) changed = true;
+      if (pending.commands.length === 0) this.pendingSettings.delete(field);
+      Object.assign(effective, { [field]: effectiveSetting(field, pending) });
+    }
+    if (!changed) return undefined;
+    this.applySettingsFields(effective);
+    return this.settingsSnapshot;
+  }
+
+  /**
+   * The notification as this client shows it: a field with pending commands
+   * shows them overlaid on the daemon's value, and one they cleared is left
+   * out, which the notification format reads as cleared.
+   */
+  reconcileDaemonSettings(
+    notification: SettingsUpdatedNotification
+  ): SettingsUpdatedNotification['settings'] {
+    const settings: SettingsUpdatedNotification['settings'] = {
+      ...notification.settings,
+    };
+    for (const [field, pending] of this.pendingSettings) {
+      const value = effectiveSetting(field, pending);
+      if (value === null) {
+        delete settings[field];
+      } else {
+        Object.assign(settings, { [field]: value });
+      }
+    }
+    return settings;
+  }
+
+  /**
+   * The daemon's answer to a command releases that command. Every reported
+   * field takes the report as the daemon's value; an untagged report also
+   * marks the field's commands as reported after they began.
+   */
+  private absorbDaemonSettings(
+    notification: SettingsUpdatedNotification
+  ): SettingsUpdatedNotification['settings'] {
+    const reported = settingsFieldsFromNotification(notification.settings);
+    for (const [field, pending] of this.pendingSettings) {
+      const answered = pending.commands.findIndex(
+        (c) => c.requestId === notification.requestId
+      );
+      const command = pending.commands[answered];
+      if (command) {
+        pending.commands.splice(answered, 1);
+        supersedeOlderCommands(
+          field,
+          pending.commands,
+          answered,
+          command.value
+        );
+      }
+      const value = reported[field];
+      if (value !== undefined) {
+        pending.daemonValue = value;
+        if (notification.requestId === undefined) {
+          for (const remaining of pending.commands) {
+            remaining.reportedAfterBegin = true;
+          }
+        }
+      }
+      if (pending.commands.length === 0) this.pendingSettings.delete(field);
+    }
+    return this.reconcileDaemonSettings(notification);
+  }
+
+  private get storeSettings(): Required<SessionSettingsFields> {
+    return {
+      modelId: this.store.getModelId(),
+      reasoningEffort: this.store.getReasoningEffort(),
+      interactionMode: this.store.getInteractionMode(),
+      autonomyLevel: this.store.getAutonomyLevel(),
+      specModeModelId: this.store.getSpecModeModelId(),
+      specModeReasoningEffort: this.store.getSpecModeReasoningEffort(),
+      missionSettings: this.store.getMissionSettings(),
+      tags: this.store.getTags(),
+      compactionThresholdCheckEnabled:
+        this.store.getCompactionThresholdCheckEnabled(),
+    };
+  }
+
+  /** The store's settings in SETTINGS_UPDATED shape: a cleared field is absent. */
+  private get settingsSnapshot(): SettingsUpdatedNotification['settings'] {
+    const stored = this.storeSettings;
+    return {
+      modelId: stored.modelId ?? undefined,
+      reasoningEffort: reportedReasoningEffort(stored.reasoningEffort),
+      routedModelId: this.store.getRoutedModelId() ?? undefined,
+      routedReasoningEffort: this.store.getRoutedReasoningEffort() ?? undefined,
+      interactionMode: stored.interactionMode ?? undefined,
+      autonomyLevel: stored.autonomyLevel ?? undefined,
+      specModeModelId: stored.specModeModelId ?? undefined,
+      specModeReasoningEffort: reportedReasoningEffort(
+        stored.specModeReasoningEffort
+      ),
+      missionSettings: stored.missionSettings ?? undefined,
+      tags: stored.tags ?? undefined,
+      compactionThresholdCheckEnabled:
+        stored.compactionThresholdCheckEnabled ?? undefined,
+    };
+  }
+
+  private applySettingsFields(settings: SessionSettingsFields): void {
+    if (settings.modelId !== undefined) {
+      this.store.setModelId(settings.modelId);
+    }
+    if (settings.reasoningEffort !== undefined) {
+      this.store.setReasoningEffort(settings.reasoningEffort);
+    }
+    const { interactionMode, autonomyLevel } = settings;
+    if (interactionMode === null || autonomyLevel === null) {
+      // Only a daemon value recorded before the store was hydrated is null;
+      // restoring it must not default the paired field.
+      if (interactionMode !== undefined) {
+        this.store.setInteractionMode(interactionMode);
+      }
+      if (autonomyLevel !== undefined) {
+        this.store.setAutonomyLevel(autonomyLevel);
+      }
+    } else {
+      this.applyInteractionSettings({ interactionMode, autonomyLevel });
+    }
+    if (settings.specModeModelId !== undefined) {
+      this.store.setSpecModeModelId(settings.specModeModelId);
+    }
+    if (settings.specModeReasoningEffort !== undefined) {
+      this.store.setSpecModeReasoningEffort(settings.specModeReasoningEffort);
+    }
+    if (settings.missionSettings !== undefined) {
+      this.store.setMissionSettings(settings.missionSettings);
+    }
+    if (settings.tags !== undefined) {
+      this.store.setTags(settings.tags);
+    }
+    if (settings.compactionThresholdCheckEnabled !== undefined) {
+      this.store.setCompactionThresholdCheckEnabled(
+        settings.compactionThresholdCheckEnabled
+      );
     }
   }
 
@@ -3055,104 +3826,16 @@ export class SessionStateManager {
     return this.store.getSpecModeReasoningEffort();
   }
 
+  /** True while in Fusion, false when available, undefined when unavailable. */
+  getFusion(): boolean | undefined {
+    return this.store.getFusion();
+  }
+
   /**
    * Get available models
    */
   getAvailableModels(): AvailableModelConfig[] | null {
     return this.store.getAvailableModels();
-  }
-
-  // ============ Terminal Registry Methods ============
-
-  /**
-   * Register a mounted terminal's write handler.
-   * Also flushes any buffered data that arrived while unmounted.
-   */
-  registerTerminal(
-    terminalId: string,
-    writeHandler: (data: string) => void
-  ): void {
-    this.terminalWriteHandlers.set(terminalId, writeHandler);
-
-    // If there's buffered data from previous unmount, flush it now
-    const buffered = this.store.getTerminalBufferedData(terminalId);
-    if (buffered) {
-      logInfo('[Daemon] Flushing buffered terminal data', {
-        terminalId,
-      });
-      writeHandler(buffered);
-
-      // Clear the buffered data after flushing to prevent duplicate flushes
-      // if multiple terminal instances register
-      this.store.clearTerminalBufferedData(terminalId);
-    }
-  }
-
-  /**
-   * Unregister when terminal unmounts.
-   * Future DATA notifications will be buffered.
-   */
-  unregisterTerminal(terminalId: string): void {
-    this.terminalWriteHandlers.delete(terminalId);
-    logInfo('[Daemon] Terminal unregistered', { terminalId });
-  }
-
-  /**
-   * Store serialized terminal state (called on unmount)
-   */
-  storeTerminalState(
-    terminalId: string,
-    state: {
-      serialized: string;
-      cols: number;
-      rows: number;
-      timestamp: number;
-      cursorHidden?: boolean;
-    }
-  ): void {
-    this.store.storeTerminalSerializedState(terminalId, state);
-    logInfo('[Daemon] Terminal state serialized', {
-      terminalId,
-    });
-  }
-
-  /**
-   * Get serialized state for restoration
-   */
-  getTerminalSerializedState(terminalId: string):
-    | {
-        serialized: string;
-        cols: number;
-        rows: number;
-        timestamp: number;
-        cursorHidden?: boolean;
-      }
-    | undefined {
-    return this.store.getTerminalSerializedState(terminalId);
-  }
-
-  /**
-   * Get buffered data for restoration
-   */
-  getTerminalBufferedData(terminalId: string): string | undefined {
-    return this.store.getTerminalBufferedData(terminalId);
-  }
-
-  /**
-   * Clear only buffered data (called when daemon state is restored)
-   */
-  clearTerminalBufferedData(terminalId: string): void {
-    this.store.clearTerminalBufferedData(terminalId);
-  }
-
-  /**
-   * Clear restoration state after terminal is restored
-   */
-  clearTerminalRestorationState(terminalId: string): void {
-    this.store.clearTerminalRestorationState(terminalId);
-    logInfo('[Daemon] Terminal restoration state cleared', {
-      terminalId,
-    });
   }
 
   /**
@@ -3180,12 +3863,9 @@ export class SessionStateManager {
     }
   }
 
-  getUiRenderCutoff(): string | null {
-    return this.store.getUiRenderCutoff();
-  }
-
-  getUiRenderHiddenMessageCount(): number {
-    return this.store.getUiRenderHiddenMessageCount();
+  /** Whether the cutoff hides history, which draws the hidden-history line. */
+  hasHiddenHistory(): boolean {
+    return this.store.getHiddenThroughMessageId() !== null;
   }
 
   /**
@@ -3197,7 +3877,7 @@ export class SessionStateManager {
     if (this.renderLimit === null) {
       return false;
     }
-    const displayCount = filterMessagesForUI(this.store.getMessages()).length;
+    const displayCount = this.getDisplayMessagesBeforeLimit().length;
     const nextLimit = this.renderLimit * 2;
     if (nextLimit >= displayCount) {
       this.renderLimit = null;
@@ -3214,7 +3894,7 @@ export class SessionStateManager {
     message: FactoryDroidMessage,
     options?: { silent?: boolean }
   ): void {
-    this.applyTodoStateFromMessage(message);
+    this.todos.applyTodoStateFromMessage(message);
     this.store.addMessage(message, options);
   }
 

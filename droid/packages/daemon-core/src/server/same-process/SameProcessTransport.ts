@@ -18,6 +18,8 @@ import type { SameProcessTransportOptions } from './types';
 import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
 
 export class SameProcessTransport implements ServerTransport {
+  readonly peerOnThisMachine = true;
+
   private readonly deliverToClient: (frame: JsonRpcMessage) => void;
 
   private readonly connectionHandler: DaemonConnectionHandler;
@@ -33,8 +35,6 @@ export class SameProcessTransport implements ServerTransport {
   private readonly sourceSessionId: string | undefined;
 
   private readonly tracingMetadata: SameProcessTransportOptions['tracingMetadata'];
-
-  private readonly requestAttribution: SameProcessTransportOptions['requestAttribution'];
 
   private open = true;
 
@@ -53,7 +53,6 @@ export class SameProcessTransport implements ServerTransport {
     this.interactive = opts.interactive ?? true;
     this.sourceSessionId = opts.sourceSessionId;
     this.tracingMetadata = opts.tracingMetadata;
-    this.requestAttribution = opts.requestAttribution;
   }
 
   send(message: JsonRpcMessage): void {
@@ -81,7 +80,6 @@ export class SameProcessTransport implements ServerTransport {
       interactive: this.interactive,
       sourceSessionId: this.sourceSessionId,
       tracingMetadata: this.tracingMetadata,
-      requestAttribution: this.requestAttribution,
       isTrustedSameProcessConnection: true,
     });
   }

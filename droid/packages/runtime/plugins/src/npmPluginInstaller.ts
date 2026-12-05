@@ -10,6 +10,9 @@ import {
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { toClassifiedError } from '@factory/utils/settings';
 
+import { getProcessEnvironment } from '../../environment/src';
+import { wrapWorkloadCommand } from '../../shell/src';
+import { PLUGIN_DOWNLOAD_ERROR } from './constants';
 import {
   buildNpmInstallSpec,
   readResolvedNpmMetadata,
@@ -18,8 +21,6 @@ import {
   sanitizeVersionForPath,
 } from './npmPluginInstaller.internals';
 import { copyToCache } from './pluginCopy';
-import { getProcessEnvironment } from '../../environment/src';
-import { wrapWorkloadCommand } from '../../shell/src';
 
 const execFileAsync = promisify(execFile);
 
@@ -237,7 +238,7 @@ export async function installNpmPluginSource(
       );
       return {
         success: false,
-        error: 'Could not install plugin from npm. Please check the source.',
+        error: PLUGIN_DOWNLOAD_ERROR,
       };
     }
 

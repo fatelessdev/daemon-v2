@@ -21,6 +21,7 @@ type InputKind =
   | 'slash'
   | 'navigation'
   | 'paste'
+  | 'mouse'
   | 'control';
 
 interface Batch {
@@ -198,6 +199,7 @@ function isControlChord(modifiers: KeyModifiers): boolean {
 
 export function classifyKeyEvent(event: KeyEvent): InputKind {
   if (event.kind === KeyEventKind.Paste) return 'paste';
+  if (event.kind === KeyEventKind.Mouse) return 'mouse';
   if (event.kind === KeyEventKind.Character) {
     if (event.char === '@') return 'at';
     if (event.char === '/') return 'slash';

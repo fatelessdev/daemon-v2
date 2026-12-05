@@ -29,6 +29,19 @@ export const GENERATED_BRANCH_PREFIX = 'droid/';
  */
 export const MAX_GENERATED_BRANCH_NAME_LENGTH = 32;
 
+/** Git's global options that take the next argument as their value. */
+export const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--config-env',
+]);
+
+/** Characters of a commit SHA shown wherever a commit is named in the UI. */
+export const SHORT_COMMIT_SHA_LENGTH = 7;
+
 /** The CLI that speaks for each provider on the user's machine. */
 export const PROVIDER_CLIS = {
   [GitProvider.GitHub]: 'gh',
@@ -53,3 +66,5 @@ export const PULL_REQUEST_TERMS = {
     name: 'merge request',
   },
 } as const satisfies Record<GitProvider, PullRequestTerms>;
+
+export const AZURE_DEVOPS_CLOUD_HOST = 'dev.azure.com';

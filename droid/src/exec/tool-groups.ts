@@ -1,13 +1,11 @@
 import {
   executeCliTool,
   exitSpecModeTool,
-  getAgentEffectivenessUsageTool,
   generateImageTool,
   dismissHandoffItemsTool,
   endFeatureRunTool,
   HUMAN_INPUT_TOOL_IDS,
   proposeMissionTool,
-  renderAgentEffectivenessReportTool,
   scriptCliTool,
   skillTool,
   slackArchiveCodeChannelTool,
@@ -16,13 +14,22 @@ import {
   slackPostFileTool,
   slackPostMessageTool,
   startMissionRunTool,
-  storeAgentReadinessReportRemoteTool,
   taskCliTool,
   toolSearchCliTool,
   upgradeSessionModelCliTool,
   waitForScriptCliTool,
 } from '@factory/droid-core/tools/definitions';
 import { ToolUIGroupId } from '@factory/droid-core/tools/enums';
+import {
+  TOOL_LLM_ID_EXECUTE,
+  TOOL_LLM_ID_GLOB,
+  TOOL_LLM_ID_GREP,
+  TOOL_LLM_ID_LS,
+  TOOL_LLM_ID_READ,
+  TOOL_LLM_ID_SCRIPT,
+  TOOL_LLM_ID_TODO_WRITE,
+  TOOL_LLM_ID_WAIT_FOR_SCRIPT,
+} from '@factory/droid-sdk-core/protocol/tools';
 
 import { getTUIToolRegistry } from '@/tools/registry';
 
@@ -84,11 +91,6 @@ export function getReadOnlyModeToolIds(): Set<string> {
   defaults.delete(slackCreateOrUpdateCodeChannelTool.id);
   defaults.delete(slackArchiveCodeChannelTool.id);
   defaults.delete(slackListChannelsTool.id);
-  // Readiness tool is disabled by default, enabled via /readiness-report command
-  defaults.delete(storeAgentReadinessReportRemoteTool.id);
-  // Agent effectiveness usage tool is disabled by default, enabled via /agent-effectiveness-report command
-  defaults.delete(getAgentEffectivenessUsageTool.id);
-  defaults.delete(renderAgentEffectivenessReportTool.id);
   // Human-input tools need someone at the terminal; AskUser also requires
   // askUserToolEnabled=true.
   for (const toolId of HUMAN_INPUT_TOOL_IDS) {
@@ -104,4 +106,38 @@ export function getReadOnlyModeToolIds(): Set<string> {
   defaults.delete(endFeatureRunTool.id);
   defaults.delete(dismissHandoffItemsTool.id);
   return defaults;
+}
+
+/**
+ * Built-in tools a /btw side chat may dispatch, by LLM name: local reads
+ * only. A closed list rather than a subtraction from read-only mode, which is
+ * default-in, so a new network or connector-like tool stays out of side chats
+ * until someone adds it here. Execute runs only commands the side-chat gate
+ * proves read-only, and Script's nested calls each pass that gate.
+ */
+const SIDE_CHAT_TOOL_LLM_IDS: ReadonlySet<string> = new Set([
+  TOOL_LLM_ID_READ,
+  TOOL_LLM_ID_GREP,
+  TOOL_LLM_ID_GLOB,
+  TOOL_LLM_ID_LS,
+  TOOL_LLM_ID_EXECUTE,
+  TOOL_LLM_ID_SCRIPT,
+  TOOL_LLM_ID_WAIT_FOR_SCRIPT,
+  TOOL_LLM_ID_TODO_WRITE,
+  skillTool.llmId,
+]);
+
+/**
+ * Whether a /btw side chat may dispatch the tool named `toolName` (its LLM
+ * name). The side chat advertises the main session's full catalog so its
+ * request prefix stays cache-identical; this is the execution-time boundary.
+ * It only narrows read-only mode, which stays the owner of what a read-only
+ * session may dispatch.
+ */
+export function isToolAllowedInSideChat(toolName: string): boolean {
+  if (!SIDE_CHAT_TOOL_LLM_IDS.has(toolName)) {
+    return false;
+  }
+  const tool = getTUIToolRegistry().getToolByLlmId(toolName);
+  return tool !== undefined && getReadOnlyModeToolIds().has(tool.id);
 }

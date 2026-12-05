@@ -17,15 +17,25 @@
  * search and the frontend list match the same words and phrases.
  */
 import {
+  PullRequestCheckStatus,
   PullRequestDiffSide,
   PullRequestFieldGroup,
   PullRequestLayerValidationStatus,
+  PullRequestMergeBlockerKind,
+  PullRequestMergeConflictState,
+  PullRequestMergeState,
+  PullRequestProvider,
+  PullRequestReviewDecision,
+  PullRequestState,
   PullRequestWalkthroughChangeImpact,
 } from '@factory/common/api/pull-requests';
 import {
   DaemonPullRequestState,
   DaemonPullRequestUnavailableReason,
 } from '@factory/droid-sdk-core/protocol/daemon';
+
+import { GitProvider, parseSupportedOrSelfHostedPullRequest } from '../git';
+import { PullRequestReadiness } from './enums';
 
 import type {
   PullRequestParsedDiffFile,
@@ -50,9 +60,50 @@ import type {
   DaemonPullRequestStatus,
 } from '@factory/droid-sdk-core/protocol/daemon';
 
+export {
+  PULL_REQUEST_SEARCH_CHECKS_STATUSES,
+  PULL_REQUEST_SEARCH_LOGIN_KEYS,
+  PULL_REQUEST_SEARCH_SORT_NAMES,
+  PULL_REQUEST_SEARCH_STATUS_STATES,
+} from './constants';
+export {
+  PullRequestGeneratedFileKind,
+  PullRequestReadiness,
+  PullRequestSearchKey,
+  PullRequestSearchQueryIssueCode,
+  PullRequestSearchQueryNoteCode,
+  PullRequestSearchQuerySegmentKind,
+} from './enums';
+export {
+  createPullRequestGeneratedAttributeReader,
+  getPullRequestGeneratedPathKind,
+  hasPullRequestGeneratedHeader,
+} from './generated-files';
+export { getPullRequestMovedCode } from './moved-code';
+export {
+  formatPullRequestSearchValue,
+  getPullRequestSearchAppliedStates,
+  getPullRequestSearchKeyValues,
+  getPullRequestSearchLegacyStatus,
+  getPullRequestSearchQueryTokenAt,
+  getPullRequestSearchStates,
+  getPullRequestSearchTerms,
+  isPullRequestSearchKeySupported,
+  parsePullRequestSearchQuery,
+} from './search-query';
 export type {
+  PullRequestMovedCode,
+  PullRequestMovedCodeBlock,
+  PullRequestMovedCodeCounterpart,
+  PullRequestMovedCodeFileLines,
+  PullRequestMovedCodeLine,
+  PullRequestMovedCodeRange,
   PullRequestParsedDiffFile,
   PullRequestParsedDiffHunk,
+  PullRequestParsedSearchQuery,
+  PullRequestSearchQueryIssue,
+  PullRequestSearchQuerySegment,
+  PullRequestSearchQueryToken,
 } from './types';
 
 // ── Unified diff parsing ────────────────────────────────────────────────────
@@ -61,8 +112,10 @@ const HUNK_HEADER_PATTERN = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const DEV_NULL = '/dev/null';
 
 function stripPathPrefix(raw: string): string {
-  if (raw === DEV_NULL) return raw;
-  return raw.startsWith('a/') || raw.startsWith('b/') ? raw.slice(2) : raw;
+  // Git ends a `---`/`+++` path that holds a space with a tab.
+  const path = raw.endsWith('\t') ? raw.slice(0, -1) : raw;
+  if (path === DEV_NULL) return path;
+  return path.startsWith('a/') || path.startsWith('b/') ? path.slice(2) : path;
 }
 
 interface FileAccumulator {
@@ -341,7 +394,8 @@ function normalizeSegments(
   return { selection, matchedNothing };
 }
 
-function toRanges(lines: Iterable<number>): Array<[number, number]> {
+/** Sorted runs of consecutive line numbers as inclusive `[start, end]` pairs. */
+export function toRanges(lines: Iterable<number>): Array<[number, number]> {
   const sorted = [...lines].sort((a, b) => a - b);
   const ranges: Array<[number, number]> = [];
   for (const line of sorted) {
@@ -1246,22 +1300,50 @@ export function orderPullRequestWalkthroughChanges<
   ];
 }
 
-// ── Search terms ────────────────────────────────────────────────────────────
-
-/** Words, quoted phrases, and words with quoted parts, as in `fix"ed"`. */
-const SEARCH_TOKEN_PATTERN = /(?:[^\s"]+|"[^"]*(?:"|$))+/g;
+// ── Comments ────────────────────────────────────────────────────────────────
 
 /**
- * The words and quoted phrases of Code Review search text, all of which
- * must match. Text is only ever matched as text: something shaped like a
- * filter, such as `author:ada`, is one more word. Filters are separate
- * fields of the search.
+ * Names one comment among its feed's, whose `provider` it takes. GitLab
+ * numbers draft notes apart from notes, so a pending comment there can share
+ * a published one's id. GitHub publishes a pending comment under its own id,
+ * so the comment keeps its name when the viewer submits their review.
  */
-export function getPullRequestSearchTerms(text: string | undefined): string[] {
-  return [...(text ?? '').matchAll(SEARCH_TOKEN_PATTERN)].flatMap(([token]) => {
-    const term = token.replaceAll('"', '').trim();
-    return term ? [term] : [];
-  });
+export function getPullRequestCommentKey(
+  comment: { id: string; pending?: boolean },
+  provider: PullRequestProvider | undefined
+): string {
+  return provider === PullRequestProvider.GitLab && comment.pending === true
+    ? `pending:${comment.id}`
+    : comment.id;
+}
+
+// ── Media sources ───────────────────────────────────────────────────────────
+
+/**
+ * The URL a media `src` in a PR description or comment names, resolved the
+ * way the provider renders it, or undefined when it is not a secure URL the
+ * media proxy may load. The backend keys a comment's media by this URL and
+ * the frontend looks up the markdown's own `src` by it, so both resolve alike.
+ */
+export function resolvePullRequestMediaUrl(
+  source: string,
+  prUrl: string
+): string | undefined {
+  // A merge request path on any host is GitLab's, so a self-hosted
+  // instance's uploads resolve under its project too, path prefix included.
+  const pullRequest = parseSupportedOrSelfHostedPullRequest(prUrl);
+  // GitLab writes a project upload as `/uploads/...`, a path under the
+  // project rather than the host root.
+  const resolved =
+    pullRequest?.provider === GitProvider.GitLab &&
+    source.startsWith('/uploads/')
+      ? `${new URL(prUrl).origin}/${pullRequest.repositoryPath}${source}`
+      : source;
+  if (!URL.canParse(resolved, prUrl)) return undefined;
+  const url = new URL(resolved, prUrl);
+  return url.protocol === 'https:' && !url.username && !url.password
+    ? url.toString()
+    : undefined;
 }
 
 // ── Field groups ────────────────────────────────────────────────────────────
@@ -1294,10 +1376,12 @@ export function toPullRequestEntry(
     author,
     authorAvatarUrl,
     autoMerge,
+    baseBranch,
     baseRefSha,
     baseSha,
     body,
     bodyImages,
+    branch,
     checkCounts,
     checkStatus,
     commentCount,
@@ -1305,11 +1389,16 @@ export function toPullRequestEntry(
     headSha,
     isDraft,
     isMergeable,
+    labels,
+    mergeMethods,
     mergeStatus,
+    requiredChecks,
+    resolvedThreadCount,
     reviewDecision,
     reviewThreadCount,
     stack,
     stackEntries,
+    totalCommentCount,
     updatedAt,
   } = pullRequest;
   return {
@@ -1322,6 +1411,8 @@ export function toPullRequestEntry(
       ...(author === undefined ? {} : { author }),
       ...(authorAvatarUrl === undefined ? {} : { authorAvatarUrl }),
       ...(updatedAt === undefined ? {} : { updatedAt }),
+      ...(branch === undefined ? {} : { branch }),
+      ...(baseBranch === undefined ? {} : { baseBranch }),
     },
     ...(read.has(PullRequestFieldGroup.Revision) && headSha !== undefined
       ? {
@@ -1332,12 +1423,24 @@ export function toPullRequestEntry(
           },
         }
       : {}),
+    // The comment counts mark stats as read. A provider can count comments
+    // on a pull request whose diff it cannot count, so the line counts are
+    // kept only where reported.
     ...(read.has(PullRequestFieldGroup.Stats) &&
-    additions !== undefined &&
-    deletions !== undefined &&
     commentCount !== undefined &&
     reviewThreadCount !== undefined
-      ? { stats: { additions, deletions, commentCount, reviewThreadCount } }
+      ? {
+          stats: {
+            ...(additions === undefined ? {} : { additions }),
+            ...(deletions === undefined ? {} : { deletions }),
+            commentCount,
+            reviewThreadCount,
+            ...(totalCommentCount === undefined ? {} : { totalCommentCount }),
+            ...(resolvedThreadCount === undefined
+              ? {}
+              : { resolvedThreadCount }),
+          },
+        }
       : {}),
     // Both fields are absent when there is nothing to report, so only the
     // read itself says the group is known.
@@ -1348,6 +1451,9 @@ export function toPullRequestEntry(
             ...(reviewDecision === undefined ? {} : { reviewDecision }),
           },
         }
+      : {}),
+    ...(read.has(PullRequestFieldGroup.Labels) && labels !== undefined
+      ? { labels: { labels } }
       : {}),
     ...(read.has(PullRequestFieldGroup.Description)
       ? {
@@ -1372,11 +1478,16 @@ export function toPullRequestEntry(
               ? {}
               : { blockers: mergeStatus.blockers }),
             ...(autoMerge === undefined ? {} : { autoMerge }),
+            ...(mergeMethods === undefined ? {} : { mergeMethods }),
           },
         }
       : {}),
     ...(read.has(PullRequestFieldGroup.Checks) && checkCounts !== undefined
       ? { checks: checkCounts }
+      : {}),
+    ...(read.has(PullRequestFieldGroup.RequiredChecks) &&
+    requiredChecks !== undefined
+      ? { requiredChecks }
       : {}),
     // A pull request in no stack has no membership, so only the read itself
     // says the group is known.
@@ -1402,7 +1513,9 @@ function flattenPullRequestEntry(
     checks,
     core,
     description,
+    labels,
     merge,
+    requiredChecks,
     revision,
     stack,
     stackEntries,
@@ -1423,6 +1536,7 @@ function flattenPullRequestEntry(
     ...(status?.reviewDecision === undefined
       ? {}
       : { reviewDecision: status.reviewDecision }),
+    ...labels,
     ...description,
     ...(merge
       ? {
@@ -1440,9 +1554,13 @@ function flattenPullRequestEntry(
           ...(merge.autoMerge === undefined
             ? {}
             : { autoMerge: merge.autoMerge }),
+          ...(merge.mergeMethods === undefined
+            ? {}
+            : { mergeMethods: merge.mergeMethods }),
         }
       : {}),
     ...(checks ? { checkCounts: checks } : {}),
+    ...(requiredChecks ? { requiredChecks } : {}),
     ...(stack?.membership ? { stack: stack.membership } : {}),
     ...(stackEntries ? { stackEntries: stackEntries.entries } : {}),
   };
@@ -1456,6 +1574,122 @@ export function flattenPullRequestEntries(
     const pullRequest = flattenPullRequestEntry(entry);
     return pullRequest ? [pullRequest] : [];
   });
+}
+
+// ── Merge readiness ─────────────────────────────────────────────────────────
+
+/** Blockers a review clears. */
+const PULL_REQUEST_REVIEW_BLOCKER_KINDS: ReadonlySet<PullRequestMergeBlockerKind> =
+  new Set([
+    PullRequestMergeBlockerKind.Approvals,
+    PullRequestMergeBlockerKind.CodeOwnerReview,
+    PullRequestMergeBlockerKind.LatestPushApproval,
+  ]);
+
+/** What `getPullRequestReadiness` reads of a pull request. */
+type PullRequestReadinessFields = Pick<
+  PullRequestMetadataEntry,
+  | 'checkStatus'
+  | 'isDraft'
+  | 'isMergeable'
+  | 'mergeStatus'
+  | 'requiredChecks'
+  | 'state'
+>;
+
+/**
+ * Whether how ready an open pull request is to merge turns on which of its
+ * checks the base branch requires: the provider blocks its merge while some
+ * of its checks fail or run, and nothing more pressing explains why.
+ */
+export function isPullRequestReadinessCheckDependent({
+  checkStatus,
+  isDraft,
+  mergeStatus,
+  state,
+}: PullRequestReadinessFields): boolean {
+  return (
+    state === PullRequestState.Open &&
+    isDraft !== true &&
+    mergeStatus?.conflicts === PullRequestMergeConflictState.None &&
+    (mergeStatus.mergeState === PullRequestMergeState.Blocked ||
+      mergeStatus.mergeState === PullRequestMergeState.Behind) &&
+    mergeStatus.reviewDecision !== PullRequestReviewDecision.ChangesRequested &&
+    (checkStatus === PullRequestCheckStatus.Failure ||
+      checkStatus === PullRequestCheckStatus.Pending)
+  );
+}
+
+/**
+ * How ready an open pull request is to merge, by its merge verdict: the most
+ * pressing reason it cannot merge, or that it can. A blocked verdict is
+ * explained by the required checks only while they fail or run, since they
+ * are read only then. Undefined for a merged or closed pull request, until
+ * the verdict is read, while the provider is still computing it, and while a
+ * blocked verdict waits on which checks are required.
+ */
+export function getPullRequestReadiness(
+  pullRequest: PullRequestReadinessFields
+): PullRequestReadiness | undefined {
+  const { mergeStatus } = pullRequest;
+  if (pullRequest.state !== PullRequestState.Open) return undefined;
+  if (
+    pullRequest.isDraft === true ||
+    mergeStatus?.mergeState === PullRequestMergeState.Draft
+  ) {
+    return PullRequestReadiness.Draft;
+  }
+  if (mergeStatus === undefined) return undefined;
+  if (
+    mergeStatus.conflicts === PullRequestMergeConflictState.Conflicting ||
+    mergeStatus.mergeState === PullRequestMergeState.Dirty
+  ) {
+    return PullRequestReadiness.MergeConflicts;
+  }
+  if (
+    mergeStatus.conflicts === PullRequestMergeConflictState.Unknown ||
+    mergeStatus.mergeState === PullRequestMergeState.Unknown
+  ) {
+    return undefined;
+  }
+  if (
+    mergeStatus.reviewDecision === PullRequestReviewDecision.ChangesRequested
+  ) {
+    return PullRequestReadiness.ChangesRequested;
+  }
+  if (pullRequest.isMergeable === true) return PullRequestReadiness.Ready;
+  const isCheckDependent = isPullRequestReadinessCheckDependent(pullRequest);
+  const requiredChecks = isCheckDependent
+    ? pullRequest.requiredChecks
+    : undefined;
+  if (isCheckDependent && requiredChecks === undefined) return undefined;
+  const blockers = new Set(
+    (mergeStatus.blockers ?? []).map((blocker) => blocker.kind)
+  );
+  if (
+    (requiredChecks?.failed ?? 0) > 0 ||
+    blockers.has(PullRequestMergeBlockerKind.RequiredChecksFailed)
+  ) {
+    return PullRequestReadiness.RequiredChecksFailing;
+  }
+  if (
+    mergeStatus.reviewDecision === PullRequestReviewDecision.ReviewRequired ||
+    [...blockers].some((kind) => PULL_REQUEST_REVIEW_BLOCKER_KINDS.has(kind))
+  ) {
+    return PullRequestReadiness.ReviewRequired;
+  }
+  if (blockers.has(PullRequestMergeBlockerKind.UnresolvedConversations)) {
+    return PullRequestReadiness.UnresolvedConversations;
+  }
+  if (
+    (requiredChecks?.pending ?? 0) > 0 ||
+    blockers.has(PullRequestMergeBlockerKind.RequiredChecksPending)
+  ) {
+    return PullRequestReadiness.ChecksRunning;
+  }
+  return mergeStatus.mergeState === PullRequestMergeState.Behind
+    ? PullRequestReadiness.BranchOutOfDate
+    : PullRequestReadiness.MergeBlocked;
 }
 
 // ── Session pull request records ────────────────────────────────────────────

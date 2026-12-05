@@ -168,9 +168,10 @@ export function guardCallbacksAgainstOutputDegeneration(
       clear();
       callbacks.onThinkingBlockStart?.(index);
     },
-    onThinkingDelta: (index, delta) => {
+    onThinkingDelta: (index, delta, options) => {
       inspect('thinking', index, delta);
-      callbacks.onThinkingDelta?.(index, delta);
+      if (options) callbacks.onThinkingDelta?.(index, delta, options);
+      else callbacks.onThinkingDelta?.(index, delta);
     },
     onRedactedThinkingBlock: (index, data) => {
       clear();

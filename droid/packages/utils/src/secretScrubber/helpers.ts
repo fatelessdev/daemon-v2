@@ -156,13 +156,35 @@ export function isWordComposed(value: string): boolean {
   return wordLetters >= letters * 0.6 && digitRuns <= 2 && strays <= 1;
 }
 
+function isAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) > 0x7f) return false;
+  }
+  return true;
+}
+
+// Scratch counts for ASCII text, left all zero between calls.
+const asciiCounts = new Uint32Array(128);
+
+function distinctCodeUnits(str: string): number {
+  if (!isAscii(str)) return new Set(str.split('')).size;
+  let distinct = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (asciiCounts[code] === 0) distinct++;
+    asciiCounts[code] = 1;
+  }
+  for (let i = 0; i < str.length; i++) asciiCounts[str.charCodeAt(i)] = 0;
+  return distinct;
+}
+
 export function isLikelyRandom(str: string): boolean {
   if (str.length < 10) return false;
 
   if (isKnownSafeValue(str)) return false;
 
   // Too few distinct characters to be generated material (nil UUID, 0000-0000).
-  const uniqueChars = new Set(str.split('')).size;
+  const uniqueChars = distinctCodeUnits(str);
   if (uniqueChars <= 3) return false;
 
   // UUID format (8-4-4-4-12 hex digits with hyphens) is inherently random
@@ -380,13 +402,27 @@ export function credentialLiteral(
 const BLOCKING_ENTROPY = 3.5;
 
 export function isHighEntropy(value: string): boolean {
-  const chars = [...value];
-  const counts = new Map<string, number>();
-  for (const char of chars) counts.set(char, (counts.get(char) ?? 0) + 1);
   let bits = 0;
-  for (const count of counts.values()) {
-    const p = count / chars.length;
+  if (!isAscii(value)) {
+    const chars = [...value];
+    const counts = new Map<string, number>();
+    for (const char of chars) counts.set(char, (counts.get(char) ?? 0) + 1);
+    for (const count of counts.values()) {
+      const p = count / chars.length;
+      bits -= p * Math.log2(p);
+    }
+    return bits >= BLOCKING_ENTROPY;
+  }
+  for (let i = 0; i < value.length; i++) asciiCounts[value.charCodeAt(i)]!++;
+  // Each character's term is added at its first occurrence, the order the
+  // Map above iterates in, so the sum is identical to the last bit.
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    const count = asciiCounts[code]!;
+    if (count === 0) continue;
+    const p = count / value.length;
     bits -= p * Math.log2(p);
+    asciiCounts[code] = 0;
   }
   return bits >= BLOCKING_ENTROPY;
 }
@@ -416,6 +452,32 @@ export function basicAuthPassword(
 // fill placeholders in docs (ghp_xxxxxxxx..., xoxb-000000000000-...).
 export function hasFillerRun(material: string): boolean {
   return /(\S)\1{7}/.test(material);
+}
+
+const FIXTURE_WORDS =
+  'synthetic|placeholder|example|sample|dummy|fake|mock|test';
+const LEADING_FIXTURE_WORD = new RegExp(
+  `^(?:${FIXTURE_WORDS}|${FIXTURE_WORDS.toUpperCase()})`
+);
+const ALPHANUMERIC = /[\dA-Za-z]/;
+const MIN_ASCENDING_RUN = 6;
+
+// Generated base62 material leads with a fixture word a few times in 1e7
+// tokens and holds a 6-character ascending run (123456, abcdef) about once
+// in 5e7; test fixtures and docs do both routinely. Consecutive code points
+// stay within one class because 0-9, A-Z and a-z are each followed by
+// punctuation.
+export function isPlaceholderMaterial(material: string): boolean {
+  if (LEADING_FIXTURE_WORD.test(material)) return true;
+  let run = 1;
+  for (let i = 1; i < material.length; i++) {
+    const ascending =
+      ALPHANUMERIC.test(material[i]!) &&
+      material.charCodeAt(i) === material.charCodeAt(i - 1) + 1;
+    run = ascending ? run + 1 : 1;
+    if (run >= MIN_ASCENDING_RUN) return true;
+  }
+  return false;
 }
 
 // Header.payload.signature; the header is base64url JSON so it starts "eyJ".

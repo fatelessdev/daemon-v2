@@ -1,9 +1,9 @@
 import { EventEmitter } from 'eventemitter3';
 
 import { ToolConfirmationOutcome } from '@factory/droid-sdk-core/protocol/droid';
-import { logInfo } from '../../deps';
-import { MetaError } from '../../deps';
-import { getPermissionToolInputForDisplay } from '../../deps';
+
+import { logInfo, getPermissionToolInputForDisplay } from '../../deps';
+import { MetaError } from '../../errors';
 
 import type {
   PendingPermission,
@@ -12,6 +12,7 @@ import type {
   PromptResolutionContext,
 } from './types';
 import type { DaemonRequestPermission } from '@factory/droid-sdk-core/protocol/daemon';
+import type { MessageAuthor } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 // PendingPermission is exported from ./types, consumers should import from there
 
@@ -23,11 +24,58 @@ function normalizeAssociatedSessionIds(
 }
 
 /**
+ * The session whose agent asked, for a request that arrived under
+ * `sessionId`. A request that names no other session is that session's own.
+ * A parent's relay names its worker in `workerSessionId`; one that passed a
+ * runner or daemon older than that field carries none, and its worker is
+ * unknown.
+ */
+export function requestWorkerSessionId(
+  sessionId: string,
+  params: Pick<
+    DaemonRequestPermission['params'],
+    'associatedSessionIds' | 'workerSessionId'
+  >
+): string | undefined {
+  return (
+    params.workerSessionId ??
+    (params.associatedSessionIds?.some((id) => id !== sessionId)
+      ? undefined
+      : sessionId)
+  );
+}
+
+/**
+ * Whether two askers about one tool use are one worker. The tool-use id does
+ * not say, because a fork copies its source's ids: both workers can ask about
+ * the same one. A session id names a worker wherever two are compared. When
+ * either is unknown the tool-use id is all there is to go by, for a pending
+ * request and for a buffered answer alike.
+ */
+export function isSameWorker(
+  a: string | undefined,
+  b: string | undefined
+): boolean {
+  return !a || !b || a === b;
+}
+
+/**
  * PermissionRequestHandler manages incoming permission requests from the server
  * and tracks pending permissions awaiting user response
  */
 export class PermissionRequestHandler extends EventEmitter<PermissionRequestEvents> {
   private pendingPermissions = new Map<string, PendingPermission>();
+
+  // How many of this client's sends of an answer are in flight or reached
+  // the daemon, by permission id. A record replay replaces the pending
+  // object and a session load can drop it, so the count lives beside both.
+  private permissionAnswerHolds = new Map<string, number>();
+
+  // Permissions this client answered that a session load dropped before
+  // their worker reported the answer. That report no longer finds them
+  // pending, and is still a person's decision.
+  private droppedAnsweredPermissions = new Map<string, PendingPermission>();
+
   private storeChangeBatches = new Map<
     string,
     { depth: number; dirty: boolean }
@@ -44,12 +92,18 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
    * Handle an incoming permission request
    */
   private static buildResolutionContext(
-    pending: PendingPermission
+    pending: PendingPermission,
+    isDecision: boolean,
+    decidedAtMs?: number
   ): PromptResolutionContext {
     return {
       sessionId: pending.sessionId,
       associatedSessionIds: pending.associatedSessionIds,
       ...(pending.machineId ? { machineId: pending.machineId } : {}),
+      ...(isDecision && {
+        decidedToolUseIds: pending.toolUses.map(({ toolUse }) => toolUse.id),
+        ...(decidedAtMs !== undefined && { decidedAtMs }),
+      }),
     };
   }
 
@@ -80,16 +134,69 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
     }));
     const requestAssociatedSessionIds = normalizeAssociatedSessionIds(
       sessionId,
-      request.params.associatedSessionIds
+      [
+        ...(request.params.associatedSessionIds ?? []),
+        ...(context?.associatedSessionIds ?? []),
+      ]
     );
     const existingPermission = this.pendingPermissions.get(id);
     const machineId = context?.machineId ?? existingPermission?.machineId;
+    const workerSessionId = requestWorkerSessionId(sessionId, request.params);
+    const inheritedSessionIds: string[] = [];
+    if (!existingPermission) {
+      // One tool use can reach this store under two request ids: the worker's
+      // own and a parent exec's relay of it (the only request whose own
+      // associatedSessionIds name another session). The worker's is canonical
+      // whichever arrives first: a relay only widens its surfaces, and a worker
+      // request replacing its relay inherits them. Any other reissue replaces
+      // the stale prompt. Another worker's request is another prompt and is
+      // left alone. Scoped to the owning machine, since the shared store
+      // could otherwise emit-resolve an unrelated machine's prompt.
+      const incomingToolUseIds = new Set(
+        toolUses.map((toolUse) => toolUse.toolUse.id)
+      );
+      const samePrompt = [...this.pendingPermissions.entries()].filter(
+        ([, pending]) =>
+          !(
+            pending.machineId &&
+            machineId &&
+            pending.machineId !== machineId
+          ) &&
+          pending.toolUses.some((toolUse) =>
+            incomingToolUseIds.has(toolUse.toolUse.id)
+          ) &&
+          isSameWorker(pending.workerSessionId, workerSessionId)
+      );
+      // A relay whose worker is unknown can name two workers' requests. The
+      // one added last is the one that stood alone before workers were told
+      // apart.
+      const relayed = samePrompt
+        .filter(
+          ([, pending]) =>
+            pending.sessionId !== sessionId &&
+            request.params.associatedSessionIds?.includes(pending.sessionId)
+        )
+        .at(-1);
+      if (relayed) {
+        this.associateSessions(relayed[0], requestAssociatedSessionIds);
+        return;
+      }
+      for (const [pendingId, pending] of samePrompt) {
+        inheritedSessionIds.push(...pending.associatedSessionIds);
+        this.clearPermission(pendingId, { emitResolved: true });
+      }
+    }
 
     const pendingPermission: PendingPermission = {
       requestId: id,
       sessionId,
+      ...(workerSessionId ? { workerSessionId } : {}),
       associatedSessionIds:
-        existingPermission?.associatedSessionIds ?? requestAssociatedSessionIds,
+        existingPermission?.associatedSessionIds ??
+        normalizeAssociatedSessionIds(sessionId, [
+          ...requestAssociatedSessionIds,
+          ...inheritedSessionIds,
+        ]),
       toolUses,
       options,
       timestamp: Date.now(),
@@ -109,30 +216,11 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
       return;
     }
 
-    // Supersede-sweep: a fresh request for a tool use replaces any stale
-    // pending prompt for the same tool use (e.g. a subagent permission first
-    // forwarded under the parent session, then reissued under the worker
-    // session with a new requestId). Scoped to the owning machine — the store
-    // is shared across machines, so an unscoped sweep could emit-resolve an
-    // unrelated machine's prompt on a toolUseId collision.
-    const incomingToolUseIds = new Set(
-      toolUses.map((toolUse) => toolUse.toolUse.id)
-    );
-    for (const [pendingId, pending] of this.pendingPermissions.entries()) {
-      if (pending.machineId && machineId && pending.machineId !== machineId) {
-        continue;
-      }
-      if (
-        pending.toolUses.some((toolUse) =>
-          incomingToolUseIds.has(toolUse.toolUse.id)
-        )
-      ) {
-        this.clearPermission(pendingId, { emitResolved: true });
-      }
-    }
-
     // Store the pending permission
     this.pendingPermissions.set(id, pendingPermission);
+    // A load that restores a prompt this client answered keeps it answered:
+    // its holds stay.
+    this.droppedAnsweredPermissions.delete(id);
     this.emitStoreChanged(pendingPermission.associatedSessionIds);
     this.statistics.total++;
 
@@ -152,11 +240,12 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
    * Widen a pending permission's surfaces and re-announce it when one is new.
    * Surfaces only grow: every caller derives a subset of the sessions that
    * may answer the prompt, so a later, better-informed derivation can only
-   * add to an earlier one. Returns whether anything was added.
+   * add to an earlier one. Returns whether anything was added. An answered
+   * prompt is no new prompt for any surface, so it is left as it is.
    */
   associateSessions(id: string, sessionIds: readonly string[]): boolean {
     const pending = this.pendingPermissions.get(id);
-    if (!pending) {
+    if (!pending || this.permissionAnswerHolds.has(id)) {
       return false;
     }
     const associatedSessionIds = normalizeAssociatedSessionIds(
@@ -174,13 +263,90 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
   }
 
   /**
-   * Resolve a permission request with user's choice
+   * Hold a pending permission as answered by this client for one send of its
+   * answer, and return whether it was pending to hold. The permission stays
+   * answered until its worker resolves it, or until every send that held it
+   * gave its hold back with `unmarkPermissionAnswered` because it never
+   * reached the daemon.
    */
-  resolvePermission(id: string, option: ToolConfirmationOutcome): void {
-    const pending = this.pendingPermissions.get(id);
+  markPermissionAnswered(id: string): boolean {
+    if (!this.pendingPermissions.has(id)) return false;
+    this.permissionAnswerHolds.set(
+      id,
+      (this.permissionAnswerHolds.get(id) ?? 0) + 1
+    );
+    return true;
+  }
+
+  /** Give back one send's hold; another send's hold keeps the answer. */
+  unmarkPermissionAnswered(id: string): void {
+    const holds = (this.permissionAnswerHolds.get(id) ?? 0) - 1;
+    if (holds > 0) {
+      this.permissionAnswerHolds.set(id, holds);
+      return;
+    }
+    this.permissionAnswerHolds.delete(id);
+    this.droppedAnsweredPermissions.delete(id);
+  }
+
+  /**
+   * Drops the answers kept for permissions a session load dropped, for those
+   * `isForgotten` picks: their workers will not report them.
+   */
+  forgetDroppedAnswers(
+    isForgotten: (permission: PendingPermission) => boolean
+  ): void {
+    for (const [id, permission] of this.droppedAnsweredPermissions) {
+      if (isForgotten(permission)) {
+        this.droppedAnsweredPermissions.delete(id);
+        this.permissionAnswerHolds.delete(id);
+      }
+    }
+  }
+
+  /**
+   * Whether a worker's report about `id` has a permission to settle: one
+   * still pending, or one this client answered before a session load dropped
+   * it.
+   */
+  awaitsWorkerReport(id: string): boolean {
+    return (
+      this.pendingPermissions.has(id) || this.droppedAnsweredPermissions.has(id)
+    );
+  }
+
+  /**
+   * Resolve a permission request with the user's choice, or, with
+   * `reportedByWorker`, with the outcome its worker reported. `respondedBy`
+   * is the person the daemon names as having answered, when it names one.
+   * `answeredAtMs` is when the person chose, for a choice made on an earlier
+   * request for the same tool call and replayed on this one.
+   */
+  resolvePermission(
+    id: string,
+    option: ToolConfirmationOutcome,
+    options?: {
+      reportedByWorker?: boolean;
+      respondedBy?: MessageAuthor;
+      answeredAtMs?: number;
+    }
+  ): void {
+    const dropped = options?.reportedByWorker
+      ? this.droppedAnsweredPermissions.get(id)
+      : undefined;
+    const pending = this.pendingPermissions.get(id) ?? dropped;
     if (!pending) {
       throw new MetaError('No pending permission found', { requestId: id });
     }
+    // A worker reports a prompt it withdrew as cancelled, exactly as it
+    // reports a denial, so a reported cancel is a person's decision only
+    // when this client sent it or the daemon names who did.
+    const isDecision =
+      options?.reportedByWorker !== true ||
+      option !== ToolConfirmationOutcome.Cancel ||
+      options.respondedBy !== undefined ||
+      dropped !== undefined ||
+      this.permissionAnswerHolds.has(id);
 
     // Validate that the option is one of the allowed options
     const isValidOption = pending.options.some((opt) => opt.value === option);
@@ -196,6 +362,8 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
 
     // Clean up
     this.pendingPermissions.delete(id);
+    this.permissionAnswerHolds.delete(id);
+    this.droppedAnsweredPermissions.delete(id);
     this.emitStoreChanged(pending.associatedSessionIds);
 
     // Update statistics
@@ -210,14 +378,22 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
       'permissionResolved',
       id,
       option,
-      PermissionRequestHandler.buildResolutionContext(pending)
+      PermissionRequestHandler.buildResolutionContext(
+        pending,
+        isDecision,
+        options?.answeredAtMs
+      )
     );
   }
 
   /**
-   * Clear a specific permission without an outcome.
+   * Clear a specific permission without an outcome. With `keepAnswer`, an
+   * answer this client sent for it still counts when its worker reports it.
    */
-  clearPermission(id: string, options?: { emitResolved?: boolean }): void {
+  clearPermission(
+    id: string,
+    options?: { emitResolved?: boolean; keepAnswer?: boolean }
+  ): void {
     const pending = this.pendingPermissions.get(id);
     if (!pending) {
       if (options?.emitResolved) {
@@ -226,13 +402,20 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
       return;
     }
     this.pendingPermissions.delete(id);
+    if (this.permissionAnswerHolds.has(id)) {
+      if (options?.keepAnswer) {
+        this.droppedAnsweredPermissions.set(id, pending);
+      } else {
+        this.permissionAnswerHolds.delete(id);
+      }
+    }
     this.emitStoreChanged(pending.associatedSessionIds);
     if (options?.emitResolved) {
       this.emit(
         'permissionResolved',
         id,
         undefined,
-        PermissionRequestHandler.buildResolutionContext(pending)
+        PermissionRequestHandler.buildResolutionContext(pending, false)
       );
     }
   }
@@ -245,19 +428,36 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
    * session) are kept. loadSession uses this so reloading the parent doesn't
    * wipe a child's still-pending prompt that the daemon's parent-session load
    * never returns.
+   *
+   * `keepRequestIds` names prompts the worker issued live after the caller's
+   * snapshot was captured; they are pending whatever that snapshot says.
+   *
+   * `keepAnswers` is `clearPermission`'s `keepAnswer` for each permission
+   * cleared. Without it, the session's answers kept by an earlier clear go
+   * too.
    */
   clearSessionPermissions(
     sessionId: string,
     options?: {
       emitResolved?: boolean;
       preserveRelayed?: boolean;
+      keepRequestIds?: ReadonlySet<string>;
+      keepAnswers?: boolean;
     }
   ): void {
+    if (!options?.keepAnswers) {
+      this.forgetDroppedAnswers(
+        (permission) => permission.sessionId === sessionId
+      );
+    }
     const permissionsToRemove: string[] = [];
 
     // Find all permissions for this session
     for (const [id, permission] of this.pendingPermissions.entries()) {
-      if (permission.sessionId !== sessionId) {
+      if (
+        permission.sessionId !== sessionId ||
+        options?.keepRequestIds?.has(id)
+      ) {
         continue;
       }
       if (
@@ -275,6 +475,7 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
     for (const id of permissionsToRemove) {
       this.clearPermission(id, {
         emitResolved: options?.emitResolved,
+        keepAnswer: options?.keepAnswers,
       });
     }
 
@@ -286,10 +487,15 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
 
   async reconcileSessionPermissions(
     sessionId: string,
-    restore: () => Promise<void>
+    restore: () => Promise<void>,
+    keepRequestIds: ReadonlySet<string>
   ): Promise<void> {
     await this.batchStoreChanges(sessionId, async () => {
-      this.clearSessionPermissions(sessionId, { preserveRelayed: true });
+      this.clearSessionPermissions(sessionId, {
+        preserveRelayed: true,
+        keepRequestIds,
+        keepAnswers: true,
+      });
       await restore();
     });
   }
@@ -298,6 +504,8 @@ export class PermissionRequestHandler extends EventEmitter<PermissionRequestEven
    * Clear all pending permissions
    */
   clearAllPermissions(): void {
+    this.droppedAnsweredPermissions.clear();
+    this.permissionAnswerHolds.clear();
     if (this.pendingPermissions.size === 0) {
       return;
     }

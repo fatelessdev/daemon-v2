@@ -1,3 +1,4 @@
+import { ORGANIZATION_CREATE_NAME_MAX_LENGTH } from '@factory/common/organization';
 import {
   OnboardingEventOrigin,
   OnboardingOrigin,
@@ -12,6 +13,8 @@ import {
   MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 
+import { truncateString } from '../../text/unicode';
+
 import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 interface OnboardingUserAgent {
@@ -19,6 +22,67 @@ interface OnboardingUserAgent {
   browser?: { name?: string };
   device?: { type?: string };
   os?: { name?: string };
+}
+
+interface DefaultOrganizationNameFormat {
+  /** Whole name built around the owner, e.g. "{{owner}}'s org" in the user's language. */
+  formatOwnerName: (owner: string) => string;
+  /** Name used when neither the first name nor the email gives an owner. */
+  fallbackName: string;
+}
+
+const ENGLISH_DEFAULT_ORGANIZATION_NAME_FORMAT: DefaultOrganizationNameFormat =
+  {
+    formatOwnerName: (owner) => `${owner}'s org`,
+    fallbackName: 'My org',
+  };
+// Control characters and invisible bidi/format marks that would make a name
+// render differently from how it reads. ZWJ/ZWNJ stay: emoji sequences and
+// several scripts need them.
+const INVISIBLE_NAME_CHARACTERS =
+  /[\p{Cc}\u200B\u200E\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/gu;
+
+function cleanOrganizationNameOwner(value: string | null | undefined): string {
+  return (value ?? '')
+    .replace(INVISIBLE_NAME_CHARACTERS, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+/**
+ * Name for an organization created without a naming step. The owner is the
+ * first name, else the email local part without a `+tag`; the result is
+ * `format.formatOwnerName(owner)` ("<owner>'s org" by default), with the
+ * owner shortened so the name fits the create endpoint's length limit. With
+ * no usable owner it is `format.fallbackName` ("My org" by default). Clients
+ * pass a translated format; the server uses English for clients that send no
+ * name.
+ */
+export function getDefaultOrganizationName({
+  email,
+  firstName,
+  format = ENGLISH_DEFAULT_ORGANIZATION_NAME_FORMAT,
+}: {
+  email?: string;
+  firstName?: string | null;
+  format?: DefaultOrganizationNameFormat;
+}): string {
+  const owner =
+    cleanOrganizationNameOwner(firstName) ||
+    cleanOrganizationNameOwner(email?.split('@')[0]?.split('+')[0]);
+  if (!owner) {
+    return truncateString(
+      format.fallbackName,
+      ORGANIZATION_CREATE_NAME_MAX_LENGTH
+    ).trim();
+  }
+  const ownerBudget =
+    ORGANIZATION_CREATE_NAME_MAX_LENGTH - format.formatOwnerName('').length;
+  const truncatedOwner = truncateString(owner, ownerBudget).trimEnd();
+  return truncateString(
+    format.formatOwnerName(truncatedOwner),
+    ORGANIZATION_CREATE_NAME_MAX_LENGTH
+  ).trim();
 }
 
 /** Narrows untrusted input to a supported onboarding entry-point origin. */

@@ -4,12 +4,7 @@ import path from 'path';
 import { SandboxMode } from '@factory/droid-sdk-core/protocol/settings/enums';
 import { MetaError } from '@factory/logging/errors';
 import { getFactoryHome } from '@factory/runtime/cli/home';
-import {
-  LEGACY_ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
-  ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
-  SETTINGS_FILE_NAME,
-  SETTINGS_LOCAL_FILE_NAME,
-} from '@factory/runtime/settings/constants';
+import { ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS } from '@factory/runtime/settings/constants';
 import { discoverSettingsPathsSync } from '@factory/runtime/settings/paths';
 import { getFactoryDirName } from '@factory/utils/environment/factory-dir-name';
 import { mergeSandboxSettings } from '@factory/utils/settings/sandbox';
@@ -19,18 +14,13 @@ import {
   setRuntimeSettingsPathOverride,
 } from '@/environment';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { SANDBOX_POLICY_FILE_NAMES } from '@/sandbox/constants';
 import { UnreadableSettingsFileError } from '@/utils/errors';
-import { extractRuntimeSettingsPathArg } from '@/utils/runtimeSettingsArgs';
 import { resolveRuntimeSettingsPath } from '@/utils/runtimeSettingsBootstrap';
 import { readStartupSettingsFile } from '@/utils/startupSettingsFiles';
 import { deferStartupWarning } from '@/utils/startupTrace';
 
 import type { SandboxSettings } from '@factory/common/settings';
-
-const SETTINGS_FILE_NAMES = [
-  SETTINGS_FILE_NAME,
-  SETTINGS_LOCAL_FILE_NAME,
-] as const;
 
 /** Whether a resolved policy requires whole-process startup and attestation. */
 export function isWholeProcessSandboxRequested(
@@ -42,15 +32,14 @@ export function isWholeProcessSandboxRequested(
 }
 
 interface BootstrapSettingsOptions {
-  /**
-   * The command line as launched, without the node and script tokens.
-   * Dispatch anchors its path options against the launch directory before
-   * the process enters `--cwd`; `process.argv` never sees those rewrites, so
-   * the caller hands the anchored argv in as a value.
-   */
-  argv: string[];
   cwd?: string;
   factoryHome?: string;
+  /**
+   * The overlay path the caller selected: the last non-blank `--settings`
+   * on the nearest command, or a non-CLI caller's own path. A blank
+   * string reads no overlay; only an absent one falls back to the environment
+   * variable.
+   */
   runtimeSettingsPathInput?: string;
   persistRuntimeSettingsPathToEnvironment?: boolean;
 }
@@ -137,7 +126,7 @@ async function loadSandboxSettingsFolder(
   folderPath: string
 ): Promise<SandboxSettings | undefined> {
   const fileSettings = await Promise.all(
-    SETTINGS_FILE_NAMES.map((fileName) =>
+    SANDBOX_POLICY_FILE_NAMES.map((fileName) =>
       loadSandboxSettingsFile(path.join(folderPath, fileName), {
         required: false,
       })
@@ -163,13 +152,12 @@ async function loadSandboxSettingsFolder(
  * the merged policy SandboxService validates.
  */
 export async function loadWholeProcessSandboxBootstrapSettings(
-  options: BootstrapSettingsOptions
+  options: BootstrapSettingsOptions = {}
 ): Promise<SandboxSettings | undefined> {
   const cwd = options.cwd ?? getAgentWorkingDirectory();
   const factoryHome = options.factoryHome ?? getFactoryHome();
   const runtimeSettingsPathInput =
     options.runtimeSettingsPathInput ??
-    extractRuntimeSettingsPathArg(options.argv).runtimeSettingsPathArg ??
     getRuntimeSettingsPathFromEnv() ??
     undefined;
 
@@ -214,15 +202,14 @@ export async function loadWholeProcessSandboxBootstrapSettings(
   // mismatch: any staleness converges after one restart because the
   // identity-checked refresh rewrites the cache during the mismatched run.
   // The snapshot is trustworthy here because it sits on the sandbox
-  // deny-write floor (see getTrustedConfigFactoryPaths). The cache leaf and
+  // deny-write floor (see getFactoryDenyWriteFloorEntries). The cache leaf and
   // its schema load only when a snapshot exists, keeping the common no-org
   // bootstrap free of them.
   const factoryDir = path.join(factoryHome, getFactoryDirName());
   if (
-    [
-      ...ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
-      ...LEGACY_ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
-    ].some((segments) => fs.existsSync(path.join(factoryDir, ...segments)))
+    ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS.some((segments) =>
+      fs.existsSync(path.join(factoryDir, ...segments))
+    )
   ) {
     const { loadCachedOrgSandboxPolicy } =
       await import('@factory/runtime/settings/org-settings-disk-cache');

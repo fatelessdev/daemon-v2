@@ -1,5 +1,7 @@
 import {
   CUSTOM_MODEL_API_FORMATS,
+  CUSTOM_MODEL_AZURE_FIELD_SURFACES,
+  CUSTOM_MODEL_AZURE_PROVIDER_PRESET,
   CUSTOM_MODEL_BEDROCK_API_FORMATS,
   CUSTOM_MODEL_BEDROCK_PROVIDER_PRESET,
   CUSTOM_MODEL_DEFAULT_PROVIDER_PRESET,
@@ -13,6 +15,7 @@ import {
   CustomModelEditorMode,
   CustomModelEditorGroup,
   ENV_VAR_REFERENCE_REGEX_SOURCE,
+  CustomModelConfigurationSchema,
 } from '@factory/common/settings';
 import {
   ApiProvider,
@@ -20,23 +23,29 @@ import {
   ReasoningEffort,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
-  CustomModelConfigurationSchema,
   ModelProviderConfigurationSchema,
   ModelProviderAuthoringSchema,
   ByokProviderType,
   CustomModelAuthMode,
+  CustomModelAzureAuthMethod,
   CustomModelBedrockAuthMethod,
+  isAzureAiEndpointUrl,
 } from '@factory/droid-sdk-core/protocol/settings';
 
-import { ModelProviderEditorSchema } from './schema';
 import { parseJsonValue } from '../json';
 import {
+  findClosestModelId,
   listByokEligibleBuiltInModels,
   listByokModelsForApiProvider,
+  parseBuiltInModelID,
   resolveApiProviderModelId,
 } from '../llm';
-import { OPENROUTER_BYOK_MODEL_IDS } from '../llm/constants';
+import {
+  OPENROUTER_BYOK_MODEL_IDS,
+  REASONING_EFFORT_LABELS,
+} from '../llm/constants';
 import { MODEL_REGISTRY } from '../llm/model-registry';
+import { ModelProviderEditorSchema } from './schema';
 
 import type {
   CustomModelEditorState,
@@ -48,11 +57,9 @@ import type {
   CustomModelEditorIssue,
   CustomModelEditorValidation,
   CustomModelProviderPreset,
-} from '@factory/common/settings';
-import type {
   CustomModelConfiguration,
-  CustomModelSecretPath,
-} from '@factory/droid-sdk-core/protocol/settings';
+} from '@factory/common/settings';
+import type { CustomModelSecretPath } from '@factory/droid-sdk-core/protocol/settings';
 import type { z } from 'zod';
 
 const ENVIRONMENT_REFERENCE = new RegExp(`^${ENV_VAR_REFERENCE_REGEX_SOURCE}$`);
@@ -111,6 +118,7 @@ export function getCustomModelPreset(
   entityType?: CustomModelEditorState['entityType']
 ): CustomModelProviderPreset {
   if (value?.bedrock !== undefined) return CUSTOM_MODEL_BEDROCK_PROVIDER_PRESET;
+  if (value?.azure !== undefined) return CUSTOM_MODEL_AZURE_PROVIDER_PRESET;
   if (entityType)
     return (
       CUSTOM_MODEL_PROVIDER_PRESETS.find(
@@ -128,6 +136,26 @@ export function getCustomModelPreset(
   );
 }
 
+/** Presets a draft may pick: Azure only when enabled or already selected. */
+export function getCustomModelEditorPresets(
+  state: Pick<CustomModelEditorState, 'azureFoundry' | 'json'>
+): CustomModelProviderPreset[] {
+  if (
+    !state.azureFoundry &&
+    parseCustomModelObject(state.json)?.azure === undefined
+  )
+    return CUSTOM_MODEL_PROVIDER_PRESETS;
+  const afterBedrock =
+    CUSTOM_MODEL_PROVIDER_PRESETS.indexOf(
+      CUSTOM_MODEL_BEDROCK_PROVIDER_PRESET
+    ) + 1;
+  return [
+    ...CUSTOM_MODEL_PROVIDER_PRESETS.slice(0, afterBedrock),
+    CUSTOM_MODEL_AZURE_PROVIDER_PRESET,
+    ...CUSTOM_MODEL_PROVIDER_PRESETS.slice(afterBedrock),
+  ];
+}
+
 function getProviderEditorShape(value: Readonly<Record<string, unknown>>) {
   return ModelProviderConfigurationSchema.options.find(
     (definition) => definition.shape.type.value === value.type
@@ -136,7 +164,7 @@ function getProviderEditorShape(value: Readonly<Record<string, unknown>>) {
 
 function getEditorApiFormat(value: Readonly<Record<string, unknown>>) {
   const preset = getCustomModelPreset(value, 'provider');
-  return preset.id === ByokProviderType.Bedrock
+  return preset.id === ByokProviderType.Bedrock || preset.id === 'azure'
     ? (value.wire ?? ModelProvider.ANTHROPIC)
     : preset.provider;
 }
@@ -195,12 +223,20 @@ export function getCustomModelSuggestions(
           configuration?.provider === ModelProvider.BEDROCK_CONVERSE
         ? ApiProvider.BEDROCK_ANTHROPIC
         : undefined;
-  if (preset.id === 'bedrock') {
-    if (bedrockApiProvider === undefined) return [];
-    return listByokModelsForApiProvider(bedrockApiProvider).flatMap((id) => {
+  const azureApiProvider =
+    configuration?.provider === ModelProvider.OPENAI
+      ? ApiProvider.AZURE_OPENAI
+      : configuration?.provider === ModelProvider.ANTHROPIC
+        ? ApiProvider.AZURE_ANTHROPIC
+        : undefined;
+  if (preset.id === 'bedrock' || preset.id === 'azure') {
+    const cloudApiProvider =
+      preset.id === 'bedrock' ? bedrockApiProvider : azureApiProvider;
+    if (cloudApiProvider === undefined) return [];
+    return listByokModelsForApiProvider(cloudApiProvider).flatMap((id) => {
       const config = MODEL_REGISTRY[id];
       if (config.baseVariant) return [];
-      const model = resolveApiProviderModelId(id, bedrockApiProvider);
+      const model = resolveApiProviderModelId(id, cloudApiProvider);
       return model ? [{ model, label: config.name }] : [];
     });
   }
@@ -243,6 +279,10 @@ export function canUseCustomModelForm(
           result.error.issues.every(
             (issue) =>
               issue.code === 'too_small' ||
+              // A blank or half-typed Azure destination is still a draft.
+              (issue.path[0] === 'azure' &&
+                issue.path.length === 2 &&
+                (issue.code === 'invalid_string' || issue.code === 'custom')) ||
               (issue.code === 'invalid_type' &&
                 ((issue.received === 'undefined' && issue.path.length > 1) ||
                   (issue.path.length === 1 &&
@@ -263,6 +303,18 @@ export function canUseCustomModelForm(
   if (
     isBedrock &&
     (!isObjectRecord(value.bedrock) || value.baseUrl !== undefined)
+  )
+    return false;
+  if (
+    value.azure !== undefined &&
+    (isBedrock ||
+      value.baseUrl !== undefined ||
+      !isObjectRecord(value.azure) ||
+      !Object.entries(value.azure).every(
+        ([key, field]) =>
+          Object.hasOwn(CUSTOM_MODEL_AZURE_FIELD_SURFACES, key) &&
+          typeof field === 'string'
+      ))
   )
     return false;
   return (
@@ -413,8 +465,9 @@ function createEditorValidator<
           const field =
             label === 'Configuration'
               ? ''
-              : rootField === 'bedrock' && issue.path.length > 1
-                ? `bedrock.${String(issue.path[1])}`
+              : (rootField === 'bedrock' || rootField === 'azure') &&
+                  issue.path.length > 1
+                ? `${rootField}.${String(issue.path[1])}`
                 : rootField;
           return {
             field,
@@ -531,10 +584,11 @@ export function createCustomModelEditorState({
   json = createCustomModelEditorJson(entityType),
   isEditing = false,
   preservedSecrets = [],
+  azureFoundry,
 }: Partial<
   Pick<
     CustomModelEditorState,
-    'json' | 'isEditing' | 'preservedSecrets' | 'entityType'
+    'json' | 'isEditing' | 'preservedSecrets' | 'entityType' | 'azureFoundry'
   >
 > = {}): CustomModelEditorState {
   const value = parseCustomModelObject(json);
@@ -551,6 +605,7 @@ export function createCustomModelEditorState({
       preservedSecrets,
     }),
     authenticationTouched: false,
+    ...(azureFoundry ? { azureFoundry } : {}),
   };
 }
 
@@ -572,6 +627,16 @@ export function getWrappedCustomModel(json: string) {
     : undefined;
 }
 
+/**
+ * The built-in model a custom model's upstream ID auto-detects as when it
+ * sets no baseModelId. Undefined when nothing in the registry matches.
+ */
+export function detectCustomModelBaseModelId(model: unknown) {
+  return typeof model === 'string' && model
+    ? parseBuiltInModelID(findClosestModelId(model))
+    : undefined;
+}
+
 /** Shared field inventory, visibility and values. Both renderers must consume this list. */
 export function getCustomModelEditorFields(
   state: CustomModelEditorState
@@ -582,9 +647,30 @@ export function getCustomModelEditorFields(
   if (state.entityType && !getProviderEditorShape(value)) return [];
   const isBedrock = value.bedrock !== undefined;
   const bedrock = isObjectRecord(value.bedrock) ? value.bedrock : undefined;
+  const isAzure = value.azure !== undefined;
+  const azure = isObjectRecord(value.azure) ? value.azure : undefined;
+  const azureEntra = azure?.authMethod === CustomModelAzureAuthMethod.EntraId;
   const preset = getCustomModelPreset(value, state.entityType);
   const environment =
     state.authentication === CustomModelAuthentication.Environment;
+  const detectedBaseModelId = detectCustomModelBaseModelId(value.model);
+  const baseModelOptions = listByokEligibleBuiltInModels().map((id) => ({
+    value: id,
+    label: MODEL_REGISTRY[id].name,
+  }));
+  const storedBaseModelId = parseBuiltInModelID(value.baseModelId);
+  // Mirrors the settings reader, which drops a baseModelId naming no built-in
+  // model and falls back to detection from the Model ID.
+  const effectiveBaseModelId = storedBaseModelId ?? detectedBaseModelId;
+  if (
+    storedBaseModelId &&
+    !baseModelOptions.some((option) => option.value === storedBaseModelId)
+  ) {
+    baseModelOptions.push({
+      value: storedBaseModelId,
+      label: MODEL_REGISTRY[storedBaseModelId].name,
+    });
+  }
   const fields: Record<
     CustomModelFormField,
     Omit<CustomModelEditorField, 'id' | 'group' | 'value' | 'options'> & {
@@ -607,7 +693,7 @@ export function getCustomModelEditorFields(
         environment ||
         state.authentication === CustomModelAuthentication.ApiKey,
       placeholder:
-        environment || preset.id === 'bedrock'
+        environment || preset.id === 'bedrock' || preset.id === 'azure'
           ? 'MODEL_API_KEY'
           : preset.apiKeyPlaceholder,
       helper: environment
@@ -633,7 +719,9 @@ export function getCustomModelEditorFields(
       label: 'Send credential as',
       visible:
         (state.entityType ? getEditorApiFormat(value) : value.provider) ===
-          ModelProvider.ANTHROPIC && value.bedrock === undefined,
+          ModelProvider.ANTHROPIC &&
+        value.bedrock === undefined &&
+        !isAzure,
       value:
         typeof value?.authMode === 'string'
           ? value.authMode
@@ -671,7 +759,7 @@ export function getCustomModelEditorFields(
       control: 'text',
       label: 'Base URL',
       placeholder: 'https://api.provider.com/v1',
-      visible: !isBedrock,
+      visible: !isBedrock && !isAzure,
     },
     maxOutputTokens: {
       control: 'number',
@@ -722,10 +810,7 @@ export function getCustomModelEditorFields(
       options: [
         { label: 'Use default', value: CUSTOM_MODEL_DEFAULT_OPTION },
         ...Object.values(ReasoningEffort).map((effort) => ({
-          label:
-            effort === ReasoningEffort.ExtraHigh
-              ? 'Extra High'
-              : effort.charAt(0).toUpperCase() + effort.slice(1),
+          label: REASONING_EFFORT_LABELS[effort],
           value: effort,
         })),
       ],
@@ -741,6 +826,26 @@ export function getCustomModelEditorFields(
         { label: 'Use default', value: CUSTOM_MODEL_DEFAULT_OPTION },
         { label: 'Images supported', value: 'false' },
         { label: 'Images not supported', value: 'true' },
+      ],
+    },
+    baseModelId: {
+      control: 'choice',
+      label: 'Behaves like',
+      helper: effectiveBaseModelId
+        ? 'Built-in model whose tools, prompts, reasoning settings, and Script mode this model uses.'
+        : "No built-in model matches this Model ID, so this model does not inherit any built-in model's tools, prompts, reasoning settings, or Script mode eligibility. Choose the built-in model this deployment serves.",
+      value:
+        typeof value.baseModelId === 'string'
+          ? value.baseModelId
+          : CUSTOM_MODEL_DEFAULT_OPTION,
+      options: [
+        {
+          label: detectedBaseModelId
+            ? `Auto-detect (${MODEL_REGISTRY[detectedBaseModelId].name})`
+            : 'Auto-detect (no match)',
+          value: CUSTOM_MODEL_DEFAULT_OPTION,
+        },
+        ...baseModelOptions,
       ],
     },
     extraHeaders: {
@@ -770,13 +875,13 @@ export function getCustomModelEditorFields(
       label: 'Provider',
       control: 'choice',
       value: preset.id,
-      options: CUSTOM_MODEL_PROVIDER_PRESETS.map((item) => ({
+      options: getCustomModelEditorPresets(state).map((item) => ({
         value: item.id,
         label: item.label,
       })),
     },
   ];
-  if (!isBedrock) {
+  if (!isBedrock && !azureEntra) {
     result.push({
       id: 'authentication',
       group: CustomModelEditorGroup.Authentication,
@@ -817,7 +922,7 @@ export function getCustomModelEditorFields(
       ...definition,
       id: fieldId,
       group:
-        fieldId === 'provider' && isBedrock
+        fieldId === 'provider' && (isBedrock || isAzure)
           ? CustomModelEditorGroup.Model
           : CUSTOM_MODEL_FIELD_SURFACES[fieldId],
       options: definition.options ?? [],
@@ -948,6 +1053,78 @@ export function getCustomModelEditorFields(
       });
     }
   }
+  if (isAzure) {
+    const definitions: Record<
+      keyof typeof CUSTOM_MODEL_AZURE_FIELD_SURFACES,
+      Omit<CustomModelEditorField, 'id' | 'group' | 'value' | 'options'> & {
+        options?: CustomModelEditorField['options'];
+        value?: string;
+        visible?: boolean;
+      }
+    > = {
+      resource: {
+        control: 'text',
+        label: 'Azure resource name',
+        helper:
+          'Your Foundry resource, served at https://<resource>.services.ai.azure.com. Leave blank to enter an endpoint instead.',
+        placeholder: 'contoso-ai',
+      },
+      endpoint: {
+        control: 'text',
+        label: 'Azure endpoint (optional)',
+        helper:
+          'An https://<resource>.services.ai.azure.com, .openai.azure.com, or .cognitiveservices.azure.com endpoint, or an environment reference.',
+      },
+      authMethod: {
+        control: 'choice',
+        label: 'Azure authentication',
+        helper: azureEntra
+          ? 'Uses the Azure CLI on the computer running this model. Sign in with az login, az login --identity, or az login --service-principal.'
+          : undefined,
+        value: azureEntra
+          ? CustomModelAzureAuthMethod.EntraId
+          : CustomModelAzureAuthMethod.ApiKey,
+        options: [
+          { label: 'API key', value: CustomModelAzureAuthMethod.ApiKey },
+          {
+            label: 'Microsoft Entra ID (Azure CLI)',
+            value: CustomModelAzureAuthMethod.EntraId,
+          },
+        ],
+      },
+      tenantId: {
+        control: 'text',
+        label: 'Tenant ID (optional)',
+        helper: 'Use when the resource is in another Microsoft Entra tenant.',
+        visible: azureEntra,
+      },
+    };
+    for (const key of Object.keys(definitions)) {
+      const azureKey = Object.keys(CUSTOM_MODEL_AZURE_FIELD_SURFACES).find(
+        (
+          candidate
+        ): candidate is keyof typeof CUSTOM_MODEL_AZURE_FIELD_SURFACES =>
+          candidate === key
+      );
+      if (!azureKey || definitions[azureKey].visible === false) continue;
+      const raw = azure?.[key];
+      const azureField: CustomModelEditorField = {
+        ...definitions[azureKey],
+        id: `azure.${azureKey}`,
+        group: CUSTOM_MODEL_AZURE_FIELD_SURFACES[azureKey],
+        options: definitions[azureKey].options ?? [],
+        value:
+          definitions[azureKey].value ?? (typeof raw === 'string' ? raw : ''),
+      };
+      // The Azure method decides whether the credential choice applies at all.
+      const authenticationIndex = result.findIndex(
+        (item) => item.id === 'authentication'
+      );
+      if (azureKey === 'authMethod' && authenticationIndex >= 0)
+        result.splice(authenticationIndex, 0, azureField);
+      else result.push(azureField);
+    }
+  }
   return state.entityType === 'provider'
     ? result.flatMap((field) => {
         if (field.id === 'preset')
@@ -981,6 +1158,7 @@ export function getCustomModelEditorFields(
           return [{ ...field, group: CustomModelEditorGroup.Model }];
         return field.id === 'authentication' ||
           field.id.startsWith('bedrock.') ||
+          field.id.startsWith('azure.') ||
           Object.hasOwn(getProviderEditorShape(value) ?? {}, field.id)
           ? [field]
           : [];
@@ -1129,10 +1307,50 @@ export function reduceCustomModelEditor(
   });
   switch (action.field) {
     case 'preset': {
-      const preset = CUSTOM_MODEL_PROVIDER_PRESETS.find(
+      const preset = getCustomModelEditorPresets(state).find(
         (item) => item.id === action.value
       );
       if (!preset) return state;
+      const applyDefault =
+        !state.isEditing &&
+        !state.authenticationTouched &&
+        !value.apiKey &&
+        !value.apiKeyHelper &&
+        !getCustomModelEditorSecrets(state).some(
+          (path) => path[0] === 'apiKey' || path[0] === 'apiKeyHelper'
+        );
+      if (preset.id === 'azure') {
+        if (value.azure !== undefined) return state;
+        // A hand-written Azure endpoint becomes the block's destination.
+        const endpoint =
+          typeof value.baseUrl === 'string' &&
+          isAzureAiEndpointUrl(value.baseUrl)
+            ? new URL(value.baseUrl).origin
+            : undefined;
+        patch = {
+          ...providerPatch(
+            String(
+              value.provider === ModelProvider.BEDROCK_CONVERSE
+                ? ModelProvider.ANTHROPIC
+                : value.provider
+            )
+          ),
+          baseUrl: undefined,
+          bedrock: undefined,
+          azure: endpoint ? { endpoint } : { resource: '' },
+          ...(applyDefault ? { apiKey: '' } : {}),
+        };
+        if (value.bedrock !== undefined)
+          next = {
+            ...next,
+            preservedSecrets: state.preservedSecrets.filter(
+              (path) => path[0] !== 'bedrock'
+            ),
+          };
+        if (applyDefault)
+          next = { ...next, authentication: CustomModelAuthentication.ApiKey };
+        break;
+      }
       if (preset.id === 'bedrock') {
         if (value.bedrock !== undefined) return state;
         const provider =
@@ -1149,6 +1367,7 @@ export function reduceCustomModelEditor(
           extraHeaders:
             state.entityType === 'provider' ? undefined : value.extraHeaders,
           bedrock: { authMethod: CustomModelBedrockAuthMethod.AwsCredentials },
+          azure: undefined,
         };
         next = {
           ...state,
@@ -1162,17 +1381,10 @@ export function reduceCustomModelEditor(
         };
         break;
       }
-      const applyDefault =
-        !state.isEditing &&
-        !state.authenticationTouched &&
-        !value.apiKey &&
-        !value.apiKeyHelper &&
-        !getCustomModelEditorSecrets(state).some(
-          (path) => path[0] === 'apiKey' || path[0] === 'apiKeyHelper'
-        );
       patch = {
         ...providerPatch(preset.provider),
         bedrock: undefined,
+        azure: undefined,
         baseUrl: preset.baseUrl,
         ...(applyDefault ? { apiKey: preset.isKeyless ? undefined : '' } : {}),
       };
@@ -1293,6 +1505,54 @@ export function reduceCustomModelEditor(
       patch = { bedrock: updated };
       break;
     }
+    case 'azure.resource':
+    case 'azure.endpoint':
+    case 'azure.tenantId':
+    case 'azure.authMethod': {
+      const azure = value.azure;
+      if (!isObjectRecord(azure)) return state;
+      const updated: Record<string, unknown> = { ...azure };
+      if (action.field === 'azure.authMethod') {
+        const entra = action.value === CustomModelAzureAuthMethod.EntraId;
+        if (entra === (azure.authMethod === CustomModelAzureAuthMethod.EntraId))
+          return state;
+        if (entra) {
+          updated.authMethod = CustomModelAzureAuthMethod.EntraId;
+          patch = {
+            azure: updated,
+            apiKey: undefined,
+            apiKeyHelper: undefined,
+            apiKeyHelperTtlMs: undefined,
+          };
+          next = {
+            ...next,
+            authentication: CustomModelAuthentication.None,
+            authenticationTouched: true,
+            preservedSecrets: state.preservedSecrets.filter(
+              (path) => path[0] !== 'apiKey' && path[0] !== 'apiKeyHelper'
+            ),
+          };
+        } else {
+          delete updated.authMethod;
+          delete updated.tenantId;
+          patch = { azure: updated, apiKey: '' };
+          next = {
+            ...next,
+            authentication: CustomModelAuthentication.ApiKey,
+            authenticationTouched: true,
+          };
+        }
+        break;
+      }
+      const key = action.field.slice('azure.'.length);
+      if (action.value) updated[key] = action.value;
+      else delete updated[key];
+      // The schema accepts exactly one destination.
+      if (action.value && key === 'resource') delete updated.endpoint;
+      if (action.value && key === 'endpoint') delete updated.resource;
+      patch = { azure: updated };
+      break;
+    }
     case 'extraArgs':
       next = { ...state, extraArgsDraft: action.value };
       patch = {
@@ -1340,4 +1600,77 @@ export function reduceCustomModelEditor(
     if (action.field === 'provider') patch = { wire: action.value };
   }
   return { ...next, json: serializePatchedCustomModelObject(value, patch) };
+}
+
+/** Drops blank values and blank editor rows, which hold no user data. */
+function pruneEmptyCustomModelValue(field: unknown): unknown {
+  if (Array.isArray(field)) {
+    const entries = field
+      .map(pruneEmptyCustomModelValue)
+      .filter((entry) => entry !== undefined);
+    return entries.length ? entries : undefined;
+  }
+  if (isObjectRecord(field)) {
+    const entries = Object.entries(field).flatMap(([key, entry]) => {
+      const pruned = pruneEmptyCustomModelValue(entry);
+      return pruned === undefined ? [] : [[key, pruned] as const];
+    });
+    return entries.length ? Object.fromEntries(entries) : undefined;
+  }
+  return field === '' ? undefined : field;
+}
+
+/**
+ * Whether selecting a provider preset removes or changes something the user
+ * set. Empty values and the current preset's own defaults are not user data, so
+ * a fresh draft switches without a confirmation.
+ */
+export function customModelPresetChangeRisksUserData(
+  state: CustomModelEditorState,
+  presetId: string
+): boolean {
+  const value = parseCustomModelObject(state.json);
+  if (!value) return false;
+  const next = reduceCustomModelEditor(state, {
+    type: 'field',
+    field: 'preset',
+    value: presetId,
+  });
+  if (next.preservedSecrets.length < state.preservedSecrets.length) return true;
+  const after = parseCustomModelObject(next.json) ?? {};
+  const fresh = createCustomModelEditorState({
+    entityType: state.entityType,
+    azureFoundry: state.azureFoundry,
+  });
+  // Bedrock and Azure keep the API format of the preset chosen before them,
+  // so their defaults start from the current format rather than Anthropic's.
+  const defaults =
+    parseCustomModelObject(
+      reduceCustomModelEditor(
+        state.entityType
+          ? fresh
+          : {
+              ...fresh,
+              json: serializePatchedCustomModelObject(
+                parseCustomModelObject(fresh.json) ?? {},
+                { provider: value.provider }
+              ),
+            },
+        {
+          type: 'field',
+          field: 'preset',
+          value: getCustomModelPreset(value, state.entityType).id,
+        }
+      ).json
+    ) ?? {};
+  // Values are parsed JSON, so serialized comparison is structural equality.
+  const same = (left: unknown, right: unknown) =>
+    JSON.stringify(pruneEmptyCustomModelValue(left)) ===
+    JSON.stringify(pruneEmptyCustomModelValue(right));
+  return Object.entries(value).some(
+    ([key, field]) =>
+      pruneEmptyCustomModelValue(field) !== undefined &&
+      !same(field, defaults[key]) &&
+      !same(field, after[key])
+  );
 }

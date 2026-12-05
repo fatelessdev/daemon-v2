@@ -21,7 +21,11 @@ import {
   daemonBootstrapProgress,
   failDaemonHostOnStderrError,
 } from '@/entrypoints/daemon/bootstrapProgress';
-import { DAEMON_BOOTSTRAP_TIMEOUT_MS } from '@/entrypoints/daemon/constants';
+import {
+  DAEMON_BOOTSTRAP_TIMEOUT_MS,
+  DAEMON_IPC_DISCONNECTED_ERROR_CODE,
+} from '@/entrypoints/daemon/constants';
+import { DaemonListenMode } from '@/entrypoints/daemon/enums';
 import { resolveRipgrepPath } from '@/entrypoints/session-index-refresh/command';
 import { embeddedSqliteLibraryPath } from '@/utils/sqliteEmbedded';
 
@@ -33,16 +37,21 @@ import {
   setMissionV2IdentityProvider,
 } from '@/utils/cliTelemetryClient';
 
+import { CommanderError } from 'commander';
+import { DAEMON_EXIT_UPDATED } from '@factory/droid-sdk-core/protocol/daemon';
+import { FACTORY_PROTOCOL_VERSION } from '@factory/droid-sdk-core/protocol/droid/schemas/constants';
+import { isProtocolVersionAtLeast } from '@factory/droid-sdk-core/protocol/shared';
 import { captureAndStripSystemdEnv } from '@factory/environment';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { Metric } from '@factory/logging/metrics/enums';
 import { StartupPhase } from '@factory/logging/tracing/startup';
+import { sanitizeDiagnosticText } from '@factory/runtime/diagnostics';
 import {
   isRequiredRuntimeSettingsOverlayError,
+  startPeriodicConnectedModelProvidersRefresh,
   syncConnectedModelProviders,
 } from '@factory/runtime/settings';
-import { assertNever } from '@factory/utils/errors';
+import { assertNever, isDiskFullErrno } from '@factory/utils/errors';
 
 import { initCustomerTelemetry } from '@/feature-flags/service';
 import { ApiKeyValidationFailureReason } from '@/commands/enums';
@@ -50,13 +59,20 @@ import { failCurrentInProcessAgent } from '@/runtime/agent/AgentRuntimeScope';
 import { initChangelog } from '@/services/ChangelogService';
 import { initSentry } from '@/sentry.config';
 import { getSessionService } from '@/services/SessionService';
+import { dispatchOrphanedExitSpools } from '@/services/exitCourier/ExitSpool';
 import { clearRuntimeSettingsStartupFailure } from '@/services/diagnostics/RuntimeSettingsFailureStore';
 import { settingsService } from '@/services/SettingsService';
+import {
+  describeUpdateRun,
+  isPublishedRelease,
+} from '@/services/update/status';
 import { exitWithCode } from '@/utils/exitWithCode';
 import { ShutdownReason } from '@/utils/enums';
 import { formatStartupError } from '@/utils/format';
 
 import {
+  daemonInstallsScmCredentials,
+  getCliVersion,
   getRuntimeSettingsPathFromEnv,
   isDebugStackOutputEnabled,
   resolveForcedBlockingUpdateOverride,
@@ -73,12 +89,10 @@ import { isBrokenTerminalWriteError } from '@/utils/terminalWriteErrors';
 import { initI18n } from '@/i18n';
 
 import {
-  getPendingWindowsUpdateLabels,
   initializeStartupTelemetry,
   markStartupFailed,
   recordStartupMilestone,
   runBlockingStartupPhase,
-  withStartupLatency,
 } from '@/utils/startupLatency';
 import { loadCliDotenv } from '@/utils/cliDotenv';
 
@@ -98,6 +112,7 @@ import type {
   DaemonHostIdentityStartup,
   DaemonOptions,
 } from '@/entrypoints/daemon/types';
+import type { UpdateReport, UpdateRunSnapshot } from '@/services/update/types';
 
 loadCliDotenv();
 /* eslint-enable import/order */
@@ -155,6 +170,11 @@ shutdownCoordinator.registerHook(
   () => flushSessionIndex(),
   { priority: SHUTDOWN_HOOK_PRIORITY.SessionIndex }
 );
+// Spools whose courier never ran or that a courier requeued wait for the next
+// session, and a host that only runs the daemon may never start another kind.
+void dispatchOrphanedExitSpools().catch((error: unknown) => {
+  logException(error, '[daemon] Could not dispatch orphaned exit spools');
+});
 
 // ---------------------------------------------------------------------------
 // Daemon-specific helpers
@@ -180,6 +200,16 @@ function withDaemonTimeout<T>(
 
 let isHandlingCriticalError = false;
 
+/** The handler's daemon teardown, bound once the handler has built the daemon. */
+let stopDaemon: (() => Promise<void>) | undefined;
+
+/**
+ * A start below its minimum protocol, set before its first await: its lines
+ * own stderr, and a fault that ended it is the reason it gives when its check
+ * did not run or finish.
+ */
+let refusal: { report: UpdateReport; cause?: string } | undefined;
+
 function writeStderr(message: string): void {
   try {
     process.stderr.write(`${message}\n`);
@@ -195,7 +225,7 @@ async function handleCriticalError(
   context: string
 ): Promise<void> {
   if (isHandlingCriticalError) {
-    process.exit(1);
+    return shutdownCoordinator.abandonExit();
   }
   isHandlingCriticalError = true;
 
@@ -206,22 +236,37 @@ async function handleCriticalError(
     stack: errorObj.stack,
   });
 
-  writeStderr(`Critical error: ${formatStartupError(error)}`);
+  // Recorded before the exit request, whose trigger writes the refusal's
+  // first line.
+  if (refusal) refusal.cause ??= formatStartupError(error);
+  else writeStderr(`Critical error: ${formatStartupError(error)}`);
   logException(errorObj, context);
   // Close the startup root as failed before the exit request: a crash before
   // readiness must export an error outcome, not a bare exit_before_ready
   // backstop close. No-op when startup already completed.
   markStartupFailed(errorObj);
-  await shutdownCoordinator.requestExit({
+  // Requested before the daemon stops: its teardown ends in exitWithCode(0),
+  // which joins this exit rather than replacing its code.
+  const exit = shutdownCoordinator.requestExit({
     reason: ShutdownReason.Other,
     exitCode: 1,
     error: errorObj,
   });
+  void stopDaemon?.();
+  await exit;
 }
 
+// The daemon's crash policy: an in-process agent's error fails only that
+// agent, and a full disk or quota costs a log line, because freeing space
+// clears it while a restarted daemon would only hit it again. Every other
+// uncaught error is a crash.
 process.on('uncaughtException', (error) => {
   if (failCurrentInProcessAgent(error)) {
     logException(error, '[daemon] Uncaught exception in an in-process agent');
+    return;
+  }
+  if (isDiskFullErrno(error)) {
+    logException(error, '[daemon] Uncaught disk-full exception; staying up');
     return;
   }
   void handleCriticalError(error, 'Uncaught exception');
@@ -234,6 +279,10 @@ process.on('unhandledRejection', (reason) => {
     );
     return;
   }
+  if (isDiskFullErrno(reason)) {
+    logException(reason, '[daemon] Unhandled disk-full rejection; staying up');
+    return;
+  }
   void handleCriticalError(reason, 'Unhandled promise rejection');
 });
 failDaemonHostOnStderrError((error) => {
@@ -244,6 +293,88 @@ export async function run(
   daemonOptions: DaemonOptions,
   bootstrap: StartupBootstrap
 ): Promise<void> {
+  const { minimumProtocol } = daemonOptions;
+  // Below its starter's minimum the daemon never serves; what its refusal
+  // needs is bound before the first await, ahead of any exit it can take.
+  refusal =
+    minimumProtocol !== undefined &&
+    !isProtocolVersionAtLeast(FACTORY_PROTOCOL_VERSION, minimumProtocol)
+      ? { report: {} }
+      : undefined;
+  const report = refusal?.report;
+  // Bound once the update service is imported; until then no run can exist.
+  let snapshotRun: (() => UpdateRunSnapshot) | undefined;
+  let said: string | undefined;
+  const sayRefusal = (line: string | undefined): void => {
+    if (line === undefined || line === said) return;
+    writeStderr(line);
+    said = line;
+  };
+  const refusalLine = (ended: boolean): string | undefined => {
+    const sentence = describeUpdateRun(
+      snapshotRun?.() ?? { retained: false },
+      ended,
+      refusal?.cause
+    );
+    return sentence === undefined
+      ? undefined
+      : sanitizeDiagnosticText(
+          `Startup failed: droid ${getCliVersion() ?? 'unknown'} reports protocol ${FACTORY_PROTOCOL_VERSION}; the program that started it needs ${minimumProtocol} or newer. ${sentence}`
+        );
+  };
+  // At the update phase's end and the exit's trigger, until one has a reason.
+  // It never throws: the trigger calls it from inside `abort()`, where Bun
+  // reports a listener's exception as a crash before the exit being
+  // requested exists. Nothing is logged: a logger can be what throws.
+  const beginRefusal = (): void => {
+    if (report === undefined || said !== undefined) return;
+    try {
+      markStartupFailed('minimum protocol not met');
+      sayRefusal(refusalLine(false));
+    } catch {
+      // Left unwritten; the conclusion says the verdict.
+    }
+  };
+  if (report) {
+    shutdownCoordinator.exitSignal.addEventListener('abort', beginRefusal);
+    shutdownCoordinator.concludeExitWith({
+      code: () =>
+        isPublishedRelease(report.finding) ? DAEMON_EXIT_UPDATED : 1,
+      // The starter shows the last line that starts like this one, so the
+      // verdict is said again only when it changed.
+      say: () => sayRefusal(refusalLine(true)),
+    });
+    // A refusing start never succeeds, so a signal begins its exit as a
+    // failure, as its telemetry reports it; the conclusion then picks 1 or 75.
+    shutdownCoordinator.useSignalExitCodes();
+    // Its starter may never read its stderr, connected or not, so the exit
+    // bounds its output wait to the termination grace, which follows the
+    // exit's protected work.
+    shutdownCoordinator.requestTermination();
+    // A starter that leaves ends the refusal at once; a start given no
+    // channel has no starter to lose.
+    if (typeof process.send === 'function') {
+      const starterLeft = (): void => {
+        void exitWithCode(1);
+      };
+      // Bun opens the inherited channel when the first 'disconnect' listener
+      // registers, so connectedness is read only after registering: a
+      // descriptor this process never inherited then reads as disconnected
+      // with no event.
+      process.once('disconnect', starterLeft);
+      if (process.connected === false) {
+        process.removeListener('disconnect', starterLeft);
+        starterLeft();
+      }
+    }
+  }
+  const exitFailedStart = async (): Promise<void> => {
+    beginRefusal();
+    const { finishUpdateBeforeFailedStartExit } =
+      await import('@/services/update/UpdateService');
+    await finishUpdateBeforeFailedStartExit(report !== undefined);
+    await exitWithCode(1);
+  };
   try {
     initializeStartupTelemetry({ resume: false });
     recordStartupMilestone('bootstrap_complete');
@@ -274,40 +405,17 @@ export async function run(
       }
     })();
 
-    // Windows pending update (with daemon timeout)
-    if (process.platform === 'win32') {
-      const { Updater } = await import('@factory/updater');
-      const pendingResult = await withStartupLatency(
-        Metric.CLI_STARTUP_PENDING_UPDATE_APPLY_LATENCY,
-        () =>
-          withDaemonTimeout(
-            'applyPendingWindowsUpdate',
-            () => Updater.applyPendingWindowsUpdate(),
-            { applied: false, error: undefined, version: undefined }
-          ),
-        getPendingWindowsUpdateLabels
-      );
-      if (pendingResult.applied) {
-        logInfo('[daemon-startup] Applied pending Windows update', {
-          version: pendingResult.version,
-        });
-      } else if (pendingResult.error) {
-        logWarn('[daemon-startup] Failed to apply pending Windows update', {
-          cause: pendingResult.error,
-        });
-      }
-    } else {
-      void import('@factory/updater')
-        .then(({ cleanupStalePreservedBinaries }) =>
-          cleanupStalePreservedBinaries()
-        )
-        .catch((error) => {
-          logException(
-            error,
-            '[daemon-startup] cleanupStalePreservedBinaries failed'
-          );
-        });
-    }
+    // Delete binaries that earlier updates left behind
+    void import('@factory/updater')
+      .then(({ cleanupStalePreservedBinaries }) =>
+        cleanupStalePreservedBinaries()
+      )
+      .catch((error) => {
+        logException(
+          error,
+          '[daemon-startup] cleanupStalePreservedBinaries failed'
+        );
+      });
 
     const computerContext = daemonOptions.remoteAccess
       ? Promise.withResolvers<
@@ -360,6 +468,7 @@ export async function run(
       | undefined;
     let catalog: CatalogPreparation | undefined;
     let hostIdentityStartup: DaemonHostIdentityStartup | undefined;
+    let onScmCredentialsChanged: (() => void) | undefined;
     try {
       daemonHandler = await runBlockingStartupPhase(
         StartupPhase.DaemonHandlerImport,
@@ -429,12 +538,14 @@ export async function run(
         const apiKeyValidationFailure = classifyApiKeyValidationFailure(
           identity.outcome
         );
-        // writeStderr tolerates a broken pipe (sync and async), so a closed
-        // parent pipe can't abort startup here.
-        writeStderr(apiKeyValidationFailure.message);
+        // A refusal's lines own stderr; the warning below still logs why.
+        if (!refusal) writeStderr(apiKeyValidationFailure.message);
 
         switch (apiKeyValidationFailure.reason) {
           case ApiKeyValidationFailureReason.ApiKeyRejected:
+            // No start under this key can finish its update check, so its
+            // remedy is the refusal's reason.
+            if (refusal) refusal.cause ??= apiKeyValidationFailure.message;
             logWarn('[daemon-startup] FACTORY_API_KEY validation failed', {
               reason: ApiKeyValidationFailureReason.ApiKeyRejected,
             });
@@ -490,8 +601,9 @@ export async function run(
     } finally {
       // Settings init must complete before auto-update so org-level
       // disableAutoUpdate enterprise control is available.
-      const { runDaemonConditionalUpdateRestart } =
-        await import('@/services/update/UpdateService');
+      const updateService = await import('@/services/update/UpdateService');
+      const { runDaemonConditionalUpdateRestart } = updateService;
+      if (report) snapshotRun = () => updateService.snapshotUpdateRun(report);
       const { UpdateOutcome } = await import('@factory/updater');
 
       // No fallback argument: with a fallback, withDaemonTimeout resolves on
@@ -501,9 +613,6 @@ export async function run(
         withDaemonTimeout('settings init', async () => {
           await settingsInitPromise;
           getSessionService().initializeAutonomyFromGlobalDefaults();
-          const { ensureBuiltInDroids } =
-            await import('@/services/droids/builtInDroids');
-          await ensureBuiltInDroids();
         })
       )
         .catch((error) => {
@@ -521,8 +630,12 @@ export async function run(
           }
         });
       // Keeps connected account providers in user settings in step with
-      // their connections; desktop also asks for this on load.
-      if (settingsInitOk) void syncConnectedModelProviders();
+      // their connections; desktop also asks for this on load. A daemon runs
+      // for days, so it rechecks them and their models periodically.
+      if (settingsInitOk) {
+        void syncConnectedModelProviders();
+        startPeriodicConnectedModelProvidersRefresh();
+      }
 
       // Sync configured marketplaces/plugins as a best-effort background task,
       // decoupled from the settings-init timeout. The sync does network/install
@@ -534,9 +647,12 @@ export async function run(
       // refresh keeps the org policy and dynamic config the startup bootstrap
       // just delivered instead of re-pulling them.
       if (settingsInitOk) {
-        void (async () => {
-          const { startPluginInstallPass } = await import('@/utils/sessionCwd');
-          await startPluginInstallPass();
+        const syncPlugins = async (retryBackoff: boolean): Promise<void> => {
+          const { retryPluginInstallPass, startPluginInstallPass } =
+            await import('@/utils/sessionCwd');
+          await (retryBackoff
+            ? retryPluginInstallPass()
+            : startPluginInstallPass());
           try {
             // Plugin files changed, not the shared policy authorizing startup Pull.
             await settingsService.refreshFromSettingsManager({
@@ -548,16 +664,32 @@ export async function run(
               '[daemon-startup] Failed to refresh settings after plugin sync'
             );
           }
-        })();
+        };
+        if (daemonInstallsScmCredentials()) {
+          // This daemon installs its own Git credentials after it starts, so
+          // a pass run now would clone private marketplaces without them and
+          // stand down on the access failure. The credential sync starts the
+          // pass instead, and again whenever access changes.
+          onScmCredentialsChanged = () => {
+            void syncPlugins(true).catch((error: unknown) => {
+              logException(
+                error,
+                '[daemon-startup] Failed to sync plugins after SCM credentials changed'
+              );
+            });
+          };
+        } else {
+          void syncPlugins(false);
+        }
       }
 
       // Update timing is owned by the DaemonUpdate phase operation; these
       // logs carry only the outcome.
       await runBlockingStartupPhase(StartupPhase.DaemonUpdate, async () => {
-        if (resolveForcedBlockingUpdateOverride() === false) {
+        if (!report && resolveForcedBlockingUpdateOverride() === false) {
           // Droid Computers: the boot-path check could only ever stage a
           // non-blocking update, and the idle updater (onIdleUpdate) owns
-          // updates there. Skip the CDN round trip entirely.
+          // updates there. Skip the CDN round trip entirely, unless refusing.
           logInfo('[daemon-startup] Auto-update skipped', {
             reason: 'force_blocking_update_disabled',
           });
@@ -566,8 +698,13 @@ export async function run(
         // A blocking install found at boot (a rollback, or the forced update
         // of a managed workspace) applies and restarts before the daemon
         // serves; one that outlives the startup deadline finishes without
-        // restarting the daemon that already started.
+        // restarting the daemon that already started. An IPC daemon never
+        // restarts: its replacement cannot inherit the parent's channel, so
+        // this process serves the parent and its next spawn runs the
+        // installed binary.
         const updateOutcome = await runDaemonConditionalUpdateRestart({
+          restartBlockingUpdate: daemonOptions.listen !== DaemonListenMode.Ipc,
+          report,
           runWithTimeout: (fn, fallback) =>
             withDaemonTimeout('auto-update', fn, fallback),
         }).catch((error) => {
@@ -605,6 +742,11 @@ export async function run(
           );
         }
       })();
+    }
+
+    if (report) {
+      await exitFailedStart();
+      return;
     }
 
     // The login shell inherits process.env at spawn and terminals use its
@@ -652,6 +794,15 @@ export async function run(
     daemonBootstrapProgress('bootstrap complete, starting daemon');
     await featureFlagsWarmup;
 
+    // Register the spare's shutdown hook before the handler starts; launch
+    // its detached build only once a client has authenticated, so the agent
+    // runtime's module evaluation and the runner build sit neither on the
+    // readiness announcements nor on the first authentication.
+    const { warmDaemonAgentHost, disposeDaemonAgentHosts } =
+      await import('@/services/daemon/daemonAgentExecutionConfig');
+    shutdownCoordinator.registerHook('daemon-spare-agent-host', () =>
+      disposeDaemonAgentHosts()
+    );
     if (!hostIdentityStartup) {
       throw new MetaError('Daemon host identity was not initialized');
     }
@@ -659,15 +810,46 @@ export async function run(
       hostIdentity: hostIdentityStartup,
       shellEnvironment,
       catalog,
+      onFatalError: (stop) => {
+        stopDaemon = stop;
+      },
+      onAuthenticatedConnection: () => {
+        void warmDaemonAgentHost().catch((error) => {
+          logWarn('[daemon-startup] Failed to warm the spare Droid host', {
+            cause: error,
+          });
+        });
+      },
+      onScmCredentialsChanged,
     });
   } catch (error) {
-    writeStderr(`Startup failed: ${formatStartupError(error)}`);
-    if (isDebugStackOutputEnabled() && error instanceof Error && error.stack) {
-      writeStderr(error.stack);
+    // A start below its minimum gives a fault as the reason its check did not
+    // run or finish, in its refusal line, never a line and stack of its own.
+    if (refusal) {
+      refusal.cause ??= formatStartupError(error);
+    } else {
+      writeStderr(`Startup failed: ${formatStartupError(error)}`);
+      if (
+        isDebugStackOutputEnabled() &&
+        error instanceof Error &&
+        error.stack
+      ) {
+        writeStderr(error.stack);
+      }
     }
     const errorObj = error instanceof Error ? error : new Error(String(error));
     logException(errorObj, 'CLI daemon startup failed');
     markStartupFailed(error);
-    await exitWithCode(1);
+    // The wait lands the install for the restart that follows a failed start;
+    // a daemon whose parent channel was already gone has no parent left to
+    // start it again.
+    if (
+      error instanceof CommanderError &&
+      error.code === DAEMON_IPC_DISCONNECTED_ERROR_CODE
+    ) {
+      await exitWithCode(1);
+    } else {
+      await exitFailedStart();
+    }
   }
 }

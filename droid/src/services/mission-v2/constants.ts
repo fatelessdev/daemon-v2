@@ -1,3 +1,25 @@
+import { MissionV2SessionKind } from '@factory/common/session';
+import {
+  DROID_TOOL_NAMES,
+  TOOL_LLM_ID_ARCHIVE_AGENT,
+  TOOL_LLM_ID_CREATE_TASK,
+  TOOL_LLM_ID_DELETE_TASK,
+  TOOL_LLM_ID_INTERRUPT_AGENT,
+  TOOL_LLM_ID_LIST_AGENTS,
+  TOOL_LLM_ID_LIST_TASKS,
+  TOOL_LLM_ID_MESSAGE_USER,
+  TOOL_LLM_ID_READ_TASK,
+  TOOL_LLM_ID_RENAME_AGENT,
+  TOOL_LLM_ID_REQUEST_ATTENTION,
+  TOOL_LLM_ID_SEND_MESSAGE,
+  TOOL_LLM_ID_SET_PR_AUTOFIX,
+  TOOL_LLM_ID_SET_WORKSTREAM_PR_AUTOFIX,
+  TOOL_LLM_ID_SPAWN_AGENT,
+  TOOL_LLM_ID_START_SESSION,
+  TOOL_LLM_ID_START_WORKSTREAM,
+  TOOL_LLM_ID_UPDATE_TASK,
+} from '@factory/droid-sdk-core/protocol/tools';
+
 /**
  * At most this many working or waiting participants of the mission on
  * screen are loaded ahead of being opened.
@@ -26,7 +48,7 @@ export const MISSION_LEAD_AGENTS_RELIST_GAP_MS = 10_000;
 
 /**
  * How often an open PRs tab reads a lead the listing leaves out, for its
- * pull requests; the backend's read returns every message the lead saved.
+ * pull requests; each read is a backend request of its own.
  */
 export const MISSION_LEAD_PULL_REQUEST_READ_MS = 10 * 60_000;
 
@@ -63,8 +85,118 @@ export const MISSION_AGENT_SETTINGS_RETRY_MS = 60_000;
 export const MISSION_AGENT_SETTINGS_REUSE_MS = 10 * 60_000;
 
 /**
- * How long an orchestrator's turn, from its start, waits to list its agents'
- * titles for renames a person made before its first request; past it, the
- * turn runs and the next one looks again.
+ * How long an orchestrator's listing of its agents' titles, for renames a
+ * person made, may run before it is given up. No request waits on the
+ * listing, and the hosted one often takes over a second, so this only bounds
+ * how long a hung listing keeps the next from starting.
  */
-export const MISSION_AGENT_RENAME_READ_TIMEOUT_MS = 1_000;
+export const MISSION_AGENT_RENAME_READ_TIMEOUT_MS = 10_000;
+
+/**
+ * The workstream tools, by model-facing name, and the Missions 2.0 roles that
+ * may call each. The one role rule for both the catalog a session is offered
+ * and the execution gate, so a stale catalog or a forged call is refused the
+ * same way. Agents report to their orchestrator with SendMessage, and may set
+ * PR auto-fix only for pull requests they opened, which SetPrAutofix checks.
+ * Agents read tasks and report changes; the orchestrator owns the task
+ * record. The orchestrator and agents both write docs, so either can ask the
+ * human to look at one. A top-level session reads the user's work, starts
+ * sessions and workstreams for them, messages and answers prompts in that
+ * work, and chooses which of it to watch. It also spawns, interrupts, renames
+ * and archives agents of its own, and keeps tasks for them as an orchestrator
+ * does; their turns reach it through its watch list, so they get no
+ * SendMessage (see mayCallMissionV2Tool).
+ */
+export const MISSION_V2_TOOL_CALLERS = {
+  [TOOL_LLM_ID_SPAWN_AGENT]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_LIST_AGENTS]: [MissionV2SessionKind.Orchestrator],
+  [TOOL_LLM_ID_INTERRUPT_AGENT]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_RENAME_AGENT]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_ARCHIVE_AGENT]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_SET_WORKSTREAM_PR_AUTOFIX]: [MissionV2SessionKind.Orchestrator],
+  [TOOL_LLM_ID_MESSAGE_USER]: [MissionV2SessionKind.Orchestrator],
+  [TOOL_LLM_ID_SEND_MESSAGE]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.Agent,
+  ],
+  [TOOL_LLM_ID_SET_PR_AUTOFIX]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.Agent,
+  ],
+  [TOOL_LLM_ID_CREATE_TASK]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_LIST_TASKS]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.Agent,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_READ_TASK]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.Agent,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_UPDATE_TASK]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_DELETE_TASK]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.TopLevel,
+  ],
+  [TOOL_LLM_ID_REQUEST_ATTENTION]: [
+    MissionV2SessionKind.Orchestrator,
+    MissionV2SessionKind.Agent,
+  ],
+  [DROID_TOOL_NAMES.ListSessions]: [MissionV2SessionKind.TopLevel],
+  [DROID_TOOL_NAMES.ViewSession]: [MissionV2SessionKind.TopLevel],
+  [TOOL_LLM_ID_START_SESSION]: [MissionV2SessionKind.TopLevel],
+  [TOOL_LLM_ID_START_WORKSTREAM]: [MissionV2SessionKind.TopLevel],
+  [DROID_TOOL_NAMES.MessageSession]: [MissionV2SessionKind.TopLevel],
+  [DROID_TOOL_NAMES.AnswerPrompt]: [MissionV2SessionKind.TopLevel],
+  [DROID_TOOL_NAMES.Watch]: [MissionV2SessionKind.TopLevel],
+  [DROID_TOOL_NAMES.Unwatch]: [MissionV2SessionKind.TopLevel],
+} as const satisfies Record<string, readonly MissionV2SessionKind[]>;
+
+/**
+ * Sanitized names of the skills whose run in an orchestrator turns CVE
+ * remediation on for its mission. The CVE remediation plugin ships both:
+ * `cve-remediation` sets the workstream up and `cve-pipeline` relays its
+ * daily work, so a workstream set up before the flag existed turns it on at
+ * its next relay.
+ */
+export const CVE_REMEDIATION_SKILL_NAMES: ReadonlySet<string> = new Set([
+  'cve-remediation',
+  'cve-pipeline',
+]);
+
+/**
+ * Starts the message id of an agent's notice that its turn failed, so the
+ * orchestrator's worker knows it without reading the text.
+ */
+export const MISSION_AGENT_TURN_FAILED_MESSAGE_ID_PREFIX =
+  'mission-agent-turn-failed:';
+
+/**
+ * How an agent's turn-failure notice starts. Agents older than the message
+ * id prefix mark it only this way.
+ */
+export const MISSION_AGENT_TURN_FAILED_NOTICE_LEAD =
+  'Automatic notice: my last turn failed before I finished, because ';
+
+/** The ids that are a thread's, as the refusal of a `threadId` that is none lists them. */
+export const CHAT_THREAD_ID_SOURCES =
+  "a message's thread= value, a threadId an earlier call returned, or the messageId of a top-level post you made";

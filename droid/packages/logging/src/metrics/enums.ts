@@ -36,10 +36,23 @@ export enum AuthCallbackReferrerHostKind {
   Workos = 'workos',
 }
 
+/** Why an MCP tool invocation report was not sent, as its `skipReason` label. */
+export enum McpInvocationReportDropReason {
+  NoCredential = 'no_credential',
+  RateLimited = 'rate_limited',
+  Unauthorized = 'unauthorized',
+}
+
 export enum Metric {
   /** Counters */
+  STORAGE_LIST_SKIPPED_COUNT = 'storage_list_skipped_count',
   DAEMON_SECURE_CHANNEL_FAILURE_COUNT = 'daemon_secure_channel_failure_count',
+  DAEMON_SECURE_CHANNEL_HANDSHAKE_DURATION_MS = 'daemon_secure_channel_handshake_duration_ms',
   DAEMON_SECURE_CHANNEL_HANDSHAKE_OUTCOME_COUNT = 'daemon_secure_channel_handshake_outcome_count',
+  DAEMON_SECURE_CHANNEL_MESSAGE_SIZE_BYTES = 'daemon_secure_channel_message_size_bytes',
+  DAEMON_SECURE_CHANNEL_RECORD_SIZE_BYTES = 'daemon_secure_channel_record_size_bytes',
+  DAEMON_SECURE_CHANNEL_RETRY_OUTCOME_COUNT = 'daemon_secure_channel_retry_outcome_count',
+  RELAY_TRANSPORT_SELECTED = 'relay_transport_selected',
 
   GOOGLE_DRIVE_REFRESH_TOKEN_SUCCESS_COUNT = 'google_drive_refresh_token_success_count',
   GOOGLE_DRIVE_REFRESH_TOKEN_FAILURE_COUNT = 'google_drive_refresh_token_failure_count',
@@ -86,10 +99,13 @@ export enum Metric {
   PREM_DUAL_WRITE_RETRY_COUNT = 'prem_dual_write_retry_count',
   PREM_DUAL_WRITE_DEAD_LETTER_COUNT = 'prem_dual_write_dead_letter_count',
   PREM_DUAL_WRITE_MISMATCH_COUNT = 'prem_dual_write_mismatch_count',
+  PREM_REPLICATION_HELD_BY_GLOBAL_COUNT = 'prem_replication_held_by_global_count',
+  PREM_REPLICATION_STALE_EVENT_COUNT = 'prem_replication_stale_event_count',
   PREM_DUAL_WRITE_SWEEP_EVENT_COUNT = 'prem_dual_write_sweep_event_count',
   PREM_DUAL_WRITE_SWEEP_REMAINING_COUNT = 'prem_dual_write_sweep_remaining_count',
   PREM_DUAL_WRITE_SWEEP_RUN_COUNT = 'prem_dual_write_sweep_run_count',
   PREM_DUAL_WRITE_SWEEP_PHASE_DURATION_MS = 'prem_dual_write_sweep_phase_duration_ms',
+  SCM_PREM_READ_FALLBACK_COUNT = 'scm_prem_read_fallback_count',
 
   // Orb usage sweeper (`sweep-orb-usage-events` cron). The counters are added
   // per batch; the gauges are set at the start of every run, so a gap in the
@@ -129,6 +145,14 @@ export enum Metric {
   JIRA_FORGE_INSTALLATION_REFRESH_COUNT = 'jira_forge_installation_refresh_count',
   JIRA_FORGE_SITE_LINK_COUNT = 'jira_forge_site_link_count',
   /**
+   * An issue-history provider sweep that ended before any scope ran, labelled
+   * with the `integrationType`, the `kind` of sweep (`issue`, `project`) and
+   * the `reason`: `reconnect_required` (the stored grant is dead and the org
+   * has to reconnect) or `error` (the sweep threw; the run's other providers
+   * still ran).
+   */
+  ISSUE_HISTORY_SYNC_PROVIDER_SKIP_COUNT = 'issue_history_sync_provider_skip_count',
+  /**
    * Reads of a Jira task's referenced reply from the worker's session file
    * (orgs with cloud session sync off), labelled with the `outcome`: `hit`
    * (text served), `miss` (message not in the worker's recent replies),
@@ -146,7 +170,48 @@ export enum Metric {
    * what users experience as an unavailable connector.
    */
   CONNECTOR_UPSTREAM_RATE_LIMIT_COUNT = 'connector_upstream_rate_limit_count',
+  /**
+   * Connector requests the backend refused under Factory's own connector
+   * limits, labelled with the `rateLimitCategory` (connectors, catalog
+   * revision, or MCP tool invocation report) and the `rateLimitScope` whose
+   * limit was hit (`user` or `organization`).
+   */
+  CONNECTOR_FIREWALL_RATE_LIMIT_COUNT = 'connector_firewall_rate_limit_count',
+  /**
+   * Connector tool calls a client reported to the model as rate limited,
+   * labelled with the `rateLimitScope` from the response code, the `connector` slug,
+   * and whether the backend answered 429 (`outcome: rejected`) or the client
+   * refused locally inside an open window (`outcome: short_circuited`).
+   */
+  CONNECTOR_CLIENT_RATE_LIMIT_COUNT = 'connector_client_rate_limit_count',
   CONNECTOR_TOOL_OUTCOME_COUNT = 'connector_tool_outcome_count',
+  /**
+   * Connector tool calls the backend refused before sending them to Merge
+   * because their arguments would have destroyed data, labelled with the
+   * `connector` slug, `toolName` and the `reason` it was refused.
+   */
+  CONNECTOR_TOOL_ARGUMENT_REJECTED_COUNT = 'connector_tool_argument_rejected_count',
+  /**
+   * Read-only connector tool calls through the per-process result cache,
+   * labelled with `cacheStatus` (`hit`, `miss`, or `coalesced` onto an
+   * identical in-flight call) and `toolPackId`. Only misses reach Merge, so
+   * the hit and coalesced share is the upstream load the cache removed.
+   */
+  CONNECTOR_READ_CACHE_COUNT = 'connector_read_cache_count',
+  /**
+   * Firestore operations on connector read generations, labelled with
+   * `operation` (`read` or `write`), `kind` (`user` or `native_linear`
+   * scope) and `outcome` (`success` or `failure`).
+   */
+  CONNECTOR_READ_GENERATION_COUNT = 'connector_read_generation_count',
+  /**
+   * One row per read-only connector call while the org's read cache is on,
+   * for a fixed sample of read keys, with `readKeyHash` and
+   * `processInstanceId`. Read from the per-event rows only: counting rows that
+   * share a `readKeyHash` within a window, split by `processInstanceId`,
+   * shows how many repeats a cache shared across instances could serve.
+   */
+  CONNECTOR_READ_REPEAT_PROBE_COUNT = 'connector_read_repeat_probe_count',
   /**
    * Per-connector tool-call latency in milliseconds (histogram), emitted with
    * the same connector/outcome/failureReason labels as
@@ -164,6 +229,14 @@ export enum Metric {
    * and local parsing time; it is not a pure backend or network measurement.
    */
   CONNECTOR_CATALOG_REVISION_REQUEST_LATENCY_MS = 'connector_catalog_revision_request_latency_ms',
+  /**
+   * Connector catalog requests a client did not send, one per skipped
+   * resolution: `operation` is the request it would have sent first
+   * (`revision` or `list`), `skipReason` why (`rate_limited` after a 429,
+   * `unavailable` after a 503, `unstable` inside an unstable listing's
+   * revalidation interval).
+   */
+  CONNECTOR_CATALOG_REQUEST_SKIPPED_COUNT = 'connector_catalog_request_skipped_count',
 
   /**
    * One `channel_created` adoption attempt, dimensioned by `outcome`
@@ -193,12 +266,34 @@ export enum Metric {
   DELEGATION_FOLLOW_UP_ERROR_COUNT = 'delegation_follow_up_error_count',
   /** One GitHub App webhook delivery seen by PR auto-fix, labelled with its outcome or drop reason. */
   PR_AUTOFIX_WEBHOOK_EVENT_COUNT = 'pr_autofix_webhook_event_count',
+  /** One GitHub App webhook delivery received by Factory Private, labelled with its event and outcome. */
+  PREM_GITHUB_WEBHOOK_EVENT_COUNT = 'prem_github_webhook_event_count',
+  /** One request that waited for hosted SCM app secrets on Factory-hosted Prem, labelled with its outcome and whether the instance was cold. */
+  PREM_SCM_APP_SECRET_WAIT_COUNT = 'prem_scm_app_secret_wait_count',
+  /** One answer of the MCP OAuth vault token route, labelled with its `outcome`. */
+  PREM_MCP_OAUTH_VAULT_TOKEN_COUNT = 'prem_mcp_oauth_vault_token_count',
+  /** One refresh of an MCP OAuth vault grant, labelled with its `outcome` and `reason`. */
+  PREM_MCP_OAUTH_GRANT_REFRESH_COUNT = 'prem_mcp_oauth_grant_refresh_count',
+  /** One MCP OAuth vault connect start or callback, labelled with `operation`, `outcome` and `reason`. */
+  PREM_MCP_OAUTH_VAULT_CONNECT_COUNT = 'prem_mcp_oauth_vault_connect_count',
   /** One PR auto-fix forward attempt to a session, labelled with its outcome. */
   PR_AUTOFIX_DELIVERY_COUNT = 'pr_autofix_delivery_count',
+  /** One integration webhook Global forwarded, or failed to forward, to the org's region, labelled with surface, outcome and reason. */
+  INTEGRATION_REGION_FORWARD_COUNT = 'integration_region_forward_count',
+  /** Duration of one forward attempt to the org's region, labelled with surface and outcome. */
+  INTEGRATION_REGION_FORWARD_DURATION_MS = 'integration_region_forward_duration_ms',
   /** One user- or automation-originated delegation request at the surface boundary. */
   DELEGATION_REQUEST_COUNT = 'delegation_request_count',
   /** One terminal session-start outcome with the canonical delegation dimensions. */
   DELEGATION_SESSION_OUTCOME_COUNT = 'delegation_session_outcome_count',
+  /**
+   * One session or workstream a person started on, or moved to, an agent
+   * profile. Labels `orgId`, `sessionId` (a workstream's orchestrator),
+   * `userId` (that person), `surface` (`app` or the delegation surface) and
+   * `type` (`session` or `workstream`). A session can be counted more than
+   * once, so read distinct session ids.
+   */
+  AGENT_PROFILE_SESSION_COUNT = 'agent_profile_session_count',
   /** Actual daemon connect attempts for one delegated session start. */
   DELEGATION_CONNECT_ATTEMPT_COUNT = 'delegation_connect_attempt_count',
   /**
@@ -264,9 +359,13 @@ export enum Metric {
    */
   CUSTOM_MODEL_CROSS_ORIGIN_REDIRECT_COUNT = 'custom_model_cross_origin_redirect_count',
 
-  /* Decision model usage (TypeSafe Jev and other non-chat classifiers) */
+  /* Decision model usage (non-chat classifiers) */
   DECISION_MODEL_REQUEST_COUNT = 'decision_model_request_count',
   DECISION_MODEL_INPUT_TOKEN_COUNT = 'decision_model_input_token_count',
+
+  /* Ambient mode respond/stay-silent decisions, one per group-conversation message */
+  AMBIENT_DECISION_COUNT = 'ambient_decision_count',
+  AMBIENT_DECISION_LATENCY_MS = 'ambient_decision_latency_ms',
 
   /* Token rate usage */
   TOKEN_RATE_USAGE_CONTENTION_COUNT = 'token_rate_usage_contention_count',
@@ -310,29 +409,13 @@ export enum Metric {
    */
   PRINCIPAL_USAGE_DOCUMENT_CREATED_COUNT = 'principal_usage_document_created_count',
 
-  /** Software Factory V2 lifecycle and worker-pool metrics. */
-  SOFTWARE_FACTORY_STORE_BATCH_COUNT = 'software_factory_store_batch_count',
-  SOFTWARE_FACTORY_STORE_BATCH_DURATION_MS = 'software_factory_store_batch_duration_ms',
-  SOFTWARE_FACTORY_STORE_OPERATION_COUNT = 'software_factory_store_operation_count',
-  SOFTWARE_FACTORY_LIFECYCLE_TRANSITION_COUNT = 'software_factory_lifecycle_transition_count',
-  SOFTWARE_FACTORY_ENTITY_STATE_COUNT = 'software_factory_entity_state_count',
-  SOFTWARE_FACTORY_BACKLOG_AGE_MS = 'software_factory_backlog_age_ms',
-  SOFTWARE_FACTORY_QUEUE_WAIT_MS = 'software_factory_queue_wait_ms',
-  SOFTWARE_FACTORY_SIGNAL_TRIAGE_LATENCY_MS = 'software_factory_signal_triage_latency_ms',
-  SOFTWARE_FACTORY_EXECUTION_DURATION_MS = 'software_factory_execution_duration_ms',
-  SOFTWARE_FACTORY_END_TO_END_DURATION_MS = 'software_factory_end_to_end_duration_ms',
-  SOFTWARE_FACTORY_REVIEW_WAIT_MS = 'software_factory_review_wait_ms',
-  SOFTWARE_FACTORY_WORKER_SLOT_COUNT = 'software_factory_worker_slot_count',
-  SOFTWARE_FACTORY_WORKER_POOL_EVENT_COUNT = 'software_factory_worker_pool_event_count',
-  SOFTWARE_FACTORY_WORKER_DISPATCH_LATENCY_MS = 'software_factory_worker_dispatch_latency_ms',
-  SOFTWARE_FACTORY_ACTIVITY_COORDINATOR_LEASE_RENEWAL_AGE_MS = 'software_factory_activity_coordinator_lease_renewal_age_ms',
-  SOFTWARE_FACTORY_CREATION_FUNNEL_COUNT = 'software_factory_creation_funnel_count',
-
   /**
-   * PR risk assessment metrics emitted by the `ra` CLI in CI. One
+   * PR risk assessment metrics the backend emits when it settles a run. One
    * assessment is one (PR revision, judge) run: evidence construction plus
    * every Droid attempt. Labels: variant (the `risk_assessment_judge` experiment
-   * group), model, outcome, attempts. Token spend is not re-emitted: judge
+   * group), model, outcome, attempts, and `softVeto` (`true` only when the
+   * judge declined from inside the soft approve-under region; absent
+   * otherwise). Token spend is not re-emitted: judge
    * sessions carry `droidExecRunType` equal to `variant`, so backend usage
    * metrics join on sessionId.
    */
@@ -340,12 +423,34 @@ export enum Metric {
   PR_RISK_ASSESSMENT_DURATION_MS = 'pr_risk_assessment_duration_ms',
   /**
    * One backend publication of a PR risk assessment to GitHub
-   * (`POST /api/internal/pr-risk/publish`). Labels: status (`published`,
+   * (`publishPrRiskAssessment`, called by `settle`). Labels: status (`published`,
    * `stale_head`), action (the comment: `created`, `updated`, `none`),
    * outcome (the approval review action, or `untouched` for a dry run),
    * type (`live`, `dry_run`).
    */
   PR_RISK_PUBLISH_COUNT = 'pr_risk_publish_count',
+  /**
+   * One settled PR risk assessment whose two decisions differ: the outcome
+   * that stood and the shadow. Labels: variant, outcome (the one that
+   * stood; the shadow is the other), gate (`on` when the level-based
+   * decision stood).
+   */
+  PR_RISK_APPROVAL_DISAGREEMENT_COUNT = 'pr_risk_approval_disagreement_count',
+  /**
+   * One attempt to record a published PR risk assessment in Prem, counted
+   * once its retries are done. Labels: status (`persisted`, `skipped` for a
+   * CMEK organization, `failed`), type (`live`, `dry_run`).
+   */
+  PR_RISK_PERSIST_COUNT = 'pr_risk_persist_count',
+  /**
+   * One decision by PR risk `begin` on whether a standing bot approval for an
+   * older head stays on a push that left the pull request's change
+   * identical. Label: reason (`carried`; `not_permitted` when only the
+   * kill switch or auto-approve gate refused; otherwise
+   * the first condition that failed, e.g. `footprint_changed`, `no_record`,
+   * `judge_changed`, `read_failed`).
+   */
+  PR_RISK_CARRY_COUNT = 'pr_risk_carry_count',
 
   /** Workspace operation metrics */
   WORKSPACE_RUN_COMMAND_LATENCY = 'workspace_run_command_latency',
@@ -388,7 +493,17 @@ export enum Metric {
   MCP_SERVER_START_LATENCY_MS = 'mcp_server_start_latency_ms',
   MCP_TOOLS_REFRESH_LATENCY_MS = 'mcp_tools_refresh_latency_ms',
   /**
-   * One record per agent turn that ran the `blockOnMcpLoad` pre-turn gate,
+   * One record per failed `tools/list` that a 2026-07-28 tool call needed
+   * before it was admitted: milliseconds the listing (and a listing retried
+   * after a stdio restart) was active, labelled by `serverName`, `outcome`
+   * (`timeout`, `invalid_result`, or `error`), and, for an invalid result,
+   * the bounded rejection `reason`. Cancelled admissions and refusals of a
+   * listing that succeeded are not recorded, and one failure shared by
+   * several admissions is recorded once.
+   */
+  MCP_TOOL_ADMISSION_LISTING_FAILED_LATENCY_MS = 'mcp_tool_admission_listing_failed_latency_ms',
+  /**
+   * One record per agent turn that ran the `blockOnStartupLoad` pre-turn gate,
    * recorded when the gate releases: milliseconds from gate entry to the
    * turn's release, labelled by `outcome` (`released`, `timed_out`,
    * `start_failed`, or `status_unavailable` when the status read threw and
@@ -401,19 +516,32 @@ export enum Metric {
   /**
    * One record per agent turn per pre-turn step, recorded when the step
    * settles: milliseconds the turn spent in that step between the session's
-   * initialize response and the turn start. `phase` carries the bounded
-   * step (`org_policy_join`, `prompt_submit_hooks`, `attachments`,
-   * `feature_flags`; the startup label is reused rather than adding a `step`
-   * field to the shared schema) and `outcome` (`released`, `cached`,
-   * `timed_out`, `degraded`) is present only on steps that can settle on
-   * last-known data.
-   * `sessionId` and `turnId` ride the per-event leg so a launch's pre-turn
-   * window can be attributed step by step.
+   * initialize response and the turn start. `phase` carries the CLI's closed
+   * `PreTurnStep` (the startup label is reused rather than adding a `step`
+   * field to the shared schema). Steps overlap, so their sum is not the
+   * turn's wait: `cloud_defaults` is recorded inside `org_policy_join`, and
+   * `mcp_readiness` (the whole gate, including its wait on configuration)
+   * runs alongside `config_pull` and `config_refresh`. It is not
+   * `mcp_readiness_gate_hold_ms`, which excludes configuration-only waiting.
+   * `outcome` (`released`, `cached`, `timed_out`, `degraded`) is present
+   * only on steps that can settle on last-known data and is absent on a step
+   * that resolved after a cancellation; a step that rejects, abort included,
+   * records nothing. `sessionId` and `turnId` ride the per-event leg so a
+   * launch's pre-turn window can be attributed step by step; `turnId` is
+   * absent for a turn without one (a pending-tools resume).
    */
   PRE_TURN_STEP_DURATION_MS = 'pre_turn_step_duration_ms',
 
   /** MCP tool execution metrics */
   MCP_TOOL_EXECUTION_COUNT = 'mcp_tool_execution_count',
+  /**
+   * MCP tool invocation reports the client did not send, labelled with the
+   * `skipReason`: `rate_limited` inside the window a 429 asked for,
+   * `unauthorized` for a credential the backend refused with 401, or
+   * `no_credential` when the process has no Factory credential to send.
+   * Counts only.
+   */
+  MCP_TOOL_INVOCATION_REPORT_DROPPED_COUNT = 'mcp_tool_invocation_report_dropped_count',
 
   /**
    * Native tool calls the preflight denied because their input failed the
@@ -424,8 +552,9 @@ export enum Metric {
 
   /**
    * Agent turn completion metrics, emitted alongside every AgentTurnCompleted
-   * event. `agent_turn_latency_ms` records the turn's active wall clock with
-   * time blocked on user elicitation (permission prompts, AskUser) subtracted;
+   * event for a turn that started. `agent_turn_latency_ms` records the
+   * turn's active wall clock with time blocked on user elicitation
+   * (permission prompts, AskUser) subtracted;
    * `agent_turn_tool_call_count` records how many tool calls the turn actually
    * executed, counting Script-dispatched inner tools instead of the Script
    * orchestration tools themselves. Both carry modelId/reasoningEffort labels.
@@ -433,9 +562,33 @@ export enum Metric {
   AGENT_TURN_LATENCY_MS = 'agent_turn_latency_ms',
   AGENT_TURN_TOOL_CALL_COUNT = 'agent_turn_tool_call_count',
 
+  /**
+   * Queued (non-blocking) AskUser sets in the CLI worker; no question text or
+   * answers are recorded. `cli_queued_ask_user_count` counts one event per
+   * set by `outcome` (`asked`, `duplicate`, `superseded`, `refused`,
+   * `answered`, `dismissed`): a refusal carries `errorCode`
+   * (`missing_context`, `invalid_context`, `unknown_thread`); a duplicate
+   * is a queued call re-asking a pending set as it is; a superseded set is
+   * one a newer call asked again, explained differently, and that call
+   * counts as `asked`.
+   * `cli_queued_ask_user_answer_age_ms` records the milliseconds from asking
+   * a set to its answer or dismissal, by `outcome`.
+   * `cli_queued_ask_user_pending_count` is a histogram of how many sets
+   * still wait on the user in a session, sampled by `phase` (`compaction`,
+   * `session_close`). `sessionId` rides the per-event leg.
+   */
+  CLI_QUEUED_ASK_USER_COUNT = 'cli_queued_ask_user_count',
+  CLI_QUEUED_ASK_USER_ANSWER_AGE_MS = 'cli_queued_ask_user_answer_age_ms',
+  CLI_QUEUED_ASK_USER_PENDING_COUNT = 'cli_queued_ask_user_pending_count',
+  /**
+   * Questions in each AskUser call the CLI worker put to the user, by `kind`
+   * (`blocking`, `queued`); calls refused before asking and queued
+   * duplicates are not recorded.
+   */
+  CLI_ASK_USER_QUESTION_COUNT = 'cli_ask_user_question_count',
+
   /** CLI startup metrics */
   CLI_STARTUP_BOOTSTRAP_LATENCY = 'cli_startup_bootstrap_latency',
-  CLI_STARTUP_PENDING_UPDATE_APPLY_LATENCY = 'cli_startup_pending_update_apply_latency',
   CLI_STARTUP_CERTIFICATES_LATENCY = 'cli_startup_certificates_latency',
   CLI_STARTUP_AUTH_TOKEN_LATENCY = 'cli_startup_auth_token_latency',
   CLI_STARTUP_FEATURE_FLAGS_WARM_LATENCY = 'cli_startup_feature_flags_warm_latency',
@@ -476,11 +629,72 @@ export enum Metric {
   CLI_TUI_FILE_SUGGESTION_LATENCY = 'cli_tui_file_suggestion_latency',
   CLI_TUI_FILE_INDEX_LATENCY = 'cli_tui_file_index_latency',
   CLI_TUI_FILE_SEARCH_LATENCY = 'cli_tui_file_search_latency',
+  /** Opens, level switches and closes of the Ctrl+O transcript view. */
+  CLI_TUI_DETAILED_TRANSCRIPT_ACTION_COUNT = 'cli_tui_detailed_transcript_action_count',
+  /**
+   * The chat's display, recorded only where the fullscreen gate is on; no
+   * copied text, its length or titles. `type` is the display (`scrollback`,
+   * `fullscreen`). `cli_tui_display_startup` counts launches by `type` and
+   * `source`: the settings level that chose it (`user`, `project`, `org`,
+   * `builtin`, ...) or `flag_arg` for `--tui`. `cli_tui_display_switch`
+   * counts mid-session switches by `type` (the display switched to) and
+   * `source` (`command`, `settings`). `cli_tui_display_time_ms` records the
+   * milliseconds spent in a display, by `type`, when a switch or the exit
+   * leaves it. `cli_tui_display_limit` counts entries into fullscreen
+   * missing a feature, by `kind` (`no_mouse`, `browser_vscode`); a
+   * `no_mouse` entry says why in `data.cause` (`env_opt_out`,
+   * `dumb_terminal`, `gnu_screen`, `windows_host`).
+   */
+  CLI_TUI_DISPLAY_STARTUP = 'cli_tui_display_startup',
+  CLI_TUI_DISPLAY_SWITCH = 'cli_tui_display_switch',
+  CLI_TUI_DISPLAY_TIME_MS = 'cli_tui_display_time_ms',
+  CLI_TUI_DISPLAY_LIMIT = 'cli_tui_display_limit',
+  /**
+   * Mouse copies in fullscreen and Workstream Control, by `outcome`
+   * (`native`, `osc52`, `tmux`, `limit` where the terminal or browser VS Code
+   * drops the copy, `failed`), `kind` (`drag`, `word`, `line`) and `surface` (`fullscreen`,
+   * `workstream`).
+   */
+  CLI_TUI_COPY = 'cli_tui_copy',
+  /**
+   * Clears and reprints of the scrollback transcript, by `kind`: the reset
+   * reason. `base-key` is a redraw the app asked for under a new key, such
+   * as a resize, theme or session change, and is mostly intended;
+   * `grown-group` is a printed tool group that grew after it printed, which
+   * the commit policy should have held back; `committed-insert`,
+   * `hidden-boundary`, `late-before-hook` and `retracted-segment` are the
+   * other reasons a printed row changed. A redraw the app makes for one of
+   * those counts once, under that reason. Remounts that reprint without a
+   * reset are not counted. The `tuiDisplay` and `toolOutputDisplay` tags
+   * carry the mode.
+   */
+  CLI_TUI_TRANSCRIPT_REPLAY = 'cli_tui_transcript_replay',
 
   /** Script worker spawn through validated ready, in milliseconds. */
   CLI_SCRIPT_WORKER_STARTUP_LATENCY = 'cli_script_worker_startup_latency',
+  /**
+   * A Script run's wait for its worker, in milliseconds, by `startType`
+   * (`warm`: a parked worker; `joined`: the worker a start already in flight
+   * parked; `spawned`: its own spawn, after any joined start that parked
+   * none) and `outcome`.
+   * An acquisition refused before taking any of these ways (backoff, a
+   * closing scope, an aborted run) records nothing.
+   */
+  CLI_SCRIPT_WORKER_ACQUIRE_LATENCY = 'cli_script_worker_acquire_latency',
   /** One durable Script run reaching a terminal status, by status and failure category. */
   CLI_SCRIPT_RUN_TERMINAL = 'cli_script_run_terminal',
+  /**
+   * One problem the Script contract preflight refused a program for before
+   * it ran, by kind (contract: a native call whose input its checks deny;
+   * unbound: a tools.<path> read the run's bindings lack) and reason (the
+   * Zod issue kinds tool_input_schema_denial_count reports, or
+   * unknown_binding / deferred_binding); contract problems add the native
+   * toolName. Only kind and toolName reach the aggregated stream; reason
+   * travels with each event alone.
+   */
+  CLI_SCRIPT_PREFLIGHT_BLOCK = 'cli_script_preflight_block',
+  /** The Script contract preflight's check that decided one program (the one before its approval prompt when that refused it, otherwise the one at run start), in milliseconds, any dry run it waited for included, by outcome (refused, ran, no_dry_run, fault). */
+  CLI_SCRIPT_PREFLIGHT_LATENCY = 'cli_script_preflight_latency',
 
   /** CLI JSON-RPC exec startup metrics */
   CLI_JSONRPC_CHILD_SPAWN_LATENCY = 'cli_jsonrpc_child_spawn_latency',
@@ -570,6 +784,14 @@ export enum Metric {
   MISSION_V2_MESSAGE_DELIVERY_COUNT = 'mission_v2_message_delivery_count',
   /** SendMessage or InterruptAgent time in the sender's process; labels as the count. */
   MISSION_V2_MESSAGE_DELIVERY_DURATION_MS = 'mission_v2_message_delivery_duration_ms',
+  /**
+   * One CreateTask, UpdateTask or DeleteTask (`toolName`) by `outcome`, with
+   * the written task's `status` (`other` for a value this version doesn't
+   * know); `taskId` is per-event only.
+   */
+  MISSION_V2_TASK_WRITE_COUNT = 'mission_v2_task_write_count',
+  /** Links of one `kind` on a task after a successful write; labels `toolName`, `kind`, `taskId`. */
+  MISSION_V2_TASK_LINK_COUNT = 'mission_v2_task_link_count',
 
   /** Factory App JSON-RPC authentication metrics used for SLO/alerting. */
   FACTORY_APP_JSONRPC_AUTHENTICATION_TOTAL_COUNT = 'factory_app_jsonrpc_authentication_total_count',
@@ -586,6 +808,14 @@ export enum Metric {
    * the episode's total connection lifetime.
    */
   FACTORY_APP_COMPUTER_CONNECT_SLI_TIME_TO_READY_MS = 'factory_app_computer_connect_sli_time_to_ready_ms',
+  /**
+   * One per user-visible computer connect intent, however many dials it took,
+   * labelled by outcome (success / failure / abandoned), final failureReason,
+   * and a bounded retryBucket. Per-provider client connect alerts read this.
+   */
+  FACTORY_APP_COMPUTER_CONNECT_INTENT_COUNT = 'factory_app_computer_connect_intent_count',
+  /** Connect intent open to close; for successes, time until the machine was Ready. */
+  FACTORY_APP_COMPUTER_CONNECT_INTENT_DURATION_MS = 'factory_app_computer_connect_intent_duration_ms',
 
   /** Session fork metrics */
   SESSION_FORK_COUNT = 'session_fork_count',
@@ -631,16 +861,19 @@ export enum Metric {
   HOOK_EXECUTION_COUNT = 'hook_execution_count',
 
   /**
-   * Nested Task delegation metrics. Content-free: labels carry only the
-   * admission outcome and a fixed rejection reason code, never Task content.
-   * The descendant histogram observes active per-root fanout at admission;
-   * latency histograms bound child initialization and cancellation.
+   * Task delegation latency histograms: child initialization and
+   * cancellation.
    */
-  TASK_INVOCATION_ADMISSION_COUNT = 'task_invocation_admission_count',
-  TASK_INVOCATION_ACTIVE_DESCENDANT_COUNT = 'task_invocation_active_descendant_count',
   TASK_INVOCATION_INIT_LATENCY_MS = 'task_invocation_init_latency_ms',
   TASK_INVOCATION_CANCELLATION_LATENCY_MS = 'task_invocation_cancellation_latency_ms',
-  TASK_SUBAGENT_ACTIVE_PROCESS_COUNT = 'task_subagent_active_process_count',
+
+  /**
+   * Live daemon sessions (root and Task subagent) observed at each session
+   * start, labeled with the start `kind` and whether it was `admitted` or
+   * `rejected` against the `max_daemon_sessions` ceiling, which Task
+   * subagents stop short of.
+   */
+  DAEMON_SESSION_ADMISSION_LIVE_COUNT = 'daemon_session_admission_live_count',
 
   /** Daemon metrics - WebSocket lifecycle events (not request-scoped, kept as counters) */
   DAEMON_WS_CONNECTION_COUNT = 'daemon_ws_connection_count',
@@ -648,6 +881,15 @@ export enum Metric {
 
   /** Daemon metrics - Terminal lifecycle events (not request-scoped, kept as counter) */
   DAEMON_TERMINAL_ABNORMAL_EXIT_COUNT = 'daemon_terminal_abnormal_exit_count',
+
+  // Attention events that left the daemon without reaching the backend
+  // (labels `reason`: evicted | superseded | burst, `type`: request kind).
+  // The fleet's eviction volume was only visible as log lines before.
+  DAEMON_ATTENTION_EVENT_DROPPED_COUNT = 'daemon_attention_event_dropped_count',
+  // Attention events the backend answered for, by what it said (labels
+  // `outcome`: accepted | duplicate | rejected, `kind`: event kind, `type`:
+  // request kind). The denominator for every drop above.
+  DAEMON_ATTENTION_PUBLISHED_COUNT = 'daemon_attention_published_count',
 
   /**
    * Daemon metrics - native sd_notify sends. Readiness now flows entirely
@@ -773,14 +1015,43 @@ export enum Metric {
   COMPUTER_PRE_SNAPSHOT_MEMORY_RECLAIM_COUNT = 'computer_pre_snapshot_memory_reclaim_count',
   COMPUTER_PRE_SNAPSHOT_MEMORY_RECLAIM_LATENCY = 'computer_pre_snapshot_memory_reclaim_latency',
 
+  /** An Agent Hub read's session-owner key that outlived the read until its expiry. Tagged with `orgId`. */
+  AGENT_HUB_OWNER_KEY_DELETE_FAILURE_COUNT = 'agent_hub_owner_key_delete_failure_count',
+
   /** Computer lifecycle metrics */
   COMPUTER_LIFECYCLE_EVENT_COUNT = 'computer_lifecycle_event_count',
+  /** A computer record written on any host and creation path, by its size, where the size came from, and what it was created from. */
+  COMPUTER_CREATED_COUNT = 'computer_created_count',
+  /** A computer size that could not be used: a launch choice rejected, or a default skipped. */
+  COMPUTER_SIZE_REFUSED_COUNT = 'computer_size_refused_count',
+  /** An OpenCompute operation needs attention: a failed or rejected rollback, or a protocol violation. */
+  OPENCOMPUTE_OPERATION_ALERT_COUNT = 'opencompute_operation_alert_count',
   COMPUTER_UPTIME_MS = 'computer_uptime_ms',
   COMPUTER_UPTIME_RECONCILIATION_COUNT = 'computer_uptime_reconciliation_count',
   COMPUTER_UPTIME_RECONCILIATION_DISCREPANCY_COUNT = 'computer_uptime_reconciliation_discrepancy_count',
+  /** An org-day's recorded uptime by `kind` (total, free, unbilled), from the daily reconcile. */
+  COMPUTER_UPTIME_DAILY_MS = 'computer_uptime_daily_ms',
+  /** An org-day whose free/total uptime split broke a guarantee, by reason. */
+  FREE_COMPUTE_SPLIT_MISMATCH_COUNT = 'free_compute_split_mismatch_count',
   COMPUTER_OVERAGE_ENFORCEMENT_LEAK_COUNT = 'computer_overage_enforcement_leak_count',
   /** Free cloud hours drawn from a person's monthly ledger. */
   FREE_COMPUTE_CONSUMED_MS = 'free_compute_consumed_ms',
+  /** An org admitted to free compute for the first time. */
+  FREE_COMPUTE_GRANT_COUNT = 'free_compute_grant_count',
+  /** A person's month of free hours granted, by plan and identity kinds. */
+  FREE_COMPUTE_GRANTED_COUNT = 'free_compute_granted_count',
+  /** A granted month for a person who had free hours in an earlier month. */
+  FREE_COMPUTE_RETURNED_AFTER_RESET_COUNT = 'free_compute_returned_after_reset_count',
+  /** A free compute guardrail matched, by reason and whether it blocked. */
+  FREE_COMPUTE_GUARDRAIL_COUNT = 'free_compute_guardrail_count',
+  /** A support override of the free compute guardrails, by action. */
+  FREE_COMPUTE_OVERRIDE_COUNT = 'free_compute_override_count',
+  /** A free compute ledger used more than it granted; a ledger bug. */
+  FREE_COMPUTE_LEDGER_OVERDRAWN_COUNT = 'free_compute_ledger_overdrawn_count',
+  /** A disposable email domain list refresh, by outcome and rejection reason. */
+  FREE_COMPUTE_DISPOSABLE_LIST_REFRESH_COUNT = 'free_compute_disposable_list_refresh_count',
+  /** A `free_compute_policy` number was above its maximum and clamped. */
+  FREE_COMPUTE_POLICY_CLAMPED_COUNT = 'free_compute_policy_clamped_count',
   /** A dynamic config read fell back to its schema defaults. */
   DYNAMIC_CONFIG_FALLBACK_COUNT = 'dynamic_config_fallback_count',
 
@@ -790,6 +1061,8 @@ export enum Metric {
   E2B_COMPUTER_DELETED_USAGE_COUNT = 'e2b_computer_deleted_usage_count',
   E2B_COMPUTER_NOT_FOUND_USAGE_COUNT = 'e2b_computer_not_found_usage_count',
   E2B_WEBHOOK_INVALID_PAYLOAD_COUNT = 'e2b_webhook_invalid_payload_count',
+  /** A verified Prem E2B webhook that Global can never apply, by `reason`. */
+  E2B_PREM_WEBHOOK_DROPPED_COUNT = 'e2b_prem_webhook_dropped_count',
 
   /** Execution template build lifecycle and refresh-cron state metrics. */
   TEMPLATE_BUILD_EVENT_COUNT = 'template_build_event_count',
@@ -815,9 +1088,6 @@ export enum Metric {
   LOCAL_SIGNALS_CLASSIFY_SKIPPED_COUNT = 'local_signals_classify_skipped_count',
   LOCAL_SIGNALS_CLASSIFY_FALLBACK_COUNT = 'local_signals_classify_fallback_count',
   LOCAL_SIGNALS_CLASSIFY_LATENCY_MS = 'local_signals_classify_latency_ms',
-  LOCAL_SIGNALS_CALL_TYPE_DOWNGRADE_COUNT = 'local_signals_call_type_downgrade_count',
-  LOCAL_SIGNALS_SESSION_END_WAIT_COUNT = 'local_signals_session_end_wait_count',
-  LOCAL_SIGNALS_SESSION_END_WAIT_MS = 'local_signals_session_end_wait_ms',
   SIGNALS_SPEND_CAP_HIT_COUNT = 'signals_spend_cap_hit_count',
   SIGNALS_SPEND_CHECK_FAILURE_COUNT = 'signals_spend_check_failure_count',
 
@@ -915,16 +1185,12 @@ export enum Metric {
   // never travels there) and is excluded from that expectation.
   AUTOMATION_RUN_ALERTS_ORPHAN_SUPPRESSED = 'automation_run_alerts_orphan_suppressed',
   // Platform auto-paused an automation. Label `reason: computer_deleted |
-  // computer_over_capacity | consecutive_failures |
+  // computer_over_capacity | consecutive_failures | invalid_payload_regex |
   // managed_computers_disabled | owner_inactive | org_deactivated |
-  // computer_disk_full | missed_runs | workstream_inactive` mirrors
+  // computer_disk_full | missed_runs | workstream_inactive |
+  // workstream_archived | target_session_unavailable` mirrors
   // AutomationPausedReason.
   AUTOMATION_AUTO_PAUSED = 'automation_auto_paused',
-  // A Software Factory workstream became active but some linked automations
-  // it should resume stayed paused. Value is the number of automations, or of
-  // workstreams when a whole sweep failed or timed out before it could count
-  // them. Label `reason: resume_failed | deadline_exceeded | sweep_failed`.
-  AUTOMATION_WORKSTREAM_RESUME_MISSED = 'automation_workstream_resume_missed',
   // One automation record write of an organization whose authority is Prem,
   // labeled `operation` (`<record>.<verb>`, one of `PremWriteOperation` in
   // `apps/backend/src/services/automation/enums.ts`), `outcome` (one of
@@ -941,16 +1207,16 @@ export enum Metric {
   // here per operation, before the 503s each caller turns them into are
   // traced back one log line at a time.
   AUTOMATION_PREM_READ_COUNT = 'automation_prem_read_count',
-  // One automation claim taken by a Global dispatcher, scheduler loop,
-  // watchdog or the sync route, labeled `claim` (one of `AutomationClaimKind`
-  // in `apps/backend/src/services/automation/enums.ts`: the scheduled slot,
-  // chain fan-out, run-target reservation and release, folder claim, release
-  // and re-point), `store` (`firestore | prem`, the organization's automation
-  // authority at the time of the claim), `outcome` (`won | lost | failed`;
-  // a release is `won` when it completed) and `orgId`. The claims follow the
-  // organization's authority with no copy between the stores, so an
-  // organization's cutover shows here as its claims moving from one `store`
-  // to the other, and a store that starts refusing them shows as `failed`.
+  // One automation claim taken by a Global scheduler loop, watchdog or the
+  // sync route, labeled `claim` (one of `AutomationClaimKind` in
+  // `apps/backend/src/services/automation/enums.ts`: the scheduled slot,
+  // folder claim, release and re-point), `store` (`firestore | prem`, the
+  // organization's automation authority at the time of the claim), `outcome`
+  // (`won | lost | failed`; a release is `won` when it completed) and
+  // `orgId`. The claims follow the organization's authority with no copy
+  // between the stores, so an organization's cutover shows here as its
+  // claims moving from one `store` to the other, and a store that starts
+  // refusing them shows as `failed`.
   AUTOMATION_CLAIM_COUNT = 'automation_claim_count',
   // After a scheduled dispatch resumed a managed computer, whether its daemon
   // registered with the relay on its own (`outcome: not_needed`), only after
@@ -1002,6 +1268,30 @@ export enum Metric {
   // INBOX_EMAIL_ITEM outcomes is how much of what is planned is still
   // wanted by the time it is due.
   INBOX_EMAIL_PLANNED = 'inbox_email_planned',
+  // Frontend inbox funnel, seen → opened → acted, one counter per event
+  // family. Every label reuses an existing key, with bounded values only:
+  // `context` = filter mode, `surface` = the layout variant (page view) or
+  // row|reader|shortcut|toolbar|link|bell (action, CTA); `source` = the filter
+  // left (filter change) or the item's source domain; `triggerSource` =
+  // selection|deep_link|fallback; `action` = item action or CTA id; `kind`
+  // = snooze preset, notification kind, or email campaign; `type` =
+  // item|list (email landing); `statusCode` (counts refused). Never an
+  // item's title or any free text.
+  INBOX_PAGE_VIEW = 'inbox_page_view',
+  INBOX_FILTER_CHANGE = 'inbox_filter_change',
+  INBOX_ITEM_OPEN = 'inbox_item_open',
+  INBOX_ITEM_ACTION = 'inbox_item_action',
+  INBOX_CTA_CLICK = 'inbox_cta_click',
+  INBOX_NOTIFICATION_SHOWN = 'inbox_notification_shown',
+  INBOX_NOTIFICATION_CLICK = 'inbox_notification_click',
+  INBOX_EMAIL_LANDING = 'inbox_email_landing',
+  // The counts poll was refused (label `statusCode`); the poll stops until
+  // the window regains focus or the organization changes.
+  INBOX_COUNTS_FORBIDDEN = 'inbox_counts_forbidden',
+  // How Prem answered one inbox authorization (label `outcome`: hit, inflight,
+  // miss, stale, negative). Misses are the hosted inbox.access round-trips
+  // that remain; stale answers are the ones Global could not give.
+  PREM_INBOX_ACCESS_CACHE_COUNT = 'prem_inbox_access_cache_count',
   // A best-effort nextExpectedRunAt/watchdogDueAt write was dropped (label
   // `operation`). The sweep trusts the stamp, so sustained non-zero values
   // here are what would make it convict a healthy automation.
@@ -1049,6 +1339,9 @@ export enum Metric {
   // next poll. Emitted instead of AUTOMATION_RUN_FAILED so "couldn't dispatch"
   // is not conflated with "agent ran and failed", and never persisted as a run
   // record (it would otherwise re-fire every poll and skew success rates).
+  // The backend run workflow also emits it, with `reason:
+  // before_run_script_skipped`, for a run whose before-run script found
+  // nothing to do: no session ran and no run record is written.
   AUTOMATION_RUN_SKIPPED = 'automation_run_skipped',
   // A run-record write failed and was swallowed by `safeRecordRun` (run
   // bookkeeping must never break a dispatch path). Every increment is an
@@ -1082,6 +1375,32 @@ export enum Metric {
   WEB_EFFECTIVENESS_FILTER_CHANGE_COUNT = 'web_effectiveness_filter_change_count',
   WEB_EFFECTIVENESS_DRILLDOWN_COUNT = 'web_effectiveness_drilldown_count',
   WEB_EFFECTIVENESS_CALLOUT_IMPRESSION_COUNT = 'web_effectiveness_callout_impression_count',
+  /**
+   * Invalid-draft interaction proxy, not a demand census, unique users, or
+   * API 429s. On capped pages, CUSTOM_OPEN counts explicit custom openings;
+   * CAP_HIT counts at most one delivered over-cap draft change per opening.
+   * Legitimate navigation and transient year edits may count; native-blocked
+   * picks without a change event are missed. AT_CAP counts valid applications
+   * at exactly the inclusive cap. Fixed `surface` names the page; AT_CAP's
+   * `source` is `preset` or `custom`.
+   */
+  WEB_ANALYTICS_DATE_RANGE_CUSTOM_OPEN_COUNT = 'web_analytics_date_range_custom_open_count',
+  WEB_ANALYTICS_DATE_RANGE_CAP_HIT_COUNT = 'web_analytics_date_range_cap_hit_count',
+  WEB_ANALYTICS_DATE_RANGE_AT_CAP_COUNT = 'web_analytics_date_range_at_cap_count',
+  /**
+   * Uptake of the gated hand-off to a Droid session that exports usage
+   * beyond the dashboard's range cap; `surface` names the page. EXPORT
+   * EXPOSURE counts every Export menu opening on the Credits usage explorer
+   * in both gate arms, labeled `gate` (`on` or `off`), so a later
+   * experiment has a control baseline from day one. EXPORT IMPRESSION counts
+   * the openings that showed the entry, EXPORT CLICK counts picks of it, and
+   * FOOTER CLICK counts the "Analytics API" link in the custom range
+   * picker's footer.
+   */
+  WEB_ANALYTICS_LONGER_RANGE_EXPORT_EXPOSURE_COUNT = 'web_analytics_longer_range_export_exposure_count',
+  WEB_ANALYTICS_LONGER_RANGE_EXPORT_IMPRESSION_COUNT = 'web_analytics_longer_range_export_impression_count',
+  WEB_ANALYTICS_LONGER_RANGE_EXPORT_CLICK_COUNT = 'web_analytics_longer_range_export_click_count',
+  WEB_ANALYTICS_LONGER_RANGE_FOOTER_CLICK_COUNT = 'web_analytics_longer_range_footer_click_count',
   FRONTEND_PRIMARY_NAVIGATION_CLICK_COUNT = 'frontend_primary_navigation_click_count',
   WEB_MODEL_CHANGE_COUNT = 'web_model_change_count',
   WEB_AUTONOMY_LEVEL_CHANGE_COUNT = 'web_autonomy_level_change_count',
@@ -1089,12 +1408,83 @@ export enum Metric {
   FRONTEND_SESSION_DESIGN_MODE_ACTION_COUNT = 'frontend_session_design_mode_action_count',
   FRONTEND_NEW_SESSION_TARGET_ACTION_COUNT = 'frontend_new_session_target_action_count',
   FRONTEND_SESSION_PANEL_ACTION_COUNT = 'frontend_session_panel_action_count',
+  /** Content-free composer actions, grouped by context and interaction source. */
+  FRONTEND_SESSION_COMPOSER_ACTION_COUNT = 'frontend_session_composer_action_count',
+  /** App-level actions by `action` (GlobalShortcutId, unbound app action, or KeyboardNavigationAction) and `triggerSource` (shortcut, command, menu_bar, ...). */
+  FRONTEND_SESSION_SHORTCUT_ACTION_COUNT = 'frontend_session_shortcut_action_count',
   FRONTEND_SESSION_SIDEBAR_ACTION_COUNT = 'frontend_session_sidebar_action_count',
+  /** Sidebar customize-menu picks by `action` (the control, such as group_by) and `kind` (the option, such as project). */
+  FRONTEND_SESSION_SIDEBAR_MENU_PICK_COUNT = 'frontend_session_sidebar_menu_pick_count',
+  /** Transcript file links whose lookup opened nothing, from a click or a link menu action, by `reason` and link `kind`. */
+  FRONTEND_SESSION_FILE_LINK_NOOP_COUNT = 'frontend_session_file_link_noop_count',
   FRONTEND_SESSION_CREATE_OUTCOME_COUNT = 'frontend_session_create_outcome_count',
   FRONTEND_SESSION_OPEN_OUTCOME_COUNT = 'frontend_session_open_outcome_count',
-  /** Saved Software Factory Draft launches by `outcome`: started, failed, or stalled. */
-  FRONTEND_SOFTWARE_FACTORY_CREATION_LAUNCH_COUNT = 'frontend_software_factory_creation_launch_count',
   FRONTEND_SESSION_READY_DURATION_MS = 'frontend_session_ready_duration_ms',
+  /**
+   * Switches between a pull request review's views by destination `surface`
+   * (`PullRequestWorkspaceView`: summary is the Conversation tab, diff is
+   * Files changed), `triggerSource` (`tab`, or `line_link` for a comment's or
+   * walkthrough citation's link that opens the view showing its line), and
+   * `context`, the host showing the review (`PullRequestWorkspaceHost`). A
+   * line Walkthrough cannot show falls back to Files changed uncounted.
+   */
+  FRONTEND_PULL_REQUEST_VIEW_CHANGE_COUNT = 'frontend_pull_request_view_change_count',
+  /**
+   * The offer a pull request's Walkthrough or Validation tab shows for an
+   * automation it lacks, and the steps that follow it, by `kind`
+   * (`PullRequestAutomationKind`) and `action`
+   * (`PullRequestAutomationUpsellAction`). The tab counts `shown` each
+   * time its band shows, `set_up` per click, and `try_it_out`, or
+   * `try_again` after a try that wrote nothing, with `surface` (`upsell`
+   * for the band, `status` for the automation's status, or `written_note`
+   * over a walkthrough a try wrote) and `context`, the host showing the
+   * review (`PullRequestWorkspaceHost`). The create page a Set up opens
+   * counts `created`, `create_failed`, or `setup_session_started` for
+   * QA's setup session.
+   */
+  FRONTEND_PULL_REQUEST_AUTOMATION_UPSELL_ACTION_COUNT = 'frontend_pull_request_automation_upsell_action_count',
+  /**
+   * Each showing of a pull request's review once its diff settles, by
+   * `outcome` (`PullRequestLoadOutcome`), `reason` (why the diff or, for
+   * `metadata`, the metadata read could not serve it), and `context`
+   * (`PullRequestWorkspaceHost`).
+   */
+  FRONTEND_PULL_REQUEST_LOAD_COUNT = 'frontend_pull_request_load_count',
+  /**
+   * Pull request writes from any surface, by `action`
+   * (`PullRequestWriteAction`), `type` (the review event, merge method,
+   * comment mode, conversation comment action, state action, auto-merge
+   * change, or kind of comment reacted to), and `outcome`
+   * (`ok`, `refused` with the provider's `reason`, or `error`).
+   */
+  FRONTEND_PULL_REQUEST_ACTION_COUNT = 'frontend_pull_request_action_count',
+  /**
+   * Code Review page usage. VISIBLE DURATION samples the visible time of
+   * each showing of the page's list or of one pull request's review
+   * (`surface`: `CodeReviewSurface`), capped at 30 minutes; showings under
+   * 250ms are not sampled. INBOX STATE counts what the list settles on each
+   * time it shows or changes, by `status` (`CodeReviewInboxStatus`), `type`
+   * (`CodeReviewInboxList`), and `providerType`. PULL REQUEST OPEN counts
+   * pull requests opened from the list by `source` (`CodeReviewOpenSource`).
+   * SETUP ACTION counts the code host setup shown in the list's place, by
+   * `action` (`CodeReviewSetupAction`) and `providerType`. CHAT PANEL ACTION
+   * counts a pull request's chat moving into the side panel (`open`) or out
+   * of it (`close`), by `action` (`CodeReviewChatPanelAction`) and
+   * `triggerSource` (`CodeReviewChatPanelTrigger`); a request that leaves
+   * the panel as it was is not counted. DETAILS RETRY counts each retry of
+   * a list's rows whose details failed to load, by `outcome`
+   * (`CodeReviewDetailsRetryOutcome`). DETAILS READ FAILURE counts the list
+   * rows whose details a read failed to read, by `outcome`
+   * (`CodeReviewDetailsReadFailure`) and `triggerSource` (`CodeReviewDetailsRead`),
+   * whether or not the user retries them.
+   */
+  FRONTEND_CODE_REVIEW_VISIBLE_DURATION_MS = 'frontend_code_review_visible_duration_ms',
+  FRONTEND_CODE_REVIEW_INBOX_STATE_COUNT = 'frontend_code_review_inbox_state_count',
+  FRONTEND_CODE_REVIEW_PULL_REQUEST_OPEN_COUNT = 'frontend_code_review_pull_request_open_count',
+  FRONTEND_CODE_REVIEW_SETUP_ACTION_COUNT = 'frontend_code_review_setup_action_count',
+  FRONTEND_CODE_REVIEW_CHAT_PANEL_ACTION_COUNT = 'frontend_code_review_chat_panel_action_count',
+  FRONTEND_CODE_REVIEW_DETAILS_RETRY_COUNT = 'frontend_code_review_details_retry_count',
+  FRONTEND_CODE_REVIEW_DETAILS_READ_FAILURE_COUNT = 'frontend_code_review_details_read_failure_count',
   /** New Mission dialog funnel by `action`: opened, submitted, started, failed, closed. */
   FRONTEND_MISSION_V2_START_COUNT = 'frontend_mission_v2_start_count',
   /** New Mission Start to orchestrator ready, or to failure, by `outcome`. */
@@ -1125,6 +1515,25 @@ export enum Metric {
    * `phase` (`periodic` or the exiting role); see docs/cli-observability.md.
    */
   DESKTOP_MEMORY_MB = 'desktop_memory_mb',
+  /**
+   * Desktop process CPU over the sample window as a percentage of one core,
+   * by `type` (process role or `total`); taken with `desktop_memory_mb`.
+   * This and the renderer metrics below also carry the app window's
+   * `openedSessionsBucket` and `visibleSessionsBucket`.
+   */
+  DESKTOP_PROCESS_CPU_PERCENT = 'desktop_process_cpu_percent',
+  /**
+   * Share of the sample window the app window's renderer main thread spent
+   * in one `phase`: a browser bucket (`task`, `script`, `recalc_style`,
+   * `layout`, `task_other`, `v8_compile`), a page `MainThreadPhase`, the
+   * `uncovered_script` remainder, or `recorder_overhead`. The remainder is a
+   * magnitude; `direction` carries its sign for nonnegative OTel histograms.
+   */
+  DESKTOP_RENDERER_MAIN_THREAD_PERCENT = 'desktop_renderer_main_thread_percent',
+  /** Long Animation Frames API summary for the app window per sample window, by `type` (`duration_total`, `blocking_total`). */
+  DESKTOP_RENDERER_LONG_ANIMATION_FRAME_MS = 'desktop_renderer_long_animation_frame_ms',
+  /** Long animation frames (50 ms or more) the app window produced per sample window. */
+  DESKTOP_RENDERER_LONG_ANIMATION_FRAME_COUNT = 'desktop_renderer_long_animation_frame_count',
   /** GPU, utility, and other child process exits other than `clean-exit`, by `type`. */
   DESKTOP_CHILD_PROCESS_GONE_COUNT = 'desktop_child_process_gone_count',
   DESKTOP_UPDATE_DOWNLOADED_COUNT = 'desktop_update_downloaded_count',
@@ -1183,6 +1592,8 @@ export enum Metric {
   RELAY_REGISTRY_LEASE_CLAIM_COUNT = 'relay_registry_lease_claim_count',
   RELAY_REGISTRY_LEASE_LOST_COUNT = 'relay_registry_lease_lost_count',
   RELAY_REGISTRY_ROUTE_COUNT = 'relay_registry_route_count',
+  /** Auth closed with ServiceUnavailable because the Factory API returned 5xx, timed out, or failed the fetch (network error or refused redirect), labelled by `operation` (`whoami` or `ownership`). */
+  RELAY_AUTH_UPSTREAM_UNAVAILABLE_COUNT = 'relay_auth_upstream_unavailable_count',
 
   /** Compute-gateway service metrics. All emissions centralized in apps/compute-gateway/src/metrics/GatewayMetrics.ts. */
   COMPUTE_GATEWAY_HEARTBEAT_COUNT = 'compute_gateway_heartbeat_count',
@@ -1191,6 +1602,7 @@ export enum Metric {
   COMPUTE_GATEWAY_RPC_RESULT_COUNT = 'compute_gateway_rpc_result_count',
   COMPUTE_GATEWAY_REGISTRATION_ACCEPTED_COUNT = 'compute_gateway_registration_accepted_count',
   COMPUTE_GATEWAY_REGISTRATION_REJECTED_COUNT = 'compute_gateway_registration_rejected_count',
+  COMPUTE_GATEWAY_WRONG_REGION_COUNT = 'compute_gateway_wrong_region_count',
   COMPUTE_GATEWAY_ACTIVE_REGISTRATIONS_GAUGE = 'compute_gateway_active_registrations_gauge',
 
   /**
@@ -1207,4 +1619,11 @@ export enum Metric {
    * added tools apply).
    */
   LATE_TOOL_CATALOG_FOLLOW_UP_COUNT = 'late_tool_catalog_follow_up_count',
+}
+
+/** A terminal Script run's `priorMutations` and `undefinedOutputs` count, bucketed. */
+export enum ScriptCountBucket {
+  Zero = '0',
+  One = '1',
+  TwoPlus = '2_plus',
 }

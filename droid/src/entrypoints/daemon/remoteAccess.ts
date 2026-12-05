@@ -4,10 +4,17 @@ import { z } from 'zod';
 
 import { ManagedSettingsResponse } from '@factory/common/settings';
 import { logWarn } from '@factory/logging';
-import { isFetchError, MetaError } from '@factory/logging/errors';
 import {
+  AuthenticationError,
+  isFetchError,
+  MetaError,
+} from '@factory/logging/errors';
+import {
+  assertCustomerPremRelayUrl,
   getActiveOrganizationId,
   getAuthedUser,
+  getCredentialAvailability,
+  getCustomerPremAuthCredential,
   getCustomerPremOrigin,
   getFreshTokenWithSourceOrThrowTransient,
   TokenSourceType,
@@ -16,6 +23,7 @@ import {
   ComputerRegistrationReconcileStatus,
   hasComputerRegistration,
   reconcileComputerRegistration,
+  resolveByomRemoteUserUpdate,
   type RegisteredHostIdentity,
 } from '@factory/runtime/computer';
 import {
@@ -23,6 +31,7 @@ import {
   getHostIdentityAuthContext,
 } from '@factory/runtime/host';
 import { getManagedSettings } from '@factory/runtime/settings';
+import { CredentialAvailability } from '@factory/utils/api';
 import {
   isByomProvider,
   normalizeComputerName,
@@ -33,6 +42,7 @@ import {
   getComputerById,
   registerByomComputer,
   repairComputerHostId,
+  updateComputerRemoteUser,
 } from '@/api/computer';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n';
@@ -85,6 +95,10 @@ function getDisplayableErrorMessage(error: unknown): string | undefined {
   }
 }
 
+function getRelayAuthCredentialRequiredMessage(): string {
+  return getI18n().t('commands:daemon.relayAuthCredentialRequired');
+}
+
 /**
  * If the org admin has set `managedSettings.byomComputersEnabled = false`,
  * refuse to start remote access.
@@ -93,6 +107,14 @@ export async function assertByomComputersAdminEnabled(): Promise<void> {
   // Fail closed: any error from getManagedSettings propagates as-is and
   // aborts remote-access startup, so a transient failure can't be used
   // to bypass an admin policy that explicitly disables BYOM computers.
+  // With no credential at all the read could only be refused, so it fails
+  // the same way unsent.
+  if (
+    (await getCredentialAvailability(getRuntimeAuthConfig())) ===
+    CredentialAvailability.Absent
+  ) {
+    throw new AuthenticationError(getRelayAuthCredentialRequiredMessage());
+  }
   const body: ManagedSettingsResponse = await getManagedSettings();
 
   if (body.success === true && body.settings?.byomComputersEnabled === false) {
@@ -100,10 +122,6 @@ export async function assertByomComputersAdminEnabled(): Promise<void> {
       getI18n().t('commands:daemon.remoteAccessAdminDisabled')
     );
   }
-}
-
-function getRelayAuthCredentialRequiredMessage(): string {
-  return getI18n().t('commands:daemon.relayAuthCredentialRequired');
 }
 
 function getRelayConfigResolutionFailedMessage(): string {
@@ -154,8 +172,21 @@ interface EnsuredRegisteredHostIdentity {
 export async function ensureRegisteredHostIdentityForRemoteAccess({
   getHostIdentity,
 }: EnsureRegisteredHostIdentityForRemoteAccessParams): Promise<EnsuredRegisteredHostIdentity> {
-  const hostIdentity = await getHostIdentity();
+  const startupHostIdentity = await getHostIdentity();
   const initialAuthContext = await getHostAuthContext();
+  const customerPrem = !!getCustomerPremOrigin(getRuntimeAuthConfig());
+  // Customer startup resolves the host identity without auth, so it cannot
+  // carry the provisioned registration that only an auth context unlocks.
+  const hostIdentity =
+    initialAuthContext &&
+    !hasComputerRegistration(startupHostIdentity) &&
+    customerPrem
+      ? await getHostIdentityService().getHostIdentity(initialAuthContext)
+      : startupHostIdentity;
+  // The customer provisioner binds the host; the daemon never repairs it.
+  const customerHostBindingRequired = new MetaError(
+    'This computer is not bound to its host on the selected customer deployment. Reprovision it.'
+  );
 
   if (initialAuthContext) {
     const reconciliation = await reconcileComputerRegistration({
@@ -163,10 +194,17 @@ export async function ensureRegisteredHostIdentityForRemoteAccess({
       hostIdentity,
       backend: {
         getComputerById,
-        repairComputerHostId,
+        repairComputerHostId: customerPrem
+          ? () => Promise.reject(customerHostBindingRequired)
+          : repairComputerHostId,
       },
+      // A provisioned customer registration is never cleared locally.
+      clearStaleRegistration: !customerPrem,
     });
     if (reconciliation.status === ComputerRegistrationReconcileStatus.Error) {
+      if (reconciliation.error === customerHostBindingRequired) {
+        throw customerHostBindingRequired;
+      }
       const displayableMessage = getDisplayableErrorMessage(
         reconciliation.error
       );
@@ -184,8 +222,12 @@ export async function ensureRegisteredHostIdentityForRemoteAccess({
       reconciliation.status === ComputerRegistrationReconcileStatus.Registered
     ) {
       // The org BYOM admin policy governs user-registered machines only;
-      // Factory-managed computers are provisioned by the backend.
-      if (isByomProvider(reconciliation.computer.providerType)) {
+      // Factory-managed computers are provisioned by the backend. A customer
+      // daemon refuses any non-OpenCompute computer after this read.
+      if (
+        !customerPrem &&
+        isByomProvider(reconciliation.computer.providerType)
+      ) {
         await assertByomComputersAdminEnabled();
       }
       return {
@@ -194,7 +236,7 @@ export async function ensureRegisteredHostIdentityForRemoteAccess({
       };
     }
     // Missing/NotRegistered: fall through to interactive registration.
-  } else if (hasComputerRegistration(hostIdentity)) {
+  } else if (!customerPrem && hasComputerRegistration(hostIdentity)) {
     // No org-scoped auth context (getAuthedUser returned no orgId), but the
     // machine is already registered and may still hold a valid relay
     // credential (e.g. a baked-in FACTORY_API_KEY). Fetch the backend computer
@@ -210,6 +252,13 @@ export async function ensureRegisteredHostIdentityForRemoteAccess({
       return { hostIdentity, computer };
     }
     // Computer no longer resolvable: fall through to interactive registration.
+  }
+
+  // Customer computers are provisioned, never registered here as BYOM.
+  if (customerPrem) {
+    throw new MetaError(
+      'This computer has no provisioned registration for the selected customer deployment and its owner. Reprovision it.'
+    );
   }
 
   // Not registered (or unresolved): fall through to interactive registration,
@@ -266,12 +315,12 @@ export async function resolveRelayConfig(
       return null;
     }
 
+    const relayUrl = computer.relayAgentUrl;
     const resolveFreshCredential = async (): Promise<AuthCredential | null> => {
       const config = getRuntimeAuthConfig();
       if (getCustomerPremOrigin(config)) {
-        throw new MetaError(
-          'Remote Control is unavailable on customer deployments.'
-        );
+        await assertCustomerPremRelayUrl(relayUrl, config);
+        return await getCustomerPremAuthCredential(config);
       }
       // A configured FACTORY_API_KEY always takes priority over WorkOS, so the
       // baked-in machine key can't be shadowed by a stored WorkOS session that
@@ -309,6 +358,27 @@ export async function resolveRelayConfig(
         computerId: computerRegistration.computerId,
       });
     }
+
+    if (!getCustomerPremOrigin(getRuntimeAuthConfig())) {
+      const remoteUser = resolveByomRemoteUserUpdate(computer);
+      if (remoteUser) {
+        try {
+          await updateComputerRemoteUser({
+            computerId: computerRegistration.computerId,
+            remoteUser,
+          });
+        } catch (error) {
+          logWarn(
+            'Failed to sync remoteUser on computer while resolving relay config',
+            {
+              computerId: computerRegistration.computerId,
+              cause: error,
+            }
+          );
+        }
+      }
+    }
+
     let initialCredential: AuthCredential | undefined = startupCredential;
     const resolveCredential = async (): Promise<AuthCredential | null> => {
       if (initialCredential) {
@@ -320,7 +390,7 @@ export async function resolveRelayConfig(
     };
 
     return {
-      relayUrl: computer.relayAgentUrl,
+      relayUrl,
       computerId: computerRegistration.computerId,
       computerName: computer.name,
       resolveCredential,

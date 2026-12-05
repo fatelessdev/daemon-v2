@@ -1,4 +1,8 @@
-import { DaemonDroidMethod } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  DaemonDroidMethod,
+  DaemonListListeningPortsRequestSchema,
+  DaemonReportSessionPresenceNotificationSchema,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   type JsonRpcMessage,
   JsonRpcBaseNotificationSchema,
@@ -10,7 +14,7 @@ import {
   type JsonRpcBaseResponse,
   type JsonRpcProtocolVersionMismatchErrorData,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { logWarn } from '@factory/logging';
+import { logWarn, logWarnOnce } from '@factory/logging';
 import { countJsonArrayElements } from '@factory/utils/json';
 import { getClientMessageWindow } from '@factory/utils/messages';
 import { inspectJsonRpcEnvelope } from '@factory/utils/protocol';
@@ -29,7 +33,10 @@ function hasMessageList(
 
 function describeMessageWindow(method: string | undefined, result: unknown) {
   if (typeof result !== 'object' || result === null) return undefined;
-  if (method === DaemonDroidMethod.LOAD_SESSION) {
+  if (
+    method === DaemonDroidMethod.LOAD_SESSION ||
+    method === DaemonDroidMethod.INITIALIZE_SESSION
+  ) {
     if (
       !('session' in result) ||
       typeof result.session !== 'object' ||
@@ -242,4 +249,37 @@ export function createInternalErrorResponse(id: string) {
       message: 'Internal error',
     },
   };
+}
+
+/** What an open client sends on a timer, whether or not anyone is there. */
+const ACTIVITY_NEUTRAL_MESSAGE_SCHEMAS = [
+  DaemonReportSessionPresenceNotificationSchema,
+  DaemonListListeningPortsRequestSchema,
+];
+
+/**
+ * Whether a decoded client message should not count as activity that keeps
+ * the daemon or its computer awake. A focused tab reports viewing every few
+ * seconds for as long as it stays open, and an open session asks what is
+ * listening as often, so neither may renew the idle clock the heartbeat
+ * reports to the backend; everything else does.
+ */
+export function isActivityNeutralClientMessage(message: string): boolean {
+  const named = ACTIVITY_NEUTRAL_MESSAGE_SCHEMAS.filter((schema) =>
+    message.includes(schema.shape.method.value)
+  );
+  if (named.length === 0) return false;
+  try {
+    const parsed: unknown = JSON.parse(message);
+    return named.some((schema) => schema.safeParse(parsed).success);
+  } catch (error) {
+    // Once only: this runs before authentication, and parseEnvelope reports
+    // each malformed message anyway.
+    logWarnOnce(
+      'activity-neutral-malformed-message',
+      '[Daemon] Malformed activity-neutral client message',
+      { cause: error }
+    );
+    return false;
+  }
 }

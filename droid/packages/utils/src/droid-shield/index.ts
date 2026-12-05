@@ -15,7 +15,6 @@ const SHIELD_MODEL_ID_SET: ReadonlySet<string> = new Set(
 );
 
 export { SHIELD_MODEL_REGISTRY } from './constants';
-export type { ShieldLLMModel, ShieldModelConfig } from './types';
 
 /**
  * Whether `modelId` is one of the internal Droid Shield classifiers. Check it

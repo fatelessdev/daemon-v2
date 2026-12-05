@@ -8,7 +8,7 @@ import type {
   ResolvedPermissionResponse,
   ToolConfirmationBatch,
 } from '@/agent/types';
-import { schedulePromptCachePromotion } from '@/services/promptCachePromotion';
+import { holdIdlePromptCachePrefix } from '@/services/promptCacheLifetime';
 import { withAgentWait } from '@/telemetry/agent/AgentTelemetry';
 import { AgentWaitKind } from '@/telemetry/agent/enums';
 
@@ -83,7 +83,7 @@ export class PermissionRequestHandler {
     let response: Awaited<ReturnType<PermissionTransport>>;
     try {
       if (context?.sessionId) {
-        schedulePromptCachePromotion(context.sessionId);
+        holdIdlePromptCachePrefix(context.sessionId);
       }
       response = await withAgentWait({
         sessionId: context?.sessionId,

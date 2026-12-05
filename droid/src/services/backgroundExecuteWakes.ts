@@ -1,3 +1,4 @@
+import { BACKGROUND_EXECUTE_COMPLETION_TURN_ID_PREFIX } from '@factory/common/session';
 import { MODEL_RESULT_BUDGET_BYTES } from '@factory/droid-core/tools/utils/constants';
 import { boundFile } from '@factory/droid-core/tools/utils/large-output';
 import {
@@ -11,16 +12,25 @@ import {
 
 import { getEnv } from '@/environment';
 import { canReadFilesOpenForWriting } from '@/perf-engine/procfs';
-import { BACKGROUND_EXECUTE_KEEP_ALIVE_MAX_MS } from '@/services/constants';
+import {
+  BACKGROUND_EXECUTE_EXIT_CLOSING,
+  BACKGROUND_EXECUTE_KEEP_ALIVE_MAX_MS,
+  BACKGROUND_EXECUTE_USER_STOP_CLOSING,
+} from '@/services/constants';
 import { deliverSessionTurn } from '@/services/daemon/sessionTurnDelivery';
 import type { SessionTurnDeliveryClient } from '@/services/daemon/types';
-import { OwedCompletionWakeState } from '@/services/enums';
+import {
+  OwedCompletionReminderCause,
+  OwedCompletionWakeState,
+} from '@/services/enums';
 import type {
   BackgroundExitStatus,
   OwedCompletionWake,
 } from '@/services/types';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
+
+import type { ClientRequestAttribution } from '@factory/droid-sdk-core/protocol/shared';
 
 /**
  * How long the session waits on a background Execute whose completion it
@@ -56,6 +66,16 @@ export function getBackgroundExecuteKeepAliveMaxMs(): number {
 }
 
 /**
+ * When a background Execute stops keeping its session awake: its keep-alive
+ * budget, measured from its start.
+ */
+export function getBackgroundExecuteKeepAliveDeadlineMs(
+  wake: Readonly<Pick<OwedCompletionWake, 'startedAtMs'>>
+): number {
+  return wake.startedAtMs + getBackgroundExecuteKeepAliveMaxMs();
+}
+
+/**
  * The stable id of the session turn that delivers a background Execute's
  * completion, so a redelivery after a restart is one turn and its session's
  * final turn end can withdraw it from the host's queue.
@@ -63,7 +83,7 @@ export function getBackgroundExecuteKeepAliveMaxMs(): number {
 export function buildBackgroundExecuteCompletionTurnId(
   toolUseId: string
 ): string {
-  return `execute-completion:${toolUseId}`;
+  return `${BACKGROUND_EXECUTE_COMPLETION_TURN_ID_PREFIX}${toolUseId}`;
 }
 
 const BACKGROUND_COMPLETION_DELIVERY_ATTEMPTS = 3;
@@ -120,8 +140,10 @@ export async function deliverBackgroundExecuteCompletion({
   asSystemReminder,
   admit,
   onAdmitted,
+  requestAttribution,
 }: {
   client: SessionTurnDeliveryClient;
+  requestAttribution?: ClientRequestAttribution;
   parentSessionId: string;
   toolCallId: string;
   summary: unknown;
@@ -143,8 +165,8 @@ export async function deliverBackgroundExecuteCompletion({
   // exit_status, so the closing guidance branches on `stoppedByUser` to keep
   // the model from treating an intentional stop as a failure to recover from.
   const closingLine = stoppedByUser
-    ? 'This background process was intentionally stopped by the user, not by the command itself. Do not restart it or treat this as a failure to recover from; briefly acknowledge the stop unless the user asks you to relaunch it.'
-    : 'This is a new asynchronous completion event, not a repeat of the launch request. Do not repeat the earlier launch acknowledgement. Briefly report the terminal outcome or use its result for any necessary follow-up.';
+    ? BACKGROUND_EXECUTE_USER_STOP_CLOSING
+    : BACKGROUND_EXECUTE_EXIT_CLOSING;
   const text = [
     'Background Execute command finished.',
     `tool_use_id: ${toolCallId}`,
@@ -165,6 +187,7 @@ export async function deliverBackgroundExecuteCompletion({
     if (!admit()) return;
     try {
       await deliverSessionTurn({
+        requestAttribution,
         client,
         sessionId: parentSessionId,
         messageId: buildBackgroundExecuteCompletionTurnId(toolCallId),
@@ -265,23 +288,25 @@ function formatStopBackgroundCommand(): string {
 }
 
 /**
- * The one reminder a background Execute gets once it has shown no activity
- * for a full reminder interval while the session waited on it after a turn
- * ended. Lists only `runningWakes`, so callers pass the commands not
- * reminded about yet. `heldTurn` is for a session read as one turn (a Task
- * child), whose turn is held open instead of ending, is reminded a full
- * interval after it tried to end whatever the command did, and stops waiting
- * when it ends again. `scriptOnly` is for a session that calls Execute only
- * inside Script.
+ * The one reminder a background Execute gets while the session waits on it
+ * after a turn ended, worded for what brought it (`cause`): the command
+ * showed no activity for a full reminder interval, it ran for the keep-alive
+ * budget whatever its activity, or a held turn (a session read as one turn,
+ * such as a Task child, whose turn is held open instead of ending) reached a
+ * full interval after it tried to end, whatever the command did, and stops
+ * waiting when it ends again. Lists only `runningWakes`, so callers pass the
+ * commands not reminded about yet. `scriptOnly` is for a session that calls
+ * Execute only inside Script.
  */
 export function buildBackgroundExecuteStillRunningReminder(params: {
   runningWakes: readonly OwedCompletionWake[];
   nowMs: number;
-  heldTurn?: boolean;
+  cause: OwedCompletionReminderCause;
   scriptOnly?: boolean;
+  /** Whether Fusion behavior applies to the receiving session. */
+  fusionContext: boolean;
 }): string {
   const plural = params.runningWakes.length !== 1;
-  const held = params.heldTurn === true;
   const interval = formatWakeDuration(getBackgroundExecuteReminderMs());
   const cap = formatWakeDuration(getBackgroundExecuteKeepAliveMaxMs());
   // "Log output", not "output": output a command redirects away from its log
@@ -289,43 +314,92 @@ export function buildBackgroundExecuteStillRunningReminder(params: {
   const signals = canReadFilesOpenForWriting()
     ? 'log output or file writes'
     : 'log output';
+  // A held turn is not waiting on activity, and a spent budget ends the wait
+  // whatever the activity, so only the quiet reminder reports it.
   const lines = params.runningWakes.map((wake) =>
-    formatWakeLine(wake, params.nowMs, !held)
+    formatWakeLine(
+      wake,
+      params.nowMs,
+      params.cause === OwedCompletionReminderCause.Quiet
+    )
   );
-  // Execute's own guidance says never to block on a background job; a
-  // command ending the turn would release is the exception.
+  // The shell did not start the PID, so `wait` cannot wait for it; checking
+  // its liveness inside one call is the portable wait. Execute runs
+  // PowerShell on Windows.
+  const pidWait =
+    process.platform === 'win32'
+      ? 'runs `Wait-Process -Id <PID>`'
+      : 'runs `while kill -0 <PID> 2>/dev/null; do sleep 1; done`';
   const blockingWait = `wait for it to exit with one blocking call sized to the job, ${
     params.scriptOnly
-      ? 'a Script whose `tools.Execute` call waits for its PID to exit, with a `timeout` covering its expected remaining runtime, then collect that Script with WaitForScript until it finishes'
-      : 'a foreground Execute call that waits for its PID to exit, with a `timeout` covering its expected remaining runtime'
-  }. Do not check on it in a loop of short checks and sleeps.`;
-  const needed = held
-    ? [
-        `- If you still need ${plural ? 'a result' : 'the result'}, ending your turn releases ${plural ? 'them' : 'it'}, so block on ${plural ? 'the command you need' : 'it'} now: ${blockingWait}`,
-      ]
-    : [
+      ? `a Script whose \`tools.Execute\` call ${pidWait}, with a \`timeout\` covering its expected remaining runtime, then collect that Script with WaitForScript until it finishes`
+      : `a foreground Execute call that ${pidWait}, with a \`timeout\` covering its expected remaining runtime`
+  }${params.fusionContext ? '; this reminder overrides the usual advice not to wait on a background job' : ''}. That one call is a wait, not polling. Do not check on it in a loop of separate short checks and sleeps.`;
+  const blockNow = `- If you still need ${plural ? 'a result' : 'the result'}, ending your turn releases ${plural ? 'them' : 'it'}, so block on ${plural ? 'the command you need' : 'it'} now: ${blockingWait}`;
+  const lifetime = describeBackgroundLifetime({ plural });
+  const endingReleases = (waiter: string, finishes: string) =>
+    `If you end your turn while ${plural ? 'any of them is' : 'it is'} still running, ${waiter} stops waiting for ${plural ? 'them' : 'it'} and ${finishes} without ${plural ? 'their results' : 'its result'}, and ${plural ? 'they' : 'it'} ${lifetime}.`;
+  const variants: Record<
+    OwedCompletionReminderCause,
+    { opening: string; state: string; needed: string[]; closing: string }
+  > = {
+    [OwedCompletionReminderCause.Quiet]: {
+      opening: 'Your turn ended, and this session is',
+      state: `still running but ${plural ? 'have' : 'has'} shown no activity (${signals}) for ${interval}`,
+      needed: [
         `- If you still need ${plural ? 'a result' : 'the result'} and the command is working (it shows ${signals}), end your turn. The session keeps waiting ${plural ? 'for each command that shows' : 'while the command shows'} activity, up to ${cap} after it started, and delivers its result to you when it exits.`,
         `- If you still need ${plural ? "a command's" : 'its'} result but it shows no activity while it waits (for example, sleeping until a scheduled time or blocked on another service), ending your turn releases it. This is the one case where you should block on a background command: ${blockingWait}`,
-      ];
-  const release = held
-    ? `If you end your turn while ${plural ? 'any of them is' : 'it is'} still running, your turn stops waiting for ${plural ? 'them' : 'it'} and ends without ${plural ? 'their results' : 'its result'}.`
-    : plural
-      ? `The session stops waiting for any of them that shows no activity before your turn ends, or that later goes ${interval} without any, and finishes without its result.`
-      : `If it shows no activity before your turn ends, or later goes ${interval} without any, the session stops waiting for it and finishes without its result.`;
+      ],
+      closing: plural
+        ? `If any of them shows no activity before your turn ends, or later goes ${interval} without any, the session stops waiting for it and finishes without its result. They ${lifetime}.`
+        : `If it shows no activity before your turn ends, or later goes ${interval} without any, the session stops waiting for it and finishes without its result, and it ${lifetime}.`,
+    },
+    [OwedCompletionReminderCause.Budget]: {
+      opening: 'Your turn ended, and this session is',
+      state: `still running ${cap} after ${plural ? 'they' : 'it'} started, the longest this session waits for a background command on its own`,
+      needed: [blockNow],
+      closing: endingReleases('the session', 'finishes'),
+    },
+    [OwedCompletionReminderCause.HeldTurn]: {
+      opening: `You tried to end your turn, but it has been held open for ${interval}`,
+      state: 'still running',
+      needed: [blockNow],
+      closing: endingReleases('your turn', 'ends'),
+    },
+  };
+  const variant = variants[params.cause];
   return wrapInSystemReminder(
     [
-      `${held ? `You tried to end your turn, but it has been held open for ${interval}` : 'Your turn ended, and this session is'} waiting on ${
+      `${variant.opening} waiting on ${
         plural
           ? `${params.runningWakes.length} background Execute commands you started that are`
           : 'a background Execute command you started that is'
-      } still running${held ? '' : ` but ${plural ? 'have' : 'has'} shown no activity (${signals}) for ${interval}`}:`,
+      } ${variant.state}:`,
       ...lines,
       '',
       `This is the only reminder you will get about ${plural ? 'these commands' : 'it'}. Decide what to do with ${plural ? 'them' : 'it'} now:`,
-      ...needed,
+      ...variant.needed,
       `- If you do not need it (for example a dev server or a file watcher), ${formatStopBackgroundCommand()} and finish your work.`,
       '- If it looks stuck, kill it and continue without its result.',
-      release,
+      variant.closing,
+    ].join('\n')
+  );
+}
+
+/**
+ * Resumes a held single turn whose Task time limit was reached. The agent
+ * loop adds the limit-reached reminder before the next model request, so
+ * this only names the commands the turn stops waiting for.
+ */
+export function buildTimeLimitHeldTurnReminder(params: {
+  runningWakes: readonly OwedCompletionWake[];
+  nowMs: number;
+}): string {
+  const plural = params.runningWakes.length !== 1;
+  return wrapInSystemReminder(
+    [
+      `Your time limit was reached while your turn was held open, so the turn no longer waits for ${plural ? 'these background Execute commands, which are' : 'this background Execute command, which is'} still running:`,
+      ...params.runningWakes.map((wake) => formatWakeLine(wake, params.nowMs)),
     ].join('\n')
   );
 }
@@ -349,7 +423,7 @@ export function formatRunningBackgroundExecutesReminder(
       'Background Execute commands that were still running when this conversation was compacted:',
       ...running.map((wake) => formatWakeLine(wake, nowMs)),
       '',
-      `This is not live status. Each result will be delivered to you automatically when its command exits; to stop one you no longer need, ${formatStopBackgroundCommand()}.`,
+      `This is not live status. Each result will be delivered to you automatically when its command exits; to stop one you no longer need, ${formatStopBackgroundCommand()}. Still-running commands ${describeBackgroundLifetime({ plural: true })}.`,
     ].join('\n')
   );
 }

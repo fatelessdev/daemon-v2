@@ -1,23 +1,38 @@
 import { Box, Text } from 'ink';
+import { createContext, useContext } from 'react';
 
+import { MissionV2SessionKind } from '@factory/common/session';
+import { MissionMachineTargetKind } from '@factory/droid-sdk-core/protocol/session';
 import {
-  MissionMachineTargetKind,
-  MissionV2SessionKind,
-} from '@factory/common/session';
+  formatMessageSenderName,
+  WORK_UPDATE_SENDER_KIND,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   TOOL_LLM_ID_ARCHIVE_AGENT,
   TOOL_LLM_ID_INTERRUPT_AGENT,
   TOOL_LLM_ID_LIST_AGENTS,
+  TOOL_LLM_ID_MESSAGE_USER,
   TOOL_LLM_ID_RENAME_AGENT,
   TOOL_LLM_ID_SEND_MESSAGE,
   TOOL_LLM_ID_SPAWN_AGENT,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { toolResultDisplayText, toolResultText } from '@factory/utils/messages';
-import { getMissionV2SessionTagMetadata } from '@factory/utils/session';
+import { getMissionToolReachedSessionId } from '@factory/utils/mission';
+import {
+  getMissionV2SessionTagMetadata,
+  readToolThreadIdInput,
+} from '@factory/utils/session';
 import { getMarkdownPlainText } from '@factory/utils/text';
+import { ToolCallState } from '@factory/utils/toolCallGrouping';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { MarkdownText } from '@/components/MarkdownText';
+import { getMissionAgentMachines } from '@/components/mission-roster/utils';
+import {
+  getCompactRowState,
+  getNeverRunReason,
+  isHostStoppedResult,
+} from '@/components/toolHeaderState';
 import {
   DefaultTool,
   getDetailedViewWindow,
@@ -25,22 +40,29 @@ import {
 import {
   IdleInterruptSchema,
   ListedAgentsSchema,
+  ThreadPostSchema,
 } from '@/components/tools/implementations/schemas';
+import type {
+  MissionToolRow,
+  MissionToolsMission,
+} from '@/components/tools/implementations/types';
 import {
   ToolComponent,
   ToolComponentProps,
 } from '@/components/tools/registry/types';
-import type { ToolResultContent } from '@/hooks/types';
+import type { HistoryMessage, ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import { resolveSpawnAgentMachine } from '@/services/mission-v2/machines';
 import { getMissionRosterStore } from '@/services/mission-v2/rosterStores';
 import { getSessionService } from '@/services/SessionService';
+import type { ToolExecution } from '@/types/types';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+import { isLiveToolExecutionForTranscript } from '@/utils/transcriptLiveness';
+
+import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 /** The call's text sits this many columns right of the row's arrow. */
 const TEXT_INDENT = 2;
-/** Columns of the content width left of the call's text: tool body plus indent. */
-const TEXT_INSET = 4 + TEXT_INDENT;
 
 function getString(input: Record<string, unknown>, key: string): string {
   const value = input[key];
@@ -54,13 +76,20 @@ function getCurrentMissionId(): string | undefined {
   )?.missionId;
 }
 
-function isMissionLead(sessionId: string): boolean {
-  return getCurrentMissionId() === sessionId;
-}
+/**
+ * The mission whose roster names the sessions these rows address, for a
+ * surface that shows a mission other than the current session's, such as
+ * Workstream Control. Unset, rows use the current session's mission.
+ */
+export const MissionToolsMissionContext = createContext<
+  MissionToolsMission | undefined
+>(undefined);
 
-/** The name a transcript row gives a mission session it addresses. */
-function getMissionPeerName(sessionId: string): string {
-  const missionId = getCurrentMissionId();
+/** The name a transcript row gives a session of `missionId` it addresses. */
+function getMissionPeerName(
+  sessionId: string,
+  missionId: string | undefined
+): string {
   if (missionId === sessionId) {
     return getI18n().t('common:missionRoster.lead');
   }
@@ -82,6 +111,19 @@ export function sanitizeMissionLabel(text: string): string {
     .trim();
 }
 
+/** The heading over a message another mission session sent: who sent it. */
+export function getMissionMessageHeading(
+  sender: NonNullable<HistoryMessage['sender']>
+): string {
+  if (sender.kind === MissionV2SessionKind.Orchestrator) {
+    return getI18n().t('common:missionTools.fromOrchestrator');
+  }
+  const name = sanitizeMissionLabel(formatMessageSenderName(sender));
+  return sender.kind === WORK_UPDATE_SENDER_KIND
+    ? getI18n().t('common:missionTools.updateFrom', { name })
+    : getI18n().t('common:missionTools.receivedFrom', { name });
+}
+
 /**
  * The first line with words once its Markdown is read as plain text, on one
  * row: links keep their label, and a line of only images or markup is
@@ -95,18 +137,17 @@ function getFirstLine(text: string): string {
   return '';
 }
 
-interface MissionToolRow {
-  line: string;
-  /** The text the call carried, or the error: first line inline, all of it in Ctrl+O. */
-  text: string;
-}
-
 type MissionToolRowBuilder = (props: {
   input: Record<string, unknown>;
   result: ToolResultContent | undefined;
   isError: boolean;
   /** Ctrl+O: the row may show more than its summary. */
   detailed: boolean;
+  missionId: string | undefined;
+  /** The shown mission's orchestrator tags, when the surface has them. */
+  leadTags?: readonly SessionTag[];
+  /** The call settled without ever running. */
+  neverRan?: boolean;
 }) => MissionToolRow | undefined;
 
 type MissionToolState = 'Pending' | 'Done' | 'Failed';
@@ -144,6 +185,16 @@ const ARCHIVE_LINES: MissionToolLines = {
   Done: 'common:missionTools.archiveDone',
   Failed: 'common:missionTools.archiveFailed',
 };
+const MESSAGE_USER_LINES: MissionToolLines = {
+  Pending: 'common:missionTools.messageUserPending',
+  Done: 'common:missionTools.messageUserDone',
+  Failed: 'common:missionTools.messageUserFailed',
+};
+const MESSAGE_USER_THREAD_LINES: MissionToolLines = {
+  Pending: 'common:missionTools.messageUserThreadPending',
+  Done: 'common:missionTools.messageUserThreadDone',
+  Failed: 'common:missionTools.messageUserThreadFailed',
+};
 const LIST_LINES: MissionToolLines = {
   Pending: 'common:missionTools.listPending',
   Done: 'common:missionTools.listDone',
@@ -161,15 +212,19 @@ function getState(
 /** A mission tool that names its peer, such as SpawnAgent or SendMessage. */
 function peerRow(
   lines: MissionToolLines,
-  getName: (input: Record<string, unknown>) => string,
+  getName: (
+    input: Record<string, unknown>,
+    missionId: string | undefined,
+    result: ToolResultContent | undefined
+  ) => string,
   textKey?: string
 ): MissionToolRowBuilder {
-  return ({ input, result, isError }) => {
+  return ({ input, result, isError, missionId }) => {
     const state = getState(result, isError);
     return {
       // Interpolated unescaped; titles come from the model and other sessions.
       line: getI18n().t(lines[state], {
-        name: sanitizeMissionLabel(getName(input)),
+        name: sanitizeMissionLabel(getName(input, missionId, result)),
       }),
       text:
         state === 'Failed'
@@ -208,90 +263,145 @@ const listAgentsRow: MissionToolRowBuilder = ({
   }
 };
 
+function MissionAgentToolRow({
+  buildRow,
+  toolProps,
+  detailed,
+}: {
+  buildRow: MissionToolRowBuilder;
+  toolProps: ToolComponentProps;
+  detailed: boolean;
+}) {
+  const shownMission = useContext(MissionToolsMissionContext);
+  // A call that never ran, or that the host stopped, did not fail: its row
+  // reads as on its way, then gives the reason it holds or ends with
+  // "interrupted", as other views do.
+  const reason = toolProps.neverRunReason;
+  const neverRan = reason !== undefined;
+  const isError = !neverRan && toolProps.isError === true;
+  const row = buildRow({
+    input: toolProps.input,
+    result: neverRan ? undefined : toolProps.result,
+    isError,
+    detailed,
+    neverRan,
+    missionId: shownMission?.missionId ?? getCurrentMissionId(),
+    leadTags: shownMission?.leadTags,
+  });
+  if (!row) {
+    return detailed
+      ? DefaultTool.renderDetailedView?.(toolProps)
+      : DefaultTool.renderResult(toolProps);
+  }
+  const whole = detailed || row.whole === true;
+  const window = whole
+    ? getDetailedViewWindow(
+        sanitizeTerminalDisplayText(row.text.trim(), { stripSgr: true })
+      )
+    : { displayText: getFirstLine(row.text), truncationNotice: undefined };
+  const text = window.displayText;
+  const notice = window.truncationNotice;
+  const reasonText = reason
+    ? detailed
+      ? sanitizeTerminalDisplayText(reason, { stripSgr: true })
+      : getFirstLine(reason)
+    : '';
+  return (
+    <Box flexDirection="column">
+      <Text color={isError ? COLORS.error : COLORS.text.muted}>
+        ↳ {row.line}
+        {reason === ''
+          ? `  ${getI18n().t('common:toolSummary.interruptedTail')}`
+          : ''}
+      </Text>
+      {text || notice !== undefined ? (
+        <Box marginLeft={TEXT_INDENT} flexDirection="column">
+          {notice !== undefined ? (
+            // A cut can leave Markdown malformed, so cut text renders plain.
+            <>
+              <Text color={COLORS.text.muted}>{text}</Text>
+              <Box marginTop={1}>
+                <Text color={COLORS.text.muted}>{notice}</Text>
+              </Box>
+            </>
+          ) : whole ? (
+            <MarkdownText
+              color={row.whole ? COLORS.text.primary : COLORS.text.muted}
+              maxWidth={Math.max(0, toolProps.contentWidth - TEXT_INDENT)}
+            >
+              {text}
+            </MarkdownText>
+          ) : (
+            <Text color={COLORS.text.muted} wrap="truncate-end">
+              {text}
+            </Text>
+          )}
+        </Box>
+      ) : null}
+      {reasonText ? (
+        <Box marginLeft={TEXT_INDENT}>
+          <Text color={COLORS.error} wrap={detailed ? 'wrap' : 'truncate-end'}>
+            {reasonText}
+          </Text>
+        </Box>
+      ) : null}
+    </Box>
+  );
+}
+
 function createMissionAgentTool(
   buildRow: MissionToolRowBuilder
 ): ToolComponent {
-  const render = (props: ToolComponentProps, detailed: boolean) => {
-    const isError = props.isError === true;
-    const row = buildRow({
-      input: props.input,
-      result: props.result,
-      isError,
-      detailed,
-    });
-    if (!row) {
-      return detailed
-        ? DefaultTool.renderDetailedView?.(props)
-        : DefaultTool.renderResult(props);
-    }
-    const window = detailed
-      ? getDetailedViewWindow(
-          sanitizeTerminalDisplayText(row.text.trim(), { stripSgr: true })
-        )
-      : { displayText: getFirstLine(row.text), truncationNotice: undefined };
-    const text = window.displayText;
-    const notice = window.truncationNotice;
-    return (
-      <Box flexDirection="column">
-        <Text color={isError ? COLORS.error : COLORS.text.muted}>
-          ↳ {row.line}
-        </Text>
-        {text ? (
-          <Box marginLeft={TEXT_INDENT} flexDirection="column">
-            {notice !== undefined ? (
-              // A cut can leave Markdown malformed, so cut text renders plain.
-              <>
-                <Text color={COLORS.text.muted}>{text}</Text>
-                <Box marginTop={1}>
-                  <Text color={COLORS.text.muted}>{notice}</Text>
-                </Box>
-              </>
-            ) : detailed ? (
-              <MarkdownText
-                color={COLORS.text.muted}
-                maxWidth={
-                  props.contentWidth === undefined
-                    ? undefined
-                    : Math.max(1, props.contentWidth - TEXT_INSET)
-                }
-              >
-                {text}
-              </MarkdownText>
-            ) : (
-              <Text color={COLORS.text.muted} wrap="truncate-end">
-                {text}
-              </Text>
-            )}
-          </Box>
-        ) : null}
-      </Box>
-    );
-  };
+  const render = (props: ToolComponentProps, detailed: boolean) => (
+    <MissionAgentToolRow
+      buildRow={buildRow}
+      toolProps={props}
+      detailed={detailed}
+    />
+  );
   return {
     ...DefaultTool,
     suppressDefaultHeaderLabel: true,
     getHeaderLabel: () => '',
     renderResult: (props) => render(props, false),
     renderDetailedView: (props) => render(props, true),
+    // Summary lines draw outside React, so they name agents from the current
+    // session's roster even where the context shows another mission.
     getSummaryLine(input, result, isError) {
+      const stopped = isHostStoppedResult(result, isError);
       return (
-        buildRow({ input, result, isError, detailed: false })?.line ??
-        DefaultTool.getSummaryLine(input, result, isError)
+        buildRow({
+          input,
+          result: stopped ? undefined : result,
+          isError: isError && !stopped,
+          detailed: false,
+          neverRan: stopped,
+          missionId: getCurrentMissionId(),
+        })?.line ?? DefaultTool.getSummaryLine(input, result, isError)
       );
     },
   };
 }
 
-const getPeerFromInput = (input: Record<string, unknown>) =>
-  getMissionPeerName(getString(input, 'sessionId'));
+const getReachedPeer = (
+  input: Record<string, unknown>,
+  missionId: string | undefined,
+  result: ToolResultContent | undefined
+) =>
+  getMissionPeerName(
+    getMissionToolReachedSessionId(input, result) ?? '',
+    missionId
+  );
 
 /** An agent's message to the lead reads as a reply: "Sent message back to Orchestrator". */
 const sendRow: MissionToolRowBuilder = (props) =>
   peerRow(
-    isMissionLead(getString(props.input, 'sessionId'))
+    props.missionId !== undefined &&
+      props.missionId ===
+        getMissionToolReachedSessionId(props.input, props.result)
       ? SEND_BACK_LINES
       : SEND_LINES,
-    getPeerFromInput,
+    getReachedPeer,
     'message'
   )(props);
 
@@ -299,24 +409,25 @@ const sendRow: MissionToolRowBuilder = (props) =>
  * How a SpawnAgent call's machine reads on its row: the target it names,
  * with the reserved label for the lead's own machine worded as the TUI
  * words the lead (null when untargeted), and "Setting up a computer" when
- * the machine is a template, which gives each agent a fresh computer.
+ * the machine is a template, which gives each agent a fresh computer. The
+ * machines are those `leadTags` configure, the current session's by default.
  */
-export function describeSpawnMachine(input: Record<string, unknown>): {
+export function describeSpawnMachine(
+  input: Record<string, unknown>,
+  leadTags:
+    | readonly SessionTag[]
+    | undefined = getSessionService().getCurrentSessionTags()
+): {
   label: string | null;
   setupNote: string | null;
 } {
   const t = getI18n().t;
   const target = getString(input, 'target');
-  const identity = getMissionV2SessionTagMetadata(
-    getSessionService().getCurrentSessionTags()
-  );
-  const lead =
-    identity?.kind === MissionV2SessionKind.Orchestrator ? identity : undefined;
+  const machines = getMissionAgentMachines(leadTags);
   let machine;
   try {
     machine = resolveSpawnAgentMachine({
-      machines: lead?.machines,
-      defaultMachineLabel: lead?.defaultMachineLabel,
+      ...machines,
       target: target || undefined,
     });
   } catch {
@@ -345,8 +456,15 @@ const spawnRow: MissionToolRowBuilder = (props) => {
   )(props);
   if (!row) return undefined;
   const state = getState(props.result, props.isError);
-  if (state === 'Pending') {
-    const note = describeSpawnMachine(props.input).setupNote;
+  // The machines it resolves against are its orchestrator's; without them,
+  // a surface showing another mission's calls leaves the note out.
+  const leadTags =
+    props.leadTags ??
+    (props.missionId === getCurrentMissionId()
+      ? getSessionService().getCurrentSessionTags()
+      : undefined);
+  if (state === 'Pending' && leadTags && props.neverRan !== true) {
+    const note = describeSpawnMachine(props.input, leadTags).setupNote;
     return note ? { ...row, line: `${row.line} · ${note}` } : row;
   }
   // Ctrl+O also shows what the call returned: the new agent's session id.
@@ -357,7 +475,7 @@ const spawnRow: MissionToolRowBuilder = (props) => {
 
 /** An interrupt that found the agent idle says so instead of "Interrupted". */
 const interruptRow: MissionToolRowBuilder = (props) => {
-  const row = peerRow(INTERRUPT_LINES, getPeerFromInput)(props);
+  const row = peerRow(INTERRUPT_LINES, getReachedPeer)(props);
   if (!row || getState(props.result, props.isError) !== 'Done') return row;
   let idle = false;
   try {
@@ -371,27 +489,92 @@ const interruptRow: MissionToolRowBuilder = (props) => {
     ? {
         ...row,
         line: getI18n().t('common:missionTools.interruptIdle', {
-          name: sanitizeMissionLabel(getPeerFromInput(props.input)),
+          name: sanitizeMissionLabel(
+            getReachedPeer(props.input, props.missionId, props.result)
+          ),
         }),
       }
     : row;
 };
+/**
+ * The orchestrator's message to the human: the message itself, whole, under
+ * a line that says whether it went to a thread. A post saved before the
+ * parameter was `threadId` names its thread only in its result.
+ */
+const messageUserRow: MissionToolRowBuilder = ({ input, result, isError }) => {
+  const state = getState(result, isError);
+  let inThread = readToolThreadIdInput(input) !== undefined;
+  if (!inThread && state === 'Done') {
+    try {
+      inThread = ThreadPostSchema.safeParse(
+        JSON.parse(toolResultText(result))
+      ).success;
+    } catch {
+      // Not the executor's JSON: the row reads as a top-level post.
+    }
+  }
+  const lines = inThread ? MESSAGE_USER_THREAD_LINES : MESSAGE_USER_LINES;
+  return state === 'Failed'
+    ? { line: getI18n().t(lines.Failed), text: toolResultDisplayText(result) }
+    : {
+        line: getI18n().t(lines[state]),
+        text: getString(input, 'text'),
+        whole: true,
+      };
+};
+
+const MISSION_AGENT_ROWS = new Map<string, MissionToolRowBuilder>([
+  [TOOL_LLM_ID_SPAWN_AGENT, spawnRow],
+  [TOOL_LLM_ID_SEND_MESSAGE, sendRow],
+  [TOOL_LLM_ID_INTERRUPT_AGENT, interruptRow],
+  [TOOL_LLM_ID_LIST_AGENTS, listAgentsRow],
+  [TOOL_LLM_ID_RENAME_AGENT, peerRow(RENAME_LINES, getReachedPeer, 'title')],
+  [TOOL_LLM_ID_ARCHIVE_AGENT, peerRow(ARCHIVE_LINES, getReachedPeer)],
+  [TOOL_LLM_ID_MESSAGE_USER, messageUserRow],
+]);
+
 /**
  * Rows for the Missions 2.0 tools, worded as on the desktop: "Messaged api"
  * and the message's first line. SpawnAgent runs are grouped by
  * CollapsedToolGroup ("Started 2 agents"); this row covers a lone call.
  */
 export function createMissionAgentTools(): Record<string, ToolComponent> {
-  return {
-    [TOOL_LLM_ID_SPAWN_AGENT]: createMissionAgentTool(spawnRow),
-    [TOOL_LLM_ID_SEND_MESSAGE]: createMissionAgentTool(sendRow),
-    [TOOL_LLM_ID_INTERRUPT_AGENT]: createMissionAgentTool(interruptRow),
-    [TOOL_LLM_ID_LIST_AGENTS]: createMissionAgentTool(listAgentsRow),
-    [TOOL_LLM_ID_RENAME_AGENT]: createMissionAgentTool(
-      peerRow(RENAME_LINES, getPeerFromInput, 'title')
-    ),
-    [TOOL_LLM_ID_ARCHIVE_AGENT]: createMissionAgentTool(
-      peerRow(ARCHIVE_LINES, getPeerFromInput)
-    ),
-  };
+  return Object.fromEntries(
+    [...MISSION_AGENT_ROWS].map(([toolName, buildRow]) => [
+      toolName,
+      createMissionAgentTool(buildRow),
+    ])
+  );
+}
+
+/**
+ * A Missions agent tool call folded to one row in its transcript row's
+ * words, with `mission`'s roster names: "Messaged Build 1" and the first
+ * line of what it carried. Undefined for any other tool, and outside a
+ * mission.
+ */
+export function getMissionAgentToolSummary(
+  tool: ToolExecution,
+  mission: MissionToolsMission | undefined
+): MissionToolRow | undefined {
+  const buildRow = MISSION_AGENT_ROWS.get(tool.toolName);
+  if (mission === undefined || buildRow === undefined) return undefined;
+  const state = getCompactRowState(tool);
+  // A call stopped before it finished, or that never ran, reads as on its
+  // way, not as failed; its row ends with "interrupted" or gives its reason.
+  const neverRan = getNeverRunReason(tool) !== undefined;
+  const settled =
+    !isLiveToolExecutionForTranscript(tool) &&
+    state !== ToolCallState.Interrupted &&
+    !neverRan;
+  const row = buildRow({
+    input: tool.toolInput,
+    result: settled ? (tool.result ?? '') : undefined,
+    isError: settled && state !== ToolCallState.Done,
+    detailed: false,
+    neverRan,
+    missionId: mission.missionId,
+    leadTags: mission.leadTags,
+  });
+  return row && { ...row, text: getFirstLine(row.text) };
 }

@@ -3,11 +3,9 @@ import {
   getAgentProcessHost,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { AgentProcessHostKind } from '@/runtime/agent/enums';
-import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import { BEL, SHUTDOWN_HOOK_PRIORITY, ST } from '@/utils/constants';
 
 const ESC_PREFIX = '\u001b]9;4;';
-const BEL = '\u0007';
-const ST = '\u001b\\';
 
 type GhosttyProgressState = 0 | 1 | 2 | 3;
 

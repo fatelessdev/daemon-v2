@@ -10,10 +10,13 @@ import {
   MAX_GENERATED_BRANCH_NAME_LENGTH,
 } from '@factory/utils/git';
 
+import { findGitRoot } from '../../shell/src';
+import { claimCheckout, publishCheckoutMark } from './checkoutOccupancy';
 import { WORKTREE_DIR_DEPRECATED_REASON } from './constants';
 import { WorktreeCheckoutPhase } from './enums';
-import { WorktreeSetupError } from './errors';
+import { CheckoutRemovalInProgressError, WorktreeSetupError } from './errors';
 import { WorktreeSetupOptionsSchema } from './schemas';
+import { checkOutWorkspaceSnapshot } from './workspaceSnapshot';
 import {
   branchExists,
   canonicalizePathForComparison,
@@ -22,28 +25,29 @@ import {
   createWorktreeForRemoteBranch,
   createWorktreeWithNewBranch,
   createWorktreeWithNewBranchFromRef,
+  discardUnmarkedCheckout,
   getCurrentBranch,
   getDefaultBranch,
   getErrorCode,
   getErrorName,
   getWorktreePath,
   listWorktrees,
-  removeWorktree,
   resolveRepoRoot,
   resolveWorktreesRoot,
   sanitizeBranchNamePart,
   validateGitRef,
   writeWorktreeCreationSnapshot,
 } from './worktree';
-import { deleteWorktreeBranch } from './worktreeCleanup';
+import { cleanupWorktree, deleteWorktreeBranch } from './worktreeCleanup';
 import { copyWorktreeIncludes } from './worktreeInclude';
-import { findGitRoot } from '../../shell/src';
 
 import type {
+  CheckoutHold,
   WorktreeCheckoutControls,
   WorktreeInfo,
   WorktreeSessionInfo,
   WorktreeSetupOptions,
+  WorktreeSetupResult,
 } from './types';
 
 /**
@@ -580,7 +584,7 @@ async function setupWorktreeWithSelectedBase(
 export async function setupWorktree(
   worktreeOption: string | true,
   options?: WorktreeSetupOptions
-): Promise<WorktreeSessionInfo> {
+): Promise<WorktreeSetupResult> {
   const parsedOptions = WorktreeSetupOptionsSchema.parse(options ?? {});
   if (
     parsedOptions.branchMode === WorktreeBranchMode.Existing &&
@@ -646,6 +650,95 @@ export async function setupWorktree(
         return { ...current, createdBranch: !current.adoptedExistingBranch };
       });
 
+    // A checkout this call created is marked Factory's right after the add,
+    // already claimed by this process, so there is no moment at which a
+    // removal could take it before its session holds it. Until it is marked
+    // no removal of Factory's deletes it, so one that cannot be marked is
+    // discarded here. A checkout that was already there is claimed if it is
+    // Factory's.
+    let reservation: CheckoutHold;
+    if (worktreeInfo.isNewlyCreated) {
+      try {
+        reservation = await publishCheckoutMark(worktreeInfo.path);
+      } catch (error) {
+        await discardUnmarkedCheckout(
+          gitRoot,
+          worktreeInfo.path,
+          createdBranch ? worktreeInfo.branch : undefined
+        );
+        throw error;
+      }
+    } else {
+      reservation = await claimCheckout(worktreeInfo.path);
+    }
+
+    // The launch is failing, so the checkout it just created must not be
+    // left behind. Forced, because a partial step leaves untracked files an
+    // unforced removal keeps as the user's work; a process that entered the
+    // checkout meanwhile keeps it. The warnings carry no `cause`: a git
+    // error's message holds the checkout's path and branch name.
+    const discardCreatedCheckout = async (): Promise<void> => {
+      reservation.release();
+      let removed = false;
+      try {
+        ({ removed } = await cleanupWorktree(worktreeInfo, { force: true }));
+      } catch (cleanupError) {
+        logWarn('[Daemon] Failed to remove a worktree after its setup failed', {
+          code: getErrorCode(cleanupError),
+          errorName: getErrorName(cleanupError),
+        });
+      }
+      // A branch this launch created goes only with its checkout, where it
+      // holds nothing but its start commit: in a checkout that stays, it is
+      // what the process that entered commits to.
+      if (createdBranch && removed) {
+        await deleteWorktreeBranch(gitRoot, worktreeInfo.branch).catch(
+          (cleanupError: unknown) =>
+            logWarn(
+              '[Daemon] Failed to delete a branch after its setup failed',
+              {
+                code: getErrorCode(cleanupError),
+                errorName: getErrorName(cleanupError),
+              }
+            )
+        );
+      }
+    };
+
+    if (worktreeInfo.isNewlyCreated) {
+      // Snapshot what the checkout starts from while nothing of the user's is
+      // in it: before copied code, whose untracked files are the user's work,
+      // and before seeding, whose files are gitignored. A setup profile writes
+      // its own snapshot over this one once its script has run; this one is
+      // what a checkout created without a profile has, and it is the only
+      // record of the commit the branch was cut from. An adopted branch has no
+      // such commit — its tip may carry commits that exist nowhere else — so
+      // no reference is recorded for it.
+      await timePhase(WorktreeCheckoutPhase.CreationSnapshot, () =>
+        writeWorktreeCreationSnapshot(worktreeInfo.path, {
+          recordHead: !adoptedExistingBranch,
+        })
+      );
+    }
+
+    // Copied code goes in before seeding, so seeding neither blocks a file
+    // the code adds nor writes through a symlink it adds.
+    const { workspaceSnapshot } = parsedOptions;
+    if (worktreeInfo.isNewlyCreated && workspaceSnapshot) {
+      try {
+        await timePhase(WorktreeCheckoutPhase.WorkspaceSnapshot, () =>
+          checkOutWorkspaceSnapshot(
+            worktreeInfo.path,
+            workspaceSnapshot,
+            checkoutControls?.signal
+          )
+        );
+      } catch (error) {
+        await discardCreatedCheckout();
+        throw error;
+      }
+    }
+
     // Seeding gitignored files is the last step of worktree setup, so the
     // files are in place before any setup script or session starts.
     if (worktreeInfo.isNewlyCreated && parsedOptions.seedWorktreeIncludes) {
@@ -658,50 +751,9 @@ export async function setupWorktree(
           )
         );
       } catch (error) {
-        // The launch is failing, so the checkout it just created must not be
-        // left behind. Forced, because a partial seed leaves untracked files
-        // a plain `git worktree remove` refuses to delete. The warnings carry
-        // no `cause`: a git error's message holds the checkout's path and
-        // branch name.
-        await removeWorktree(gitRoot, worktreeInfo.path, {
-          force: true,
-        }).catch((cleanupError: unknown) =>
-          logWarn(
-            '[Daemon] Failed to remove a worktree after its seeding failed',
-            {
-              code: getErrorCode(cleanupError),
-              errorName: getErrorName(cleanupError),
-            }
-          )
-        );
-        // A branch this launch created holds nothing but its start commit.
-        if (createdBranch) {
-          await deleteWorktreeBranch(gitRoot, worktreeInfo.branch).catch(
-            (cleanupError: unknown) =>
-              logWarn(
-                '[Daemon] Failed to delete a branch after its seeding failed',
-                {
-                  code: getErrorCode(cleanupError),
-                  errorName: getErrorName(cleanupError),
-                }
-              )
-          );
-        }
+        await discardCreatedCheckout();
         throw error;
       }
-    }
-    if (worktreeInfo.isNewlyCreated) {
-      // Snapshot what the checkout starts from while nothing of the user's has
-      // run in it. A setup profile writes its own snapshot over this one once
-      // its script has run; this one is what a checkout created without a
-      // profile has, and it is the only record of the commit the branch was
-      // cut from. An adopted branch has no such commit — its tip may carry
-      // commits that exist nowhere else — so no reference is recorded for it.
-      await timePhase(WorktreeCheckoutPhase.CreationSnapshot, () =>
-        writeWorktreeCreationSnapshot(worktreeInfo.path, {
-          recordHead: !adoptedExistingBranch,
-        })
-      );
     }
 
     // Stamp the root the checkout was created under, so cleanup can find the
@@ -709,12 +761,18 @@ export async function setupWorktree(
     // the source checkout too when branching from another linked worktree, so
     // clients can restore that parent-child project relationship.
     return {
-      ...worktreeInfo,
-      ...(parentWorktreePath ? { parentWorktreePath } : {}),
-      worktreesRoot: resolveWorktreesRoot(parsedOptions.worktreesRoot),
+      worktreeInfo: {
+        ...worktreeInfo,
+        ...(parentWorktreePath ? { parentWorktreePath } : {}),
+        worktreesRoot: resolveWorktreesRoot(parsedOptions.worktreesRoot),
+      },
+      reservation,
     };
   } catch (error) {
-    if (error instanceof WorktreeSetupError) {
+    if (
+      error instanceof WorktreeSetupError ||
+      error instanceof CheckoutRemovalInProgressError
+    ) {
       throw error;
     }
     // Raw git stderr is not user-facing text; it stays in the metadata.
@@ -794,7 +852,7 @@ export async function setupCliWorktree(params: {
   seedWorktreeIncludes?: boolean;
   cwd?: string;
   print?: (message: string) => void;
-}): Promise<WorktreeSessionInfo> {
+}): Promise<WorktreeSetupResult> {
   const {
     worktreeOption,
     worktreeName,

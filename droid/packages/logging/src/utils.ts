@@ -8,6 +8,7 @@ import {
 
 import { ExecutionEnvironment } from './enums';
 import { LogMetadata } from './metadata/types';
+import { getRequestStore, runRequestStore } from './requestLocal';
 import { getSentryAdapter, isSentryEnabled } from './sentry';
 
 import type { RequestLocalContext } from './types';
@@ -15,7 +16,12 @@ import type { Context } from '@opentelemetry/api';
 
 type RequestAttributionLogContext = Pick<
   RequestLocalContext,
-  'clientType' | 'sdkLanguage' | 'sdkVersion'
+  | 'clientType'
+  | 'sdkLanguage'
+  | 'sdkVersion'
+  | 'requestSurface'
+  | 'execOutputFormat'
+  | 'execInputFormat'
 >;
 
 export function getOtelCorrelationTags(
@@ -50,15 +56,56 @@ export function getTelemetryCorrelationTags(
 }
 
 export function getRequestAttributionLogContext(
-  attribution: ClientRequestAttribution
+  attribution: ClientRequestAttribution | undefined
 ): RequestAttributionLogContext {
   return {
-    clientType: attribution.client,
-    ...(attribution.client === ClientType.SDK && {
-      sdkLanguage: attribution.sdk.language,
-      sdkVersion: attribution.sdk.version,
-    }),
+    clientType: attribution?.client,
+    // Explicit undefined clears metadata left by a previous worker request.
+    requestSurface: attribution?.requestSurface,
+    execOutputFormat: attribution?.execOutputFormat,
+    execInputFormat: attribution?.execInputFormat,
+    sdkLanguage:
+      attribution?.client === ClientType.SDK
+        ? attribution.sdk.language
+        : undefined,
+    sdkVersion:
+      attribution?.client === ClientType.SDK
+        ? attribution.sdk.version
+        : undefined,
   };
+}
+
+/**
+ * Runs `fn` as one unit of work attributed to `attribution`, where
+ * `undefined` is unknown. Every caller-derived field of the enclosing scope
+ * is replaced and the rest (org, session, tracing) kept. The only way a
+ * caller enters a request scope.
+ */
+export function runWithAttribution<T>(
+  attribution: ClientRequestAttribution | undefined,
+  fn: () => T
+): T {
+  const {
+    clientType: _clientType,
+    sdkLanguage: _sdkLanguage,
+    sdkVersion: _sdkVersion,
+    requestSurface: _requestSurface,
+    execOutputFormat: _execOutputFormat,
+    execInputFormat: _execInputFormat,
+    turnId: _turnId,
+    turnTrigger: _turnTrigger,
+    rootTurnId: _rootTurnId,
+    requestAttribution: _requestAttribution,
+    ...ambient
+  } = getRequestStore() ?? {};
+  return runRequestStore(
+    {
+      ...ambient,
+      ...getRequestAttributionLogContext(attribution),
+      requestAttribution: attribution,
+    },
+    fn
+  );
 }
 
 export function getCause(error: unknown): unknown | undefined {
@@ -87,6 +134,18 @@ export function getNameAndMessage(error: unknown): string {
   }
 
   return '';
+}
+
+/**
+ * `permission=12 ask_user=3`: a histogram folded into one string field, since
+ * LogMetadata takes no per-call maps. Undefined when there is nothing to
+ * report, so the field is omitted rather than logged empty.
+ */
+export function describeHistogram(
+  entries: Iterable<readonly [string, number]>
+): string | undefined {
+  const parts = Array.from(entries, ([key, count]) => `${key}=${count}`);
+  return parts.length > 0 ? parts.join(' ') : undefined;
 }
 
 function extractKeyFromPath(path: string, key: string): string | null {

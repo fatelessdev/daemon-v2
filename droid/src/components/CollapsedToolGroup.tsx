@@ -1,31 +1,47 @@
 import { Box, Text } from 'ink';
+import { useContext } from 'react';
 
 import {
   TOOL_LLM_ID_FETCH_URL,
   TOOL_LLM_ID_SPAWN_AGENT,
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
+import { ToolCallState } from '@factory/utils/toolCallGrouping';
 
 import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
 import { COLORS } from '@/components/chat/themedColors';
 import { ToolHeaderState } from '@/components/enums';
-import { resolveToolHeaderState } from '@/components/toolHeaderState';
+import { OverflowHintText } from '@/components/OverflowHintText';
+import {
+  getCompactRowState,
+  getNeverRunReason,
+  resolveToolHeaderState,
+} from '@/components/toolHeaderState';
+import { getFetchUrlSignInNotice } from '@/components/tools/implementations/FetchUrlTool';
 import {
   describeSpawnMachine,
+  MissionToolsMissionContext,
   sanitizeMissionLabel,
 } from '@/components/tools/implementations/MissionAgentTools';
 import { ToolHeaderName } from '@/components/tools/ToolHeader';
-import { ToolCallStatus } from '@/hooks/enums';
+import { toneColor } from '@/components/ToolSummaryRow';
 import { getI18n } from '@/i18n';
 import type {
   CollapsedToolGroup as CollapsedToolGroupType,
   ToolExecution,
 } from '@/types/types';
+import { displayWidth } from '@/utils/displayWidth';
+import { ToolCallOutcome } from '@/utils/enums';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import {
   getBuiltInNetworkToolInputPreview,
   getDisplayNameForTool,
 } from '@/utils/tool-display';
+import { getOutcomeState, stateCounts } from '@/utils/toolOutputGrouping';
+import { isLiveToolExecutionForTranscript } from '@/utils/transcriptLiveness';
+import { truncateLongLine } from '@/utils/truncate';
+
+import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 const MAX_PREVIEW_ITEMS = 8;
 const MAX_PATH_SEGMENTS = 3;
@@ -43,7 +59,7 @@ function shortenPath(filePath: string): string {
 
 interface CollapsedToolGroupProps {
   group: CollapsedToolGroupType;
-  contentWidth?: number;
+  contentWidth: number;
   compact?: boolean;
 }
 
@@ -58,7 +74,10 @@ function getStringInput(
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-function getToolSubtitle(tool: ToolExecution): string | null {
+function getToolSubtitle(
+  tool: ToolExecution,
+  leadTags: readonly SessionTag[] | undefined
+): string | null {
   const input = tool.toolInput;
   if (!input) return null;
 
@@ -92,10 +111,8 @@ function getToolSubtitle(tool: ToolExecution): string | null {
     case TOOL_LLM_ID_SPAWN_AGENT: {
       const title = getStringInput(input, 'title');
       if (!title) return null;
-      const inFlight =
-        tool.status === ToolCallStatus.Pending ||
-        tool.status === ToolCallStatus.Executing;
-      const machine = describeSpawnMachine(input);
+      const inFlight = isLiveToolExecutionForTranscript(tool);
+      const machine = describeSpawnMachine(input, leadTags);
       return [title, machine.label, inFlight ? machine.setupNote : null]
         .filter((part): part is string => Boolean(part))
         .map(sanitizeMissionLabel)
@@ -109,13 +126,8 @@ function getToolSubtitle(tool: ToolExecution): string | null {
 // Left margin (3) + subtitle indent (1) + arrow prefix (2) = 6 chars
 const SUBTITLE_INDENT = 6;
 
-function truncateSubtitle(text: string, _toolName: string): string {
-  const sanitized = sanitizeTerminalDisplayText(text);
-  const maxWidth = (process.stdout.columns || 80) - SUBTITLE_INDENT;
-  if (sanitized.length > maxWidth) {
-    return `${sanitized.slice(0, maxWidth - 3)}...`;
-  }
-  return sanitized;
+function truncateSubtitle(text: string, maxWidth: number): string {
+  return truncateLongLine(sanitizeTerminalDisplayText(text), maxWidth);
 }
 
 interface CollapsedToolDisplayIdentity {
@@ -128,19 +140,32 @@ interface CollapsedToolDisplayIdentity {
 interface CollapsedToolDisplayEntry {
   key: string;
   subtitle: string | null;
-  isError: boolean;
-  status: ToolCallStatus;
+  /**
+   * How the calls the entry stands for stand together: the ones that were
+   * not rejected, or the rejected ones when every call was.
+   */
+  state: ToolCallState;
+  /**
+   * How the entry's calls that were not rejected stand together, which its
+   * counts give beside any rejection; undefined when every call was.
+   */
+  ranState?: ToolCallState;
+  /** Whether any of the entry's calls was rejected before it ran. */
+  rejected: boolean;
+  /** Whether any of those calls can still get its result. */
+  isLive: boolean;
+  /** A fetch that hit a sign-in wall: shown in place of a generic error. */
+  signInNotice?: ReturnType<typeof getFetchUrlSignInNotice>;
+  /**
+   * The first line of the reason the latest call holds when it never ran:
+   * shown in place of a failure, which it is not.
+   */
+  neverRunReason?: string;
   identity: CollapsedToolDisplayIdentity;
 }
 
 function hasExplicitReadRange(input: Record<string, unknown>): boolean {
   return Object.hasOwn(input, 'offset') || Object.hasOwn(input, 'limit');
-}
-
-function isActiveStatus(status: ToolCallStatus): boolean {
-  return (
-    status === ToolCallStatus.Executing || status === ToolCallStatus.Pending
-  );
 }
 
 interface ReadFileDisplayState {
@@ -178,7 +203,7 @@ function getReadDisplayDedupeState(
     current.hasExplicitRange =
       current.hasExplicitRange || hasExplicitReadRange(tool.toolInput);
     current.hasActiveRead =
-      current.hasActiveRead || isActiveStatus(tool.status);
+      current.hasActiveRead || isLiveToolExecutionForTranscript(tool);
     fileStates.set(filePath, current);
   }
 
@@ -207,7 +232,7 @@ function getDisplayIdentity(
       const filePath = getStringInput(toolInput, 'file_path');
       if (
         !filePath &&
-        isActiveStatus(tool.status) &&
+        isLiveToolExecutionForTranscript(tool) &&
         readDedupeState.shouldDeferUnknownActiveReads
       ) {
         return null;
@@ -266,13 +291,18 @@ function getDisplayIdentity(
   }
 }
 
-function mergeStatus(
-  current: ToolCallStatus,
-  next: ToolCallStatus
-): ToolCallStatus {
-  if (isActiveStatus(next)) return next;
-  if (isActiveStatus(current)) return current;
-  return next;
+// An entry several calls share stands as the earliest state, in the enum's
+// order, that any of them holds: a failure outranks an interruption, either
+// outranks a call in flight, and that outranks a done one.
+const ENTRY_STATE_ORDER = Object.values(ToolCallState);
+
+function mergeState(
+  current: ToolCallState,
+  next: ToolCallState
+): ToolCallState {
+  return ENTRY_STATE_ORDER.indexOf(next) < ENTRY_STATE_ORDER.indexOf(current)
+    ? next
+    : current;
 }
 
 function getDisplayKey(identity: CollapsedToolDisplayIdentity): string {
@@ -314,8 +344,25 @@ function mergeIdentity(
   };
 }
 
+function getSignInNotice(
+  tool: ToolExecution
+): ReturnType<typeof getFetchUrlSignInNotice> {
+  if (tool.toolName !== TOOL_LLM_ID_FETCH_URL || tool.isError !== true) {
+    return undefined;
+  }
+  return getFetchUrlSignInNotice(tool.result);
+}
+
+function getNeverRunReasonLine(tool: ToolExecution): string | undefined {
+  const line = getNeverRunReason(tool)
+    ?.split('\n')
+    .find((candidate) => candidate.trim() !== '');
+  return line === undefined ? undefined : sanitizeTerminalDisplayText(line);
+}
+
 function buildDisplayEntries(
-  tools: ToolExecution[]
+  tools: ToolExecution[],
+  leadTags: readonly SessionTag[] | undefined
 ): CollapsedToolDisplayEntry[] {
   const readDedupeState = getReadDisplayDedupeState(tools);
   const entries: CollapsedToolDisplayEntry[] = [];
@@ -327,14 +374,23 @@ function buildDisplayEntries(
     const existingIndex = entries.findIndex((entry) =>
       identitiesMatch(entry.identity, identity)
     );
-    const subtitle = getToolSubtitle(tool);
+    const subtitle = getToolSubtitle(tool, leadTags);
+    const state = getCompactRowState(tool);
+    const rejected =
+      getOutcomeState(state, getNeverRunReason(tool)) ===
+      ToolCallOutcome.Rejected;
+    const isLive = isLiveToolExecutionForTranscript(tool);
 
     if (existingIndex === -1) {
       entries.push({
         key: getDisplayKey(identity),
         subtitle,
-        isError: tool.isError === true,
-        status: tool.status,
+        state,
+        ...(rejected ? {} : { ranState: state }),
+        rejected,
+        isLive,
+        signInNotice: getSignInNotice(tool),
+        neverRunReason: getNeverRunReasonLine(tool),
         identity,
       });
       continue;
@@ -342,8 +398,17 @@ function buildDisplayEntries(
 
     const existing = entries[existingIndex];
     existing.subtitle = subtitle;
-    existing.isError = existing.isError || tool.isError === true;
-    existing.status = mergeStatus(existing.status, tool.status);
+    if (!rejected) {
+      existing.ranState =
+        existing.ranState === undefined
+          ? state
+          : mergeState(existing.ranState, state);
+    }
+    existing.rejected ||= rejected;
+    existing.state = existing.ranState ?? mergeState(existing.state, state);
+    existing.isLive ||= isLive;
+    existing.signInNotice = getSignInNotice(tool) ?? existing.signInNotice;
+    existing.neverRunReason = getNeverRunReasonLine(tool);
     existing.identity = mergeIdentity(existing.identity, identity);
     existing.key = getDisplayKey(existing.identity);
     entries.splice(existingIndex, 1);
@@ -412,20 +477,31 @@ export function CollapsedToolGroupComponent({
     headerState === ToolHeaderState.NotExecuted
       ? COLORS.text.muted
       : TOOL_NAME_COLOR;
-  const displayEntries = buildDisplayEntries(tools);
+  // A surface showing another session's mission names its orchestrator's machines.
+  const leadTags = useContext(MissionToolsMissionContext)?.leadTags;
+  const displayEntries = buildDisplayEntries(tools, leadTags);
   const count = displayEntries.length;
-  const errorCount = displayEntries.filter((entry) => entry.isError).length;
-  const isLoading = tools.some(
-    (t) =>
-      t.status === ToolCallStatus.Executing ||
-      t.status === ToolCallStatus.Pending
+  // An entry counts how its calls that ran stand and, apart, any rejection,
+  // so a rejected retry hides no failure. An expanded entry gives the reason
+  // its latest call was rejected, so only the compact header, which lists no
+  // entries, counts that rejection.
+  const outcomeCounts = stateCounts(
+    displayEntries
+      .filter((entry) => !entry.signInNotice)
+      .flatMap((entry) => [
+        ...(entry.ranState === undefined ? [] : [entry.ranState]),
+        ...(entry.rejected && (compact || !entry.neverRunReason)
+          ? [ToolCallOutcome.Rejected]
+          : []),
+      ])
   );
+  const isLoading = tools.some((t) => isLiveToolExecutionForTranscript(t));
 
   // Agents read as the desktop words them: "Starting 2 agents", "Started 2 agents".
   // A batch is starting until every call settles, then counts only the agents
   // that started; one where none started keeps the plain tool name.
   const startedCount = displayEntries.filter(
-    (entry) => entry.status === ToolCallStatus.Completed && !entry.isError
+    (entry) => entry.state === ToolCallState.Done
   ).length;
   const spawnHeader =
     toolName !== TOOL_LLM_ID_SPAWN_AGENT
@@ -459,11 +535,19 @@ export function CollapsedToolGroupComponent({
 
   // In compact mode: find the most recent executing/pending tool
   const activeEntry = compact
-    ? displayEntries.findLast((entry) => isActiveStatus(entry.status))
+    ? displayEntries.findLast((entry) => entry.isLive)
     : undefined;
 
   if (compact) {
     const activeSubtitle = activeEntry?.subtitle ?? null;
+    // The model is told the user already sees the connect link, so compact
+    // rows keep it even though they hide every other per-call line.
+    const connectNotices = new Map<string, string>();
+    for (const { signInNotice } of displayEntries) {
+      if (signInNotice?.connectLink) {
+        connectNotices.set(signInNotice.connectLink, signInNotice.label);
+      }
+    }
 
     const compactBody = (
       <Box flexDirection="row" marginLeft={3}>
@@ -478,20 +562,35 @@ export function CollapsedToolGroupComponent({
               {' '}
               {headerCount} {pluralize(noun, headerCount)}
             </Text>
-            {errorCount > 0 && (
-              <Text color={COLORS.error}>
-                {` (${getI18n().t('common:toolDisplay.countFailed', { count: errorCount })})`}
+            {outcomeCounts.map(({ state, text, tone }) => (
+              <Text key={state} color={toneColor(tone)}>
+                {` (${text})`}
               </Text>
-            )}
+            ))}
           </Box>
           {activeSubtitle && (
             <Box marginLeft={1}>
               <Text color={COLORS.text.muted}>
                 {'↳ '}
-                {truncateSubtitle(activeSubtitle, toolName)}
+                {truncateSubtitle(
+                  activeSubtitle,
+                  contentWidth - SUBTITLE_INDENT
+                )}
               </Text>
             </Box>
           )}
+          {[...connectNotices].map(([connectLink, label]) => (
+            <Box key={connectLink} flexDirection="column" marginLeft={1}>
+              <Text color={COLORS.warning}>
+                {'↳ '}
+                {sanitizeTerminalDisplayText(label)}
+              </Text>
+              <Text color={COLORS.text.secondary}>
+                {'    '}
+                {sanitizeTerminalDisplayText(connectLink)}
+              </Text>
+            </Box>
+          ))}
         </Box>
       </Box>
     );
@@ -535,32 +634,62 @@ export function CollapsedToolGroupComponent({
           {overflowCount > 0 && (
             <Text color={COLORS.text.muted}>
               {'   '}
-              {getI18n().t('common:toolDisplay.ctrlOToViewAll')}
+              <OverflowHintText hintKey="common:toolDisplay.ctrlOToViewAll" />
             </Text>
           )}
         </Box>
         <Box flexDirection="column" marginLeft={1}>
           {visibleEntries.map((entry, index) => {
             const subtitle = entry.subtitle!;
+            const connectLink = entry.signInNotice?.connectLink;
+            const suffix = entry.signInNotice
+              ? ` · ${sanitizeTerminalDisplayText(entry.signInNotice.label)}`
+              : entry.neverRunReason
+                ? ` · ${entry.neverRunReason}`
+                : entry.state === ToolCallState.Failed
+                  ? ` ${getI18n().t('common:toolDisplay.errorSuffix')}`
+                  : entry.state === ToolCallState.Interrupted
+                    ? ` ${getI18n().t('common:toolDisplay.interruptedSuffix')}`
+                    : '';
             return (
-              <Text key={entry.key} color={COLORS.text.muted}>
-                {index === 0 ? '↳ ' : '  '}
-                {truncateSubtitle(subtitle, toolName)}
-                {entry.isError ? (
-                  <Text color={COLORS.error}>
-                    {' '}
-                    {getI18n().t('common:toolDisplay.errorSuffix')}
+              <Box key={entry.key} flexDirection="column">
+                <Text color={COLORS.text.muted}>
+                  {index === 0 ? '↳ ' : '  '}
+                  {truncateSubtitle(
+                    subtitle,
+                    contentWidth - SUBTITLE_INDENT - displayWidth(suffix)
+                  )}
+                  {suffix && (
+                    <Text
+                      color={
+                        entry.signInNotice
+                          ? COLORS.warning
+                          : entry.neverRunReason ||
+                              entry.state === ToolCallState.Failed
+                            ? COLORS.error
+                            : COLORS.text.muted
+                      }
+                    >
+                      {suffix}
+                    </Text>
+                  )}
+                </Text>
+                {connectLink ? (
+                  <Text color={COLORS.text.secondary}>
+                    {'    '}
+                    {sanitizeTerminalDisplayText(connectLink)}
                   </Text>
                 ) : null}
-              </Text>
+              </Box>
             );
           })}
-          {errorCount > 0 && (
-            <Text color={COLORS.error}>
-              {errorCount} {pluralize(noun, errorCount)}{' '}
-              {getI18n().t('common:toolDisplay.failedSuffix')}
+          {outcomeCounts.map(({ state, count: stateCount, text, tone }) => (
+            <Text key={state} color={toneColor(tone)}>
+              {state === ToolCallState.Failed
+                ? `${stateCount} ${pluralize(noun, stateCount)} ${getI18n().t('common:toolDisplay.failedSuffix')}`
+                : text}
             </Text>
-          )}
+          ))}
         </Box>
       </Box>
     </Box>

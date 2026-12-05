@@ -3,9 +3,11 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { z } from 'zod';
 
+import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import { MessageSequenceSchema } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import {
+  AgentTurnOutcomeDisputedError,
   SessionPathReadError,
   SessionTranscriptAbortedError,
   SessionTranscriptDeadlineError,
@@ -44,30 +46,172 @@ function checkScanBounds(options: TranscriptScanOptions | undefined): void {
 }
 
 /**
+ * Opening never waits for a FIFO's writer. Read at call time: some importers
+ * load this module with `fs.constants` stubbed out.
+ */
+function transcriptReadFlags({
+  flushable = false,
+}: { flushable?: boolean } = {}): number {
+  return (
+    (flushable ? fs.constants.O_RDWR : fs.constants.O_RDONLY) +
+    getOptionalTranscriptOpenFlag('O_NONBLOCK')
+  );
+}
+
+function assertRegularTranscript(stats: fs.Stats): void {
+  if (!stats.isFile()) {
+    throw new SessionPathReadError('Session transcript is not a regular file');
+  }
+}
+
+/**
  * Open a transcript for reading: symlinks are refused and the target must be
  * a regular file. Callers that read several parts of one transcript share the
  * handle, so an atomic replace of the path cannot mix two file versions.
+ *
+ * `flushable` opens it for writing as well, which flushing a handle needs on
+ * Windows. A caller that must flush what it read flushes this handle, so the
+ * file it flushes is the file it read. Nothing is written through it.
  */
 export async function openTranscriptForRead(
-  sessionPath: string
+  sessionPath: string,
+  { flushable = false }: { flushable?: boolean } = {}
 ): Promise<fs.promises.FileHandle> {
   const handle = await fs.promises.open(
     sessionPath,
-    fs.constants.O_RDONLY +
-      getOptionalTranscriptOpenFlag('O_NOFOLLOW') +
-      getOptionalTranscriptOpenFlag('O_NONBLOCK')
+    transcriptReadFlags({ flushable }) +
+      getOptionalTranscriptOpenFlag('O_NOFOLLOW')
   );
   try {
-    if (!(await handle.stat()).isFile()) {
-      throw new SessionPathReadError(
-        'Session transcript is not a regular file'
-      );
-    }
+    assertRegularTranscript(await handle.stat());
   } catch (error) {
     await handle.close();
     throw error;
   }
   return handle;
+}
+
+/**
+ * {@link openTranscriptForRead} for a read that must not yield, returning a
+ * file descriptor. It follows a symlink, as the asynchronous summary read does,
+ * so a summary read through either gives the same answer.
+ */
+export function openTranscriptForReadSync(sessionPath: string): number {
+  const fd = fs.openSync(sessionPath, transcriptReadFlags());
+  try {
+    assertRegularTranscript(fs.fstatSync(fd));
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+  return fd;
+}
+
+/**
+ * {@link visitTranscriptRecordBuffers} over a file the caller opened, which
+ * stays open. How the file is opened, and what a missing one means, is the
+ * caller's.
+ *
+ * `firstReadBytes` sizes the first read alone, for a scan that expects to end
+ * within the first record or two and would otherwise read a whole chunk of
+ * every file it visits.
+ */
+export async function visitTranscriptRecordBuffersFromHandle(
+  handle: fs.promises.FileHandle,
+  visitor: (
+    record: Buffer,
+    location: TranscriptRecordLocation
+  ) => boolean | void,
+  options?: TranscriptRecordScanOptions & {
+    maxRecordBytes?: number;
+    firstReadBytes?: number;
+  }
+): Promise<void> {
+  checkScanBounds(options);
+  let chunk = Buffer.allocUnsafe(
+    Math.min(
+      options?.firstReadBytes ?? TRANSCRIPT_SCAN_CHUNK_BYTES,
+      TRANSCRIPT_SCAN_CHUNK_BYTES
+    )
+  );
+  const endByte = options?.endByte ?? Number.POSITIVE_INFINITY;
+  let position = options?.startByte ?? 0;
+  let recordOffset = position;
+  let carry: Buffer[] = [];
+  let carryBytes = 0;
+  let oversized = false;
+  const maxRecordBytes = options?.maxRecordBytes ?? Number.POSITIVE_INFINITY;
+  while (position < endByte) {
+    checkScanBounds(options);
+    const { bytesRead } = await handle.read(
+      chunk,
+      0,
+      Math.min(chunk.length, endByte - position),
+      position
+    );
+    // The bounds can be crossed while the read is in flight, so nothing that
+    // this read produced - including the trailing record flushed after the
+    // final empty read - may reach the visitor before they are rechecked.
+    checkScanBounds(options);
+    if (bytesRead === 0) break;
+    const chunkStart = position;
+    position += bytesRead;
+
+    let recordStart = 0;
+    while (recordStart < bytesRead) {
+      const newline = chunk.indexOf(0x0a, recordStart);
+      if (newline === -1 || newline >= bytesRead) break;
+      const suffix = chunk.subarray(recordStart, newline);
+      const record =
+        oversized || carryBytes + suffix.length > maxRecordBytes
+          ? undefined
+          : carry.length === 0
+            ? suffix
+            : Buffer.concat([...carry, suffix]);
+      carry = [];
+      carryBytes = 0;
+      oversized = false;
+      const offset = recordOffset;
+      recordOffset = chunkStart + newline + 1;
+      if (record !== undefined && record.length > 0) {
+        // Bracketed: scanning a chunk can outlast the bounds with no read in
+        // between, and every exit after the callback must observe them.
+        checkScanBounds(options);
+        const stop = visitor(record, { offset, terminated: true }) === false;
+        checkScanBounds(options);
+        if (stop) return;
+      }
+      recordStart = newline + 1;
+    }
+    if (recordStart < bytesRead) {
+      // The read buffer is reused, so only the unfinished tail is copied.
+      const tail = chunk.subarray(recordStart, bytesRead);
+      if (!oversized && carryBytes + tail.length <= maxRecordBytes) {
+        carry.push(Buffer.from(tail));
+        carryBytes += tail.length;
+      } else {
+        carry = [];
+        carryBytes = 0;
+        oversized = true;
+      }
+    }
+    // Nothing still refers to the first, smaller buffer: the unfinished
+    // tail was copied out of it just above.
+    if (chunk.length < TRANSCRIPT_SCAN_CHUNK_BYTES) {
+      chunk = Buffer.allocUnsafe(TRANSCRIPT_SCAN_CHUNK_BYTES);
+    }
+  }
+  if (carry.length > 0) {
+    const record = carry.length === 1 ? carry[0]! : Buffer.concat(carry);
+    if (record.length > 0) {
+      checkScanBounds(options);
+      visitor(record, { offset: recordOffset, terminated: false });
+      // The flushed record is ordinary callback work, so it ends the scan on
+      // the same terms as an inline one: whether the transcript happens to
+      // end in a newline must not change what the caller receives.
+      checkScanBounds(options);
+    }
+  }
 }
 
 /**
@@ -96,81 +240,7 @@ export async function visitTranscriptRecordBuffers(
   let handle: fs.promises.FileHandle | undefined;
   try {
     handle = await openTranscriptForRead(sessionPath);
-
-    const chunk = Buffer.allocUnsafe(TRANSCRIPT_SCAN_CHUNK_BYTES);
-    const endByte = options?.endByte ?? Number.POSITIVE_INFINITY;
-    let position = options?.startByte ?? 0;
-    let recordOffset = position;
-    let carry: Buffer[] = [];
-    let carryBytes = 0;
-    let oversized = false;
-    const maxRecordBytes = options?.maxRecordBytes ?? Number.POSITIVE_INFINITY;
-    while (position < endByte) {
-      checkScanBounds(options);
-      const { bytesRead } = await handle.read(
-        chunk,
-        0,
-        Math.min(chunk.length, endByte - position),
-        position
-      );
-      // The bounds can be crossed while the read is in flight, so nothing that
-      // this read produced - including the trailing record flushed after the
-      // final empty read - may reach the visitor before they are rechecked.
-      checkScanBounds(options);
-      if (bytesRead === 0) break;
-      const chunkStart = position;
-      position += bytesRead;
-
-      let recordStart = 0;
-      while (recordStart < bytesRead) {
-        const newline = chunk.indexOf(0x0a, recordStart);
-        if (newline === -1 || newline >= bytesRead) break;
-        const suffix = chunk.subarray(recordStart, newline);
-        const record =
-          oversized || carryBytes + suffix.length > maxRecordBytes
-            ? undefined
-            : carry.length === 0
-              ? suffix
-              : Buffer.concat([...carry, suffix]);
-        carry = [];
-        carryBytes = 0;
-        oversized = false;
-        const offset = recordOffset;
-        recordOffset = chunkStart + newline + 1;
-        if (record !== undefined && record.length > 0) {
-          // Bracketed: scanning a chunk can outlast the bounds with no read in
-          // between, and every exit after the callback must observe them.
-          checkScanBounds(options);
-          const stop = visitor(record, { offset, terminated: true }) === false;
-          checkScanBounds(options);
-          if (stop) return;
-        }
-        recordStart = newline + 1;
-      }
-      if (recordStart < bytesRead) {
-        // The read buffer is reused, so only the unfinished tail is copied.
-        const tail = chunk.subarray(recordStart, bytesRead);
-        if (!oversized && carryBytes + tail.length <= maxRecordBytes) {
-          carry.push(Buffer.from(tail));
-          carryBytes += tail.length;
-        } else {
-          carry = [];
-          carryBytes = 0;
-          oversized = true;
-        }
-      }
-    }
-    if (carry.length > 0) {
-      const record = carry.length === 1 ? carry[0]! : Buffer.concat(carry);
-      if (record.length > 0) {
-        checkScanBounds(options);
-        visitor(record, { offset: recordOffset, terminated: false });
-        // The flushed record is ordinary callback work, so it ends the scan on
-        // the same terms as an inline one: whether the transcript happens to
-        // end in a newline must not change what the caller receives.
-        checkScanBounds(options);
-      }
-    }
+    await visitTranscriptRecordBuffersFromHandle(handle, visitor, options);
   } catch (error) {
     // A transcript that has not been written yet reads as empty.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
@@ -179,7 +249,6 @@ export async function visitTranscriptRecordBuffers(
     await handle?.close();
   }
 }
-
 /**
  * {@link visitTranscriptRecordBuffersReverse} over a transcript the caller
  * opened with {@link openTranscriptForRead}. The handle stays open.
@@ -300,6 +369,40 @@ export async function visitTranscriptRecordBuffersReverse(
   }
 }
 
+const JSON_UNICODE_ESCAPE = Buffer.from('\\u');
+
+/**
+ * Cheap byte test for whether a record can spell any of these JSON string
+ * literals. Unicode escapes can spell any literal, so a record holding one is
+ * a candidate too and its parsed fields decide. Key order and whitespace do
+ * not affect this test.
+ */
+export function mayContainJsonString(
+  record: Buffer,
+  ...literals: Buffer[]
+): boolean {
+  return (
+    literals.some((literal) => record.includes(literal)) ||
+    record.includes(JSON_UNICODE_ESCAPE)
+  );
+}
+
+/**
+ * One transcript line as the record it holds, or `undefined` when the line
+ * is not JSON. A line is a whole record once it parses, with or without its
+ * newline: the writer counts a record written at that point and supplies the
+ * newline on its next append. A final line that does not parse is a write in
+ * progress; a newline-terminated one that does not parse is damaged.
+ */
+export function parseTranscriptRecord(record: Buffer): unknown {
+  try {
+    return JSON.parse(record.toString('utf8')) as unknown;
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -373,14 +476,8 @@ export function parseTranscriptMessageRecord(
 export function parseTranscriptMessageRecordBuffer(
   record: Buffer
 ): TranscriptMessageRecord | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(record.toString('utf8')) as unknown;
-  } catch (error) {
-    if (error instanceof SyntaxError) return null;
-    throw error;
-  }
-  return parseTranscriptMessageRecord(value);
+  const value = parseTranscriptRecord(record);
+  return value === undefined ? null : parseTranscriptMessageRecord(value);
 }
 
 /**
@@ -393,7 +490,9 @@ export function parseAgentTurnOutcomeRecord(
 ): AgentTurnOutcomeRecord {
   const parsed = AgentTurnOutcomeRecordSchema.safeParse(value);
   if (!parsed.success) {
-    throw new SessionPathReadError('Existing agent turn outcome is invalid');
+    throw new AgentTurnOutcomeDisputedError(
+      'Existing agent turn outcome is invalid'
+    );
   }
   return parsed.data;
 }
@@ -410,7 +509,9 @@ export function mergeAgentTurnOutcomeRecord(
 ): AgentTurnOutcomeRecord {
   const parsed = parseAgentTurnOutcomeRecord(value);
   if (previous && !isDeepStrictEqual(previous, parsed)) {
-    throw new SessionPathReadError('Conflicting agent turn outcomes found');
+    throw new AgentTurnOutcomeDisputedError(
+      'Conflicting agent turn outcomes found'
+    );
   }
   return parsed;
 }
@@ -427,35 +528,59 @@ async function scanTurnFromTail(
 ): Promise<{
   messages: (TranscriptMessageRecord | null)[];
   outcome: AgentTurnOutcomeRecord | null;
+  coalescedTurnIds: ReadonlySet<string>;
 }> {
   const isTurnAnchor =
     params.isTurnAnchor ?? ((record) => record.message.role === 'user');
   const newestFirst: (TranscriptMessageRecord | null)[] = [];
   let outcome: AgentTurnOutcomeRecord | null = null;
+  const coalescedTurnIds = new Set<string>();
+  // Receipts in the run of consecutive receipts being visited, and whether
+  // the turn's own receipt is one of them.
+  let receiptRun: string[] = [];
+  let runHasOutcome = false;
+  const endReceiptRun = () => {
+    if (runHasOutcome) {
+      for (const turnId of receiptRun) {
+        if (turnId !== outcomeTurnId) coalescedTurnIds.add(turnId);
+      }
+    }
+    receiptRun = [];
+    runHasOutcome = false;
+  };
   await visitTranscriptRecordBuffersReverse(
     params.sessionPath,
     (record, { terminated }) => {
-      let value: unknown;
-      try {
-        value = JSON.parse(record.toString('utf8')) as unknown;
-      } catch (error) {
-        if (error instanceof SyntaxError) {
-          // A committed line that cannot be read may have been any record, so
-          // its position is kept; an unterminated one is a write in progress.
-          if (terminated) newestFirst.push(null);
-          return;
+      const value = parseTranscriptRecord(record);
+      if (value === undefined) {
+        // A committed line that cannot be read may have been any record, so
+        // its position is kept; an unterminated one is a write in progress.
+        if (terminated) {
+          endReceiptRun();
+          newestFirst.push(null);
         }
-        throw error;
+        return;
       }
       if (
         outcomeTurnId !== undefined &&
         isPlainRecord(value) &&
-        value.type === 'agent_turn_outcome' &&
-        value.turnId === outcomeTurnId
+        value.type === 'agent_turn_outcome'
       ) {
-        outcome = mergeAgentTurnOutcomeRecord(outcome, value);
+        const own = value.turnId === outcomeTurnId;
+        if (own) outcome = mergeAgentTurnOutcomeRecord(outcome, value);
+        // A refused prompt was never taken into a turn: its receipt is
+        // written beside the refusing turn's, but it neither joins that run
+        // nor gathers one of its own.
+        if (
+          typeof value.turnId === 'string' &&
+          value.reason !== AgentTurnCompletionReason.PromptRejected
+        ) {
+          receiptRun.push(value.turnId);
+          runHasOutcome ||= own;
+        }
         return;
       }
+      endReceiptRun();
       const message = parseTranscriptMessageRecord(value);
       if (!message) return;
       newestFirst.push(message);
@@ -469,7 +594,8 @@ async function scanTurnFromTail(
     },
     params
   );
-  return { messages: newestFirst.reverse(), outcome };
+  endReceiptRun();
+  return { messages: newestFirst.reverse(), outcome, coalescedTurnIds };
 }
 
 /**
@@ -502,20 +628,28 @@ export async function readTurnMessageRecordsFromTail(
  *
  * A newline-terminated line that is not valid JSON is returned as a `null`
  * entry in its position, so a caller can refuse a turn whose span it cannot
- * establish instead of reading past the damage. An unterminated final line is
- * an in-progress write and is skipped.
+ * establish instead of reading past the damage. A final line that does not
+ * parse is an in-progress write and is skipped.
  *
  * Receipts are only ever appended after their turn's prompt, and transcript
  * rewrites touch only the leading summary record, so every receipt for the
  * turn lies inside the scanned tail. Identical duplicate receipts are
  * tolerated; differing or malformed receipts for the turn throw
  * {@link SessionPathReadError} instead of picking one.
+ *
+ * `coalescedTurnIds` names the other turns whose receipts were written in the
+ * same run of receipts as this turn's. A run closes the turn that ran and,
+ * with it, every user message folded into that turn while it ran, so those
+ * messages belong to this turn rather than opening the next one. A prompt the
+ * turn refused is closed in the same run without having joined it, so a
+ * `PromptRejected` receipt is never one of these and has none of its own.
  */
 export async function readTurnMessagesAndOutcomeFromTail(
   params: Omit<TurnTailScanParams, 'turnMessageId'> & { turnMessageId: string }
 ): Promise<{
   messages: (TranscriptMessageRecord | null)[];
   outcome: AgentTurnOutcomeRecord | null;
+  coalescedTurnIds: ReadonlySet<string>;
 }> {
   return scanTurnFromTail(params, params.turnMessageId);
 }

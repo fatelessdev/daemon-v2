@@ -47,11 +47,13 @@ export enum ExternalDependency {
   BITBUCKET_DC = 'bitbucket-dc',
   AZURE_DEVOPS = 'azure-devops',
   AZURE_DEVOPS_SERVER = 'azure-devops-server',
+  GOOGLE_ANALYTICS = 'google-analytics',
   GOOGLE_CHAT = 'google-chat',
   GOOGLE_DOCS = 'google-docs',
   GOOGLE_OAUTH = 'google-oauth',
   JIRA = 'jira',
   LINEAR = 'linear',
+  LINQ = 'linq',
   LOOPS = 'loops',
   MERGE = 'merge',
   MICROSOFT_TEAMS = 'microsoft-teams',
@@ -75,7 +77,6 @@ export enum ExternalDependency {
   YOU = 'you',
   PARALLEL = 'parallel',
   POSTGRES = 'postgres',
-  TYPESAFE = 'typesafe',
   UNKNOWN = 'unknown',
 }
 
@@ -90,6 +91,18 @@ export enum Platform {
 
 export enum AppErrorAction {
   CheckNetwork = 'check_network',
+  /** The error is an expired sign-in link; the app's sign-in button retries. */
+  SignInAgain = 'sign_in_again',
+}
+
+/**
+ * Whether Factory-bound telemetry may leave this process. Unknown only until
+ * the org policy can be read; see `@factory/runtime/settings/telemetry-consent`.
+ */
+export enum FactoryTelemetryConsent {
+  Unknown = 'unknown',
+  Allowed = 'allowed',
+  Denied = 'denied',
 }
 
 /** What a sign-in is doing while auth loads, so the loader names it truly. */
@@ -106,6 +119,15 @@ export enum DesktopSignInProgress {
   Finishing = 'finishing',
   Connecting = 'connecting',
   Failed = 'failed',
+}
+
+/**
+ * Why the renderer asks desktop to clear a session's native notifications:
+ * the session was opened, or its window gained focus while showing it.
+ */
+export enum NotificationClearReason {
+  Activation = 'activation',
+  Focus = 'focus',
 }
 
 /**

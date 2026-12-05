@@ -1,7 +1,7 @@
 import { ToolConfirmationOutcome } from '@factory/droid-sdk-core/protocol/droid';
 import { isNewSessionOutcome } from '@factory/utils';
 
-import type { RequestPermissionResponse } from '@agentclientprotocol/sdk';
+import type { RequestPermissionResponse } from '@agentclientprotocol/sdk/unstable';
 
 export function permissionResponseToOutcome(
   response: unknown,

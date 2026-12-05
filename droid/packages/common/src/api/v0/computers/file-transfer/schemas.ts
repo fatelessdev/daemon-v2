@@ -1,11 +1,11 @@
 import { z } from 'zod';
 
+import { ComputerIdSchema } from '../schemas';
 import {
   MAX_FILE_TRANSFER_BYTES,
   MAX_FILE_TRANSFER_CONTENT_TYPE_LENGTH,
   MAX_FILE_TRANSFER_FILE_NAME_LENGTH,
 } from './constants';
-import { ComputerIdSchema } from '../schemas';
 
 const FILE_TRANSFER_FILE_NAME_PATTERN =
   '^(?=.*\\S)(?!.*[\\\\/])(?!.*\\.\\.)(?!.*[\\x00-\\x1F\\x7F]).+$';
@@ -165,7 +165,9 @@ export const CreateComputerFileDownloadRequestSchema = z
 const BaseComputerFileTransferResponseSchema = z
   .object({
     transferId: FileTransferIdSchema,
-    expiresAt: z.number(),
+    expiresAt: z
+      .number()
+      .describe('Unix timestamp, in seconds, when the transfer URL expires.'),
   })
   .strict();
 

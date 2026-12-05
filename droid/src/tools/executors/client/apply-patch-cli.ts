@@ -5,17 +5,16 @@ import { ToolExecutionErrorType } from '@factory/common/session';
 import { ApplyPatchCliParams } from '@factory/droid-core/tools/definitions/cli';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import { DraftToolFeedback } from '@factory/droid-core/tools/types';
-import { normalizeToLF } from '@factory/droid-core/tools/utils';
 import {
   PATCH_FILE_ENTRIES_PARSE_FAILURE_MESSAGE,
-  processApplyPatch,
   splitPatchHunks,
 } from '@factory/droid-core/tools/utils/apply-patch';
 import { FileOperation } from '@factory/droid-core/tools/utils/enums';
+import { PatchHunk } from '@factory/droid-core/tools/utils/types';
 import {
-  ApplyPatchResult,
-  PatchHunk,
-} from '@factory/droid-core/tools/utils/types';
+  ToolConfirmationType,
+  type ApplyPatchFileConfirmation,
+} from '@factory/droid-sdk-core/protocol/droid';
 import {
   ApplyPatchFileChange,
   ApplyPatchToolResult,
@@ -30,15 +29,27 @@ import {
 import { ToolAbortError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
 import { getDiff } from '@factory/utils/text';
 
 import { FileDiffFormat } from '@/agent/file-edit/enums';
+import { computeHunk } from '@/agent/file-edit/patch';
+import type {
+  ApprovedWrite,
+  DecidedFile,
+  Destination,
+} from '@/agent/file-edit/types';
 import {
+  approvedWriteError,
+  approvedWriteOf,
+  createMissingDirectories,
+  decidedFileMismatch,
   failureKindToErrorType,
   observeFile,
   observeStat,
+  peekDestination,
   readFileWithMetadata,
+  renamedInto,
+  resolveAgentPath,
   transferTrackedFileState,
   untrackFile,
   validateFileForCreate,
@@ -46,9 +57,11 @@ import {
   writeFileContent,
 } from '@/agent/file-edit/utils';
 import type { IdeDiagnostic } from '@/hooks/types';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getFileTimestampTracker } from '@/services/FileTimestampTracker';
+import { PendingCommitWithheld } from '@/services/snapshots/enums';
 import { getFileSnapshotService } from '@/services/snapshots/FileSnapshotService';
+import type { ToolFileChange } from '@/services/snapshots/types';
+import type { FileObservation } from '@/services/types';
 import {
   compareDiagnostics,
   fetchDiagnostics,
@@ -93,30 +106,40 @@ function executorError(
   return { llmError, userError, errorType };
 }
 
-function resolveAbsolute(filePath: string): string {
-  return path.resolve(getAgentWorkingDirectory(), filePath);
+/**
+ * What the confirmation showed for the hunk at `index`, when one was shown:
+ * its preview, provided it describes this same hunk (a patch rewritten
+ * between prompt and execution previewed nothing for it).
+ */
+function approvedHunk(
+  dependencies: CliClientToolDependencies,
+  index: number,
+  hunk: Pick<ApplyPatchFileConfirmation, 'filePath' | 'operation' | 'moveTo'>
+): ApprovedWrite | null | undefined {
+  const approved = dependencies.approvedConfirmation;
+  if (approved?.type !== ToolConfirmationType.ApplyPatch) {
+    return undefined;
+  }
+  const preview = approved.files?.[index];
+  return preview &&
+    preview.filePath === hunk.filePath &&
+    preview.operation === hunk.operation &&
+    preview.moveTo === hunk.moveTo
+    ? approvedWriteOf(preview)
+    : null;
 }
 
-/**
- * Computes one hunk's file result in memory. `originalContent` is required
- * for updates and deletes; creates compute from the hunk text alone. Context
- * matching runs against the same secret-scrubbed view the model saw on
- * Read/Grep/shell output, while the splice lands in the original bytes.
- */
-function computeHunk(
-  hunk: PatchHunk,
-  originalContent?: string
-): ApplyPatchResult {
-  const hasOriginal = originalContent !== undefined;
-  return processApplyPatch({
-    patchText: hunk.hunkText,
-    fileContentRecord: hasOriginal ? { [hunk.filePath]: originalContent } : {},
-    matchingContentRecord: hasOriginal
-      ? { [hunk.filePath]: scrubSecrets(originalContent) }
-      : undefined,
-    includeDiff: false,
-  });
+function approvalError(refusal: string): ExecutorError {
+  return executorError(refusal, 'Not applied: differs from what was approved');
 }
+
+/** What the model is told about a landed change whose recovery record rewind will not offer. */
+const RECOVERY_WITHHELD: Readonly<Record<PendingCommitWithheld, string>> = {
+  [PendingCommitWithheld.Evicted]: 'was evicted',
+  [PendingCommitWithheld.Unidentified]: 'was replaced',
+  [PendingCommitWithheld.Dropped]:
+    'was dropped by another CLI sharing this session',
+};
 
 /** One hunk's outcome: the persisted change entry, plus the rich error when it was not applied. */
 interface HunkOutcome {
@@ -124,15 +147,37 @@ interface HunkOutcome {
   failure?: ExecutorError;
 }
 
+/** The outcome of a hunk that was not applied, carrying any model-only guidance earned before it failed. */
+type FailHunk = (
+  failure: ExecutorError,
+  guidance?: Pick<ApplyPatchFileChange, 'systemReminder'>
+) => HunkOutcome;
+
+/**
+ * The model's text for a failed hunk: its error, followed by the guidance
+ * its change entry carries. An error result has no field of its own for
+ * guidance, so there it rides with the error text.
+ */
+function llmErrorWithGuidance({ change, failure }: HunkOutcome): string {
+  return change.systemReminder
+    ? `${failure!.llmError}\n\n${change.systemReminder}`
+    : failure!.llmError;
+}
+
 interface HunkContext {
   hunk: PatchHunk;
   absPath: string;
   /** Resolved move destination; undefined for in-place operations */
   absMoveTo?: string;
+  /**
+   * What the confirmation showed for this hunk: `null` when it showed
+   * nothing this hunk can execute under, absent when none was shown.
+   */
+  approved?: ApprovedWrite | null;
   dependencies: CliClientToolDependencies;
   /** Pre-mutation diagnostics baselines, keyed by source path; first hunk touching a path wins. */
   diagnosticsBefore: Map<string, IdeDiagnostic[]>;
-  failed: (failure: ExecutorError) => HunkOutcome;
+  failed: FailHunk;
 }
 
 export class ApplyPatchCliExecutor implements ClientToolExecutor<
@@ -191,10 +236,9 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       return;
     }
 
-    const patchText = normalizeToLF(parameters.input);
     let hunks: PatchHunk[];
     try {
-      hunks = splitPatchHunks(patchText, { strict: true });
+      hunks = splitPatchHunks(parameters.input, { strict: true });
     } catch (error) {
       const parseError = getNameAndMessage(error);
       yield fail(
@@ -226,9 +270,9 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
     // later hunks still land and the model retries only what failed.
     const diagnosticsBefore = new Map<string, IdeDiagnostic[]>();
     const outcomes: HunkOutcome[] = [];
-    for (const hunk of hunks) {
+    for (const [index, hunk] of hunks.entries()) {
       outcomes.push(
-        await this.applyHunk(hunk, dependencies, diagnosticsBefore)
+        await this.applyHunk(hunk, index, dependencies, diagnosticsBefore)
       );
     }
 
@@ -237,23 +281,22 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
 
     if (applied.length === 0) {
       if (outcomes.length === 1) {
-        yield fail(outcomes[0]!.failure!, operationType, {
-          fileCount: 1,
-          failedCount: 1,
-        });
+        const [outcome] = outcomes;
+        yield fail(
+          { ...outcome!.failure!, llmError: llmErrorWithGuidance(outcome!) },
+          operationType,
+          { fileCount: 1, failedCount: 1 }
+        );
         return;
       }
-      const toLines = (select: (failure: ExecutorError) => string): string =>
+      const toLines = (select: (outcome: HunkOutcome) => string): string =>
         outcomes
-          .map(
-            (outcome) =>
-              `${outcome.change.file_path}: ${select(outcome.failure!)}`
-          )
+          .map((outcome) => `${outcome.change.file_path}: ${select(outcome)}`)
           .join('\n');
       yield fail(
         executorError(
-          `Failed to apply patch to all files:\n${toLines((failure) => failure.llmError)}`,
-          `Failed to apply patch to all files:\n${toLines((failure) => failure.userError)}`,
+          `Failed to apply patch to all files:\n${toLines(llmErrorWithGuidance)}`,
+          `Failed to apply patch to all files:\n${toLines((outcome) => outcome.failure!.userError)}`,
           ToolExecutionErrorType.ToolInternalError
         ),
         operationType,
@@ -300,12 +343,13 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
 
   private async applyHunk(
     hunk: PatchHunk,
+    index: number,
     dependencies: CliClientToolDependencies,
     diagnosticsBefore: Map<string, IdeDiagnostic[]>
   ): Promise<HunkOutcome> {
-    const absPath = resolveAbsolute(hunk.filePath);
+    const absPath = resolveAgentPath(hunk.filePath);
     const resolvedMoveTo = hunk.moveTo
-      ? resolveAbsolute(hunk.moveTo)
+      ? resolveAgentPath(hunk.moveTo)
       : undefined;
     // A move-to-self is an in-place update; taking the move path would
     // rename the file onto itself and then try to reconcile a no-op.
@@ -316,8 +360,8 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       display_operation: hunk.operation,
       ...(absMoveTo ? { moved_to: absMoveTo } : {}),
     };
-    const failed = (failure: ExecutorError): HunkOutcome => ({
-      change: { ...changeStub, error: failure.llmError },
+    const failed: FailHunk = (failure, guidance) => ({
+      change: { ...changeStub, error: failure.llmError, ...guidance },
       failure,
     });
 
@@ -336,6 +380,11 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       hunk,
       absPath,
       absMoveTo,
+      approved: approvedHunk(dependencies, index, {
+        filePath: absPath,
+        operation: hunk.operation,
+        moveTo: absMoveTo,
+      }),
       dependencies,
       diagnosticsBefore,
       failed,
@@ -361,6 +410,7 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
   private async applyCreateHunk({
     hunk,
     absPath,
+    approved,
     dependencies,
     failed,
   }: HunkContext): Promise<HunkOutcome> {
@@ -399,6 +449,7 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       toolCallId: dependencies.toolCallId,
       diffFormat: FileDiffFormat.Patch,
       toolName: TOOL_LLM_ID_APPLY_PATCH,
+      approved,
     });
     if (!writeResult.success) {
       return failed(
@@ -416,13 +467,23 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
     }
 
     // On a fresh create, track the creation so rewind deletes the file.
+    const toolCallId = dependencies.toolCallId || 'unknown';
     void this.captureSnapshotBestEffort(
-      absPath,
       writeResult.wasNewFile
-        ? ''
-        : (writeResult.oldContentBuffer ?? writeResult.oldContent ?? ''),
-      writeResult.wasNewFile ? 'create' : 'apply-patch',
-      dependencies.toolCallId
+        ? {
+            filePath: absPath,
+            target: writeResult.target,
+            toolCallId,
+            operation: 'create',
+          }
+        : {
+            filePath: absPath,
+            content:
+              writeResult.oldContentBuffer ?? writeResult.oldContent ?? '',
+            target: writeResult.target,
+            toolCallId,
+            operation: 'apply-patch',
+          }
     );
 
     // A create over an existing file displays as an update with a diff.
@@ -447,6 +508,7 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
   private async applyDeleteHunk({
     hunk,
     absPath,
+    approved,
     dependencies,
     failed,
   }: HunkContext): Promise<HunkOutcome> {
@@ -460,55 +522,71 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
         )
       );
     }
-    const preimage = readResult.rawBuffer!;
+    const decided = readResult.decided!;
+    const refusal = approvedWriteError(approved, { newContent: '', decided });
+    if (refusal) {
+      return failed(approvalError(refusal));
+    }
 
     // Deleting is unrecoverable without the snapshot, so it must land first.
-    const snapshotError = await this.captureSnapshotRequired(
-      absPath,
-      preimage,
-      'apply-patch',
-      dependencies.toolCallId
-    );
-    if (snapshotError) {
+    const snapshot = await this.captureSnapshotRequired({
+      filePath: absPath,
+      source: decided,
+      toolCallId: dependencies.toolCallId,
+    });
+    if ('error' in snapshot) {
       return failed(
         executorError(
-          `Cannot delete ${hunk.filePath}: failed to record a recovery snapshot (${snapshotError})`,
+          `Cannot delete ${hunk.filePath}: failed to record a recovery snapshot (${snapshot.error})`,
           'Failed to record a recovery snapshot before deleting',
           ToolExecutionErrorType.ToolInternalError
         )
       );
     }
 
-    // If the unlink finds the file gone, untrack at the mark taken before it.
-    let observedAt: number;
-    try {
-      // Preimage pin: abort if the file changed since it was read, mirroring
-      // the compare-before-write guard on in-place updates.
-      const currentBytes = await observeFile<Buffer>(absPath, fs.readFile);
-      if (!currentBytes.equals(preimage)) {
+    // Resolves to the mark taken before the unlink once it has landed, so a
+    // look that found the file gone untracks at it. Every other way out
+    // deleted nothing.
+    const unlink = async (): Promise<number | HunkOutcome> => {
+      try {
+        // The capture took time: the path must still lead to the entry and
+        // file the delete was decided against, holding its bytes, as a
+        // move's source must before its rename. The unlink removes that
+        // entry, a symlink included.
+        if (await decidedFileMismatch(absPath, decided)) {
+          return failed(
+            executorError(
+              `Error: File "${hunk.filePath}" changed on disk since it was read. Please read it again before deleting.`,
+              'File changed on disk since it was read',
+              ToolExecutionErrorType.ToolInternalError
+            )
+          );
+        }
+        const observedAt = getFileTimestampTracker().mark();
+        await observeFile(absPath, () => fs.unlink(decided.entry), observedAt);
+        return observedAt;
+      } catch (error) {
         return failed(
           executorError(
-            `Error: File "${hunk.filePath}" changed on disk since it was read. Please read it again before deleting.`,
-            'File changed on disk since it was read',
+            getNameAndMessage(error),
+            'Failed to delete file',
             ToolExecutionErrorType.ToolInternalError
           )
         );
       }
-      observedAt = getFileTimestampTracker().mark();
-      await observeFile(absPath, fs.unlink, observedAt);
-    } catch (error) {
-      return failed(
-        executorError(
-          getNameAndMessage(error),
-          'Failed to delete file',
-          ToolExecutionErrorType.ToolInternalError
-        )
-      );
-    }
-    untrackFile(absPath, observedAt);
+    };
+    const unlinked = await unlink();
+    const landed = typeof unlinked === 'number';
+    const recovery = await snapshot.settle(landed);
+    if (!landed) return unlinked;
+    untrackFile(absPath, unlinked);
 
     return {
-      change: { file_path: absPath, display_operation: FileOperation.Delete },
+      change: {
+        file_path: absPath,
+        display_operation: FileOperation.Delete,
+        ...recovery,
+      },
     };
   }
 
@@ -516,6 +594,7 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
     hunk,
     absPath,
     absMoveTo,
+    approved,
     dependencies,
     diagnosticsBefore,
     failed,
@@ -545,7 +624,7 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       );
     }
     const originalContent = readResult.content!;
-    const preimage = readResult.rawBuffer!;
+    const decided = readResult.decided!;
 
     const computed = computeHunk(hunk, originalContent);
     if (!computed.success) {
@@ -587,9 +666,10 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
         hunk,
         absPath,
         absMoveTo,
-        preimage,
+        decided,
         originalContent,
         newContent,
+        approved,
         dependencies,
         failed,
       });
@@ -599,9 +679,10 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       filePath: absPath,
       content: newContent,
       toolCallId: dependencies.toolCallId,
-      expectedOldContentBuffer: preimage,
+      decided,
       diffFormat: FileDiffFormat.Patch,
       toolName: TOOL_LLM_ID_APPLY_PATCH,
+      approved,
     });
     if (!writeResult.success) {
       return failed(
@@ -619,12 +700,13 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       throw new MetaError('ApplyPatch requires a unified patch diff');
     }
     if (snapshotContent !== undefined) {
-      void this.captureSnapshotBestEffort(
-        absPath,
-        snapshotContent,
-        'apply-patch',
-        dependencies.toolCallId
-      );
+      void this.captureSnapshotBestEffort({
+        filePath: absPath,
+        content: snapshotContent,
+        target: writeResult.target,
+        toolCallId: dependencies.toolCallId || 'unknown',
+        operation: 'apply-patch',
+      });
     }
 
     return {
@@ -647,131 +729,136 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
     hunk,
     absPath,
     absMoveTo,
-    preimage,
+    decided,
     originalContent,
     newContent,
+    approved,
     dependencies,
     failed,
   }: {
     hunk: PatchHunk;
     absPath: string;
     absMoveTo: string;
-    preimage: Buffer;
+    /** The source file the hunk was computed against. */
+    decided: DecidedFile & { exists: true };
     originalContent: string;
     newContent: string;
+    approved?: ApprovedWrite | null;
     dependencies: CliClientToolDependencies;
-    failed: (failure: ExecutorError) => HunkOutcome;
+    failed: FailHunk;
   }): Promise<HunkOutcome> {
-    let destinationIsSameFile = false;
-    try {
-      // lstat: a symlink must name its own entry, not its referent.
-      const statEntry = (target: string) => fs.lstat(target, { bigint: true });
-      const [sourceStat, destinationStat] = await Promise.all([
-        observeFile(absPath, statEntry),
-        observeFile(absMoveTo, statEntry),
-      ]);
-      // One inode is the source's own entry (case-only rename, or two paths
-      // to one entry) when it has no other link or both paths name it in one
-      // directory; otherwise it is another hard link the rename would keep.
-      destinationIsSameFile =
-        sourceStat.ino === destinationStat.ino &&
-        sourceStat.dev === destinationStat.dev &&
-        (sourceStat.nlink === 1n ||
-          (path.basename(absPath) === path.basename(absMoveTo) &&
-            (await Promise.all(
-              [absPath, absMoveTo].map((p) => fs.realpath(path.dirname(p)))
-            ).then(
-              ([from, to]) => from === to,
-              () => false
-            ))));
-      if (!destinationIsSameFile) {
-        return failed(
-          executorError(
-            `Move destination already exists: ${hunk.moveTo}. Delete it first (earlier in the same patch works) if it should be replaced.`,
-            'Move destination already exists'
-          )
-        );
-      }
-    } catch {
-      // Destination does not exist: the normal move case.
+    const admission = await this.admitMove({
+      hunk,
+      source: absPath,
+      destination: absMoveTo,
+      decided,
+    });
+    if ('llmError' in admission) {
+      return failed(admission);
     }
+    // Where the moved file lands, decided once: its record, its missing
+    // directories, the rename and the content update all use this entry,
+    // never the path again. A moved symlink still names its referent.
+    const { destination } = admission;
+    const moved = renamedInto(decided, destination);
 
-    const destinationValidation = await validateFileForCreate(absMoveTo);
-    if (!destinationValidation.success) {
-      return failed(
-        executorError(
-          destinationValidation.message,
-          destinationValidation.message
-        )
-      );
-    }
-
-    // Pin the source to the hunk's bytes before any recovery record claims
-    // the move; the rename still moves whatever is on disk by then.
-    try {
-      if (!(await observeFile<Buffer>(absPath, fs.readFile)).equals(preimage)) {
-        return failed(
-          executorError(
-            `Error: File "${hunk.filePath}" changed on disk since it was read. Please read it again before moving.`,
-            'File changed on disk since it was read',
-            ToolExecutionErrorType.ToolInternalError
-          )
-        );
-      }
-    } catch (error) {
-      return failed(
-        executorError(
-          `Failed to move ${hunk.filePath} to ${hunk.moveTo}: ${getNameAndMessage(error)}`,
-          'Failed to move file',
-          ToolExecutionErrorType.ToolInternalError
-        )
-      );
+    // The rename cannot be taken back by the writer's own check, so a hunk
+    // whose file, destination or content already differs from its preview
+    // is refused before it.
+    const refusal = approvedWriteError(approved, {
+      newContent,
+      decided,
+      moveTo: destination,
+    });
+    if (refusal) {
+      return failed(approvalError(refusal));
     }
 
     // Rename destroys the source path entry, so the source preimage that
-    // restores it on rewind must land first. The destination create-marker
-    // is recorded only after the rename succeeds: recorded before a rename
-    // that then fails, it would make a rewind delete whatever someone later
-    // puts at that path.
-    const snapshotError = await this.captureSnapshotRequired(
-      absPath,
-      preimage,
-      'apply-patch',
-      dependencies.toolCallId
-    );
-    if (snapshotError) {
+    // restores it on rewind must land first, together with the destination
+    // marker that removes the moved copy; both stay pending until the rename
+    // lands. A case-only rename keeps one file under both names, so there is
+    // no new path to delete on rewind.
+    const snapshot = await this.captureSnapshotRequired({
+      filePath: absPath,
+      source: decided,
+      toolCallId: dependencies.toolCallId,
+      createsPath: destination.exists ? undefined : destination.entry,
+    });
+    if ('error' in snapshot) {
       return failed(
         executorError(
-          `Cannot move ${hunk.filePath}: failed to record a recovery snapshot (${snapshotError})`,
+          `Cannot move ${hunk.filePath}: failed to record a recovery snapshot (${snapshot.error})`,
           'Failed to record a recovery snapshot before moving',
           ToolExecutionErrorType.ToolInternalError
         )
       );
     }
 
-    // Source mtime from before the rename, so a later replacement is not the
-    // baseline, published at a mark taken after the rename; the source
-    // untrack is ordered at the earlier look that read that mtime.
-    let mtime: Date;
-    let observedAt: number;
-    try {
-      await fs.mkdir(path.dirname(absMoveTo), { recursive: true });
-      ({ mtime, observedAt } = await observeStat(absPath));
-      await fs.rename(absPath, absMoveTo);
-    } catch (error) {
-      // ENOENT may be the source gone or only the destination's parent; one
-      // more look settles which, untracking the source only if it is gone.
-      if (getErrorCode(error) === 'ENOENT') {
-        await observeStat(absPath).catch(() => undefined);
-      }
-      return failed(
+    const destinationChanged = () =>
+      failed(
         executorError(
-          `Failed to move ${hunk.filePath} to ${hunk.moveTo}: ${getNameAndMessage(error)}`,
+          `Failed to move ${hunk.filePath} to ${hunk.moveTo}: the destination changed while the move was being recorded`,
           'Failed to move file',
           ToolExecutionErrorType.ToolInternalError
         )
       );
-    }
+    // Resolves to the source's look from before the rename once the rename
+    // has landed, so a later replacement is not the baseline; the source
+    // untrack is ordered at that look. Every other way out moved nothing.
+    const rename = async (): Promise<FileObservation | HunkOutcome> => {
+      try {
+        if (
+          !destination.exists &&
+          (await createMissingDirectories(destination))
+        ) {
+          return destinationChanged();
+        }
+        // The capture took time: admit again against the disk as it is now.
+        // Nothing portable makes this check and the rename one step, so the
+        // rename call itself is the window that remains.
+        const readmission = await this.admitMove({
+          hunk,
+          source: absPath,
+          destination: absMoveTo,
+          decided,
+        });
+        if ('llmError' in readmission) {
+          return failed(readmission);
+        }
+        // The pending record was shaped by the destination decided above;
+        // one that leads elsewhere now, or became the source's own entry
+        // meanwhile, would leave that record undoing another file.
+        if (
+          readmission.destination.entry !== destination.entry ||
+          readmission.destination.exists !== destination.exists
+        ) {
+          return destinationChanged();
+        }
+        const look = await observeStat(absPath);
+        await fs.rename(decided.entry, destination.entry);
+        return look;
+      } catch (error) {
+        // ENOENT may be the source gone or only the destination's parent;
+        // one more look settles which, untracking the source only if it is
+        // gone.
+        if (getErrorCode(error) === 'ENOENT') {
+          await observeStat(absPath).catch(() => undefined);
+        }
+        return failed(
+          executorError(
+            `Failed to move ${hunk.filePath} to ${hunk.moveTo}: ${getNameAndMessage(error)}`,
+            'Failed to move file',
+            ToolExecutionErrorType.ToolInternalError
+          )
+        );
+      }
+    };
+    const renamed = await rename();
+    const landed = !('change' in renamed);
+    const recovery = await snapshot.settle(landed);
+    if (!landed) return renamed;
+    const { mtime, observedAt } = renamed;
     transferTrackedFileState(absPath, absMoveTo, observedAt);
     await getFileTimestampTracker().trackFileWrite(
       absMoveTo,
@@ -779,17 +866,6 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
       'edit',
       { mtime, observedAt: getFileTimestampTracker().mark() }
     );
-    // A case-only rename keeps one file under both names, so there is no new
-    // path to delete on rewind. A marker that fails to record leaves a copy
-    // at the destination on rewind, which destroys nothing, so the move stands.
-    if (!destinationIsSameFile) {
-      await this.captureSnapshotBestEffort(
-        absMoveTo,
-        '',
-        'create',
-        dependencies.toolCallId
-      );
-    }
 
     let diff = getDiff({ originalContent, editedContent: originalContent });
     if (newContent !== originalContent) {
@@ -797,19 +873,21 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
         filePath: absMoveTo,
         content: newContent,
         toolCallId: dependencies.toolCallId,
-        // The renamed destination carries the source's exact bytes, so the
-        // preimage pin still detects a concurrent edit between read and write.
-        expectedOldContentBuffer: preimage,
+        // The approval was checked before the rename, against the path the
+        // preview resolved; the moved file now has a real path of its own.
+        decided: moved,
         diffFormat: FileDiffFormat.Patch,
         toolName: TOOL_LLM_ID_APPLY_PATCH,
       });
       if (!writeResult.success) {
+        // The rename stands, so its recovery outcome rides with this entry.
         return failed(
           executorError(
             `Moved ${hunk.filePath} to ${hunk.moveTo} but failed to update its content: ${writeResult.message}`,
             `Moved the file but failed to update its content: ${writeResult.message}`,
             failureKindToErrorType(writeResult.failureKind)
-          )
+          ),
+          recovery
         );
       }
       if (writeResult.diffFormat !== FileDiffFormat.Patch) {
@@ -824,8 +902,90 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
         display_operation: FileOperation.Update,
         moved_to: absMoveTo,
         diff,
+        ...recovery,
       },
     };
+  }
+
+  /**
+   * Admits the move against the disk as it is now: the destination must be
+   * absent or the source's own entry and creatable, and the source must
+   * still lead to the file the hunk was computed against and hold its bytes.
+   * Resolves to where the destination leads (see Destination).
+   * Only ENOENT on the destination means absent; a source that is gone, or
+   * any other lookup failure, refuses, since identity cannot be established
+   * without both entries.
+   */
+  private async admitMove({
+    hunk,
+    source,
+    destination,
+    decided,
+  }: {
+    hunk: PatchHunk;
+    /** The source and destination as the executor resolved them. */
+    source: string;
+    destination: string;
+    /** The source file the hunk was computed against. */
+    decided: DecidedFile;
+  }): Promise<{ destination: Destination } | ExecutorError> {
+    try {
+      // lstat: a symlink must name its own entry, not its referent.
+      const statEntry = (target: string) => fs.lstat(target, { bigint: true });
+      const [sourceStat, destinationStat] = await Promise.all([
+        observeFile(source, statEntry),
+        observeFile(destination, statEntry).catch((error: unknown) => {
+          if (getErrorCode(error) !== 'ENOENT') throw error;
+          return undefined;
+        }),
+      ]);
+      // One inode is the source's own entry (case-only rename, or two paths
+      // to one entry) when it has no other link or both paths name it in one
+      // directory; otherwise it is another hard link the rename would keep.
+      const destinationIsSameFile =
+        destinationStat !== undefined &&
+        sourceStat.ino === destinationStat.ino &&
+        sourceStat.dev === destinationStat.dev &&
+        (sourceStat.nlink === 1n ||
+          (path.basename(source) === path.basename(destination) &&
+            (await Promise.all(
+              [source, destination].map((p) => fs.realpath(path.dirname(p)))
+            ).then(
+              ([from, to]) => from === to,
+              () => false
+            ))));
+      if (destinationStat !== undefined && !destinationIsSameFile) {
+        return executorError(
+          `Move destination already exists: ${hunk.moveTo}. Delete it first (earlier in the same patch works) if it should be replaced.`,
+          'Move destination already exists'
+        );
+      }
+
+      const destinationValidation = await validateFileForCreate(destination);
+      if (!destinationValidation.success) {
+        return executorError(
+          destinationValidation.message,
+          destinationValidation.message
+        );
+      }
+
+      // Pin the source to the file and bytes the hunk was computed against;
+      // the rename moves whatever is on disk by then.
+      if (await decidedFileMismatch(source, decided)) {
+        return executorError(
+          `Error: File "${hunk.filePath}" changed on disk since it was read. Please read it again before moving.`,
+          'File changed on disk since it was read',
+          ToolExecutionErrorType.ToolInternalError
+        );
+      }
+      return { destination: await peekDestination(destination) };
+    } catch (error) {
+      return executorError(
+        `Failed to move ${hunk.filePath} to ${hunk.moveTo}: ${getNameAndMessage(error)}`,
+        'Failed to move file',
+        ToolExecutionErrorType.ToolInternalError
+      );
+    }
   }
 
   /**
@@ -865,54 +1025,99 @@ export class ApplyPatchCliExecutor implements ClientToolExecutor<
           finalPath
         );
         if (systemReminder) {
-          change.systemReminder = systemReminder;
+          change.systemReminder = [change.systemReminder, systemReminder]
+            .filter(Boolean)
+            .join('\n\n');
         }
       })
     );
   }
 
   /** Best-effort rewind snapshot for recoverable operations; failures are logged, never fatal. */
-  private captureSnapshotBestEffort(
-    filePath: string,
-    content: string | Buffer,
-    operation: 'create' | 'apply-patch',
-    toolCallId: string | undefined
+  private async captureSnapshotBestEffort(
+    change: ToolFileChange
   ): Promise<void> {
-    return getFileSnapshotService()
-      .captureToolFileChange({
-        filePath,
-        content,
-        toolCallId: toolCallId || 'unknown',
-        operation,
-      })
-      .catch((error) => {
-        logWarn('[Tool] Failed to capture rewind snapshot', {
-          cause: error,
-        });
-      });
+    try {
+      await getFileSnapshotService().captureToolFileChange(change);
+    } catch (error) {
+      logWarn('[Tool] Failed to capture rewind snapshot', { cause: error });
+    }
   }
 
   /**
-   * Awaited rewind snapshot for destructive operations (delete, move).
-   * Returns the failure message so the caller can refuse the mutation rather
-   * than destroy data it cannot restore.
+   * Awaited rewind snapshot for destructive operations (delete, move),
+   * recorded pending with the creation of `createsPath` when the mutation
+   * produces that file, and settled once by whether the mutation landed:
+   * rewind offers it only once it has, and one that definitely has not
+   * leaves no creation to withhold later changes there. The source's bytes
+   * are put back at the entry the mutation removes, a symlink's own entry
+   * rather than the file it names. Returns the failure message so the caller
+   * can refuse the mutation rather than destroy data it cannot restore. A
+   * commit that fails or finds the record withheld leaves the landed change
+   * outside rewind's reach, which the returned reminder tells the model,
+   * with the reason; a cancellation that fails keeps the creation withheld.
    */
-  private async captureSnapshotRequired(
-    filePath: string,
-    content: string | Buffer,
-    operation: 'create' | 'apply-patch',
-    toolCallId: string | undefined
-  ): Promise<string | undefined> {
-    try {
-      await getFileSnapshotService().captureToolFileChange({
+  private async captureSnapshotRequired({
+    filePath,
+    source,
+    toolCallId,
+    createsPath,
+  }: {
+    filePath: string;
+    /** The file the mutation was decided against, restored on rewind. */
+    source: DecidedFile & { exists: true };
+    toolCallId: string | undefined;
+    /** The file the mutation creates, deleted on rewind; absent for a delete or a case-only rename. */
+    createsPath?: string;
+  }): Promise<
+    | { error: string }
+    | {
+        settle: (
+          landed: boolean
+        ) => Promise<Pick<ApplyPatchFileChange, 'systemReminder'>>;
+      }
+  > {
+    const service = getFileSnapshotService();
+    const capture = await service
+      .captureToolFileChange({
         filePath,
-        content,
+        content: source.bytes,
+        target: source.entry,
         toolCallId: toolCallId || 'unknown',
-        operation,
-      });
-      return undefined;
-    } catch (error) {
-      return getNameAndMessage(error);
-    }
+        operation: 'apply-patch',
+        pending: { createsPath },
+      })
+      .catch((error: unknown) => ({ error: getNameAndMessage(error) }));
+    if (capture && 'error' in capture) return capture;
+    return {
+      settle: async (landed) => {
+        if (!capture) return {};
+        if (!landed) {
+          await service
+            .cancelToolFileChange(capture)
+            .catch((error: unknown) => {
+              logWarn('[Tool] Failed to cancel rewind snapshot', {
+                cause: error,
+              });
+            });
+          return {};
+        }
+        const outcome = await service
+          .commitToolFileChange(capture)
+          .catch((error: unknown) => {
+            logWarn('[Tool] Failed to commit rewind snapshot', {
+              cause: error,
+            });
+            return undefined;
+          });
+        if (outcome?.offered) return {};
+        const why = outcome
+          ? RECOVERY_WITHHELD[outcome.withheld]
+          : 'could not be written';
+        return {
+          systemReminder: `<system-reminder>\nRewind cannot restore ${filePath}: its recovery record ${why}.\n</system-reminder>`,
+        };
+      },
+    };
   }
 }

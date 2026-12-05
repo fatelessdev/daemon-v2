@@ -23,11 +23,9 @@ import {
   ReasoningEffort,
   type BuiltInModelID,
 } from '@factory/droid-sdk-core/protocol/llm';
-import {
-  ByokProviderType,
-  type CustomModelConfiguration,
-} from '@factory/droid-sdk-core/protocol/settings';
+import { ByokProviderType } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarnOnce } from '@factory/logging';
+import { getFactoryApiConfig } from '@factory/utils/api';
 import { getEmbeddingModel } from '@factory/utils/embedding-models';
 import { assertNever } from '@factory/utils/errors';
 import {
@@ -47,8 +45,12 @@ import {
   getConnectedModelProvider,
   getCustomModelProviderId as providerIdOf,
   findChatGptPlanModel,
+  getAzureCustomModelEndpoint,
   getProviderModelIdentity,
+  isProviderModelIncluded,
   listProviderOfferableModels,
+  resolveAzureProviderApiProvider,
+  resolveBedrockProviderApiProvider,
   resolveHttpProviderRoute,
   resolveOpenRouterRoute,
   withCustomModelProviderContext,
@@ -59,8 +61,8 @@ import {
   validateModelAccess,
 } from '@factory/utils/models/policy';
 import { PROVIDER_ID_PATTERN } from '@factory/utils/settings';
-import { matchesWildcard } from '@factory/utils/text';
 
+import { getFlag } from '../../feature-flags/src';
 import { mergeGeneral } from './mergeGeneral';
 import {
   ModelProviderIdentitySchema,
@@ -75,17 +77,18 @@ import {
   getCustomModelCredentialTrust,
   isObjectRecord,
 } from './SettingsParsing';
-import { getFlag } from '../../feature-flags/src';
 
 import type { SettingsOrigin } from './enums';
 import type {
   AuxiliaryModelCatalog,
+  ConnectedModelProviderAvailableModels,
   ConnectedModelProviderEntry,
   ModelCatalogEntry,
 } from './types';
 import type { ImageModelId } from '@factory/common/api/image-models';
 import type {
   CustomModel,
+  CustomModelConfiguration,
   GeneralSettings,
   Settings,
 } from '@factory/common/settings';
@@ -142,26 +145,15 @@ const PROVIDER_MODEL_TYPES: Partial<
   },
 };
 
-function includesProviderModel(
-  provider: Readonly<ManagedByokProvider>,
-  modelId: string
-): boolean {
-  return (
-    !provider.models?.exclude?.some((pattern) =>
-      matchesWildcard(modelId, pattern)
-    ) &&
-    (provider.models?.include === undefined ||
-      provider.models.include.some((pattern) =>
-        matchesWildcard(modelId, pattern)
-      ))
-  );
-}
-
 function deriveAuxiliaryCatalog(
   provider: Readonly<ManagedByokProvider>
 ): AuxiliaryModelCatalog {
   const supported = PROVIDER_MODEL_TYPES[provider.type];
-  if (!supported || isConnectedModelProvider(provider))
+  if (
+    !supported ||
+    isConnectedModelProvider(provider) ||
+    provider.type === ByokProviderType.Azure
+  )
     return { image: [], embedding: [] };
   const bind = <T extends { id: string }>(
     config: T,
@@ -208,10 +200,10 @@ function deriveAuxiliaryCatalog(
     return row;
   };
   const image = supported.image
-    .filter((id) => includesProviderModel(provider, id))
+    .filter((id) => isProviderModelIncluded(provider.models, id))
     .map((id) => bind(getImageModel(id), getImageModel(id).name));
   const embedding = supported.embedding
-    .filter((id) => includesProviderModel(provider, id))
+    .filter((id) => isProviderModelIncluded(provider.models, id))
     .map((id) => bind(getEmbeddingModel(id), id));
   return Object.freeze({
     image: Object.freeze(image),
@@ -258,19 +250,25 @@ function catalogModelAllowed(
   );
 }
 
-/** The actual image catalog, with the same policy and legacy image allowlist for every row. */
+/**
+ * The actual image catalog, with the same policy and legacy image allowlist for
+ * every row. Airgap leaves only provider rows: managed rows run through the
+ * Factory LLM proxy, which airgap blocks.
+ */
 export function getImageModelCatalog(
   levels: readonly ProviderLevel[],
   general: GeneralSettings
 ): ModelCatalogEntry<ImageModelConfig>[] {
-  const managed = getPolicyAllowedImageGenerationModelIds({
-    modelPolicy: general.modelPolicy,
-    legacyAllowedModelIds: general.imageGenerationAllowedModelIds,
-  }).map((id) => ({
-    id,
-    displayName: getImageModel(id).name,
-    config: getImageModel(id),
-  }));
+  const managed = getFactoryApiConfig()?.airgapEnabled?.()
+    ? []
+    : getPolicyAllowedImageGenerationModelIds({
+        modelPolicy: general.modelPolicy,
+        legacyAllowedModelIds: general.imageGenerationAllowedModelIds,
+      }).map((id) => ({
+        id,
+        displayName: getImageModel(id).name,
+        config: getImageModel(id),
+      }));
   return [
     ...managed,
     ...levels
@@ -319,6 +317,26 @@ export function getEmbeddingModelCatalog(
 }
 
 /**
+ * Whether Azure AI Foundry BYOK (`azure` custom models and the Azure provider
+ * type) is on. Airgap Mode reads no flag service, so the rollout flag would
+ * keep it off there for good, while BYOK is the only way Airgap reaches a model.
+ */
+export function isAzureFoundryByokEnabled(): boolean {
+  return (
+    getFlag(FactoryFeatureFlags.AzureFoundryByok) ||
+    getFactoryApiConfig()?.airgapEnabled?.() === true
+  );
+}
+
+/**
+ * Whether entries of a provider type are read at all. A type behind a rollout
+ * flag reads, while the flag is off, exactly like an unknown type.
+ */
+export function isModelProviderTypeEnabled(type: ByokProviderType): boolean {
+  return type !== ByokProviderType.Azure || isAzureFoundryByokEnabled();
+}
+
+/**
  * An entry that is malformed, has an unknown `type`, or repeats an earlier id
  * is dropped on its own, so one bad entry never costs the document its other
  * settings or models.
@@ -327,7 +345,12 @@ function readProviders(raw: readonly unknown[]): ManagedByokProvider[] {
   const seen = new Set<string>();
   return raw.flatMap((entry) => {
     const parsed = ProviderSchema.safeParse(entry);
-    if (!parsed.success || seen.has(parsed.data.id)) return [];
+    if (
+      !parsed.success ||
+      !isModelProviderTypeEnabled(parsed.data.type) ||
+      seen.has(parsed.data.id)
+    )
+      return [];
     seen.add(parsed.data.id);
     return [parsed.data];
   });
@@ -335,7 +358,7 @@ function readProviders(raw: readonly unknown[]): ManagedByokProvider[] {
 
 type Route = Pick<
   CustomModelConfiguration,
-  'provider' | 'baseUrl' | 'bedrock'
+  'provider' | 'baseUrl' | 'bedrock' | 'azure' | 'maxOutputTokens'
 > & {
   upstreamModelId: string;
 };
@@ -360,10 +383,10 @@ function routeFor(
   modelId: BuiltInModelID
 ): Route | undefined {
   // A connected provider's route is fixed by its definition, never by the entry.
-  const connected = getConnectedModelProvider(provider.type);
-  if (connected) {
-    const route = connected.route(modelId);
-    return route && { ...route, baseUrl: connected.baseUrl };
+  if (isConnectedModelProvider(provider)) {
+    const connected = getConnectedModelProvider(provider.type);
+    const route = connected?.route(modelId);
+    return connected && route && { ...route, baseUrl: connected.baseUrl };
   }
   switch (provider.type) {
     case ByokProviderType.Anthropic:
@@ -380,9 +403,6 @@ function routeFor(
         ApiProvider.OPENAI,
         ModelProvider.OPENAI
       );
-    case ByokProviderType.ChatGpt:
-    case ByokProviderType.OpenRouterAccount:
-      return undefined;
     case ByokProviderType.OpenRouter: {
       const route = resolveOpenRouterRoute(modelId);
       return (
@@ -393,22 +413,35 @@ function routeFor(
       );
     }
     case ByokProviderType.Bedrock: {
-      const { apiProviders } = getModel(modelId);
-      const servedByBedrockOpenAI = apiProviders.includes(
-        ApiProvider.BEDROCK_OPENAI
-      );
-      const apiProvider = servedByBedrockOpenAI
-        ? ApiProvider.BEDROCK_OPENAI
-        : ApiProvider.BEDROCK_ANTHROPIC;
-      if (!apiProviders.includes(apiProvider)) return undefined;
+      const apiProvider = resolveBedrockProviderApiProvider(modelId);
+      if (apiProvider === undefined) return undefined;
       const upstreamModelId = resolveApiProviderModelId(modelId, apiProvider);
       if (upstreamModelId === undefined) return undefined;
       return {
-        provider: servedByBedrockOpenAI
-          ? ModelProvider.OPENAI
-          : (provider.wire ?? ModelProvider.ANTHROPIC),
+        provider:
+          apiProvider === ApiProvider.BEDROCK_OPENAI
+            ? ModelProvider.OPENAI
+            : (provider.wire ?? ModelProvider.ANTHROPIC),
         upstreamModelId,
         bedrock: provider.bedrock,
+      };
+    }
+    case ByokProviderType.Azure: {
+      // The resolver's Azure stage turns the block into the Foundry route.
+      const apiProvider = resolveAzureProviderApiProvider(
+        provider.azure,
+        modelId
+      );
+      if (apiProvider === undefined) return undefined;
+      const upstreamModelId = resolveApiProviderModelId(modelId, apiProvider);
+      if (upstreamModelId === undefined) return undefined;
+      return {
+        provider:
+          apiProvider === ApiProvider.AZURE_ANTHROPIC
+            ? ModelProvider.ANTHROPIC
+            : ModelProvider.OPENAI,
+        upstreamModelId,
+        azure: provider.azure,
       };
     }
     default:
@@ -428,13 +461,20 @@ function providerCredentials(
   | 'extraHeaders'
   | 'credentialSource'
 > {
-  const connected = getConnectedModelProvider(provider.type);
-  if (connected) return { credentialSource: connected.credentialSource };
+  if (isConnectedModelProvider(provider)) {
+    const connected = getConnectedModelProvider(provider.type);
+    return connected ? { credentialSource: connected.credentialSource } : {};
+  }
   switch (provider.type) {
     case ByokProviderType.Bedrock:
-    case ByokProviderType.ChatGpt:
-    case ByokProviderType.OpenRouterAccount:
       return {};
+    case ByokProviderType.Azure:
+      return {
+        apiKey: provider.apiKey,
+        apiKeyHelper: provider.apiKeyHelper,
+        apiKeyHelperTtlMs: provider.apiKeyHelperTtlMs,
+        extraHeaders: provider.extraHeaders,
+      };
     default:
       return {
         apiKey: provider.apiKey,
@@ -452,29 +492,36 @@ function providerCredentials(
  * billing construct, not a separate upstream model) and models whose launch
  * flag is off, then the provider's route, then its filters: `exclude` always
  * wins, and a present `include` admits only matching models, future ones
- * included. Auth fields are copied verbatim, `${VAR}` references included.
- * Undefined when a row is not a valid custom model, which drops the whole
- * provider.
+ * included. A connected provider whose account reported the models it can
+ * use offers only those. Auth fields are copied verbatim, `${VAR}`
+ * references included. Undefined when a row is not a valid custom model,
+ * which drops the whole provider.
  */
 export function deriveProviderConfigurations(
-  provider: Readonly<ManagedByokProvider>
+  provider: Readonly<ManagedByokProvider>,
+  availableModels?: ConnectedModelProviderAvailableModels
 ): DerivedConfiguration[] | undefined {
   if (!PROVIDER_ID_PATTERN.test(provider.id)) return undefined;
   if (provider.models?.include?.length === 0) return [];
+  const available = getConnectedModelProvider(provider.type)
+    ? availableModels?.get(provider.type)
+    : undefined;
   const configurations: DerivedConfiguration[] = [];
   for (const modelId of listProviderOfferableModels((flag) => getFlag(flag))) {
     const config = getModel(modelId);
     const route = routeFor(provider, modelId);
     if (!route) continue;
-    if (!includesProviderModel(provider, modelId)) continue;
+    if (!isProviderModelIncluded(provider.models, modelId)) continue;
     const { upstreamModelId, ...endpoint } = route;
+    const model = provider.modelOverrides?.[modelId]?.model ?? upstreamModelId;
+    if (available && !available.includes(model.trim())) continue;
     const configuration = {
       ...getProviderModelIdentity({
         providerId: provider.id,
         providerLabel: provider.displayName ?? provider.id,
         modelId,
       }),
-      model: provider.modelOverrides?.[modelId]?.model ?? upstreamModelId,
+      model,
       baseModelId: modelId,
       noImageSupport: config.images === false,
       // Use the registry ceiling at its default reasoning effort.
@@ -580,12 +627,30 @@ export function resolveChatGptPlanDefaultModel(
   return { modelId: model.id, reasoningEffort: ReasoningEffort.High };
 }
 
+/**
+ * An Azure row's destination, ignoring the older-client `baseUrl` writers
+ * store beside the block and how the resource or endpoint is spelled.
+ */
+function azureDestination(
+  azure: NonNullable<CustomModel['azure']>
+): string | undefined {
+  const endpoint = getAzureCustomModelEndpoint(azure);
+  return endpoint && URL.canParse(endpoint)
+    ? new URL(endpoint).origin
+    : endpoint;
+}
+
 /** Same wire, endpoint and upstream model: the request two rows would send. */
 function routeKey(
   model: Readonly<
     Pick<
       CustomModel,
-      'provider' | 'baseUrl' | 'bedrock' | 'model' | 'credentialSource'
+      | 'provider'
+      | 'baseUrl'
+      | 'bedrock'
+      | 'azure'
+      | 'model'
+      | 'credentialSource'
     >
   >
 ): string {
@@ -593,7 +658,9 @@ function routeKey(
   return JSON.stringify([
     model.credentialSource,
     model.provider,
-    model.baseUrl?.replace(/\/+$/, ''),
+    model.azure
+      ? azureDestination(model.azure)
+      : model.baseUrl?.replace(/\/+$/, ''),
     model.bedrock?.awsRegion,
     model.bedrock?.bedrockBaseUrl?.replace(/\/+$/, ''),
     !region || region.includes('${') ? model.bedrock?.awsProfile : undefined,
@@ -608,7 +675,8 @@ function routeKey(
  */
 function deriveTrustedProviderModels(
   levels: readonly ProviderLevel[],
-  modelPolicy: GeneralSettings['modelPolicy']
+  modelPolicy: GeneralSettings['modelPolicy'],
+  availableModels: ConnectedModelProviderAvailableModels | undefined
 ): {
   derivedByLevel: Map<number, DerivedConfiguration[]>;
   providerIds: Set<string>;
@@ -658,7 +726,10 @@ function deriveTrustedProviderModels(
       }
       if (providerIds.has(provider.id)) return [];
       providerIds.add(provider.id);
-      const configurations = deriveProviderConfigurations(provider);
+      const configurations = deriveProviderConfigurations(
+        provider,
+        availableModels
+      );
       if (configurations === undefined) {
         unusable += 1;
         return [];
@@ -749,11 +820,15 @@ function admitExplicitModels(
  *   credential, so only origins that may claim a `credentialSource` can
  *   define one. It is offered only while its rollout flag is on.
  *
+ * - A connected provider whose account reported the models it can use
+ *   (`availableModels`) offers only those.
+ *
  * Rows are written unexpanded, so the resolver expands their `${VAR}`
  * references per origin exactly as it does for explicit models.
  */
 export function materializeModelProviders<T extends ProviderLevel>(
-  levels: readonly T[]
+  levels: readonly T[],
+  availableModels?: ConnectedModelProviderAvailableModels
 ): T[] {
   const enabled = getFlag(FactoryFeatureFlags.ByokProviders);
   const modelPolicy = levels.reduce<GeneralSettings | undefined>(
@@ -767,7 +842,7 @@ export function materializeModelProviders<T extends ProviderLevel>(
     undefined
   )?.modelPolicy;
   const { derivedByLevel, providerIds, auxiliaryByLevel } = enabled
-    ? deriveTrustedProviderModels(levels, modelPolicy)
+    ? deriveTrustedProviderModels(levels, modelPolicy, availableModels)
     : {
         derivedByLevel: new Map<number, DerivedConfiguration[]>(),
         providerIds: new Set<string>(),

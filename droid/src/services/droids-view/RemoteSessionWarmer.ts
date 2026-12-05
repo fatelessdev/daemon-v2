@@ -1,3 +1,4 @@
+import { SessionLoadState } from '@factory/droid-sdk-core/protocol/daemon';
 import { logWarn } from '@factory/logging';
 
 import { ComputerConnectIntent } from '@/services/daemon/enums';
@@ -37,8 +38,9 @@ export class RemoteSessionWarmer {
   private readonly retriedAt = new Map<string, number>();
 
   /**
-   * Sessions loaded or loading, at most once per connection of their
-   * machine: a failed load isn't retried until its machine connects again.
+   * Sessions loaded or loading on their machine's current connection. A
+   * failed load isn't retried until its machine connects again; one that
+   * finished is reused until its session unloads.
    */
   private readonly loads = new Map<string, RemoteSessionLoad>();
 
@@ -76,9 +78,10 @@ export class RemoteSessionWarmer {
 
   /**
    * Loads, without opening, a session on a connected machine; one its daemon
-   * has closed starts a worker there. Returns the session's load, the one
-   * already started when there is one. `source` names the caller in the
-   * call log.
+   * has closed starts a worker there. Returns the session's load, reusing the
+   * one already started. When that load finished but the session has since
+   * unloaded (this TUI evicted it or its daemon closed it), starts a new one.
+   * `source` names the caller in the call log.
    */
   load(
     sessionId: string,
@@ -86,7 +89,8 @@ export class RemoteSessionWarmer {
     source: RemoteCallSource
   ): RemoteSessionLoad {
     const existing = this.loads.get(sessionId);
-    if (existing) return existing;
+    const unloadedSince = existing?.loaded && this.deps.isUnloaded(sessionId);
+    if (existing && !unloadedSince) return existing;
     if (!this.disposed) {
       this.unsubscribeMachines ??= this.deps.subscribeMachines(() =>
         this.dropDisconnectedLoads()
@@ -123,7 +127,8 @@ export class RemoteSessionWarmer {
 
   /**
    * Loads a session its machine's daemon listed as opened, unless this TUI
-   * already holds it or loads it.
+   * already holds it or loads it, even one its daemon has since closed:
+   * loading that again is left to {@link load}.
    */
   preload(
     sessionId: string,
@@ -177,6 +182,9 @@ const getAdapterWarmer = scopedToOwner(
       subscribeMachines: (listener) => inventory.subscribe(listener),
       hasSession: (sessionId) =>
         adapter.getSessionStateManager().getSessionManager(sessionId) !== null,
+      isUnloaded: (sessionId) =>
+        adapter.getSessionStateManager().getSessionLoadState(sessionId) ===
+        SessionLoadState.NotLoaded,
       loadSession: async (sessionId, machineId) => {
         // A load the user didn't ask for keeps the session's attribution.
         await adapter.loadSession({

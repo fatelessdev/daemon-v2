@@ -9,17 +9,32 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 
+import { ROOT_CONTEXT, context as otelContext } from '@opentelemetry/api';
+
 import {
+  AmbientMode,
+  AmbientSurface,
+  DYNAMIC_CONFIG_SCHEMAS,
+  MULTIPLAYER_AMBIENT_MODE,
+} from '@factory/common/feature-flags';
+import {
+  COMPACTION_NOTICE_MESSAGE_ID_PREFIX,
   MissionV2SessionKind,
   SESSION_TAG_BTW_FORK,
   convertMessageEventToFactoryDroidMessage,
-  type MissionV2AgentModelSettings,
   type MissionV2SessionTagMetadata,
 } from '@factory/common/session';
-import { DroidMode, DroidSubMode } from '@factory/common/shared';
-import { DroidEvent, type PendingPermission } from '@factory/daemon-sdk';
+import { ClientType, DroidMode, DroidSubMode } from '@factory/common/shared';
+import {
+  DaemonClient,
+  DroidEvent,
+  type PendingPermission,
+} from '@factory/daemon-sdk';
 import { LLMError } from '@factory/droid-core/llms/errors';
-import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  LOCAL_MACHINE_ID,
+  DAEMON_CONFIG_PULL_STARTUP_WAIT_MS,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   AgentTurnCompletionReason,
   ClientRequestSchema,
@@ -41,6 +56,7 @@ import {
   type AddUserMessageRequest,
   type AppendMessagesRequest,
   type ResolveQueuedUserMessageRequest,
+  type ClearAttentionRequestRequest,
   type CloseSessionRequest,
   type InterruptSessionRequest,
   type KillWorkerSessionRequest,
@@ -69,27 +85,48 @@ import {
   type GetRewindInfoRequest,
   type ExecuteRewindRequest,
   type CompactSessionRequest,
+  type GetHandoffSummaryRequest,
+  type SummarizeForMembersRequest,
   type ForkSessionRequest,
   type RenameSessionRequest,
   type WarmupCacheRequest,
   type KillBackgroundProcessRequest,
+  type AddMessageReactionRequest,
+  type RemoveMessageReactionRequest,
   type SandboxStatus,
+  type AvailableModelConfig,
+  type QueuedMessageSnapshotItem,
+  InterruptReason,
   ProgressLogEntryType,
   SessionTitleUpdateType,
   WorkerFailureReason,
+  AgentTurnStopReason,
+  buildQueuedMessageHandBackNotices,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
 import {
   SESSION_TAG_REWIND,
   SESSION_TAG_REWIND_SOURCE_METADATA_KEY,
   SessionOrigin,
+  SessionPlatform,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
   Base64ImageSource,
+  buildAgentMentionRoster,
+  type ContentBlock,
+  type DocumentSource,
   type FactoryDroidMessage,
+  MAX_MESSAGE_REACTION_EMOJI,
+  type MessageAuthor,
   MessageContentBlockType,
+  type MentionableMember,
+  type MessageMention,
+  MessageReactionAction,
   MessageRole,
   MessageVisibility,
+  sanitizeMessageMentions,
+  systemNoticeMarker,
+  WORK_UPDATE_SENDER_KIND,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
@@ -97,21 +134,28 @@ import {
   JsonRpcBaseResponseFailure,
   JsonRpcError,
   JsonRpcErrorCode,
-  JsonRpcInternalErrorReason,
-  type InternalErrorData,
   type JsonRpcMessage,
-  AutonomyLevel,
   DroidInteractionMode,
+  ExecOutputFormat as OutputFormat,
+  type ClientRequestAttribution,
   JsonRpcBaseResponseSchema,
   type TraceContextMeta,
 } from '@factory/droid-sdk-core/protocol/shared';
 import {
-  getRequestAttributionLogContext,
+  formatQueuedAskUserRecord,
+  getAskUserAnswerMessageId,
+  getAskUserReceiptMessageId,
+  isSharedCopyMarkerMessageId,
+  parseAskUserAnswerMessageId,
+  QueuedAskUserResolution,
+  type QueuedAskUserRecord,
+} from '@factory/droid-sdk-core/protocol/tools';
+import {
   logException,
   logInfo,
   logWarn,
   Metrics,
-  runRequestStore,
+  runWithAttribution,
 } from '@factory/logging';
 import {
   AuthenticationError,
@@ -119,55 +163,138 @@ import {
   ToolAbortError,
 } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
-import { OtelTracing, SpanName, SpanAttribute } from '@factory/logging/tracing';
+import {
+  OtelTracing,
+  SessionLoadPhase,
+  SpanName,
+  SpanAttribute,
+} from '@factory/logging/tracing';
+import { fetchFeatureFlags } from '@factory/runtime/feature-flags';
+import { CheckoutRemovalInProgressError } from '@factory/runtime/git';
+import { validateSessionId } from '@factory/runtime/session-paths';
+import {
+  ORG_SETTINGS_SHARED_CACHE_TTL_MS,
+  waitForCloudOperation,
+} from '@factory/runtime/settings';
 import { resolveInteractionSettingsWithLegacyFallback } from '@factory/utils';
+import {
+  AMBIENT_HELD_NOTICE_TEXT,
+  AMBIENT_HELD_REMINDER_TEXT,
+  AmbientVerdict,
+  getAmbientHeldNoticeId,
+  parseAmbientHeldNoticeId,
+  WORKSTREAM_DEADLINE_REMINDER_TEXT,
+} from '@factory/utils/ambient';
 import {
   getAllowedAutonomyLevels,
   hasDecoupledInteractionSettings,
 } from '@factory/utils/autonomy';
-import { isHostResourceErrno } from '@factory/utils/errors';
+import { assertNever } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
+import { FUSION_PRESET, isDroidCoreModel } from '@factory/utils/llm';
 import { isMcpToolAllowedByConfig } from '@factory/utils/mcp';
+import {
+  isSettingChangeNoticeMessageId,
+  projectProgressUpdatesAsText,
+} from '@factory/utils/messages';
+import { MissionMachineEditError } from '@factory/utils/mission';
 import { tryExtractSessionId } from '@factory/utils/protocol';
 import {
   getMissionV2SessionTagMetadata,
   getSubagentCallingMetadata,
-  hasExecSessionTag,
+  hasAutomationSessionTag,
+  hasBtwForkSessionTag,
   hasMissionV2SessionTag,
+  hasRemoteDelegationsSessionTag,
   hasSubagentSessionTag,
-  setMissionV2AgentModelSettings,
+  isAutomationRunSession,
+  isBackgroundCompletionTurnMessageId,
+  isSessionCloudSyncExcluded,
+  missionV2AgentModelSettingsPatch,
+  sanitizeChatReplyTo,
+  sanitizeManualSessionTitle,
+  SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
 } from '@factory/utils/session';
 
-import { JsonRpcProtocolAdapter } from '@/adapters/JsonRpcProtocolAdapter';
+import {
+  JsonRpcProtocolAdapter,
+  sessionBackgroundProcesses,
+} from '@/adapters/JsonRpcProtocolAdapter';
 import { PermissionRequestHandler } from '@/agent/PermissionRequestHandler';
 import {
   execSelectionMayIncludeConnectorTools,
+  isToolNameRefusedInSideChat,
   prepareSessionTurnContext,
+  sessionToolPredicate,
 } from '@/agent/tools';
 import type {
   ApprovedSpecNewSessionPayload,
   PermissionResponse,
   ToolConfirmationBatch,
 } from '@/agent/types';
+import {
+  getAttributedClientType,
+  getClientRequestAttribution,
+  resolveIngressAttribution,
+} from '@/api/config';
 import { getAuthErrorMessage } from '@/commands/authHelpers';
-import { resolveDeferredPromptFromRawText } from '@/commands/deferredPromptResolution';
-import { OutputFormat } from '@/commands/enums';
-import { getRegistryServers } from '@/commands/mcp/registry/servers';
+import {
+  isLeadingPromptCommandInRegistry,
+  isLeadingPromptCommandRegistered,
+  refreshDeferredPromptCommands,
+  resolveDeferredPromptFromRawText,
+} from '@/commands/deferredPromptResolution';
+import { markRegistryServersByPolicy } from '@/commands/mcp/registry/catalog';
+import {
+  isRegistryServedByPrem,
+  loadRegistryServers,
+} from '@/commands/mcp/registry/servers';
+import { isSlashCommandInput } from '@/commands/parseCommandText';
 import {
   createExecAllowedToolIdsProvider,
   resolveToolSelection,
 } from '@/commands/resolveToolSelection';
+import { INJECTED_SUMMARY_MESSAGE_ID_PREFIX } from '@/constants/constants';
 import {
   SessionController,
+  cloneLiveSessionMessages,
   getSessionController,
+  readSessionForReply,
   resetSessionController,
+  type LoadedSessionResult,
   type SessionSettings,
 } from '@/controllers/SessionController';
+import {
+  findPossibleTurnModelWindowOverflow,
+  formatUserMessageTooLargeNotice,
+} from '@/core/AgentLoop';
+import { StoppedPromptDisposition } from '@/core/enums';
+import {
+  SubmittedMessageNotSavedError,
+  type SubmittedMessageRefusedError,
+} from '@/core/errors';
 import {
   lateToolCatalogTurnId,
   takeLateToolCatalogWake,
 } from '@/core/lateToolCatalogWake';
-import type { LateToolCatalogWakeTurn } from '@/core/types';
+import {
+  beginSessionCompression,
+  endSessionCompression,
+} from '@/core/sessionCompress';
+import type {
+  LateToolCatalogWakeTurn,
+  PromptSubmitDecision,
+} from '@/core/types';
+import {
+  buildUserMessageContentWithAttachedImageReminder,
+  userMessageContentText,
+  withUserMessageText,
+} from '@/core/userMessageInjection';
+import {
+  mayRefusePrompt,
+  runUserPromptSubmitHooks,
+  stoppedPromptDisposition,
+} from '@/core/userPromptSubmit';
 import { getMcpBlockingLoadTimeoutMs } from '@/environment';
 import {
   AgentEvent,
@@ -178,6 +305,7 @@ import {
   MissingApproverSource,
   OwedCompletionDrainAbandonReason,
   StableTurnAdmission,
+  TurnPhase,
   WorkerShutdownMode,
 } from '@/exec/enums';
 import {
@@ -186,12 +314,9 @@ import {
   getImageMediaTypeFromPath,
 } from '@/exec/imageAttachments';
 import {
-  buildMcpStatusLlmContext,
-  buildMcpStatusNoticeKey,
   buildMcpStatusNotification,
-  buildMcpStatusSystemNotice,
+  buildMcpStatusWarning,
   isMcpStatusSettled,
-  shouldReannounceMcpStatusNotice,
   setupMcpStatusListeners,
 } from '@/exec/mcpStatusHandler';
 import {
@@ -200,7 +325,9 @@ import {
   createOwedWorkSources,
   createTurnArrivalSignal,
   getOneShotCompletionOutcomeTimeoutMs,
+  reportedActivity,
 } from '@/exec/owedWork';
+import { resolveTurnSystemPrompt } from '@/exec/sessionSystemPrompt';
 import {
   emitAgentTurnCompletedNotification,
   getMainTurnExitCode,
@@ -209,29 +336,43 @@ import {
   runAgentWithSession,
   waitForOwedWorkAfterMainTurn,
 } from '@/exec/sharedAgentRunner';
+import { onStopSignal } from '@/exec/turnStopLatch';
 import type {
   JsonRpcStreamingExecRunnerOptions,
   McpStatusListenerHandle,
+  McpStatusWarning,
   OneShotJsonRpcExecParams,
+  OpenedTurn,
   OwedWorkTurnQueue,
   OwedWorkTurnResult,
+  ProcessStop,
+  ProcessStopCause,
+  TurnOutcome,
+  TurnCompletion,
 } from '@/exec/types';
 import { JsonRpcWireCloseReason } from '@/exec/wire/enums';
 import { StdioWire } from '@/exec/wire/StdioWire';
 import type { JsonRpcWire, JsonRpcWireCloseEvent } from '@/exec/wire/types';
 import { WorkerLifecycle } from '@/exec/workerLifecycle';
-import { resolveSessionSystemPrompt } from '@/hooks/buildSystemMessageBlocks';
-import { HookEventName, IdeConnectionStatus } from '@/hooks/enums';
+import { IdeConnectionStatus } from '@/hooks/enums';
+import { HookStopError } from '@/hooks/errors';
 import { createDetachedSpecHandoffSession } from '@/hooks/spec-mode/createSpecImplementationSession';
-import { getExecSystemPrompt, getSystemPrompt } from '@/hooks/systemPrompt';
 import type { IdeContextState } from '@/hooks/types';
-import { getI18n } from '@/i18n';
+import { getI18n, loadUserLocale } from '@/i18n';
 import type { McpToolListRejection } from '@/mcp/enums';
 import {
   getAvailableModelsForResponse,
   listModels as listAvailableModels,
 } from '@/models/availability';
 import { resolveIfFactoryRouterOrFallback } from '@/models/factoryRouterAvailability';
+import {
+  assertFusionContextEligible,
+  assertFusionLeadModel,
+  assertFusionSessionEligible,
+} from '@/models/fusion';
+import { isFusionContextSession } from '@/models/fusionSidekick';
+import { getScriptOracle } from '@/repl/scriptOracle';
+import { isScriptNotificationOf } from '@/repl/ScriptRunPolicy';
 import {
   getParentDeliveryEligibleTaskInvocationIds,
   getScriptRunsIfStarted,
@@ -242,14 +383,52 @@ import {
   getAgentProcessHost,
   getAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
+import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { AgentCrashSignal, AgentProcessHostKind } from '@/runtime/agent/enums';
 import type { AgentProcessHost } from '@/runtime/agent/types';
+import {
+  createAppAmbientModelCall,
+  evaluateAppAmbientGate,
+  readAppAmbientConfig,
+} from '@/services/ambient/appAmbientGate';
+import { AppAmbientSessionKind } from '@/services/ambient/enums';
+import {
+  createWorkstreamWakeGate,
+  getWorkstreamWakeDeadlineMessageId,
+  isAgentTurnFailedNotice,
+  isHeldTopLevelAgentNotice,
+  isWatchedByTopLevelSession,
+  isWorkstreamWakeCandidate,
+  type WorkstreamWakeGate,
+} from '@/services/ambient/workstreamWakeGate';
+import {
+  historyShowsQueuedAskUserSets,
+  isQueuedAskUserMessageId,
+  isQueuedAskUserOffered,
+  isQueuedAskUserSetResolved,
+  readQueuedAskUserCalls,
+  recordNonBlockingAskUserDeclaration,
+  recordPendingQueuedAskUserSets,
+} from '@/services/askUser/queuedAskUser';
+import type { QueuedAskUserResponse } from '@/services/askUser/types';
+import {
+  emitQueuedAskUserRequest,
+  getPendingQueuedAskUserSet,
+  getPendingQueuedAskUserSets,
+  markQueuedAskUserSetSubmitted,
+  retainQueuedAskUserSession,
+} from '@/services/AskUserAnswerStore';
+import {
+  clearAttentionRequest,
+  getAttentionRequests,
+  loadAttentionRequests,
+} from '@/services/attentionRequests';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import {
   BTW_FORK_COPY_BOUNDARY,
   BTW_FORK_SESSION_OPTIONS,
 } from '@/services/btw/constants';
-import { chatSettingsCatalogService } from '@/services/ChatSettingsCatalogService';
+import { getChatSettingsCatalogService } from '@/services/ChatSettingsCatalogService';
 import { getContextStats } from '@/services/contextStats';
 import {
   getConversationStateManager,
@@ -261,17 +440,17 @@ import {
 } from '@/services/daemon/sessionTurnDelivery';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type { SessionTurnMessage } from '@/services/daemon/types';
-import { shouldAutoRejectPermissionRequest } from '@/services/delegatedSession/detection';
+import {
+  isSideChatSession,
+  shouldAutoRejectPermissionRequest,
+} from '@/services/delegatedSession/detection';
 import { maybeAutoRejectDelegatedPermission } from '@/services/delegatedSession/permissionGate';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { ProcessCleanupTrigger } from '@/services/enums';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { getFolderTrustService } from '@/services/FolderTrustService';
-import {
-  executeHooksWithDisplay,
-  getHookAdditionalContext,
-  isUserPromptSubmitBlock,
-} from '@/services/hook-utils';
+import { SessionHookConfigWatch } from '@/services/hookConfigChanges';
+import { getHookService } from '@/services/HookService';
 import {
   getAgentIdeClient,
   getAgentIdeState,
@@ -290,10 +469,8 @@ import type {
 } from '@/services/mcp/types';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
 import { pauseMissionRunner } from '@/services/mission/missionRunnerOperations';
-import {
-  getOrchestratorSystemPrompt,
-  getWorkerSystemPrompt,
-} from '@/services/mission/prompts';
+import { isWorkstreamDocCollabM2Enabled } from '@/services/mission/missionV2Access';
+import { findLatestMissionMachinesNoticeKey } from '@/services/mission/prompts';
 import {
   getDecompSessionTypeFromTags,
   getMissionSessionTagMetadata,
@@ -302,58 +479,103 @@ import {
   upsertMissionSessionTag,
 } from '@/services/mission/sessionTags';
 import { readMissionAgentModelSettings } from '@/services/mission-v2/agents';
+import { editMissionMachines } from '@/services/mission-v2/machines';
+import { getMessageReminders } from '@/services/mission-v2/messages';
+import {
+  getMissionMachineRemovalEnforcer,
+  isMachineRemovalEdit,
+  wakeOrchestratorForMachineRemoval,
+} from '@/services/mission-v2/removal';
 import { abortActiveModelInit, initModel } from '@/services/modelInit';
 import { processTracker } from '@/services/ProcessTracker';
 import {
-  cancelAllPromptCachePromotions,
-  cancelPromptCachePromotion,
-  clearPromptCachePromotion,
-} from '@/services/promptCachePromotion';
-import { getSandboxService } from '@/services/SandboxService';
+  releaseAllIdlePromptCachePrefixes,
+  releaseIdlePromptCachePrefix,
+} from '@/services/promptCacheLifetime';
 import {
-  getPermissionModeString,
-  getSessionService,
-} from '@/services/SessionService';
+  getRemoteDelegationLifecycleTag,
+  getRemoteDelegationService,
+  toRemoteDelegationUserMessageEvent,
+} from '@/services/RemoteDelegationService';
+import { getSandboxService } from '@/services/SandboxService';
+import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { getSkillsManagerService } from '@/services/SkillsManagerService';
-import { getFileSnapshotService } from '@/services/snapshots/FileSnapshotService';
+import {
+  getFileSnapshotService,
+  recordedEntry,
+} from '@/services/snapshots/FileSnapshotService';
 import { getBackgroundTaskCompletionInjector } from '@/services/task-invocations/BackgroundTaskCompletionInjector';
 import {
-  getSubagentInvocationSummariesForParent,
+  getLoadSessionInvocationSummaries,
   getUnfinishedTaskInvocationsForParent,
 } from '@/services/task-invocations/taskInvocationStore';
 import { getTerminalService } from '@/services/TerminalService';
 import type { ForkSessionOptions } from '@/services/types';
-import { PreTurnStep, PreTurnStepOutcome } from '@/telemetry/agent/enums';
-import { recordPreTurnStep } from '@/telemetry/agentTurnMetrics';
+import { recordPreTurnStep } from '@/telemetry/agent/AgentTelemetry';
+import {
+  AgentTurnEnding,
+  type AgentWaitKind,
+  PreTurnStep,
+  PreTurnStepOutcome,
+} from '@/telemetry/agent/enums';
+import { getOpenAgentWaitKind } from '@/telemetry/agent/turnLatency';
+import type { AgentTurnExit } from '@/telemetry/agent/types';
+import {
+  QueuedAskUserMetricOutcome,
+  QueuedAskUserPendingPhase,
+} from '@/telemetry/enums';
+import { recordQueuedAskUserResolved } from '@/telemetry/queuedAskUserMetrics';
 import { getCliExecTraceContext } from '@/telemetry/system/CliExecTrace';
 import { connectorToolRegistryEvents } from '@/tools/executors/client/connectors/connector-tool-registry';
-import { CONNECTOR_TOOLS_CHANGED } from '@/tools/executors/client/connectors/constants';
-import { ConnectorCatalogWaitOutcome } from '@/tools/executors/client/connectors/enums';
 import {
   connectorToolsTurnWait,
   prepareConnectorToolsForTurn,
-} from '@/tools/executors/client/connectors/reminder';
+} from '@/tools/executors/client/connectors/connector-tools-selection';
+import { CONNECTOR_TOOLS_CHANGED } from '@/tools/executors/client/connectors/constants';
+import { ConnectorCatalogWaitOutcome } from '@/tools/executors/client/connectors/enums';
 import type { ConnectorCatalogTurnResolution } from '@/tools/executors/client/connectors/types';
 import { configureStructuredOutputTool } from '@/tools/structuredOutput';
-import type { QueuedUserMessageRunParams } from '@/types/types';
+import type {
+  ImageAttachment,
+  QueuedUserMessageRunParams,
+  UserMessageContentBlock,
+} from '@/types/types';
 import {
   classifyAgentTurnCompletionReason,
+  getHostResourceErrorData,
   isSuccessfulTurnCompletionReason,
 } from '@/utils/agentTurnCompletion';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
-import { hasPendingStandardRestore } from '@/utils/droidCoreOverageRouting';
+import {
+  hasPendingStandardRestore,
+  isStandardPoolModel,
+  recordStandardModelsToRestore,
+} from '@/utils/droidCoreOverageRouting';
 import { ShutdownTrigger } from '@/utils/enums';
-import { SessionNotFoundError } from '@/utils/errors';
+import {
+  FusionSelectionError,
+  ModelRefusedError,
+  SessionNotFoundError,
+} from '@/utils/errors';
 import { compressImageForLLM } from '@/utils/images/compressForLLM';
 import { initializeCliHostIdentity } from '@/utils/initializeCliHostIdentity';
-import { persistSystem } from '@/utils/messages/persistSystem';
+import { HarnessReminder } from '@/utils/messages/enums';
 import {
-  getClientSessionMessageWindow,
+  persistLlmOnlyReminder,
+  persistSystem,
+  showUnstoredSystemNotice,
+} from '@/utils/messages/persistSystem';
+import {
+  getClientSessionSnapshotWindow,
+  isPromptOwnedRowId,
   resolveQueuePlacement,
 } from '@/utils/messageUtils';
-import { resolveRequestedModelId } from '@/utils/modelResolution';
+import {
+  getModelPolicyRejectionMessage,
+  resolveRequestedModelId,
+} from '@/utils/modelResolution';
 import {
   getDeprecatedModelNotice,
   getExpensiveModelNotice,
@@ -373,12 +595,19 @@ import {
   getCliRuntimeMetricLabels,
   recordRuntimeLatency,
 } from '@/utils/startupLatency';
-import { serializeSessionTagsForLog } from '@/utils/systemInfo';
+import { restartSystemInfoPrefetch } from '@/utils/systemInfo';
+import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 import { buildToolCatalogResponse } from '@/utils/toolCatalog';
+import type { SystemNoticeVisibility } from '@/utils/types';
 import { generateUUID } from '@/utils/uuid';
 
+import type { RemoteDelegationUserMessageEvent } from '@factory/common/api/remote-delegations';
 import type { McpServerConfig } from '@factory/common/settings';
-import type { SessionLocation } from '@factory/droid-sdk-core/protocol/session';
+import type {
+  MissionV2AgentModelSettings,
+  SessionLocation,
+} from '@factory/droid-sdk-core/protocol/session';
+import type { QueuedAskUserSet } from '@factory/utils/askUser';
 import type { Context } from '@opentelemetry/api';
 import type { ZodError } from 'zod';
 
@@ -472,6 +701,7 @@ function normalizeProtocolMcpOAuthConfig(
         clientId?: string;
         clientSecret?: string;
         callbackPort?: number;
+        useLocalhostCallback?: boolean;
         tokenEndpointAuthMethod?: string;
       }
     | undefined
@@ -570,6 +800,22 @@ function mergeAdditionalToolIds(params: {
 }
 
 /**
+ * Built-in rows carry organization policy marks such as disabled reasoning
+ * levels, and the same policy steps Auto Model's routed pick, which the push
+ * carries with the list. Both are compared: a policy change, a lift included,
+ * must reach remote pickers and labels, and an unchanged one must not be
+ * pushed again.
+ */
+function getAvailableModelsKey(
+  models: readonly AvailableModelConfig[]
+): string {
+  return JSON.stringify([
+    models,
+    getSessionService().getRoutedModelSelection() ?? null,
+  ]);
+}
+
+/**
  * Items on the runner's request queue. ADD_USER_MESSAGE requests carry a
  * full JSON-RPC request; `resume_pending_tools` is a synthetic marker
  * pushed by handleLoadSession so resume runs through the same serial state
@@ -579,6 +825,17 @@ const ONE_SHOT_COMPLETION_OUTCOME_POLL_INTERVAL_MS = 250;
 const RECENT_STABLE_TURN_ID_LIMIT = 256;
 
 /**
+ * How many automation events may wait on one session's queue. Each waits in
+ * this worker's memory: at the webhook receiver's largest body (200 KiB),
+ * with one character outside Latin-1 so its text is stored two bytes a
+ * character, one holds about 412 KB of heap, so a full session holds about
+ * 6.6 MB (measured with the runner's own queue at 1, 8, 16 and 32 waiting
+ * events; linear). A hand-over past it is refused, and its producer sends
+ * it again once the queue drains.
+ */
+const MAX_WAITING_SESSION_EVENTS = 16;
+
+/**
  * Provider tool-call ids name background completions and repeat across the
  * sessions one runner hosts, so a completed stable turn is keyed by session.
  */
@@ -586,7 +843,8 @@ function stableTurnKey(sessionId: string, turnId: string): string {
   return `${sessionId}\0${turnId}`;
 }
 
-type AcceptedAddUserMessageRequest = Omit<AddUserMessageRequest, 'params'> & {
+/** An add_user_message request with the turn ID it runs under. */
+type TurnAddUserMessageRequest = Omit<AddUserMessageRequest, 'params'> & {
   params: AddUserMessageRequest['params'] & { messageId: string };
   /**
    * Set only by this process's turn host for a tool-catalog wake. Requests
@@ -596,12 +854,101 @@ type AcceptedAddUserMessageRequest = Omit<AddUserMessageRequest, 'params'> & {
   lateToolCatalogWake?: LateToolCatalogWakeTurn;
 };
 
-type DeferredPromptNotice = { content: string; visibility: MessageVisibility };
+/**
+ * What admitted a stable turn ID, declared once for the admission and the
+ * queued item that share it: a client's add_user_message, or the daemon's
+ * hand-over of an automation's event, which no client queued.
+ */
+type TurnIngress =
+  | {
+      kind: 'message';
+      /**
+       * The session this copy of an owed completion is owed to (see owedTo),
+       * when its producer, running in another process, forwarded it through
+       * the daemon; undefined for any other message. The copy has no
+       * delivery for a host release to reject, so it leaves the queue when
+       * another session is initialized or loaded (see retainQueuedSession).
+       */
+      owedTo: string | undefined;
+    }
+  // An automation's event the daemon handed over (admit_session_event), for
+  // the session it names. Drains and executes like a message, but nobody
+  // typed it: user queue surfaces never see it, no client is answered or
+  // handed it back, and a Stop, a close, a shutdown or a load of another
+  // session drops it with nothing recorded under its id, so its producer
+  // can deliver it again.
+  | { kind: 'session_event'; sessionId: string };
+
+/**
+ * One admission of a stable turn ID: the turn item as admitQueuedTurn took
+ * it, carried on the queued copy's request to every release. A release
+ * compares this object, never its request ID: a session-turn delivery uses
+ * the message ID as its request ID, so another session's admission of the
+ * same turn ID can carry an equal request ID.
+ */
+type TurnAdmission = TurnIngress & {
+  /** The request as admitted, which a refusal hands back. */
+  readonly request: TurnAddUserMessageRequest;
+};
+
+type AcceptedAddUserMessageRequest = TurnAddUserMessageRequest & {
+  /** Set when admitQueuedTurn admits the request; see TurnAdmission. */
+  admission?: TurnAdmission;
+};
+
+/**
+ * The params the worker reads for a message it accepts. A message that
+ * carries `content` has one text, the text of that content: the model is
+ * given `content`, so the `text` sent beside it is dropped here, before a
+ * hook, a slash command, or a queue surface could read words the model
+ * never gets. Its mentions are sanitized against that text here too, and
+ * the ids it replies to, so every path that stores the message stores the
+ * same lists.
+ */
+function acceptedUserMessageParams(
+  params: AcceptedAddUserMessageRequest['params']
+): AcceptedAddUserMessageRequest['params'] {
+  const accepted = params.content
+    ? { ...params, text: userMessageContentText(params.content) }
+    : params;
+  const { mentions: sentMentions, replyTo: sentReplyTo, ...rest } = accepted;
+  const mentions =
+    sentMentions === undefined
+      ? undefined
+      : sanitizeMessageMentions(sentMentions, accepted.text);
+  const replyTo = sanitizeChatReplyTo(sentReplyTo);
+  return {
+    ...rest,
+    ...(mentions ? { mentions } : {}),
+    ...(replyTo ? { replyTo } : {}),
+  };
+}
+
+/**
+ * One physical run: a queued message's turn, a resumed or nudge turn, or a
+ * spec handoff's in-place run. Its completion owner captured the run's
+ * session and turn as it opened, and its outcome settles exactly
+ * `requests`: the queued message's own, then what the run's loop took from
+ * the queue (steering and end-of-loop messages, run inside it or held by
+ * ambient mode).
+ */
+interface PhysicalRun {
+  readonly requests: AcceptedAddUserMessageRequest[];
+  /** Unset until the shared runner opens the run, as is `sessionId`. */
+  complete?: (stopReason: AgentTurnStopReason) => Promise<void>;
+  /** The session the run's turn runs in, which a load can stop being current. */
+  sessionId?: string;
+}
+
+type DeferredPromptNotice = {
+  content: string;
+  visibility: SystemNoticeVisibility;
+};
 
 type ResolvedUserMessage = {
   params: AcceptedAddUserMessageRequest['params'];
   /** Set for a state-only command, whose notices follow its stored message. */
-  publishSystemMessages?: (meta?: { requestId: string }) => void;
+  publishSystemMessages?: () => void;
 };
 
 /**
@@ -610,23 +957,76 @@ type ResolvedUserMessage = {
  */
 const MCP_READINESS_POLL_INTERVAL_MS = 250;
 
+/** How long a turn waits on an idle org re-pull still in flight. */
+const TURN_ORG_SETTINGS_REFRESH_JOIN_WAIT_MS = 500;
+
 /**
- * One readiness poll: resolves after `ms` or as soon as `settled` settles,
- * whichever comes first, never throwing. `withTimeout` clears its timer
- * when the promise wins, so a poll cut short leaves no timer behind.
+ * After its first idle re-pull, an idle session re-pulls org settings this
+ * often, so open but unused sessions add little steady managed-settings load.
  */
-function readinessPoll(settled: Promise<unknown>, ms: number): Promise<void> {
-  return withTimeout(settled, ms).then(
-    () => {},
-    () => {}
-  );
+const IDLE_ORG_SETTINGS_REFRESH_INTERVAL_MS = 10 * 60_000;
+
+/**
+ * Resolves as soon as `settled` resolves or once `ms` elapse, whichever comes
+ * first; a rejection of `settled` propagates. The timer is cleared when the
+ * promise wins and never holds the process open on its own.
+ */
+async function settleWithin(
+  settled: Promise<unknown> | null,
+  ms: number
+): Promise<void> {
+  if (!settled) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([settled, cap]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
+
+/**
+ * The session a delegated turn started under. The generation is the
+ * SessionService's count of active-session changes, so it tells a session
+ * that was replaced and then loaded back apart from one that was never
+ * replaced; the id alone cannot.
+ */
+type TurnSession = {
+  sessionId: string;
+  generation: number;
+  /** The user turn the delegated finish belongs to; absent on an ambient hold, which runs no turn. */
+  turnId?: string;
+};
+
+/** A prompt refused before its turn opens: its session belongs to an organization the active one may not see. */
+type OrganizationRefusal = {
+  refusal: SubmittedMessageNotSavedError;
+  /** The session the prompt was taken in, which a delegated finish reads. */
+  turnSession: TurnSession;
+};
+
+/**
+ * What became of a prompt at its admission: refused for its session's
+ * organization, which no hook decides, or its prompt-submit decision.
+ */
+type PromptAdmission =
+  | PromptSubmitDecision
+  | ({ kind: 'refused' } & OrganizationRefusal);
 
 /** What the pre-turn window hands to the agent turn. */
 type PreparedUserTurn = {
   /** The current session read after image preparation and before file processing: the one the files and the turn persist to. */
   sessionId: string;
+  /** The session generation read together with `sessionId`. */
+  generation: number;
+  /** The message's text and content, as its prompt-submit hooks read them. */
   prompt: string;
+  content: UserMessageContentBlock[] | undefined;
+  /** The message's mentions that `prompt` still has. */
+  mentions: MessageMention[] | undefined;
   hookContext: string | undefined;
   compressedImages: Base64ImageSource[];
   processedFiles: Awaited<
@@ -634,30 +1034,45 @@ type PreparedUserTurn = {
   >;
 };
 
-function persistNotices(
-  notices: readonly DeferredPromptNotice[],
-  meta?: { requestId: string }
-): void {
-  notices.forEach((notice, index) => {
+function logUnpreparedAttachments(error: unknown): Error {
+  const cause =
+    error instanceof Error
+      ? error
+      : new MetaError('Queued message attachments could not be prepared', {
+          cause: error,
+        });
+  logWarn('[Daemon] JSON-RPC could not prepare queued message attachments', {
+    cause,
+  });
+  return cause;
+}
+
+function persistNotices(notices: readonly DeferredPromptNotice[]): void {
+  for (const notice of notices) {
     persistSystem(
       (action) => getConversationStateManager().updateAction(action),
       notice.content,
-      notice.visibility,
-      index === 0 ? meta : undefined
+      notice.visibility
     );
-  });
+  }
 }
 
-type QueuedItem =
-  | { kind: 'message'; request: AcceptedAddUserMessageRequest }
-  // Runner-internal owed background work. Drains and executes like a
-  // message, but user queue surfaces (load_session.queuedMessages,
-  // RESOLVE_QUEUED_USER_MESSAGE) key on kind 'message' and must never see
-  // it: deleting the queued copy would strand its pending delivery, whose
-  // settle loop deliberately has no deadline.
-  | { kind: 'background_completion'; request: AcceptedAddUserMessageRequest }
-  | { kind: 'resume_pending_tools' }
-  | { kind: 'mission_handoff_nudge' };
+/**
+ * Hands a stored prompt to surface sync under the delegation of the session
+ * that stored it, which a session loaded since then does not share. Whether
+ * it leaves the machine is the delegation service's call.
+ */
+function mirrorStoredPrompt(
+  sessionId: string,
+  event: RemoteDelegationUserMessageEvent
+): void {
+  const tags = getSessionService().getSessionTags(sessionId);
+  const tag = getRemoteDelegationLifecycleTag(tags);
+  if (!tag || isSessionCloudSyncExcluded(tags)) {
+    return;
+  }
+  void getRemoteDelegationService().postUserMessage({ sessionId, tag }, event);
+}
 
 /**
  * One in-process background completion delivery. A waiterOnly delivery queued
@@ -669,6 +1084,193 @@ type CompletionDelivery = {
   readonly promise: Promise<void>;
   readonly settle: (error?: Error) => void;
   readonly waiterOnly: boolean;
+  /**
+   * The session the turn is owed to (see owedTo); undefined for a wake, a
+   * reminder, or a notice.
+   */
+  readonly owedTo: string | undefined;
+};
+
+// Every queued item carries the caller it was captured with (undefined is
+// unknown), resolved once when it was produced; draining never re-resolves.
+type QueuedItem = {
+  requestAttribution: ClientRequestAttribution | undefined;
+} & (
+  | ({ request: AcceptedAddUserMessageRequest } & TurnIngress)
+  // Runner-internal owed background work. Drains and executes like a
+  // message, but user queue surfaces (load_session.queuedMessages,
+  // RESOLVE_QUEUED_USER_MESSAGE) key on kind 'message' and must never see
+  // it: deleting the queued copy would strand its pending delivery, whose
+  // settle loop deliberately has no deadline. The copy carries the delivery
+  // that queued it: a release can settle that delivery and the injector can
+  // redeliver the id while a turn still holds this copy.
+  | {
+      kind: 'background_completion';
+      request: AcceptedAddUserMessageRequest;
+      delivery: CompletionDelivery;
+    }
+  // The record of the user's answers to (or dismissal of) a queued AskUser
+  // set, owned by the session that asked it. Drains and executes like a
+  // message; user queue surfaces never see it.
+  | {
+      kind: 'ask_user_record';
+      request: AcceptedAddUserMessageRequest;
+      sessionId: string;
+    }
+  | { kind: 'resume_pending_tools' }
+  | {
+      kind: 'mission_handoff_nudge';
+      // The session the nudge belongs to; the nudge is dropped if that session's
+      // delegated exit was withdrawn before the nudge's turn starts.
+      turnSession: TurnSession;
+    }
+);
+
+type AskUserRecordItem = Extract<QueuedItem, { kind: 'ask_user_record' }>;
+
+/** A record its receipt saved, kept until the record is in the transcript. */
+type ReceiptedQueuedAskUserRecord = {
+  sessionId: string;
+  record: QueuedAskUserRecord;
+  requestAttribution: ClientRequestAttribution | undefined;
+  respondedBy: MessageAuthor | undefined;
+  retried: boolean;
+};
+
+type BackgroundCompletionItem = Extract<
+  QueuedItem,
+  { kind: 'background_completion' }
+>;
+
+/** A queued item a running turn can fold in as one of its user messages. */
+type DrainableQueuedItem = Extract<
+  QueuedItem,
+  {
+    kind:
+      | 'message'
+      | 'background_completion'
+      | 'ask_user_record'
+      | 'session_event';
+  }
+>;
+
+function isDrainableQueuedItem(item: QueuedItem): item is DrainableQueuedItem {
+  return (
+    item.kind === 'message' ||
+    item.kind === 'background_completion' ||
+    item.kind === 'ask_user_record' ||
+    item.kind === 'session_event'
+  );
+}
+
+/** A queued item that holds a {@link TurnAdmission} for its stable id. */
+type TurnItem = Extract<QueuedItem, { kind: 'message' | 'session_event' }>;
+
+function isTurnItem(item: QueuedItem): item is TurnItem {
+  return item.kind === 'message' || item.kind === 'session_event';
+}
+
+/**
+ * Whether an admission holds its id against a delivery for `sessionId`. A
+ * client's message holds it in whichever session is current. An event holds
+ * it only in the session it was handed over for: the same delivery handed
+ * over for another session is another event, taken on its own.
+ */
+function holdsIdIn(
+  admission: TurnAdmission,
+  sessionId: string | null
+): boolean {
+  return (
+    admission.kind !== 'session_event' || admission.sessionId === sessionId
+  );
+}
+
+/**
+ * The session a queued item is owed to as a background completion, whichever
+ * deliverer queued it: the one current when this host admitted it. Undefined
+ * for anything else. Admission decides it once, and nothing later reads the
+ * turn's id for it. An owed completion is not the user's steering: a Stop
+ * leaves it queued for the turn that follows, because an outcome a stopped
+ * turn stamped under its id would tell its producer it was delivered
+ * although no model step read it. It runs only in the session it is owed to.
+ */
+function owedTo(item: DrainableQueuedItem): string | undefined {
+  if (item.kind === 'background_completion') return item.delivery.owedTo;
+  return item.kind === 'message' ? item.owedTo : undefined;
+}
+
+/**
+ * The one session a queued item may run in: an owed completion's owner, or
+ * the session an automation's event was handed over for. Undefined for an
+ * item whichever session is current runs. A bound item that leaves the queue
+ * before a turn takes it is withdrawn with nothing recorded under its id, so
+ * its producer can deliver it again.
+ */
+function boundTo(item: DrainableQueuedItem): string | undefined {
+  return item.kind === 'session_event' ? item.sessionId : owedTo(item);
+}
+
+/**
+ * Whether a queued item is the user's steering, which a Stop hands back to the
+ * user: a message that runs a model step and is owed to no session.
+ */
+function isUserSteering(item: DrainableQueuedItem): boolean {
+  return !item.request.params.skipAgentLoop && owedTo(item) === undefined;
+}
+
+/** Whether a queued item runs only in a session other than this one. */
+function isBoundElsewhere(
+  item: DrainableQueuedItem,
+  sessionId: string | null
+): boolean {
+  const owner = boundTo(item);
+  return owner !== undefined && owner !== sessionId;
+}
+
+/**
+ * Whether a failed turn gets a JSON-RPC error response, and a vetoed one its
+ * text handed back. Only a client's own add_user_message has a request to
+ * answer: a synthetic completion or a queued AskUser record has none, so a
+ * reply for its id would hand the paired client a response to a request it
+ * never sent, or the completion's text as a draft the user never wrote.
+ * Decided from the item the queue processor holds, not the delivery map: a
+ * release settles and drops a completion's entry while its turn can still
+ * fail or be vetoed.
+ */
+function answersClient(item: DrainableQueuedItem | null): boolean {
+  return item === null || item.kind === 'message';
+}
+
+/**
+ * System and LLM-only turns (background Task/Execute completions, Script
+ * results) embed subagent or command output, which can mention `/name` in
+ * prose; this shouldn't activate the command. A /btw side chat takes its
+ * question literally, because resolving runs executable custom commands and
+ * expands skills before its read-only tool gate applies. A workstream agent's
+ * message reports to its orchestrator or to another agent, so a `/name` in it
+ * is a mention; an orchestrator's message and a Task prompt, which has no
+ * sender, instruct the session that receives them and still resolve.
+ * Nobody typed an AskUser record or an automation's event as a prompt: none
+ * of either is a command.
+ */
+function resolvesDeferredPrompts(
+  params: AcceptedAddUserMessageRequest['params'],
+  kind: DrainableQueuedItem['kind'] | undefined
+): boolean {
+  return !(
+    params.skipAgentLoop ||
+    params.role === MessageRole.System ||
+    params.visibility === MessageVisibility.LLMOnly ||
+    params.sender?.kind === MissionV2SessionKind.Agent ||
+    kind === 'ask_user_record' ||
+    kind === 'session_event' ||
+    isSideChatSession()
+  );
+}
+
+type SessionTurnHostRegistration = {
+  readonly sessionId: string;
+  readonly unregister: ReturnType<typeof registerLocalSessionTurnHost>;
 };
 
 /**
@@ -716,10 +1318,38 @@ interface McpReadinessGateResult {
 }
 
 /**
- * On a signal-driven exit, the `tool-processes` shutdown hook kills the active
- * tool, which lets the in-progress turn settle and emit its
- * `agent_turn_completed` notification. Bound how long the flush hook waits for
- * that settle before flushing stdout so a stuck turn can't stall exit.
+ * Whether the first turn's joined waits let it start, and what its MCP gate
+ * found wrong. A turn they refused carries nothing on.
+ */
+type FirstTurnReadiness =
+  | { admitted: false }
+  | { admitted: true; mcpStatusWarning: McpStatusWarning | undefined };
+
+/** How a readiness gate's outcome settles the turn's `mcp_readiness` wait. */
+function mcpReadinessStepOutcome(
+  outcome: McpReadinessGateResult['outcome']
+): PreTurnStepOutcome {
+  switch (outcome) {
+    case 'released':
+      return PreTurnStepOutcome.Released;
+    case 'timed_out':
+      return PreTurnStepOutcome.TimedOut;
+    case 'interrupted':
+      return PreTurnStepOutcome.Cancelled;
+    case 'start_failed':
+    case 'status_unavailable':
+      return PreTurnStepOutcome.Degraded;
+    default:
+      return assertNever(outcome);
+  }
+}
+
+/**
+ * How long a turn an exit stopped gets to settle and emit its own
+ * `agent_turn_completed` before the exit completes it. On a signal-driven exit
+ * the `tool-processes` shutdown hook kills the active tool first; at the
+ * graceful shutdown's deadline the worker stops the turn, and the stop and the
+ * settle share this bound. Either way a stuck turn can't stall exit.
  */
 const TURN_COMPLETION_SETTLE_TIMEOUT_MS = 5000;
 
@@ -734,6 +1364,22 @@ const TURN_COMPLETION_SETTLE_TIMEOUT_MS = 5000;
 const OWNER_REQUESTED_STOP_SETTLE_TIMEOUT_MS = 1000;
 
 /**
+ * How long a compact sent after a stop waits for the interrupted turn to
+ * unwind. Interactive interrupts acknowledge before the turn finishes
+ * cancelling, so a compact issued right after Stop would otherwise hit the
+ * busy guard; a turn still running after this is stuck and stays rejected.
+ */
+const INTERRUPTED_TURN_RELEASE_TIMEOUT_MS = 5000;
+
+/**
+ * How long the queue holds its next item for a stop that has not answered.
+ * Pausing the mission, or in a delegated session cleaning up the stopped
+ * turn, is all a stop waits for; one still unanswered after this is wedged
+ * and no longer holds the queue.
+ */
+const UNANSWERED_STOP_HOLD_TIMEOUT_MS = 5000;
+
+/**
  * Coordinator budget for the flush hook: the settle wait above plus room to
  * emit the fallback completion (durable outcome persistence retries) and
  * flush stdout. With the same budget as the settle wait, an unsettled turn
@@ -742,6 +1388,31 @@ const OWNER_REQUESTED_STOP_SETTLE_TIMEOUT_MS = 1000;
  */
 const TURN_COMPLETION_FLUSH_HOOK_TIMEOUT_MS =
   TURN_COMPLETION_SETTLE_TIMEOUT_MS + 5000;
+
+/**
+ * Whether a client-supplied message id lies in a namespace only the CLI
+ * writes, which the JSON-RPC methods that write a client's messages
+ * (`add_user_message`, `append_messages`) refuse. Readers trust a row under
+ * one as CLI-authored: a queued AskUser record or receipt resolves a set and
+ * reaches the model as the user's answers, a prompt-owned row is that
+ * prompt's model input to forks, compaction, and retries, a standalone
+ * system reminder is trusted reminder state, an injected summary is the
+ * request's summary boundary, and a shared copy marker's row shows as the
+ * sharer's divider and is dropped when the session is copied again, and a
+ * setting change notice shows as a caption.
+ */
+function isReservedClientMessageId(id: string): boolean {
+  return (
+    isQueuedAskUserMessageId(id) ||
+    isPromptOwnedRowId(id) ||
+    id.startsWith(SYSTEM_REMINDER_MESSAGE_ID_PREFIX) ||
+    id.startsWith(INJECTED_SUMMARY_MESSAGE_ID_PREFIX) ||
+    id.startsWith(COMPACTION_NOTICE_MESSAGE_ID_PREFIX) ||
+    isSharedCopyMarkerMessageId(id) ||
+    isSettingChangeNoticeMessageId(id) ||
+    parseAmbientHeldNoticeId(id) !== undefined
+  );
+}
 
 export class JsonRpcStreamingExecRunner {
   private persistUserOnlyNoticeIfNotLast(message: string): void {
@@ -789,6 +1460,10 @@ export class JsonRpcStreamingExecRunner {
   // isAgentLoopInProgress" path and the TOCTOU window it implied.
   private messageQueue: QueuedItem[] = [];
 
+  private queuedMessagesNotificationScheduled = false;
+
+  private lastQueuedMessagesKey: string | undefined;
+
   /**
    * Settles once a model or effort picked in a mission agent's own chat has
    * recorded the mission's agent settings as taken up.
@@ -801,10 +1476,14 @@ export class JsonRpcStreamingExecRunner {
    */
   private missionHandoffNudgeCount = 0;
 
-  private activeTurnId: string | undefined;
+  /** Stable turn ID to its admission, which survives queue drain until commit. */
+  private readonly admittedTurnRequests = new Map<string, TurnAdmission>();
 
-  /** Stable turn ID to request ID; admission survives queue drain until commit. */
-  private readonly admittedTurnRequests = new Map<string, string>();
+  /**
+   * The runs still owed their completion, each opened inside the one before
+   * it.
+   */
+  private liveRuns: PhysicalRun[] = [];
 
   /** Stable turn keys (see stableTurnKey) with a durable outcome, oldest first. */
   private readonly completedStableTurnIds = new Set<string>();
@@ -815,7 +1494,18 @@ export class JsonRpcStreamingExecRunner {
 
   private isProcessing = false;
 
-  private compactionInProgress = false;
+  private isClosing = false;
+
+  /** Settles when the running processRequestQueue drain clears isProcessing. */
+  private requestQueueSettledPromise: Promise<void> = Promise.resolve();
+
+  /**
+   * Reserved behind a stopped turn and held until release. Stop, close,
+   * worker-kill and owner loss abort it; close and shutdown await it.
+   */
+  private activeCompaction:
+    | { controller: AbortController; settled: Promise<void> }
+    | undefined;
 
   /**
    * The item the queue processor is currently running. takeNextQueuedItem-
@@ -826,12 +1516,54 @@ export class JsonRpcStreamingExecRunner {
    */
   private activeQueueItem: QueuedItem | null = null;
 
+  /**
+   * A delegated turn that finished with work still queued hands its exit to
+   * the queue processor, which finishes it once the queue runs dry without
+   * another turn having finished in between. `handoffDecided` records that the
+   * mission handoff guard already ran for this finish, so the replay commits
+   * the exit instead of writing the same no-handoff record twice.
+   */
+  private deferredDelegatedTurn:
+    | (TurnSession & {
+        turnError: unknown;
+        handoffDecided: boolean;
+        requestAttribution: ClientRequestAttribution | undefined;
+      })
+    | null = null;
+
+  // Records whose receipt this process wrote or restored, by tool call id,
+  // until the record is in the transcript. `retried` marks the one retry a
+  // failed record gets before it waits for the session's next load.
+  private readonly receiptedQueuedAskUserRecords = new Map<
+    string,
+    ReceiptedQueuedAskUserRecord
+  >();
+
+  // The session whose transcript this process read for queued AskUser state
+  // since it last became current, and the receipt failure count when the
+  // read began. Until another receipt fails, the store and the receipted
+  // records hold that state, so a reload asks from them instead of reading
+  // the whole transcript again.
+  private queuedAskUserRestored:
+    | { sessionId: string; receiptFailures: number }
+    | undefined;
+
+  // A failed receipt append may still have written the receipt, which only
+  // the transcript can tell.
+  private queuedAskUserReceiptFailures = 0;
+
+  // Sets whose answer or dismissal telemetry counted, by tool call id, to
+  // their session: a set asked again after a lost record is answered again.
+  private readonly countedQueuedAskUserResolutions = new Map<string, string>();
+
+  // The session whose pending queued sets were sampled as the worker let go of
+  // it: close_session is followed by the transport close.
+  private sessionClosePendingSampledFor: string | undefined;
+
   private readonly workerLifecycle = new WorkerLifecycle();
 
   // Gate load_session behind in-flight initialize_session for the same ID.
   private initializingSessions = new Map<string, Promise<void>>();
-
-  private pendingRequestCount = 0;
 
   private wireLineUnsubscribe: (() => void) | undefined;
 
@@ -839,15 +1571,44 @@ export class JsonRpcStreamingExecRunner {
 
   private resolveRun: (() => void) | undefined;
 
-  private interruptAgent: (() => Promise<void>) | null = null;
+  /**
+   * Stops what the current request runs: its prompt-submit hooks, then its
+   * agent loop.
+   */
+  private interruptAgent: ((reason: InterruptReason) => Promise<void>) | null =
+    null;
 
-  private pendingInterrupt = false;
+  /**
+   * The cause of the first stop of the queue item running when it arrived, or
+   * of a one-shot exec's main turn, from the run's start until that turn
+   * completes. The item's or the main turn's end clears it, so no later item
+   * is stopped by it. A later stop of the same item keeps the first cause, so
+   * the turn's completion reason and its transcript name the same cause.
+   */
+  private interruptReason: InterruptReason | undefined;
 
   private isAgentLoopInProgress = false;
 
   private activeTurnSettledPromise: Promise<void> | null = null;
 
+  /** The machine-removal wake owed once its running turn settles. */
+  private machineRemovalWakeAfterTurn:
+    | {
+        turnSettled: Promise<void>;
+        before: MissionV2SessionTagMetadata;
+        after: MissionV2SessionTagMetadata;
+        /** Who made each edit since `before`. */
+        editors: (MentionableMember | undefined)[];
+        announcedAtEdit: string | undefined;
+      }
+    | undefined;
+
   private activeTurnSettledResolve: (() => void) | null = null;
+
+  /** The orchestrator wake gate of the session this worker hosts, once one is needed. */
+  private workstreamWake:
+    | { sessionId: string; gate: WorkstreamWakeGate }
+    | undefined;
 
   /**
    * This process is the live host of its paired-mode session, so background
@@ -856,10 +1617,8 @@ export class JsonRpcStreamingExecRunner {
    * session and race this process's transcript writes). Registered on
    * initialize/load, released on close/shutdown.
    */
-  private sessionTurnHostRegistration: {
-    sessionId: string;
-    unregister: () => void;
-  } | null = null;
+  private sessionTurnHostRegistration: SessionTurnHostRegistration | null =
+    null;
 
   /**
    * In-flight in-process background completion deliveries, keyed by the
@@ -889,19 +1648,58 @@ export class JsonRpcStreamingExecRunner {
 
   private readonly refusedCompletionDeliveries = new Map<string, Error>();
 
+  /**
+   * The stop in flight that found something running. It settles when that
+   * stop has answered and never rejects. A stop sent again meanwhile joins
+   * it, and the queue starts nothing until it settles or has had its hold.
+   */
   private activeInterruptPromise: Promise<void> | null = null;
 
-  private wasInterrupted = false;
+  /**
+   * A client asked for a stop (interrupt_session, or close_session while a
+   * turn runs) of the latest turn, or of a delegated session since that turn
+   * started. It records that the stop was asked for, not that the turn ends
+   * Cancelled: the completion reads `interruptReason`. Stops the runner
+   * makes itself (a missing approver, a worker kill, a latched stop replayed
+   * to a new handler, its own shutdown) do not set it. `interruptReason`
+   * ends with its queue item; this outlives it, for the steps after a
+   * stopped turn: a delegated session's exit, and a compaction that waits
+   * for the stopped turn to unwind.
+   */
+  private stopRequestedSinceTurnStart = false;
 
   private didReceiveProcessExitSignal = false;
+
+  /**
+   * The first close of this runner's wire, named by the signal that closed
+   * it. A one-shot run has no wire handlers, so the shutdown coordinator
+   * names its signal.
+   */
+  private processStopCause: ProcessStopCause | undefined;
+
+  /**
+   * The daemon's shutdown stop was the first stop of the turn now running,
+   * ahead of any wire close. It ends with that turn's `interruptReason`.
+   */
+  private daemonShutdownStoppedTurn = false;
+
+  /** The graceful shutdown's deadline passed with its work still pending. */
+  private shutdownTimedOut = false;
+
+  /**
+   * What the turn's first process stop found it waiting on, `kind` absent
+   * when no wait was open. Read then, because the stop settles the wait
+   * before the turn's record is written. It ends with that turn's stop latch.
+   */
+  private processStopWait: { kind: AgentWaitKind | undefined } | undefined;
 
   /**
    * Latched when the turn needed an answer (tool permission or AskUser) that
    * one-shot mode structurally cannot obtain. Turns the terminal reason into
    * `NoApproverAvailable` so the caller can tell "asked into the void" apart
-   * from a real rejection or a model error.
+   * from a real rejection or a model error. Holds the first such request.
    */
-  private didFailForMissingApprover = false;
+  private missingApproverSource: MissingApproverSource | undefined;
 
   /** Terminal reason of the most recent turn, used to derive the exit code. */
   private lastTurnCompletionReason: AgentTurnCompletionReason | undefined;
@@ -912,14 +1710,11 @@ export class JsonRpcStreamingExecRunner {
    */
   private turnFailureSinceLastCheck: AgentTurnCompletionReason | undefined;
 
-  private lastMcpStatusNoticeKey: string | undefined;
-
   /**
    * Servers whose unavailable-tools notice this session has already
    * persisted, so the session-establishment replay cannot duplicate a notice
-   * the live listener (or an earlier replay) delivered. Per-session like
-   * {@link lastMcpStatusNoticeKey}: cleared on initialize_session and
-   * load_session.
+   * the live listener (or an earlier replay) delivered. Per-session: cleared
+   * on initialize_session and load_session.
    */
   private noticedToolsUnavailableServers = new Set<string>();
 
@@ -927,12 +1722,321 @@ export class JsonRpcStreamingExecRunner {
   // status (bounded) before the LLM request starts, so MCP tools are available
   // from turn one. Callers whose first turn auto-submits (automation runs,
   // delegation autorun) opt in per-session via the initialize_session
-  // `blockOnMcpLoad` param; users opt in via settings.json
-  // (general.blockOnMcpLoad). Undefined means "defer to settings".
-  private blockOnMcpLoad: boolean | undefined;
+  // `blockOnStartupLoad` param; users opt in via settings.json
+  // (general.blockOnStartupLoad). The param is kept with the session it was
+  // given for: loading that session again keeps it, and a turn in any other
+  // session defers to settings, as does a session initialized without it.
+  private startupLoadOverride:
+    | { sessionId: string; block: boolean }
+    | undefined;
 
-  private isBlockOnMcpLoadEnabled(): boolean {
-    return this.blockOnMcpLoad ?? getSettingsService().getBlockOnMcpLoad();
+  private configPullSettledSessionId: string | undefined;
+
+  private configPullWait: AbortController | undefined;
+
+  // Stop, session replacement and shutdown cancel the current pre-turn wait.
+  private preTurnWait: AbortController | undefined;
+
+  private isUnattendedConfigSession(): boolean {
+    const session = getSessionService();
+    const tags = session.getCurrentSessionTags();
+    if (hasAutomationSessionTag(tags)) return isAutomationRunSession(tags);
+    return session.getCurrentSessionOrigin() === SessionOrigin.Automation;
+  }
+
+  private needsConfigPullBeforeTurn(): boolean {
+    const sessionId = this.sessionController.getSessionId();
+    return Boolean(
+      sessionId &&
+      this.configPullSettledSessionId !== sessionId &&
+      this.isUnattendedConfigSession()
+    );
+  }
+
+  /**
+   * Startup Pull may still be installing the skill or command a prompt opens
+   * with. Until a join completes in this session, a prompt that resolution
+   * would expand and that opens with an unregistered command may need one.
+   * Only a hosting daemon has a startup Pull to join; an embedded core would
+   * start one.
+   */
+  private mayNeedConfigPullForCommand(
+    params: AcceptedAddUserMessageRequest['params'],
+    kind: DrainableQueuedItem['kind'] | undefined
+  ): boolean {
+    const sessionId = this.sessionController.getSessionId();
+    return Boolean(
+      sessionId &&
+      this.configPullSettledSessionId !== sessionId &&
+      resolvesDeferredPrompts(params, kind) &&
+      getTuiDaemonAdapter().reachesHostingDaemon() &&
+      isSlashCommandInput(params.text.trim())
+    );
+  }
+
+  private async needsConfigPullForCommand(
+    params: AcceptedAddUserMessageRequest['params'],
+    kind: DrainableQueuedItem['kind'] | undefined
+  ): Promise<boolean> {
+    return (
+      this.mayNeedConfigPullForCommand(params, kind) &&
+      !(await isLeadingPromptCommandRegistered(params.text))
+    );
+  }
+
+  /**
+   * Queued prompts that must run as their own turn so they join startup Pull
+   * before resolving; a running turn's drain would resolve them against the
+   * commands registered before Pull.
+   */
+  private async takeConfigPullHolds(): Promise<ReadonlySet<string>> {
+    const candidates = this.messageQueue.filter(
+      (item): item is Extract<QueuedItem, { kind: 'message' }> =>
+        item.kind === 'message' &&
+        this.mayNeedConfigPullForCommand(item.request.params, item.kind)
+    );
+    const held = new Set<string>();
+    for (const { request } of candidates) {
+      if (!(await isLeadingPromptCommandRegistered(request.params.text)))
+        held.add(request.id);
+    }
+    return held;
+  }
+
+  /** Independent waits start together; MCP rechecks after config without a new budget. */
+  private async awaitFirstTurnReadiness(
+    turnId: string,
+    catalogTurnId = turnId,
+    /**
+     * What a cancelled wait's completion answers: a queued message's own
+     * request.
+     */
+    requests: readonly AcceptedAddUserMessageRequest[] = [],
+    { refreshCommands = false }: { refreshCommands?: boolean } = {}
+  ): Promise<FirstTurnReadiness> {
+    const sessionId = this.sessionController.getSessionId();
+    const cancelled = new AbortController();
+    const configuration = this.awaitConfigPullBeforeTurn(turnId, {
+      refreshCommands,
+    }).then((admitted) => {
+      if (!admitted) cancelled.abort();
+      return admitted;
+    });
+    const [admitted, mcpStatusWarning] = await Promise.all([
+      configuration,
+      this.awaitMcpReadinessBeforeAgentTurnIfEnabled(turnId, catalogTurnId, {
+        configuration,
+        signal: cancelled.signal,
+      }),
+    ]);
+    const canProceed =
+      admitted &&
+      !this.isReadinessGateReleased() &&
+      this.sessionController.getSessionId() === sessionId;
+    if (!canProceed && sessionId) {
+      // An owed completion's sender waits on the cancelled outcome below.
+      const item = this.activeQueuedItem(turnId);
+      if (item?.kind === 'session_event') {
+        this.withdrawUnreadItem(item);
+        return { admitted: false };
+      }
+      // A stop during the wait treats each prompt as any pre-turn stop does.
+      if (
+        !this.workerLifecycle.isShuttingDown &&
+        this.sessionController.getSessionId() === sessionId
+      ) {
+        for (const request of requests) {
+          if (
+            stoppedPromptDisposition(request.params) ===
+              StoppedPromptDisposition.HandBack &&
+            answersClient(this.activeQueuedItem(request.params.messageId))
+          )
+            this.handBackAdmittedRequest(request);
+        }
+      }
+      // The client is already busy, but no loop started to emit its terminal
+      // state transition. As for state-only commands, publish the resting
+      // state.
+      if (this.sessionController.getSessionId() === sessionId) {
+        this.sessionController.setWorkingState(
+          DroidWorkingState.StreamingAssistantMessage
+        );
+      }
+      await emitAgentTurnCompletedNotification({
+        sessionId,
+        turnId,
+        reason: AgentTurnCompletionReason.Cancelled,
+        callbacks: {
+          getTurnCompletion: (defaultReason) =>
+            this.getTurnCompletion(defaultReason),
+          onTurnOutcome: (outcome) => this.settleAdmissions(requests, outcome),
+        },
+      });
+      if (this.sessionController.getSessionId() === sessionId) {
+        this.commitRestingWorkingState();
+      }
+    }
+    return canProceed
+      ? { admitted: true, mcpStatusWarning }
+      : { admitted: false };
+  }
+
+  /**
+   * Initialization stays responsive. An unattended session's first turn, and
+   * an interactive prompt opening with an unregistered command, join startup
+   * Pull until one join completes in the session.
+   */
+  private async awaitConfigPullBeforeTurn(
+    turnId: string,
+    { refreshCommands }: { refreshCommands: boolean }
+  ): Promise<boolean> {
+    const sessionId = this.sessionController.getSessionId();
+    if (!sessionId || this.configPullSettledSessionId === sessionId)
+      return true;
+    if (this.isReadinessGateReleased()) return false;
+    const controller = new AbortController();
+    this.configPullWait = controller;
+    const timeout = new AbortController();
+    const deadline = performance.now() + DAEMON_CONFIG_PULL_STARTUP_WAIT_MS;
+    const timer = setTimeout(
+      () => timeout.abort(),
+      DAEMON_CONFIG_PULL_STARTUP_WAIT_MS
+    );
+    const signal = AbortSignal.any([controller.signal, timeout.signal]);
+    let ready: boolean | undefined = false;
+    let cancelled = false;
+    let refreshNeeded = false;
+    let refreshOutcome: PreTurnStepOutcome | undefined;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      !this.isReadinessGateReleased() &&
+      this.sessionController.getSessionId() === sessionId;
+    const stepOutcome = (complete: boolean) => {
+      if (!isCurrent()) return PreTurnStepOutcome.Cancelled;
+      if (complete) return PreTurnStepOutcome.Released;
+      return timeout.signal.aborted || performance.now() >= deadline
+        ? PreTurnStepOutcome.TimedOut
+        : PreTurnStepOutcome.Degraded;
+    };
+    const keys = (outcome: PreTurnStepOutcome | undefined) => ({
+      sessionId,
+      turnId,
+      outcome,
+    });
+    try {
+      await recordPreTurnStep({
+        step: PreTurnStep.ConfigPull,
+        run: async () => {
+          try {
+            const daemon = await waitForCloudOperation(
+              getTuiDaemonAdapter().ensureConnectedAndGetController(),
+              signal
+            );
+            signal.throwIfAborted();
+            const result = await waitForCloudOperation(
+              daemon.waitForConfigPull(
+                Math.max(1, Math.ceil(deadline - performance.now())),
+                signal
+              ),
+              signal
+            );
+            ready = result.ready;
+            refreshNeeded = true;
+          } catch (error) {
+            if (DaemonClient.isUnsupportedMethodFailure(error)) {
+              // A peer without the RPC cannot attest to Pull's outcome.
+              ready = undefined;
+              refreshNeeded = true;
+            } else if (!controller.signal.aborted) {
+              logWarn(
+                '[Daemon] Configuration first-turn readiness did not complete',
+                {
+                  sessionId,
+                  errorName: error instanceof Error ? error.name : typeof error,
+                }
+              );
+            }
+          }
+          return stepOutcome(ready === true);
+        },
+        labelsOf: keys,
+      });
+      if (refreshNeeded && isCurrent() && !signal.aborted) {
+        refreshOutcome = await recordPreTurnStep({
+          step: PreTurnStep.ConfigRefresh,
+          run: async () => {
+            let refreshed = false;
+            try {
+              await waitForCloudOperation(
+                getSettingsService().refreshFromSettingsManager({
+                  scope: 'local',
+                }),
+                signal
+              );
+              await waitForCloudOperation(
+                restartSystemInfoPrefetch(signal),
+                signal
+              );
+              // The registry was built before Pull, and resolution waits only
+              // on the generation this refresh starts.
+              if (refreshCommands)
+                await waitForCloudOperation(
+                  refreshDeferredPromptCommands(),
+                  signal
+                );
+              refreshed = true;
+            } catch (error) {
+              if (!controller.signal.aborted) {
+                logWarn(
+                  '[Daemon] Configuration local context refresh did not complete',
+                  {
+                    sessionId,
+                    errorName:
+                      error instanceof Error ? error.name : typeof error,
+                  }
+                );
+              }
+            }
+            return stepOutcome(refreshed);
+          },
+          labelsOf: keys,
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      cancelled = controller.signal.aborted;
+      controller.abort();
+      if (this.configPullWait === controller) this.configPullWait = undefined;
+    }
+    if (
+      cancelled ||
+      this.isReadinessGateReleased() ||
+      this.sessionController.getSessionId() !== sessionId
+    )
+      return false;
+    this.configPullSettledSessionId = sessionId;
+    // Initialization may have prefetched AGENTS.md before Pull installed it.
+    getSessionService().markSystemInfoRefreshNeeded();
+    const warning =
+      ready === false
+        ? 'Warning: Personal configuration did not finish loading. Continuing with the available configuration; some skills or plugins may be missing.'
+        : refreshOutcome !== PreTurnStepOutcome.Released
+          ? 'Warning: Personal configuration could not be refreshed for this turn. Continuing with the available configuration.'
+          : undefined;
+    if (warning)
+      persistSystem(
+        (action) => getConversationStateManager().updateAction(action),
+        warning,
+        MessageVisibility.UserOnly
+      );
+    return true;
+  }
+
+  private isBlockOnStartupLoadEnabled(): boolean {
+    const override = this.startupLoadOverride;
+    return override?.sessionId === this.sessionController.getSessionId()
+      ? override.block
+      : getSettingsService().getBlockOnStartupLoad();
   }
 
   private isEndOfLoopMessage(item: QueuedItem): boolean {
@@ -947,6 +2051,15 @@ export class JsonRpcStreamingExecRunner {
     return !this.isEndOfLoopMessage(item);
   }
 
+  /**
+   * A prompt that carries an output format starts a turn of its own. The
+   * format is the turn's: a turn already running answers to the format of the
+   * prompt that started it, and would answer this one without its own.
+   */
+  private startsOwnTurn(request: AcceptedAddUserMessageRequest): boolean {
+    return request.params.outputFormat !== undefined;
+  }
+
   private takeQueuedItem(
     predicate: (item: QueuedItem) => boolean
   ): QueuedItem | null {
@@ -956,35 +2069,100 @@ export class JsonRpcStreamingExecRunner {
     }
 
     const [item] = this.messageQueue.splice(itemIndex, 1);
+    this.scheduleQueuedMessagesNotification();
     return item ?? null;
+  }
+
+  /**
+   * Sends the session's clients the user prompts still queued once the
+   * current synchronous queue edit finishes, so a prompt that is taken out
+   * and put back (a placement change) is reported once, in its new place.
+   */
+  private scheduleQueuedMessagesNotification(): void {
+    if (this.queuedMessagesNotificationScheduled) return;
+    this.queuedMessagesNotificationScheduled = true;
+    queueMicrotask(() => {
+      this.queuedMessagesNotificationScheduled = false;
+      this.emitQueuedMessagesChanged();
+    });
+  }
+
+  private emitQueuedMessagesChanged(): void {
+    const sessionId = this.sessionController.getSessionId();
+    if (!sessionId) return;
+    const messages = this.getQueuedMessagesSnapshot();
+    const key = JSON.stringify({ sessionId, messages });
+    if (key === this.lastQueuedMessagesKey) return;
+    this.lastQueuedMessagesKey = key;
+    agentEventBus.emit(AgentEvent.ProjectNotification, {
+      notification: {
+        type: SessionNotificationType.QUEUED_MESSAGES_CHANGED,
+        messages,
+      },
+    });
+  }
+
+  private getQueuedMessagesSnapshot(): QueuedMessageSnapshotItem[] {
+    // Execution order: every end-of-turn prompt runs before any end-of-loop one.
+    const executionOrder = [
+      ...this.messageQueue.filter((item) => !this.isEndOfLoopMessage(item)),
+      ...this.messageQueue.filter((item) => this.isEndOfLoopMessage(item)),
+    ];
+    return executionOrder.flatMap((item) => {
+      if (
+        item.kind !== 'message' ||
+        item.request.params.sender !== undefined ||
+        item.request.params.skipAgentLoop ||
+        (item.request.params.role ?? MessageRole.User) !== MessageRole.User ||
+        (item.request.params.visibility ?? MessageVisibility.Both) !==
+          MessageVisibility.Both
+      ) {
+        return [];
+      }
+      const { params } = item.request;
+      const author = params.author && {
+        userId: params.author.userId,
+        ...(params.author.name && { name: params.author.name }),
+        ...(params.author.source && { source: params.author.source }),
+      };
+      return [
+        {
+          requestId: item.request.id,
+          queuePlacement: resolveQueuePlacement(params.queuePlacement),
+          ...(author && { author }),
+          text: params.text,
+          imageCount:
+            (params.images?.length ?? 0) +
+            (params.imagePaths?.length ?? 0) +
+            (params.content?.filter((block) => block.type === 'image').length ??
+              0),
+          fileCount: params.files?.length ?? 0,
+        },
+      ];
+    });
   }
 
   private takeQueuedMessage(
     predicate: (request: AcceptedAddUserMessageRequest) => boolean
-  ): AcceptedAddUserMessageRequest | null {
+  ): Extract<QueuedItem, { kind: 'message' }> | null {
     const item = this.takeQueuedItem(
       (queuedItem) =>
         queuedItem.kind === 'message' && predicate(queuedItem.request)
     );
-    return item?.kind === 'message' ? item.request : null;
+    return item?.kind === 'message' ? item : null;
   }
 
   private drainQueuedMessagesMatching(
-    predicate: (request: AcceptedAddUserMessageRequest) => boolean
-  ): Extract<QueuedItem, { kind: 'message' | 'background_completion' }>[] {
-    const drainedMessages: Extract<
-      QueuedItem,
-      { kind: 'message' | 'background_completion' }
-    >[] = [];
+    predicate: (item: DrainableQueuedItem) => boolean
+  ): DrainableQueuedItem[] {
+    const drainedMessages: DrainableQueuedItem[] = [];
     const remainingQueue: QueuedItem[] = [];
 
     for (const item of this.messageQueue) {
-      // Background completions drain alongside user messages so a live turn
-      // coalesces them; they are excluded only from user queue surfaces.
-      if (
-        (item.kind === 'message' || item.kind === 'background_completion') &&
-        predicate(item.request)
-      ) {
+      // Background completions and AskUser records drain alongside user
+      // messages so a live turn coalesces them; they are excluded only from
+      // user queue surfaces.
+      if (isDrainableQueuedItem(item) && predicate(item)) {
         drainedMessages.push(item);
       } else {
         remainingQueue.push(item);
@@ -992,17 +2170,24 @@ export class JsonRpcStreamingExecRunner {
     }
 
     this.messageQueue = remainingQueue;
+    this.scheduleQueuedMessagesNotification();
     return drainedMessages;
   }
 
-  private drainInterruptibleQueuedMessages(): AcceptedAddUserMessageRequest[] {
-    const drainedMessages = this.drainQueuedMessagesMatching(
-      (request) => !request.params.skipAgentLoop
-    );
+  /**
+   * Take the user's steering out of the queue on interrupt. Owed background
+   * completions, whichever deliverer queued them, and persist-only messages
+   * stay queued for the turn that follows the stop.
+   */
+  private drainInterruptibleQueuedMessages(): DrainableQueuedItem[] {
+    const drainedMessages = this.drainQueuedMessagesMatching(isUserSteering);
     this.messageQueue = this.messageQueue.filter(
-      (item) => item.kind === 'message'
+      (item) =>
+        item.kind === 'message' ||
+        item.kind === 'ask_user_record' ||
+        item.kind === 'background_completion'
     );
-    return drainedMessages.map((item) => item.request);
+    return drainedMessages;
   }
 
   private async compressBase64ImagesForLLM(
@@ -1068,6 +2253,7 @@ export class JsonRpcStreamingExecRunner {
   }
 
   private takeNextQueuedItemForProcessing(): QueuedItem | null {
+    if (this.isClosing) return null;
     const processableItem = this.takeQueuedItem((item) =>
       this.isProcessableQueuedItem(item)
     );
@@ -1083,32 +2269,34 @@ export class JsonRpcStreamingExecRunner {
     }
 
     const { queuePlacement: _queuePlacement, ...params } = item.request.params;
-    return {
-      kind: 'message',
-      request: {
-        ...item.request,
-        params,
-      },
-    };
+    return { ...item, request: { ...item.request, params } };
   }
 
+  /** Prepare a queued item as one of a turn's user messages. */
   private async toDrainedQueuedUserMessage(
-    req: AcceptedAddUserMessageRequest
+    item: DrainableQueuedItem
   ): Promise<QueuedUserMessageRunParams | null> {
+    const req = item.request;
     const resolved = await this.resolveDeferredUserMessageParams(
-      req.params,
-      req.id
+      req,
+      item.kind
     );
-    // Drained state-only commands have no user message to confirm. The first
-    // notice carries the request id so clients learn the queued copy was
-    // consumed, as the failure notice below does.
-    resolved?.publishSystemMessages?.({ requestId: req.id });
-    // Mid-turn, a state-only command has already taken effect; injecting its
-    // text into the running turn would only confuse the model.
-    if (
-      !resolved ||
-      (resolved.params.skipAgentLoop && !req.params.skipAgentLoop)
-    ) {
+    if (!resolved) {
+      return null;
+    }
+    // Mid-turn, a state-only command has already taken effect; its text would
+    // only confuse the running turn, so it is stored for the user alone.
+    if (resolved.params.skipAgentLoop && !req.params.skipAgentLoop) {
+      await this.persistStateOnlyMessage(
+        {
+          ...req,
+          params: {
+            ...resolved.params,
+            visibility: MessageVisibility.UserOnly,
+          },
+        },
+        resolved.publishSystemMessages
+      );
       return null;
     }
 
@@ -1119,49 +2307,181 @@ export class JsonRpcStreamingExecRunner {
       files,
       ...params
     } = resolved.params;
+    try {
+      return {
+        ...params,
+        ...(await this.prepareQueuedAttachments({ images, imagePaths, files })),
+        requestId: req.id,
+        ...(req.lateToolCatalogWake
+          ? { lateToolCatalogWake: req.lateToolCatalogWake }
+          : {}),
+        ...(item.kind === 'session_event' && { literalText: true }),
+        ...((item.kind === 'session_event' ||
+          item.kind === 'ask_user_record') && {
+          boundSessionId: item.sessionId,
+        }),
+      };
+    } catch (error) {
+      this.handBackUnpreparedQueuedMessage(item, error);
+      return null;
+    }
+  }
+
+  /**
+   * Compresses a message's images and processes its files the way a turn
+   * does, for a message that does not go through `prepareUserTurn`.
+   */
+  private async prepareQueuedAttachments({
+    images,
+    imagePaths,
+    files,
+  }: Pick<
+    AcceptedAddUserMessageRequest['params'],
+    'images' | 'imagePaths' | 'files'
+  >): Promise<{ images: ImageAttachment[]; files?: DocumentSource[] }> {
     const sessionId = this.sessionController.getSessionId();
     const processedFiles = sessionId
       ? await this.sessionController.processFileAttachments(sessionId, files)
       : files;
-    const compressedImages = await this.getImagesForLLM({
-      images,
-      imagePaths,
-    });
-
+    const compressedImages = await this.getImagesForLLM({ images, imagePaths });
     return {
-      ...params,
       images: await convertBase64ImagesToStoredAttachments(compressedImages),
       files: processedFiles,
-      requestId: req.id,
-      ...(req.lateToolCatalogWake
-        ? { lateToolCatalogWake: req.lateToolCatalogWake }
-        : {}),
     };
   }
 
+  /**
+   * A queued message whose attachments cannot be prepared fails alone. Thrown
+   * into the drain, it would end the turn that drained it. A synthetic
+   * completion's failure settles the delivery that queued it, so the
+   * injector's retry owns it; whatever the id's entry holds now (a client's
+   * resent copy, or the injector's redelivery after a release) has not
+   * failed. A client's message is handed back with the failure as a
+   * user-only notice.
+   */
+  private handBackUnpreparedQueuedMessage(
+    item: DrainableQueuedItem,
+    error: unknown
+  ): void {
+    if (item.kind === 'background_completion') {
+      this.settleCompletionDelivery(
+        item.delivery,
+        logUnpreparedAttachments(error)
+      );
+      return;
+    }
+    this.handBackUnpreparedMessage(item.request, error);
+  }
+
+  private handBackUnpreparedMessage(
+    request: AcceptedAddUserMessageRequest,
+    error: unknown
+  ): void {
+    const cause = logUnpreparedAttachments(error);
+    this.refuseAdmittedRequest(
+      request,
+      getI18n().t('errors:agent.queuedMessageAttachmentsFailed', {
+        message: cause.message,
+      })
+    );
+  }
+
+  /**
+   * Tell the user why a request will not run, then hand it back. The notice
+   * names no request: clients read a request-correlated message as that
+   * request's prompt confirmed and would drop the prompt being handed back.
+   */
+  private refuseAdmittedRequest(
+    request: AcceptedAddUserMessageRequest,
+    notice: string
+  ): void {
+    persistSystem(
+      (action) => getConversationStateManager().updateAction(action),
+      notice,
+      MessageVisibility.UserOnly
+    );
+    this.handBackAdmittedRequest(request, notice);
+  }
+
+  /**
+   * Hand one queued message back to the client unsent; the turn and the rest
+   * of the queue keep running. `reason` is why it will not run, when known.
+   */
+  private handBackQueuedMessage(
+    requestId: string,
+    text: string,
+    reason?: string
+  ): void {
+    for (const notification of buildQueuedMessageHandBackNotices(
+      requestId,
+      text,
+      reason
+    )) {
+      agentEventBus.emit(AgentEvent.ProjectNotification, { notification });
+    }
+  }
+
+  /**
+   * Hand an admitted request back, ending its admission with it: a request
+   * that never gets a durable outcome would otherwise stay pending forever,
+   * so every reload reports it as still running and every resend of its
+   * stable id is dropped. Replays of a completed turn hand text back without
+   * this, as they hold no admission.
+   */
+  private handBackAdmittedRequest(
+    request: AcceptedAddUserMessageRequest,
+    reason?: string
+  ): void {
+    this.stopPublishListeners(request.id);
+    // No client queued an automation's event, so none is handed it back.
+    if (request.admission?.kind !== 'session_event') {
+      this.handBackQueuedMessage(request.id, request.params.text, reason);
+    }
+    this.releaseAdmittedTurn(request.params.messageId, request.admission);
+  }
+
   private async resolveDeferredUserMessageParams(
-    params: AcceptedAddUserMessageRequest['params'],
-    requestId: string
+    request: AcceptedAddUserMessageRequest,
+    kind: DrainableQueuedItem['kind'] | undefined
   ): Promise<ResolvedUserMessage | null> {
-    // System and LLM-only turns (background Task/Execute completions, Script results) embed subagent or command output, which can mention `/name` in prose; this shouldn't activate the command.
-    if (
-      params.skipAgentLoop ||
-      params.role === MessageRole.System ||
-      params.visibility === MessageVisibility.LLMOnly
-    ) {
+    const { params, id: requestId } = request;
+    if (!resolvesDeferredPrompts(params, kind)) {
       return { params };
     }
 
     const rawText = params.text.trim();
     const notices: DeferredPromptNotice[] = [];
-    const result = await resolveDeferredPromptFromRawText(rawText, {
-      addEphemeralSystemMessage: (content, options) => {
-        notices.push({
-          content,
-          visibility: options?.visibility ?? MessageVisibility.UserOnly,
-        });
-      },
-    });
+    const controller = new AbortController();
+    this.preTurnWait = controller;
+    const signal = AbortSignal.any([
+      controller.signal,
+      this.workerLifecycle.ownerLossSignal,
+    ]);
+    let result:
+      | Awaited<ReturnType<typeof resolveDeferredPromptFromRawText>>
+      | undefined;
+    try {
+      result = await resolveDeferredPromptFromRawText(rawText, {
+        signal,
+        addEphemeralSystemMessage: (content, options) => {
+          notices.push({
+            content,
+            visibility: options?.visibility ?? MessageVisibility.UserOnly,
+          });
+        },
+      });
+    } catch (error) {
+      if (!signal.aborted) throw error;
+    } finally {
+      if (this.preTurnWait === controller) this.preTurnWait = undefined;
+    }
+    if (!result || signal.aborted) {
+      // A Stop latched for this prompt hands it back as typed before its turn
+      // starts. A replaced session or a lost owner leaves no prompt to hand
+      // back, so the stale resolution ends here.
+      if (this.interruptReason === undefined) signal.throwIfAborted();
+      return { params };
+    }
 
     // Confirm the optimistic user row before publishing a state-only command's
     // notices. Inserting a notice before that row forces Ink to replay Static.
@@ -1171,7 +2491,7 @@ export class JsonRpcStreamingExecRunner {
     ) {
       return {
         params: { ...params, skipAgentLoop: true },
-        publishSystemMessages: (meta) => persistNotices(notices, meta),
+        publishSystemMessages: () => persistNotices(notices),
       };
     }
 
@@ -1179,76 +2499,112 @@ export class JsonRpcStreamingExecRunner {
       persistNotices(notices);
     }
     if (result.status === 'unresolved') {
+      this.mirrorPromptAfterUserMessage(request);
       return { params };
     }
 
     if (result.status === 'failed') {
-      persistSystem(
-        (action) => getConversationStateManager().updateAction(action),
-        result.message,
-        MessageVisibility.UserOnly,
-        { requestId }
-      );
+      this.refuseAdmittedRequest(request, result.message);
       return null;
     }
 
-    this.persistNoticesAfterUserMessage(requestId, notices);
-    return { params: { ...params, text: result.result.messageText } };
-  }
-
-  /**
-   * Resolution notices (e.g. "Skill activated") describe the prompt, so they
-   * must land after it in both the transcript and live history. Resolution
-   * runs before the agent loop stores the prompt, so the notices wait for two
-   * signals: MessageCreated confirms the prompt was stored, and UserMessage
-   * fires once it is in live history (a drained queued prompt is stored before
-   * it enters live history). UserMessage alone is not enough, because it also
-   * fires after a failed append.
-   */
-  private persistNoticesAfterUserMessage(
-    requestId: string,
-    notices: readonly DeferredPromptNotice[]
-  ): void {
-    if (notices.length === 0) {
-      return;
+    if (notices.length > 0) {
+      // The notices are written to the current session, so they follow the
+      // prompt only while the session that published it is still current.
+      this.afterUserMessagePublished(requestId, ({ sessionId }) => {
+        if (sessionId === getSessionService().getCurrentSessionId()) {
+          persistNotices(notices);
+        }
+      });
     }
-    let stored = false;
-    const onStored = (payload: { requestId?: string }) => {
-      if (payload.requestId === requestId) {
-        stored = true;
-      }
+    this.mirrorPromptAfterUserMessage(request);
+    return {
+      params: {
+        ...params,
+        ...withUserMessageText(params, result.result.messageText),
+      },
     };
-    const onPublished = (payload: { requestId?: string }) => {
-      if (payload.requestId !== requestId) {
-        return;
-      }
-      this.pendingNoticeListeners.get(requestId)?.();
-      if (stored) {
-        persistNotices(notices);
-      }
-    };
-    const stopListening = () => {
-      agentEventBus.off(AgentEvent.MessageCreated, onStored);
-      agentEventBus.off(AgentEvent.UserMessage, onPublished);
-      this.pendingNoticeListeners.delete(requestId);
-    };
-    this.pendingNoticeListeners.set(requestId, stopListening);
-    agentEventBus.on(AgentEvent.MessageCreated, onStored);
-    agentEventBus.on(AgentEvent.UserMessage, onPublished);
   }
 
   /**
-   * A resolved message is published within the turn that processes it, so any
-   * notice still pending once processing ends belongs to a message that never
-   * reached the transcript.
+   * Work that must follow the prompt into the transcript and live history,
+   * such as resolution notices (e.g. "Skill activated"), which describe it.
+   * Resolution runs before the agent loop stores the prompt, so the work
+   * waits for its UserMessage: the loop publishes a prompt, submitted or
+   * drained from the queue, only once the transcript holds it and it is in
+   * live history, and a prompt whose append failed is never published.
    */
-  private discardPendingNotices(): void {
-    for (const stopListening of this.pendingNoticeListeners.values()) {
+  private afterUserMessagePublished(
+    requestId: string,
+    run: (payload: { sessionId: string }) => void
+  ): void {
+    const listener = {
+      onPublished: (payload: { sessionId: string; requestId?: string }) => {
+        if (payload.requestId !== requestId) {
+          return;
+        }
+        listener.stop();
+        run(payload);
+      },
+      stop: () => {
+        agentEventBus.off(AgentEvent.UserMessage, listener.onPublished);
+        const stops = this.pendingPublishListeners.get(requestId);
+        stops?.delete(listener.stop);
+        if (stops?.size === 0) {
+          this.pendingPublishListeners.delete(requestId);
+        }
+      },
+    };
+    let stops = this.pendingPublishListeners.get(requestId);
+    if (!stops) {
+      stops = new Set();
+      this.pendingPublishListeners.set(requestId, stops);
+    }
+    stops.add(listener.stop);
+    agentEventBus.on(AgentEvent.UserMessage, listener.onPublished);
+  }
+
+  /**
+   * A handed-back request was never published, and a resend under its id is
+   * resolved again and registers its own work, so the first attempt's work
+   * would otherwise also run when the resend publishes.
+   */
+  private stopPublishListeners(requestId: string): void {
+    for (const stopListening of [
+      ...(this.pendingPublishListeners.get(requestId) ?? []),
+    ]) {
       stopListening();
     }
   }
 
-  private readonly pendingNoticeListeners = new Map<string, () => void>();
+  /**
+   * Surface sync mirrors a prompt as the person typed it, before skills and
+   * commands expand it, and only once the transcript holds it.
+   */
+  private mirrorPromptAfterUserMessage(
+    request: AcceptedAddUserMessageRequest
+  ): void {
+    const event = toRemoteDelegationUserMessageEvent(request.params);
+    if (!event) {
+      return;
+    }
+    this.afterUserMessagePublished(request.id, ({ sessionId }) =>
+      mirrorStoredPrompt(sessionId, event)
+    );
+  }
+
+  /**
+   * A resolved message is published within the turn that processes it, so
+   * any work still waiting once processing ends belongs to a message that
+   * never reached the transcript.
+   */
+  private discardPendingNotices(): void {
+    for (const requestId of [...this.pendingPublishListeners.keys()]) {
+      this.stopPublishListeners(requestId);
+    }
+  }
+
+  private readonly pendingPublishListeners = new Map<string, Set<() => void>>();
 
   private mcpStatusHandle: McpStatusListenerHandle | null = null;
 
@@ -1260,11 +2616,60 @@ export class JsonRpcStreamingExecRunner {
 
   private mcpListenerService: ReturnType<typeof getMcpService> | null = null;
 
+  /** Announces hook setting changes into the session transcript. */
+  private readonly hookConfigWatch = new SessionHookConfigWatch(
+    () =>
+      this.sessionController.getSessionId()
+        ? {
+            settingsService: getSettingsService(),
+            cwd: getAgentWorkingDirectory(),
+          }
+        : undefined,
+    (notice) => {
+      persistSystem(
+        (action) => getConversationStateManager().updateAction(action),
+        notice,
+        MessageVisibility.UserOnly
+      );
+    }
+  );
+
   private connectorToolRefreshCleanup: (() => void) | null = null;
 
   private oneShotAskUserCleanup: (() => void) | null = null;
 
   private associatedPermissionCleanup: (() => void) | null = null;
+
+  /** Worker requests with a relay in flight; a widening or resubscription replay of one is not a new prompt. */
+  private readonly relayingRequestIds = new Set<string>();
+
+  /**
+   * Each load's recovery of its session's background children, until it
+   * ends: a child it finds is owed to the session only once it has run.
+   */
+  private readonly backgroundChildRecoveries = new Set<Promise<void>>();
+
+  private availableModelsCleanup: (() => void) | null = null;
+
+  private availableModelsSettingsService: ReturnType<
+    typeof getSettingsService
+  > | null = null;
+
+  /** Custom-model fingerprint of the model list the client last received. */
+  private sentAvailableModelsKey: string | null = null;
+
+  private availableModelsCheckSeq = 0;
+
+  private idleOrgSettingsRefreshTimer: ReturnType<typeof setTimeout> | null =
+    null;
+
+  /** `performance.now()` when the session last went idle. */
+  private idleSinceMs = 0;
+
+  /** `performance.now()` of the last timer-started re-pull since going idle. */
+  private lastIdleOrgSettingsRefreshAtMs: number | null = null;
+
+  private orgSettingsRefresh: Promise<void> | null = null;
 
   private ideInitPromise: Promise<void> | null = null;
 
@@ -1272,7 +2677,6 @@ export class JsonRpcStreamingExecRunner {
     activeFile: null,
     activeFileSelection: null,
     openFiles: [],
-    diagnostics: {},
     connectionStatus: IdeConnectionStatus.Disconnected,
   };
 
@@ -1295,7 +2699,11 @@ export class JsonRpcStreamingExecRunner {
     this.wire = options.wire ?? new StdioWire();
     this.protocolAdapter = new JsonRpcProtocolAdapter(
       this.sessionController,
-      this.wire
+      this.wire,
+      () => this.getTurnPhase()
+    );
+    this.protocolAdapter.setQueuedAskUserResponseHandler((response) =>
+      this.enqueueQueuedAskUserRecord(response)
     );
 
     // Read/write subagent prompts are forwarded to their connected parent for
@@ -1339,47 +2747,102 @@ export class JsonRpcStreamingExecRunner {
   }
 
   /** Settles when the active turn does, or once it has had `timeoutMs`. */
-  private async waitForActiveTurnToSettle(
-    timeoutMs = TURN_COMPLETION_SETTLE_TIMEOUT_MS
-  ): Promise<void> {
-    const settled = this.activeTurnSettledPromise;
-    if (!settled) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cap = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, timeoutMs);
-      timer.unref?.();
-    });
-    try {
-      await Promise.race([settled, cap]);
-    } finally {
-      clearTimeout(timer);
-    }
+  private waitForActiveTurnToSettle(timeoutMs: number): Promise<void> {
+    return settleWithin(this.activeTurnSettledPromise, timeoutMs);
   }
 
-  private async flushTurnCompletionBeforeExit(): Promise<void> {
-    await this.waitForActiveTurnToSettle();
+  private async flushTurnCompletionBeforeExit(
+    timeoutMs = TURN_COMPLETION_SETTLE_TIMEOUT_MS
+  ): Promise<void> {
+    await this.waitForActiveTurnToSettle(timeoutMs);
     // A turn that outlives the settle wait (e.g. the post-kill LLM roundtrip
     // is still in flight) would otherwise exit without any completion on the
-    // wire (same fallback as performShutdown's drain timeout). The shutdown
-    // coordinator drains stdout before process.exit().
-    await this.emitProcessExitCompletionForActiveTurn();
+    // wire. The shutdown coordinator drains stdout before process.exit().
+    await this.completeOpenTurnOnExit();
   }
 
   /**
-   * Fallback for exit paths that may abandon a still-open turn: emit its
-   * process-exit completion so a completion always reaches the wire. Safe to
-   * call from racing exit paths: concurrent duplicates for the same turn are
-   * joined in-process by emitAgentTurnCompletedNotification, and the durable
-   * turn outcome dedupes a turn that already completed loop-side.
+   * Fallback for exit paths that may abandon a still-open turn: the innermost
+   * live run's own completion owner completes it as a process exit, which
+   * keeps what the turn recorded (the messages it refused get no outcome of
+   * their own) and joins racing exit paths and the turn's own end onto one
+   * emission.
    */
-  private async emitProcessExitCompletionForActiveTurn(): Promise<void> {
-    const sessionId = this.sessionController.getSessionId();
-    if (this.isAgentLoopInProgress && sessionId && this.activeTurnId) {
-      await emitAgentTurnCompletedNotification({
-        sessionId,
-        reason: AgentTurnCompletionReason.ProcessExit,
-        turnId: this.activeTurnId,
-      });
+  private async completeOpenTurnOnExit(): Promise<void> {
+    await this.liveRuns.at(-1)?.complete?.(AgentTurnStopReason.Exit);
+  }
+
+  /**
+   * Every stop of a turn names the queue item it was received for, and does
+   * nothing once another item runs: a stop received for one turn never lands
+   * on the turn after it. A one-shot exec's main turn runs outside the queue,
+   * so its stops name no item; they latch from the run's start, since a stop
+   * signal can land before the turn's loop begins, until `getTurnCompletion`
+   * records the turn's reason (one stopped in its prompt's admission emits its
+   * outcome without it, and no turn runs after it), and the main turn's end
+   * clears the latch as an item's end does. The stop latches the cause (a
+   * later stop keeps the first cause), then takes the turn's handler and
+   * calls it. A turn with no handler yet is stopped when it arms one. Nothing
+   * else calls the handler, so a turn's handler gets the cause its completion
+   * reads.
+   */
+  private stopTurn(
+    item: QueuedItem | null,
+    reason: InterruptReason
+  ): Promise<void> | undefined {
+    if (item !== this.activeQueueItem) return undefined;
+    // A message stored without a turn has no agent loop to end its wait for
+    // disk space.
+    getSessionService().abortMessageWrites();
+    if (
+      item ||
+      this.isAgentLoopInProgress ||
+      (this.oneShotParams && this.lastTurnCompletionReason === undefined)
+    ) {
+      this.interruptReason ??= reason;
+      if (reason === InterruptReason.Shutdown) this.noteProcessStopWait();
+    }
+    const interruptAgent = this.interruptAgent;
+    // Taken before it is called: a handler that throws is not called again.
+    this.interruptAgent = null;
+    return interruptAgent?.(reason);
+  }
+
+  /** Ends the stop latched for the turn that just ended. */
+  private endTurnStop(): void {
+    this.interruptReason = undefined;
+    this.daemonShutdownStoppedTurn = false;
+    this.processStopWait = undefined;
+  }
+
+  /**
+   * Arms a turn's interrupt handler. A stop latched before it was ready, or
+   * the worker's exit, stops the turn now.
+   */
+  private registerInterruptHandler(
+    interruptFn: (reason: InterruptReason) => Promise<void>
+  ): void {
+    this.interruptAgent = interruptFn;
+    const reason =
+      this.interruptReason ??
+      (this.workerLifecycle.isShuttingDown
+        ? InterruptReason.Shutdown
+        : undefined);
+    if (reason === undefined) return;
+    void this.stopTurn(this.activeQueueItem, reason)?.catch((error) => {
+      logException(error, '[Daemon] JSON-RPC stop on handler arming failed');
+    });
+  }
+
+  /**
+   * A turn starts unstopped, unless a stop latched for its item while the
+   * item was being prepared: that stop is the turn's own, and stops it when
+   * its handler arms. Kept at turn start, not item start: a delegated exit
+   * deferred past items that run no turn still reads its turn's stop.
+   */
+  private markTurnStart(): void {
+    if (this.interruptReason === undefined) {
+      this.stopRequestedSinceTurnStart = false;
     }
   }
 
@@ -1390,6 +2853,8 @@ export class JsonRpcStreamingExecRunner {
       daemonAdapter.subscribeToPermissionRequests(
         sessionId,
         bindAgentRuntimeScope(async (permission: PendingPermission) => {
+          if (this.relayingRequestIds.has(permission.requestId)) return;
+          this.relayingRequestIds.add(permission.requestId);
           try {
             if (!this.ownsProcess) {
               // Local children already reach the approver via the host daemon.
@@ -1409,15 +2874,13 @@ export class JsonRpcStreamingExecRunner {
             // One-shot has no peer on stdin, so relaying a subagent's prompt
             // would park it until shutdown cancelled it - stranding the
             // subagent's tool call after the parent already ended its turn.
-            // Resolve it locally instead: approve when the run opted out of
-            // confirmations, otherwise fail the turn exactly as the parent's
-            // own prompts do.
+            // Fail the turn exactly as the parent's own prompts do. Never
+            // approve, even under skip: subagents that inherit skip never
+            // prompt, so only a child kept gated on purpose gets here.
             if (this.oneShotParams) {
-              const outcome = getExecRuntimeConfig().getSkipAllConfirmations()
-                ? ToolConfirmationOutcome.ProceedOnce
-                : this.failTurnWithoutApprover(
-                    MissingApproverSource.SubagentToolPermission
-                  ).outcome;
+              const { outcome } = this.failTurnWithoutApprover(
+                MissingApproverSource.SubagentToolPermission
+              );
               await daemonAdapter.respondToPermission({
                 permissionId: permission.requestId,
                 sessionId: permission.sessionId,
@@ -1453,6 +2916,7 @@ export class JsonRpcStreamingExecRunner {
                   requestId: relayedRequestId,
                   sessionId: permission.sessionId,
                   associatedSessionIds: permission.associatedSessionIds,
+                  workerSessionId: permission.workerSessionId,
                   signal: withdrawRelay.signal,
                 }
               );
@@ -1501,6 +2965,8 @@ export class JsonRpcStreamingExecRunner {
                   }
                 );
               });
+          } finally {
+            this.relayingRequestIds.delete(permission.requestId);
           }
         })
       );
@@ -1554,10 +3020,9 @@ export class JsonRpcStreamingExecRunner {
     return new Promise<void>((resolve) => {
       this.resolveRun = resolve;
       if (this.oneShotParams) {
-        // No stdin reader: there is no JSON-RPC peer to read from, and
-        // attaching one would keep the process alive after the turn ends.
+        // No wire handlers: there is no JSON-RPC peer whose requests to
+        // route. Stdin is still read, by the protocol adapter's subscription.
         this.setupOneShotAskUserGuard();
-        this.setupOneShotWireHandler(resolve);
         void this.runOneShotTurn(this.oneShotParams, resolve);
         return;
       }
@@ -1590,68 +3055,87 @@ export class JsonRpcStreamingExecRunner {
     // Created before the main turn, so a signal at any point of the run
     // settles what is owed as interrupted.
     const owedWork = createOwedWorkSettlement({
-      sources: createOwedWorkSources({ sessionId, deliveredMessageIds }),
+      sources: createOwedWorkSources({
+        sessionId,
+        deliveredMessageIds,
+        isFusionContext: () => isFusionContextSession(getSessionService()),
+      }),
       processHost: this.processHost,
     });
     let completionTurns:
       | ReturnType<JsonRpcStreamingExecRunner['hostOneShotCompletionTurns']>
       | undefined;
+    // There is no peer to send interrupt_session, so a stop signal is the
+    // run's stop: it stops the turn that is running, or the main turn as
+    // soon as it can be stopped. The completions are refused first: the
+    // queue could otherwise start the next one as the stopped turn ends.
+    const stopListening = onStopSignal((reason) => {
+      completionTurns?.teardown();
+      void this.stopTurn(this.activeQueueItem, reason)?.catch((error) => {
+        logException(error, '[Daemon] JSON-RPC stop on a signal failed');
+      });
+    });
 
     try {
       const { hostId } = await initializeCliHostIdentity();
 
-      const initialized = await this.executeRequest({
-        ...this.oneShotEnvelope(),
-        id: generateUUID(),
-        method: DroidServerMethod.INITIALIZE_SESSION,
-        params: {
-          sessionId,
-          machineId: hostId,
-          cwd: params.cwd ?? getAgentWorkingDirectory(),
-          ...(params.title !== undefined && { title: params.title }),
-          ...(params.structuredOutputFormat !== undefined && {
-            structuredOutputFormat: params.structuredOutputFormat,
-          }),
-          ...(params.modelId !== undefined && { modelId: params.modelId }),
-          ...(params.reasoningEffort !== undefined && {
-            reasoningEffort: params.reasoningEffort,
-          }),
-          ...(params.autonomyLevel !== undefined && {
-            autonomyLevel: params.autonomyLevel,
-          }),
-          ...(params.interactionMode !== undefined && {
-            interactionMode: params.interactionMode,
-          }),
-          ...(params.specModeModelId !== undefined && {
-            specModeModelId: params.specModeModelId,
-          }),
-          ...(params.specModeReasoningEffort !== undefined && {
-            specModeReasoningEffort: params.specModeReasoningEffort,
-          }),
-          ...(params.tags !== undefined && { tags: params.tags }),
-          ...(params.additionalToolIds !== undefined && {
-            additionalToolIds: params.additionalToolIds,
-          }),
-          ...(params.disabledToolIds !== undefined && {
-            disabledToolIds: params.disabledToolIds,
-          }),
-          ...(params.restrictToolIds !== undefined && {
-            restrictToolIds: params.restrictToolIds,
-          }),
-          ...(params.skipPermissionsUnsafe !== undefined && {
-            skipPermissionsUnsafe: params.skipPermissionsUnsafe,
-          }),
-          ...(params.disableBuiltinSkills !== undefined && {
-            disableBuiltinSkills: params.disableBuiltinSkills,
-          }),
-          ...(params.toolExecutionMode !== undefined && {
-            toolExecutionMode: params.toolExecutionMode,
-          }),
-          ...(params.allowSubagentsInScripts !== undefined && {
-            allowSubagentsInScripts: params.allowSubagentsInScripts,
-          }),
+      const initialized = await this.executeRequest(
+        {
+          ...this.oneShotEnvelope(),
+          id: generateUUID(),
+          method: DroidServerMethod.INITIALIZE_SESSION,
+          params: {
+            sessionId,
+            machineId: hostId,
+            cwd: params.cwd ?? getAgentWorkingDirectory(),
+            ...(params.title !== undefined && { title: params.title }),
+            ...(params.structuredOutputFormat !== undefined && {
+              structuredOutputFormat: params.structuredOutputFormat,
+            }),
+            ...(params.modelId !== undefined && { modelId: params.modelId }),
+            ...(params.reasoningEffort !== undefined && {
+              reasoningEffort: params.reasoningEffort,
+            }),
+            ...(params.autonomyLevel !== undefined && {
+              autonomyLevel: params.autonomyLevel,
+            }),
+            ...(params.interactionMode !== undefined && {
+              interactionMode: params.interactionMode,
+            }),
+            ...(params.specModeModelId !== undefined && {
+              specModeModelId: params.specModeModelId,
+            }),
+            ...(params.specModeReasoningEffort !== undefined && {
+              specModeReasoningEffort: params.specModeReasoningEffort,
+            }),
+            ...(params.tags !== undefined && { tags: params.tags }),
+            ...(params.additionalToolIds !== undefined && {
+              additionalToolIds: params.additionalToolIds,
+            }),
+            ...(params.disabledToolIds !== undefined && {
+              disabledToolIds: params.disabledToolIds,
+            }),
+            ...(params.restrictToolIds !== undefined && {
+              restrictToolIds: params.restrictToolIds,
+            }),
+            ...(params.skipPermissionsUnsafe !== undefined && {
+              skipPermissionsUnsafe: params.skipPermissionsUnsafe,
+            }),
+            ...(params.disableBuiltinSkills !== undefined && {
+              disableBuiltinSkills: params.disableBuiltinSkills,
+            }),
+            ...(params.toolExecutionMode !== undefined && {
+              toolExecutionMode: params.toolExecutionMode,
+            }),
+            ...(params.allowSubagentsInScripts !== undefined && {
+              allowSubagentsInScripts: params.allowSubagentsInScripts,
+            }),
+            ...(params.fusion !== undefined && { fusion: params.fusion }),
+          },
         },
-      });
+        getClientRequestAttribution(),
+        null
+      );
 
       // A failed initialize_session already emitted its error response. Sending
       // the prompt anyway would only produce a second, more confusing error
@@ -1669,26 +3153,29 @@ export class JsonRpcStreamingExecRunner {
           sessionId,
           deliveredMessageIds
         );
-        // Mirrors processRequestQueue: the shutdown path needs a turn id to
-        // attribute a forced terminal notification to.
-        this.activeTurnId = turnId;
-        await this.executeRequest({
-          ...this.oneShotEnvelope(),
-          id: generateUUID(),
-          method: DroidServerMethod.ADD_USER_MESSAGE,
-          params: {
-            messageId: turnId,
-            text: params.prompt,
-          },
-        });
+        try {
+          await this.executeRequest(
+            {
+              ...this.oneShotEnvelope(),
+              id: generateUUID(),
+              method: DroidServerMethod.ADD_USER_MESSAGE,
+              params: {
+                messageId: turnId,
+                text: params.prompt,
+              },
+            },
+            getClientRequestAttribution(),
+            sessionId
+          );
+        } finally {
+          this.endTurnStop();
+        }
       }
     } catch (error) {
       // executeRequest already emitted a JSON-RPC error response and a
       // terminal notification for the turn; this only guards the exit path.
       logException(error, '[Daemon] JSON-RPC one-shot turn failed');
       this.lastTurnCompletionReason ??= AgentTurnCompletionReason.Error;
-    } finally {
-      this.activeTurnId = undefined;
     }
 
     // Read before the wait: the exit code reports the argv prompt's own
@@ -1702,7 +3189,11 @@ export class JsonRpcStreamingExecRunner {
       if (completionTurns) {
         try {
           exitCode = await waitForOwedWorkAfterMainTurn({
-            host: { sessionId, turns: completionTurns.turns },
+            host: {
+              sessionId,
+              turns: completionTurns.turns,
+              isAgentLoopInProgress: () => this.isAgentLoopInProgress,
+            },
             mainTurnReason,
             settlement: owedWork,
           });
@@ -1730,6 +3221,7 @@ export class JsonRpcStreamingExecRunner {
       await this.shutdown();
     } finally {
       completionTurns?.release();
+      stopListening();
     }
     resolve();
     await this.processHost.exit(exitCode);
@@ -1962,6 +3454,7 @@ export class JsonRpcStreamingExecRunner {
           this.admitBackgroundCompletionTurn(sessionId, turn).promise,
         cancelTurn: (messageId) =>
           this.cancelBackgroundCompletionTurn(messageId),
+        hasQueuedSteering: () => this.hasQueuedSteering(sessionId),
       }),
     };
   }
@@ -1970,6 +3463,8 @@ export class JsonRpcStreamingExecRunner {
     const registration = this.sessionTurnHostRegistration;
     this.sessionTurnHostRegistration = null;
     registration?.unregister();
+    this.workstreamWake?.gate.dispose();
+    this.workstreamWake = undefined;
     // Without a host, a wake that settles now would be enqueued through the
     // daemon and dropped at its turn start in whichever worker loads next.
     if (registration) takeLateToolCatalogWake(registration.sessionId);
@@ -1996,11 +3491,11 @@ export class JsonRpcStreamingExecRunner {
   ): void {
     if (this.pendingCompletionDeliveries.get(delivery.messageId) === delivery) {
       this.pendingCompletionDeliveries.delete(delivery.messageId);
-      this.takeQueuedItem(
+      const queued = this.takeQueuedItem(
         (item) =>
-          item.kind === 'background_completion' &&
-          item.request.params.messageId === delivery.messageId
+          item.kind === 'background_completion' && item.delivery === delivery
       );
+      if (queued) this.settleTurnlessWorkingState();
     }
     delivery.settle(error);
   }
@@ -2012,6 +3507,7 @@ export class JsonRpcStreamingExecRunner {
         item.request.params.messageId === messageId
     );
     if (!queued) return false;
+    this.settleTurnlessWorkingState();
     const delivery = this.pendingCompletionDeliveries.get(messageId);
     if (delivery) this.settleCompletionDelivery(delivery);
     return true;
@@ -2035,7 +3531,8 @@ export class JsonRpcStreamingExecRunner {
     if (this.pendingCompletionDeliveries.has(turnId)) {
       return StableTurnAdmission.PendingLocal;
     }
-    if (this.admittedTurnRequests.has(turnId)) {
+    const admitted = this.admittedTurnRequests.get(turnId);
+    if (admitted && holdsIdIn(admitted, sessionId)) {
       return StableTurnAdmission.Admitted;
     }
     return StableTurnAdmission.Unknown;
@@ -2043,15 +3540,18 @@ export class JsonRpcStreamingExecRunner {
 
   /** An owed background completion as a queued end-of-turn user message. */
   private buildBackgroundCompletionQueueItem(
-    turn: SessionTurnMessage
-  ): Extract<QueuedItem, { kind: 'background_completion' }> {
+    turn: SessionTurnMessage,
+    delivery: CompletionDelivery
+  ): BackgroundCompletionItem {
     return {
       kind: 'background_completion',
+      delivery,
+      requestAttribution: turn.requestAttribution,
       request: {
         ...this.oneShotEnvelope(),
         id: turn.messageId,
         method: DroidServerMethod.ADD_USER_MESSAGE,
-        params: {
+        params: acceptedUserMessageParams({
           messageId: turn.messageId,
           text: turn.text,
           ...(turn.content?.length
@@ -2062,22 +3562,12 @@ export class JsonRpcStreamingExecRunner {
           role: turn.role,
           visibility: turn.visibility,
           queuePlacement: QueuePlacement.EndOfTurn,
-        },
+        }),
         ...(turn.lateToolCatalogWake
           ? { lateToolCatalogWake: turn.lateToolCatalogWake }
           : {}),
       },
     };
-  }
-
-  /**
-   * Whether a turn is this process's own queued completion, which has no
-   * originating client request. A waiterOnly entry's turn is a client's
-   * add_user_message, which still gets its error response.
-   */
-  private isSyntheticCompletionTurn(turnId: string): boolean {
-    const entry = this.pendingCompletionDeliveries.get(turnId);
-    return entry !== undefined && !entry.waiterOnly;
   }
 
   private rejectPendingCompletionDeliveries(error: Error): void {
@@ -2149,6 +3639,13 @@ export class JsonRpcStreamingExecRunner {
       promise,
       settle,
       waiterOnly,
+      // Only this process's producers deliver here, so the id they built
+      // decides. The owner is the session current now, as for a forwarded
+      // copy: after an in-place spec handoff the host still carries the name
+      // of the session it was registered for.
+      owedTo: isBackgroundCompletionTurnMessageId(turn.messageId)
+        ? (this.sessionController.getSessionId() ?? sessionId)
+        : undefined,
     };
     this.pendingCompletionDeliveries.set(turn.messageId, delivery);
 
@@ -2166,9 +3663,15 @@ export class JsonRpcStreamingExecRunner {
         sessionId,
         messageId: turn.messageId,
       });
-      this.messageQueue.push(this.buildBackgroundCompletionQueueItem(turn));
+      this.messageQueue.push(
+        this.buildBackgroundCompletionQueueItem(turn, delivery)
+      );
       if (!this.isProcessing && !this.completionQueueKicksDeferred) {
         void this.processRequestQueue();
+      } else {
+        // A one-shot run defers the queue's start, which reconciles every
+        // other admission.
+        this.protocolAdapter.reconcile();
       }
     }
 
@@ -2225,6 +3728,9 @@ export class JsonRpcStreamingExecRunner {
    * Graceful cleanup
    */
   async stop(): Promise<void> {
+    getMissionMachineRemovalEnforcer().dispose();
+    this.hookConfigWatch.close();
+    this.recordSessionClosePendingQueuedAskUserSets();
     if (this.ownsProcess) {
       abortActiveModelInit();
       getSessionService().closeResponsesWsSession();
@@ -2247,7 +3753,19 @@ export class JsonRpcStreamingExecRunner {
       this.associatedPermissionCleanup = null;
     }
 
+    this.availableModelsCleanup?.();
+    this.availableModelsCleanup = null;
+    this.availableModelsSettingsService = null;
+    this.cancelIdleOrgSettingsRefresh();
+
     this.unregisterSessionTurnHost();
+
+    // Idle prefixes are process-global, so an embedded host that outlives
+    // this runner would otherwise keep their timers and prepared prefixes.
+    const sessionId = this.sessionController.getSessionId();
+    if (sessionId) {
+      releaseIdlePromptCachePrefix(sessionId);
+    }
 
     this.protocolAdapter.rejectAllPendingPermissions();
     this.protocolAdapter.rejectAllPendingAskUserRequests();
@@ -2271,40 +3789,23 @@ export class JsonRpcStreamingExecRunner {
       const daemonAdapter = getTuiDaemonAdapter();
       await Promise.all(
         getUnfinishedTaskInvocationsForParent(parentSessionId).map(
-          async ({ childSessionId, machineId }) => {
-            await daemonAdapter
-              .closeSession(childSessionId, machineId)
-              .catch((error) => {
-                logWarn(
-                  '[Daemon] JSON-RPC failed to close child session on one-shot shutdown',
-                  {
-                    sessionId: childSessionId,
-                    baseSessionId: parentSessionId,
-                    cause: error,
-                  }
-                );
-              });
+          async ({ childSessionId }) => {
+            await daemonAdapter.closeSession(childSessionId).catch((error) => {
+              logWarn(
+                '[Daemon] JSON-RPC failed to close child session on one-shot shutdown',
+                {
+                  sessionId: childSessionId,
+                  baseSessionId: parentSessionId,
+                  cause: error,
+                }
+              );
+            });
           }
         )
       );
     }
 
     if (this.ownsProcess) {
-      // Fence live Script evaluations before killing tracked processes: a
-      // taskkilled worker dies mid-persist and its run's durable state lands
-      // as 'failed' instead of 'cancelled' (Windows surfaces the pipe EOF
-      // first). shutdown() aborts the evaluations and awaits their settled
-      // state, so the kill below only reaps processes whose runs are already
-      // recorded. Idempotent with the coordinator's repl-runs hook, and a
-      // no-op when no Script ever ran in this process.
-      await getScriptRunsIfStarted()
-        ?.shutdown()
-        .catch((error) => {
-          logWarn('[Daemon] JSON-RPC failed to fence Script runs on shutdown', {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-
       // Kill all tracked Execute tool processes (vitest, pnpm, etc.)
       logInfo('[Daemon] JSON-RPC stop() called - killing tracked processes', {
         sessionId: this.sessionController.getSessionId() ?? undefined,
@@ -2313,10 +3814,7 @@ export class JsonRpcStreamingExecRunner {
         ),
         count: processTracker.getTrackedToolCount(),
       });
-      await processTracker.killAllProcesses(
-        'SIGTERM',
-        ProcessCleanupTrigger.SessionClose
-      );
+      await processTracker.killForExit(ProcessCleanupTrigger.SessionClose);
 
       // Release terminal-service children too. processTracker only tracks the
       // Execute wrappers; foreground terminal subprocesses (detached process
@@ -2402,6 +3900,168 @@ export class JsonRpcStreamingExecRunner {
     this.setupMcpToolsUnavailableListener();
   }
 
+  /**
+   * The model list reaches clients only in the init/load response, so a
+   * custom model added, edited, or removed later (settings file edit, org
+   * re-pull), or a policy mark that changed, would leave an open session's
+   * picker stale until a reload.
+   * Records what the client received and pushes a replacement on change.
+   */
+  private watchAvailableModels(sentModels?: AvailableModelConfig[]): void {
+    if (sentModels) {
+      this.sentAvailableModelsKey = getAvailableModelsKey(sentModels);
+    }
+    const settingsService = getSettingsService();
+    if (this.availableModelsSettingsService !== settingsService) {
+      this.availableModelsCleanup?.();
+      this.availableModelsSettingsService = settingsService;
+      this.availableModelsCleanup =
+        settingsService.subscribeToEffectiveSettings(
+          bindAgentRuntimeScope(() => {
+            void this.pushAvailableModelsIfChanged();
+          })
+        );
+    }
+    // Settings can change between building the init/load response and this
+    // call (the startup org load commits after serving the disk snapshot),
+    // and a replacement service carries its scope's models without a change
+    // event. This check also supersedes any check started before the
+    // response, which would compare older models against the new key.
+    void this.pushAvailableModelsIfChanged();
+  }
+
+  /**
+   * A session otherwise re-pulls org settings only on demand (an unknown
+   * custom model, a model-policy denial), so an admin's model or policy edit
+   * would not reach an open session until then. The session re-pulls a stale
+   * snapshot when it goes idle (session start, turn end), once more a cache
+   * TTL later, and then every IDLE_ORG_SETTINGS_REFRESH_INTERVAL_MS, so the
+   * change commits between turns (pushing a picker update) and the next turn
+   * starts on it without a managed-settings round trip. Within the TTL, or
+   * when another process's matching load confirms the snapshot, the re-pull
+   * makes no request.
+   *
+   * One timer ticks every cache TTL for the session's life and only checks
+   * whether a re-pull is due, so going idle needs no timer of its own.
+   */
+  private scheduleIdleOrgSettingsRefresh(): void {
+    this.cancelIdleOrgSettingsRefresh();
+    if (this.workerLifecycle.isShuttingDown) return;
+    this.refreshOrgSettingsOnGoingIdle();
+    const arm = (): void => {
+      if (this.workerLifecycle.isShuttingDown) return;
+      const timer = setTimeout(
+        bindAgentRuntimeScope(() => {
+          this.refreshOrgSettingsIfIdleRefreshDue();
+          arm();
+        }),
+        ORG_SETTINGS_SHARED_CACHE_TTL_MS
+      );
+      timer.unref?.();
+      this.idleOrgSettingsRefreshTimer = timer;
+    };
+    arm();
+  }
+
+  private refreshOrgSettingsOnGoingIdle(): void {
+    if (!this.isIdleForOrgSettingsRefresh()) return;
+    this.idleSinceMs = performance.now();
+    this.lastIdleOrgSettingsRefreshAtMs = null;
+    this.startOrgSettingsRefresh();
+  }
+
+  private refreshOrgSettingsIfIdleRefreshDue(): void {
+    if (!this.isIdleForOrgSettingsRefresh()) return;
+    const now = performance.now();
+    const due =
+      this.lastIdleOrgSettingsRefreshAtMs === null
+        ? now - this.idleSinceMs >= ORG_SETTINGS_SHARED_CACHE_TTL_MS
+        : now - this.lastIdleOrgSettingsRefreshAtMs >=
+          IDLE_ORG_SETTINGS_REFRESH_INTERVAL_MS;
+    if (!due) return;
+    this.lastIdleOrgSettingsRefreshAtMs = now;
+    this.startOrgSettingsRefresh();
+  }
+
+  /**
+   * Starting a re-pull mid-turn could switch the model between two requests
+   * of one tool loop, so a tick that lands during a turn is skipped and the
+   * turn's end starts it instead.
+   */
+  private isIdleForOrgSettingsRefresh(): boolean {
+    return (
+      !this.workerLifecycle.isShuttingDown &&
+      !this.isProcessing &&
+      !this.isAgentLoopInProgress &&
+      !this.activeCompaction
+    );
+  }
+
+  private cancelIdleOrgSettingsRefresh(): void {
+    if (this.idleOrgSettingsRefreshTimer === null) return;
+    clearTimeout(this.idleOrgSettingsRefreshTimer);
+    this.idleOrgSettingsRefreshTimer = null;
+  }
+
+  private startOrgSettingsRefresh(): void {
+    if (this.orgSettingsRefresh) return;
+    const refresh = getSettingsService()
+      .getManager()
+      .ensureFreshOrgSettings()
+      .catch((error: unknown) => {
+        logWarn('[Daemon] Idle org settings re-pull failed', { cause: error });
+      })
+      .finally(() => {
+        if (this.orgSettingsRefresh === refresh) this.orgSettingsRefresh = null;
+      });
+    this.orgSettingsRefresh = refresh;
+  }
+
+  /**
+   * An idle re-pull still in flight when a turn arrives finishes before the
+   * org-policy join, which waits for a new commit to propagate and then
+   * revalidates the session's model, so the change lands before the turn
+   * rather than inside it. The turn waits only briefly and starts no re-pull
+   * of its own; a slow endpoint leaves the turn on the current snapshot.
+   */
+  private async joinOrgPolicyBeforeTurn(
+    turnId: string | undefined
+  ): Promise<PreTurnStepOutcome> {
+    const refresh = this.orgSettingsRefresh;
+    if (refresh) {
+      try {
+        await withTimeout(refresh, TURN_ORG_SETTINGS_REFRESH_JOIN_WAIT_MS);
+      } catch (error) {
+        logWarn(
+          '[Daemon] Idle org settings re-pull outlasted the pre-turn wait; starting on the current snapshot',
+          { cause: error, timeout: TURN_ORG_SETTINGS_REFRESH_JOIN_WAIT_MS }
+        );
+      }
+    }
+    return getSessionService().joinOrgPolicyBeforeTurn(turnId);
+  }
+
+  private async pushAvailableModelsIfChanged(): Promise<void> {
+    const settingsService = this.availableModelsSettingsService;
+    if (!settingsService || this.sentAvailableModelsKey === null) return;
+    const seq = ++this.availableModelsCheckSeq;
+    try {
+      const models = await getAvailableModelsForResponse(
+        settingsService.getCustomModels()
+      );
+      // A newer settings change, or an init/load response, superseded this one.
+      if (seq !== this.availableModelsCheckSeq) return;
+      const key = getAvailableModelsKey(models);
+      if (key === this.sentAvailableModelsKey) return;
+      this.sentAvailableModelsKey = key;
+      this.protocolAdapter.emitAvailableModelsUpdated(models);
+    } catch (error) {
+      logWarn('[Daemon] Failed to push updated available models', {
+        cause: error,
+      });
+    }
+  }
+
   private setupMcpAuthListeners(): void {
     const mcpService = getMcpService();
 
@@ -2444,8 +4104,8 @@ export class JsonRpcStreamingExecRunner {
     // EventEmitter callback cannot crash the JSON-RPC process mid-session.
     const handleToolsUpdated = () => {
       // The captured prefix embeds the tool set, so a changed tool list leaves
-      // any pending one-hour write unreadable by the next request.
-      cancelAllPromptCachePromotions();
+      // any keep-warm refresh unreadable by the next request.
+      releaseAllIdlePromptCachePrefixes();
       try {
         this.applyProtocolToolSelection();
       } catch (error) {
@@ -2532,7 +4192,7 @@ export class JsonRpcStreamingExecRunner {
     // protocol tool selection so connector ids are added to / removed from the
     // exec allowlist, mirroring the MCP TOOLS_UPDATED refresh above.
     const handleConnectorToolsChanged = () => {
-      cancelAllPromptCachePromotions();
+      releaseAllIdlePromptCachePrefixes();
       try {
         this.applyProtocolToolSelection();
       } catch (error) {
@@ -2573,21 +4233,11 @@ export class JsonRpcStreamingExecRunner {
         onOpenFilesChange: (files) => {
           this.ideState = { ...this.ideState, openFiles: files };
         },
-        onDiagnosticsChange: (filePath, diagnostics) => {
-          this.ideState = {
-            ...this.ideState,
-            diagnostics: {
-              ...this.ideState.diagnostics,
-              [filePath]: diagnostics,
-            },
-          };
-        },
         onDisconnect: () => {
           this.ideState = {
             activeFile: null,
             activeFileSelection: null,
             openFiles: [],
-            diagnostics: {},
             connectionStatus: IdeConnectionStatus.Disconnected,
           };
         },
@@ -2616,29 +4266,242 @@ export class JsonRpcStreamingExecRunner {
    * ADD_USER_MESSAGE is queued for sequential processing; other requests are handled immediately
    */
   private routeRequest(request: ClientRequest): void {
+    if (this.workerLifecycle.isUnloading) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.CONFLICT,
+        message: 'Session is being unloaded',
+      });
+      return;
+    }
+    if (request.method === DroidServerMethod.UNLOAD_SESSION) {
+      // Decided here, in the step that read it: any request read before this
+      // one is already open or queued, and this one is not open yet. An
+      // agreed unload is a close, which its handler below opens and starts
+      // in this same step; no other request is taken until it is answered.
+      // A worker that cannot tell is not shown idle, so it declines too.
+      let inFlight = true;
+      let admissionFailure: unknown;
+      try {
+        inFlight = this.hasWorkInFlight();
+      } catch (error) {
+        admissionFailure = error;
+      }
+      if (inFlight) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.CONFLICT,
+          message: 'Session has work in flight',
+        });
+        if (admissionFailure !== undefined) {
+          logException(
+            admissionFailure,
+            '[Daemon] Could not tell whether the session has work in flight'
+          );
+        }
+        return;
+      }
+    }
+    // Resolved once, at arrival on this process's stdio; a queued item keeps it.
+    const requestAttribution = resolveIngressAttribution(
+      request._meta?.requestAttribution
+    );
     if (request.method === DroidServerMethod.ADD_USER_MESSAGE) {
-      this.enqueueRequest(request);
+      this.enqueueRequest(request, requestAttribution);
+      return;
+    }
+    if (request.method === DroidServerMethod.ADMIT_SESSION_EVENT) {
+      this.admitSessionEvent(request, requestAttribution);
+      return;
+    }
+    if (request.method === DroidServerMethod.WITHDRAW_SESSION_EVENT) {
+      this.withdrawSessionEvent(request);
       return;
     }
 
-    void this.executeRequest(request);
+    void this.executeRequest(request, requestAttribution, null);
+  }
+
+  /**
+   * Takes an automation's event the daemon hands over, for the session the
+   * request names, and acknowledges it in the step that reads it: once it
+   * waits on the queue, or at once for an id this worker already holds or
+   * finished, which it takes nothing more for. The acknowledgement is the
+   * daemon's sign to stop handing the event over; the event's row in the
+   * transcript is its receipt.
+   */
+  private admitSessionEvent(
+    request: Extract<
+      ClientRequest,
+      { method: DroidServerMethod.ADMIT_SESSION_EVENT }
+    >,
+    requestAttribution: ClientRequestAttribution | undefined
+  ): void {
+    const { sessionId, messageId, text } = request.params;
+    const refusal = isReservedClientMessageId(messageId)
+      ? {
+          code: JsonRpcErrorCode.INVALID_PARAMS,
+          message: 'messageId uses a prefix reserved for CLI-authored records',
+        }
+      : sessionId !== this.sessionController.getSessionId()
+        ? {
+            code: JsonRpcErrorCode.CONFLICT,
+            message: 'This worker does not host the session',
+          }
+        : this.isClosing || this.workerLifecycle.isShuttingDown
+          ? { code: JsonRpcErrorCode.CONFLICT, message: 'Session is closing' }
+          : undefined;
+    if (refusal) {
+      this.emitError(request.id, refusal);
+      return;
+    }
+    if (
+      this.classifyStableTurn(sessionId, messageId) ===
+      StableTurnAdmission.Unknown
+    ) {
+      if (this.holdsMaxWaitingSessionEvents()) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.CONFLICT,
+          message: 'Session holds as many waiting events as it takes',
+        });
+        return;
+      }
+      releaseIdlePromptCachePrefix(sessionId);
+      const queuedRequest: AcceptedAddUserMessageRequest = {
+        ...request,
+        method: DroidServerMethod.ADD_USER_MESSAGE,
+        params: {
+          messageId,
+          text,
+          userMessageSource: SessionOrigin.Automation,
+        },
+      };
+      this.admitQueuedTurn({
+        kind: 'session_event',
+        request: queuedRequest,
+        requestAttribution,
+        sessionId,
+      });
+    }
+    this.protocolAdapter.emitResponse(request.id, {});
+    logInfo('[Daemon] JSON-RPC session event taken', {
+      sessionId,
+      messageId,
+    });
+  }
+
+  /**
+   * Reserves a stable turn ID, pushes the item onto `messageQueue`, and wakes
+   * the queue processor when idle. Shared by both client messages and daemon
+   * session events so stable-id admission stays identical on both ingress paths.
+   *
+   * An id classifyStableTurn let through while an admission holds it is held
+   * by an event for a session the worker has left (see holdsIdIn). That
+   * event runs nowhere now, so it is withdrawn here, as at a Stop: one
+   * admission holds an id, and at most one item waits under it.
+   */
+  private admitQueuedTurn(item: TurnItem): void {
+    const admission: TurnAdmission = item;
+    const turnId = item.request.params.messageId;
+    const displaced = this.admittedTurnRequests.get(turnId);
+    if (displaced) {
+      for (const event of this.drainQueuedMessagesMatching(
+        (queued) => queued.request.admission === displaced
+      )) {
+        this.withdrawUnreadItem(event);
+      }
+    }
+    this.admittedTurnRequests.set(turnId, admission);
+    this.reconcileAdmittedTurnIds();
+    this.messageQueue.push({
+      ...item,
+      request: { ...item.request, admission },
+    });
+    if (item.kind === 'message') {
+      this.scheduleQueuedMessagesNotification();
+    }
+    if (!this.isProcessing && !this.activeCompaction) {
+      void this.processRequestQueue();
+    }
+  }
+
+  private holdsMaxWaitingSessionEvents(): boolean {
+    let waiting = 0;
+    for (const item of this.messageQueue) {
+      if (
+        item.kind === 'session_event' &&
+        ++waiting >= MAX_WAITING_SESSION_EVENTS
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Takes an event the daemon handed over back off the queue, decided in the
+   * step that reads the request: one still waiting is withdrawn as a Stop
+   * withdraws it, with nothing recorded under its id, and one a turn has
+   * taken, or that never arrived, is left to whatever holds it. At most one
+   * event waits under an id (see admitQueuedTurn), so the id names it.
+   */
+  private withdrawSessionEvent(
+    request: Extract<
+      ClientRequest,
+      { method: DroidServerMethod.WITHDRAW_SESSION_EVENT }
+    >
+  ): void {
+    const { messageId } = request.params;
+    const [event] = this.drainQueuedMessagesMatching(
+      (item) =>
+        item.kind === 'session_event' &&
+        item.request.params.messageId === messageId
+    );
+    if (event) this.withdrawUnreadItem(event);
+    this.protocolAdapter.emitResponse(request.id, {
+      withdrawn: event !== undefined,
+    });
   }
 
   /**
    * Enqueue user message request for sequential processing
    */
-  private enqueueRequest(request: AddUserMessageRequest): void {
+  private enqueueRequest(
+    request: AddUserMessageRequest,
+    requestAttribution: ClientRequestAttribution | undefined
+  ): void {
+    const clientMessageId = request.params.messageId;
+    if (
+      clientMessageId !== undefined &&
+      isReservedClientMessageId(clientMessageId)
+    ) {
+      logWarn(
+        '[Daemon] JSON-RPC user message refused for a reserved message id'
+      );
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: 'messageId uses a prefix reserved for CLI-authored records',
+      });
+      return;
+    }
     try {
       const sessionId = this.sessionController.getSessionId();
-      if (sessionId) {
-        cancelPromptCachePromotion(sessionId);
+      // A message the wake gate may defer keeps the idle prefix warm and its
+      // expiry known until the gate decides; a turn releases it before its
+      // first request.
+      if (
+        sessionId &&
+        !(
+          isWorkstreamWakeCandidate(request.params) &&
+          this.getWorkstreamWakeGate(sessionId)?.mode === AmbientMode.On
+        )
+      ) {
+        releaseIdlePromptCachePrefix(sessionId);
       }
       let queuedRequest: AcceptedAddUserMessageRequest = {
         ...request,
-        params: {
+        params: acceptedUserMessageParams({
           ...request.params,
           messageId: request.params.messageId ?? generateUUID(),
-        },
+        }),
       };
       if (
         resolveQueuePlacement(request.params.queuePlacement) ===
@@ -2654,25 +4517,21 @@ export class JsonRpcStreamingExecRunner {
       const stableTurnId = queuedRequest.params.messageId;
       const admission = this.classifyStableTurn(sessionId, stableTurnId);
       if (admission !== StableTurnAdmission.Unknown) {
-        this.protocolAdapter.emitResponse(request.id, {});
-        if (admission === StableTurnAdmission.Completed && sessionId) {
-          void this.replayCompletedUserMessage({
-            sessionId,
-            turnId: stableTurnId,
-            requestId: request.id,
-          }).catch((error) => {
-            logWarn(
-              '[Daemon] JSON-RPC failed to replay completed user message',
-              {
-                cause: error,
-              }
-            );
-            agentEventBus.emit(AgentEvent.QueuedMessagesDiscarded, {
-              text: request.params.text,
-              requestId: request.id,
-            });
-          });
+        // The check runs detached from the queue, so nothing else shows it.
+        // Opened before the answer it outlives: an unload read from inside
+        // that write has to find it.
+        this.workerLifecycle.open(request);
+        try {
+          this.protocolAdapter.emitResponse(request.id, {});
+        } catch (error) {
+          this.workerLifecycle.settle(request);
+          throw error;
         }
+        void this.consumeCompletedUserMessage(queuedRequest)
+          .catch((error: unknown) =>
+            logWarn('[Daemon] JSON-RPC replay failed', { cause: error })
+          )
+          .finally(() => this.workerLifecycle.settle(request));
         logInfo('[Daemon] JSON-RPC stable user turn already admitted', {
           sessionId: this.sessionController.getSessionId() ?? undefined,
           messageId: stableTurnId,
@@ -2680,14 +4539,30 @@ export class JsonRpcStreamingExecRunner {
         });
         return;
       }
-      this.admittedTurnRequests.set(stableTurnId, request.id);
-      this.reconcileAdmittedTurnIds();
-
-      this.messageQueue.push({ kind: 'message', request: queuedRequest });
-
-      if (!this.isProcessing && !this.compactionInProgress) {
-        void this.processRequestQueue();
+      // Accepted, the message would sit in a queue that hands out nothing
+      // more, with its sender told it was delivered.
+      if (this.isClosing) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.CONFLICT,
+          message: 'Session is closing',
+        });
+        return;
       }
+      this.admitQueuedTurn({
+        kind: 'message',
+        request: queuedRequest,
+        requestAttribution,
+        // A producer in another process forwards its completion as an
+        // LLM-only turn under the id it built. A client can put that id on
+        // any message, but one the user can see is their steering, which a
+        // Stop hands back.
+        owedTo:
+          sessionId &&
+          queuedRequest.params.visibility === MessageVisibility.LLMOnly &&
+          isBackgroundCompletionTurnMessageId(stableTurnId)
+            ? sessionId
+            : undefined,
+      });
 
       // Send immediate success response - message queued
       this.protocolAdapter.emitResponse(request.id, {});
@@ -2713,15 +4588,16 @@ export class JsonRpcStreamingExecRunner {
 
   /**
    * Move a durable outcome from the pending set into a bounded recent cache.
-   * The outcome was read for `admittedRequestId`; a host switch during the
-   * read can admit another session's turn under the same id, which stays.
+   * The outcome was read for `admission`; a host switch during the read can
+   * admit another session's turn under the same id, which stays.
    */
   private markStableTurnCompleted(
     sessionId: string,
     turnId: string,
-    admittedRequestId: string | undefined
+    admission: TurnAdmission | undefined
   ): void {
-    if (this.admittedTurnRequests.get(turnId) === admittedRequestId) {
+    // Not releaseAdmittedTurn: a waiter on this turn settles from its outcome.
+    if (admission && this.admittedTurnRequests.get(turnId) === admission) {
       this.admittedTurnRequests.delete(turnId);
     }
     const key = stableTurnKey(sessionId, turnId);
@@ -2745,20 +4621,24 @@ export class JsonRpcStreamingExecRunner {
     const sessionId = this.sessionController.getSessionId();
     if (!sessionId) return;
 
+    // An outcome under an id in this session says nothing of an event
+    // another session was handed under the same id.
     const reconciliation = Promise.all(
-      [...this.admittedTurnRequests].map(async ([turnId, requestId]) => ({
-        turnId,
-        requestId,
-        completed: await getSessionService().hasAgentTurnOutcome({
-          sessionId,
+      [...this.admittedTurnRequests]
+        .filter(([, admission]) => holdsIdIn(admission, sessionId))
+        .map(async ([turnId, admission]) => ({
           turnId,
-        }),
-      }))
+          admission,
+          completed: await getSessionService().hasAgentTurnOutcome({
+            sessionId,
+            turnId,
+          }),
+        }))
     )
       .then((outcomes) => {
-        for (const { completed, turnId, requestId } of outcomes) {
+        for (const { completed, turnId, admission } of outcomes) {
           if (!completed) continue;
-          this.markStableTurnCompleted(sessionId, turnId, requestId);
+          this.markStableTurnCompleted(sessionId, turnId, admission);
         }
       })
       .catch((error) => {
@@ -2790,19 +4670,35 @@ export class JsonRpcStreamingExecRunner {
     this.admittedTurnReconciliation = reconciliation;
   }
 
-  private async replayCompletedUserMessage({
+  /**
+   * Confirms a retry with the stored prompt row under `turnId`, or, when the
+   * transcript holds no such row, discards the retry with `unheldText`. A
+   * retry that runs its turn needs a prompt the model reads: a client can
+   * store a UserOnly row under any id it picks, and learns hook records' ids.
+   * Whether a row confirmed the retry.
+   */
+  private async replayHeldUserMessage({
     sessionId,
     turnId,
     requestId,
+    unheldText,
+    runsTurn,
   }: {
     sessionId: string;
     turnId: string;
     requestId: string;
-  }): Promise<void> {
-    const event = await getSessionService().getUserMessageEventById(
+    /** Null for an automation's event, which no client is handed back. */
+    unheldText: string | null;
+    runsTurn: boolean;
+  }): Promise<boolean> {
+    const stored = await getSessionService().getUserMessageEventById(
       sessionId,
       turnId
     );
+    const event =
+      runsTurn && stored?.message.visibility === MessageVisibility.UserOnly
+        ? null
+        : stored;
     if (event) {
       agentEventBus.emit(AgentEvent.MessageCreated, {
         message: convertMessageEventToFactoryDroidMessage(event),
@@ -2810,13 +4706,31 @@ export class JsonRpcStreamingExecRunner {
         requestId,
       });
     } else {
-      agentEventBus.emit(AgentEvent.QueuedMessagesDiscarded, {
-        text: '',
-        requestId,
-      });
+      this.retireAcknowledgedRequest(requestId, unheldText);
+    }
+    return event !== null;
+  }
+
+  /**
+   * Hand an acknowledged request back, and report its rest unless another
+   * turn or request will. A pending-tools resume is not one to wait for until
+   * its loop opens: it can end before that, and then publishes nothing.
+   */
+  private retireAcknowledgedRequest(
+    requestId: string,
+    text: string | null
+  ): void {
+    if (text !== null) this.handBackQueuedMessage(requestId, text);
+    const restingCommitOwed =
+      this.isAgentLoopInProgress ||
+      (this.workerLifecycle.getActiveRequest() !== undefined &&
+        this.activeQueueItem?.kind !== 'resume_pending_tools');
+    if (!restingCommitOwed) {
+      this.reportPromptHandledWithoutTurn();
     }
   }
 
+  /** A held turn's row confirms a retry; consumed when no run is still owed. */
   private async consumeCompletedUserMessage(
     request: AcceptedAddUserMessageRequest
   ): Promise<boolean> {
@@ -2824,47 +4738,77 @@ export class JsonRpcStreamingExecRunner {
     if (!sessionId) return false;
 
     const turnId = request.params.messageId;
+    const isEvent = request.admission?.kind === 'session_event';
+    const heldText = isEvent ? null : request.params.text;
     try {
+      // An event's stored row is its producer's receipt, with or without an
+      // outcome: a worker that stored it and ended before its turn did has
+      // delivered it, and a stale hand-over does not run it again.
       const completed =
         this.completedStableTurnIds.has(stableTurnKey(sessionId, turnId)) ||
-        (await getSessionService().hasAgentTurnOutcome({ sessionId, turnId }));
-      if (!completed) return false;
+        (await getSessionService().hasAgentTurnOutcome({
+          sessionId,
+          turnId,
+        })) ||
+        (isEvent && getSessionService().hasPersistedMessage(turnId));
+      const held = completed || getSessionService().hasPersistedMessage(turnId);
+      if (!held) return false;
 
-      this.markStableTurnCompleted(sessionId, turnId, request.id);
-      await this.replayCompletedUserMessage({
+      if (completed) {
+        this.markStableTurnCompleted(sessionId, turnId, request.admission);
+      }
+      const replayed = await this.replayHeldUserMessage({
         sessionId,
         turnId,
         requestId: request.id,
+        // An unfinished turn whose id names another row (an answer, a tool
+        // result, a UI-only row) has no prompt to answer; it is refused, not
+        // run. The stored row decides, never the role the request claims.
+        unheldText: completed && heldText !== null ? '' : heldText,
+        runsTurn: !completed && request.params.skipAgentLoop !== true,
       });
+      if (completed && replayed) {
+        // The stored row is this request's last frame: no turn follows it.
+        this.protocolAdapter.emitUserMessageSettled({
+          sessionId,
+          requestId: request.id,
+          turnId,
+        });
+      }
+      if (!completed && !replayed) {
+        logWarn('[Daemon] JSON-RPC refused a user turn under a stored id', {
+          sessionId,
+          messageId: turnId,
+        });
+        this.releaseAdmittedTurn(turnId, request.admission);
+        return true;
+      }
+      return completed || request.params.skipAgentLoop === true;
     } catch (error) {
       logWarn('[Daemon] JSON-RPC failed to check completed user turn', {
         cause: error,
       });
-      agentEventBus.emit(AgentEvent.QueuedMessagesDiscarded, {
-        text: request.params.text,
-        requestId: request.id,
-      });
+      this.retireAcknowledgedRequest(request.id, heldText);
+      this.releaseAdmittedTurn(turnId, request.admission);
     }
     return true;
   }
 
   /**
-   * A local completion copy can be queued after its turn already ran: an
-   * interrupt rejects the delivery of a completion that is already running,
-   * and the injector's retry can land before the cancelled turn saves its
-   * outcome. Drop that copy and settle its delivery instead of running it.
+   * A local completion copy can be queued after its turn already ran: a host
+   * release rejects the delivery of a completion a turn is running, and the
+   * injector's retry can land, on a host this process registers again, before
+   * that turn saves its outcome. Drop that copy and settle its delivery
+   * instead of running it.
    */
-  private async consumeRecordedCompletionTurn(
-    request: AcceptedAddUserMessageRequest
-  ): Promise<boolean> {
+  private async consumeRecordedCompletionTurn({
+    request,
+    delivery,
+  }: BackgroundCompletionItem): Promise<boolean> {
     const sessionId = this.sessionController.getSessionId();
     if (!sessionId) return false;
 
     const turnId = request.params.messageId;
-    // Taken before the read: a host switch during it rejects this delivery
-    // and can admit another session's completion under the same id, whose
-    // outcome this read says nothing about.
-    const delivery = this.pendingCompletionDeliveries.get(turnId);
     try {
       if (
         !(await getSessionService().hasAgentTurnOutcome({ sessionId, turnId }))
@@ -2888,28 +4832,77 @@ export class JsonRpcStreamingExecRunner {
         messageId: turnId,
       }
     );
-    if (delivery) this.settleCompletionDelivery(delivery);
+    this.settleCompletionDelivery(delivery);
     return true;
   }
 
-  /** Process queued items without overlapping an active agent loop. */
-  private async processRequestQueue(): Promise<void> {
+  /**
+   * Process queued items without overlapping an active agent loop.
+   *
+   * The drain runs in the root trace context: whichever request or event
+   * happens to wake the queue (a load_session that queued a pending-tools
+   * resume, a turn's end) does not own the items behind it. A request item
+   * still takes its explicit parent, an incoming traceparent or cli.exec, in
+   * executeRequestInContext.
+   */
+  private processRequestQueue(): Promise<void> {
+    return otelContext.with(ROOT_CONTEXT, () => this.drainRequestQueue());
+  }
+
+  private async drainRequestQueue(): Promise<void> {
     this.isProcessing = true;
+    this.protocolAdapter.reconcile();
+    const queueSettled = Promise.withResolvers<void>();
+    this.requestQueueSettledPromise = queueSettled.promise;
 
     while (
       !this.workerLifecycle.isShuttingDown &&
       !this.isAgentLoopInProgress &&
-      !this.compactionInProgress
+      !this.activeCompaction
     ) {
-      const item = this.takeNextQueuedItemForProcessing();
-      if (!item) {
-        break;
-      }
-
-      this.activeQueueItem = item;
       try {
+        // A stop is for what it found running, and one sent again before it
+        // answers joins it: a turn started now would have no stop of its own.
+        // A stop the queue has outwaited is retired with the wait, so the
+        // next one is for what runs then.
+        const stop = this.activeInterruptPromise;
+        if (stop) {
+          await settleWithin(stop, UNANSWERED_STOP_HOLD_TIMEOUT_MS);
+          if (this.activeInterruptPromise === stop) {
+            this.activeInterruptPromise = null;
+          }
+          continue;
+        }
+        const item = this.takeNextQueuedItemForProcessing();
+        if (!item) {
+          // Queued items can be consumed without a turn, so the delegated
+          // finish a turn left behind is taken here, once, for the session it
+          // belongs to.
+          const deferred = this.deferredDelegatedTurn;
+          this.deferredDelegatedTurn = null;
+          if (
+            deferred &&
+            !this.delegatedExitWithdrawn(deferred) &&
+            this.shouldExitAfterDelegatedTurn()
+          ) {
+            // The finish belongs to the completed turn, not the queue host.
+            await runWithAttribution(deferred.requestAttribution, () =>
+              this.finishDelegatedTurn(
+                deferred,
+                deferred.turnError,
+                deferred.handoffDecided
+              )
+            );
+            continue;
+          }
+          break;
+        }
+
+        this.activeQueueItem = item;
         if (item.kind === 'resume_pending_tools') {
-          const requestTask = this.processResumePendingTools();
+          const requestTask = runWithAttribution(item.requestAttribution, () =>
+            this.processResumePendingTools()
+          );
           this.workerLifecycle.setActiveRequest(requestTask);
           try {
             await requestTask;
@@ -2923,7 +4916,9 @@ export class JsonRpcStreamingExecRunner {
 
         if (item.kind === 'mission_handoff_nudge') {
           try {
-            await this.processMissionHandoffNudge();
+            await runWithAttribution(item.requestAttribution, () =>
+              this.processMissionHandoffNudge(item.turnSession)
+            );
           } catch (error) {
             logException(
               error,
@@ -2934,20 +4929,48 @@ export class JsonRpcStreamingExecRunner {
         }
 
         if (
-          item.kind === 'message' &&
+          item.kind === 'ask_user_record' &&
+          !this.isAskUserRecordWritable(item)
+        ) {
+          continue;
+        }
+        // A turn's outcome belongs to the session it was taken in. load_session
+        // runs outside this queue and can replace the current session during
+        // any await below, starting with the outcome lookups; an outcome
+        // recorded in the loaded session would complete its turn of the same id.
+        const turnSessionId = this.sessionController.getSessionId();
+        // A load makes its session current before it releases the host and
+        // withdraws the copies owed to the session it replaces, so a turn
+        // that ends in between reaches such a completion here. No load
+        // withdraws an event: one for a session the worker has left is
+        // withdrawn here, at a running turn's next step or by a Stop,
+        // whichever comes first.
+        if (isBoundElsewhere(item, turnSessionId)) {
+          this.withdrawUnreadItem(item);
+          continue;
+        }
+        if (
+          isTurnItem(item) &&
           (await this.consumeCompletedUserMessage(item.request))
         ) {
           continue;
         }
         if (
           item.kind === 'background_completion' &&
-          (await this.consumeRecordedCompletionTurn(item.request))
+          (await this.consumeRecordedCompletionTurn(item))
         ) {
           continue;
         }
+        if (this.isClosing) break;
 
-        this.activeTurnId = item.request.params.messageId;
-        const requestTask = this.executeRequest(item.request).then(() => {});
+        if (isTurnItem(item)) {
+          this.liveRuns = [{ requests: [item.request] }];
+        }
+        const requestTask = this.executeRequest(
+          item.request,
+          item.requestAttribution,
+          turnSessionId
+        ).then(() => {});
         this.workerLifecycle.setActiveRequest(requestTask);
         try {
           await requestTask;
@@ -2956,38 +4979,127 @@ export class JsonRpcStreamingExecRunner {
             error,
             '[Daemon] JSON-RPC error in request queue processing'
           );
-          // Capture before the failure notification: its outcome stamp can
-          // settle the delivery and drop the map entry mid-await.
-          const isSyntheticCompletionTurn = this.isSyntheticCompletionTurn(
-            item.request.params.messageId
-          );
-          await this.notifyAcceptedMessageFailure(
-            error,
-            item.request.params.messageId
-          );
-          // Synthetic completion turns have no originating client request, so
-          // emitting an error response for their id would hand the paired
-          // client a reply to a request it never sent.
-          if (!isSyntheticCompletionTurn) {
+          // No outcome here: executeRequest records a failed turn's outcome in
+          // its own catch, and only that catch's reply can reject after it, so
+          // an outcome written here would be the turn's second.
+          if (answersClient(item)) {
             this.emitError(item.request.id, {
               code: JsonRpcErrorCode.INTERNAL_ERROR,
               message: error instanceof Error ? error.message : String(error),
             });
           }
         } finally {
-          this.activeTurnId = undefined;
           this.workerLifecycle.clearActiveRequest(requestTask);
-          this.reconcileAdmittedTurnIds();
         }
       } finally {
+        // A stop latched for this pass's item ends with it: what the stop
+        // left queued starts as its own turn.
+        this.endTurnStop();
         this.activeQueueItem = null;
+        this.liveRuns = [];
       }
     }
 
     this.isProcessing = false;
-    if (!this.isAgentLoopInProgress && this.interruptAgent === null) {
-      this.pendingInterrupt = false;
+    queueSettled.resolve();
+    this.reaskUnrecordedQueuedAskUserSets();
+    this.retryReceiptedQueuedAskUserRecords();
+    // Items that end without an agent loop (a replayed message, a recorded
+    // completion, a nudge or resume that never starts) have no turn finally
+    // to commit a state, so a prompt answered while one was admitted could
+    // otherwise leave ExecutingTool behind.
+    this.settleTurnlessWorkingState();
+    this.refreshOrgSettingsOnGoingIdle();
+  }
+
+  /**
+   * A compaction or handoff summary counts as admitted work: it owns the
+   * working state until it releases, so a prompt settled meanwhile must not
+   * rest the session under it. The phase announces nothing, so each write
+   * that takes it out of None reconciles the adapter after it, and the
+   * resting commit does when it returns.
+   */
+  private getTurnPhase(): TurnPhase {
+    if (this.isAgentLoopInProgress) {
+      return TurnPhase.Running;
     }
+    return this.isProcessing ||
+      this.messageQueue.length > 0 ||
+      this.activeCompaction !== undefined
+      ? TurnPhase.Admitted
+      : TurnPhase.None;
+  }
+
+  /**
+   * Whether the current session has a turn queued or in flight, as only this
+   * runner knows: a load or an adopting create of that session must never
+   * rewrite its live conversation from disk meanwhile (AC-597). Unlike
+   * getTurnPhase, it counts a prompt in admission (`interruptAgent`) and not
+   * a running compaction.
+   */
+  private hasActiveLiveTurn(): boolean {
+    return (
+      this.isAgentLoopInProgress ||
+      this.isProcessing ||
+      this.interruptAgent !== null ||
+      this.messageQueue.length > 0
+    );
+  }
+
+  /**
+   * Admitted work defers the working state to the turn it will start. When
+   * that work is removed without the queue processor (a delete, an interrupt
+   * drain, a withdrawn background completion, or a summary that ends without
+   * publishing a state), nothing else commits the resting state.
+   */
+  private settleTurnlessWorkingState(): void {
+    if (this.getTurnPhase() === TurnPhase.None) {
+      this.commitRestingWorkingState();
+    }
+  }
+
+  private commitRestingWorkingState(): void {
+    this.protocolAdapter.commitRestingWorkingState();
+  }
+
+  /**
+   * Whether the running turn's next boundary drain takes a queued item by the
+   * rules that need no command lookup. An end-of-loop message waits for its
+   * loop, a prompt that starts a turn of its own waits for that turn, and a
+   * stopped turn folds in no owed background completion.
+   */
+  private boundaryMayTake(item: DrainableQueuedItem): boolean {
+    return (
+      resolveQueuePlacement(item.request.params.queuePlacement) !==
+        QueuePlacement.EndOfLoop &&
+      !this.startsOwnTurn(item.request) &&
+      !(this.stopRequestedSinceTurnStart && owedTo(item) !== undefined)
+    );
+  }
+
+  /**
+   * Whether `sessionId` has queued steering that the running turn's next
+   * boundary drain takes, so a foreground Script wait returns early for it.
+   * A message the drain leaves queued steers nothing; it would stay queued
+   * and every wait would return at once. So a prompt that may wait to join startup Pull counts only once
+   * its command is registered, the same registry the drain reads. The queue
+   * belongs to the current session: a load makes its session current before
+   * it releases the host of the session it replaces.
+   */
+  private hasQueuedSteering(sessionId: string): boolean {
+    return (
+      this.sessionController.getSessionId() === sessionId &&
+      this.messageQueue.some(
+        (item) =>
+          item.kind === 'message' &&
+          isUserSteering(item) &&
+          this.boundaryMayTake(item) &&
+          !(
+            this.mayNeedConfigPullForCommand(item.request.params, item.kind) &&
+            !isLeadingPromptCommandInRegistry(item.request.params.text)
+          )
+      )
+    );
   }
 
   /**
@@ -2995,39 +5107,81 @@ export class JsonRpcStreamingExecRunner {
    * Returns null if no messages are queued.
    * Drained messages are removed from the queue so they won't be re-processed
    * by processRequestQueue.
+   *
+   * An interrupted turn folds in no owed background completion: it would be
+   * persisted, and the turn's Cancelled outcome recorded under its id, with
+   * no model step reading it, and that outcome reads as delivered to its
+   * producer. It stays queued and runs as its own turn after the stop.
+   * An automation's event handed over after the stop is folded in as the
+   * person's messages are: its stored row is its producer's receipt, and a
+   * later turn reads it as history.
+   *
+   * The run draining is the innermost live one. It folds in an event only
+   * for its own session, while this worker takes events for it (see
+   * takesEventsFor): what a run takes, it stores in whichever session is
+   * current, and records its outcome in its own. An event whose session the
+   * worker has left, by a load, a create or a spec handed off in place, is
+   * withdrawn. Any other stays queued: for the request that is replacing
+   * the session to decide, or for its own turn once a run of a session
+   * since left has ended.
    */
   private async drainQueuedMessages(): Promise<
     QueuedUserMessageRunParams[] | null
   > {
     if (this.messageQueue.length === 0) return null;
 
+    const held = await this.takeConfigPullHolds();
+    if (!getSessionService().isSessionSwitchPending()) {
+      const sessionId = this.sessionController.getSessionId();
+      for (const event of this.drainQueuedMessagesMatching(
+        (item) => item.kind === 'session_event' && item.sessionId !== sessionId
+      )) {
+        this.withdrawUnreadItem(event);
+      }
+    }
+    const runSessionId = this.liveRuns.at(-1)?.sessionId;
     const drainedMessages = this.drainQueuedMessagesMatching(
-      (request) =>
-        resolveQueuePlacement(request.params.queuePlacement) !==
-        QueuePlacement.EndOfLoop
+      (item) =>
+        this.boundaryMayTake(item) &&
+        !held.has(item.request.id) &&
+        (item.kind !== 'session_event' ||
+          (item.sessionId === runSessionId &&
+            this.takesEventsFor(item.sessionId)))
     );
 
     if (drainedMessages.length === 0) return null;
 
     const resolvedMessages = await Promise.all(
-      drainedMessages.map(async (item) =>
-        (item.kind === 'message' &&
-          (await this.consumeCompletedUserMessage(item.request))) ||
-        (item.kind === 'background_completion' &&
-          (await this.consumeRecordedCompletionTurn(item.request)))
-          ? null
-          : this.toDrainedQueuedUserMessage(item.request)
-      )
+      drainedMessages.map(async (item) => {
+        if (
+          (item.kind === 'ask_user_record' &&
+            !this.isAskUserRecordWritable(item)) ||
+          (isTurnItem(item) &&
+            (await this.consumeCompletedUserMessage(item.request))) ||
+          (item.kind === 'background_completion' &&
+            (await this.consumeRecordedCompletionTurn(item)))
+        ) {
+          return null;
+        }
+        if (isTurnItem(item)) {
+          this.liveRuns.at(-1)?.requests.push(item.request);
+        }
+        const message = await this.toDrainedQueuedUserMessage(item);
+        return message && { item, message };
+      })
     );
     const validMessages = resolvedMessages.filter(
-      (message): message is QueuedUserMessageRunParams => message !== null
+      (resolved) => resolved !== null
     );
 
-    if (validMessages.length === 0) return null;
-    chatSettingsCatalogService.replace(
-      validMessages.at(-1)?.chatSettingsCatalog
-    );
-    return validMessages;
+    if (this.isClosing || validMessages.length === 0) return null;
+    // A record answers a tool call; it changes no settings.
+    for (const { item, message } of validMessages) {
+      if (item.kind !== 'ask_user_record') {
+        getChatSettingsCatalogService().adoptFromMessage(message);
+      }
+    }
+    return validMessages.map(({ message }) => message);
   }
 
   /**
@@ -3035,44 +5189,94 @@ export class JsonRpcStreamingExecRunner {
    * Stop-hook boundary. Steering/resume items always take priority.
    */
   private async drainEndOfLoopQueuedMessage(): Promise<QueuedUserMessageRunParams | null> {
+    if (this.isClosing) return null;
     if (this.messageQueue.some((item) => this.isProcessableQueuedItem(item))) {
       return null;
     }
 
-    const request = this.takeQueuedMessage(
-      (queuedRequest) =>
-        resolveQueuePlacement(queuedRequest.params.queuePlacement) ===
-        QueuePlacement.EndOfLoop
-    );
-    if (!request) {
-      return null;
+    const held = await this.takeConfigPullHolds();
+    let item: Extract<QueuedItem, { kind: 'message' }> | null;
+    for (;;) {
+      item = this.takeQueuedMessage(
+        (queuedRequest) =>
+          resolveQueuePlacement(queuedRequest.params.queuePlacement) ===
+            QueuePlacement.EndOfLoop &&
+          !this.startsOwnTurn(queuedRequest) &&
+          !held.has(queuedRequest.id)
+      );
+      if (!item) {
+        return null;
+      }
+      if (await this.consumeCompletedUserMessage(item.request)) return null;
+      this.liveRuns.at(-1)?.requests.push(item.request);
+      // Checked when the message would start its turn, so the decision reads
+      // what Droid has just said; a held message gives way to the next one.
+      const holdSession = await this.getAmbientHoldSession(item.request);
+      if (!holdSession) break;
+      await this.holdForAmbientMode(item.request, undefined, holdSession);
+      if (
+        this.messageQueue.some((queued) => this.isProcessableQueuedItem(queued))
+      ) {
+        return null;
+      }
     }
-
-    if (await this.consumeCompletedUserMessage(request)) return null;
-    const message = await this.toDrainedQueuedUserMessage(request);
+    const message = await this.toDrainedQueuedUserMessage(item);
+    if (this.isClosing) return null;
     if (message) {
-      chatSettingsCatalogService.replace(message.chatSettingsCatalog);
+      getChatSettingsCatalogService().adoptFromMessage(message);
     }
-    return message;
+    // The message opens its own turn inside the run that is ending, whose
+    // caller may be someone else. An unknown caller is left out, so that turn
+    // keeps the ending run's caller rather than losing one.
+    return message && item.requestAttribution
+      ? { ...message, requestAttribution: item.requestAttribution }
+      : message;
+  }
+
+  /** Drops the doc request. The agent is told nothing. */
+  private processClearAttentionRequest(
+    request: ClearAttentionRequestRequest
+  ): void {
+    const sessionId = this.sessionController.getSessionId();
+    if (sessionId) clearAttentionRequest(sessionId, request.params.requestId);
+    this.protocolAdapter.emitResponse(request.id, {});
   }
 
   private processResolveQueuedUserMessage(
     request: ResolveQueuedUserMessageRequest
   ): void {
-    const queuedRequest = this.takeQueuedMessage(
+    const resolver = request.params.author;
+    const queuedItem = this.messageQueue.find(
+      (item) =>
+        item.kind === 'message' && item.request.id === request.params.requestId
+    );
+    // In a shared session each member changes only their own prompts.
+    if (
+      resolver &&
+      queuedItem?.kind === 'message' &&
+      queuedItem.request.params.author?.userId !== resolver.userId
+    ) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_REQUEST,
+        message: 'Only the person who queued a message can change it',
+      });
+      return;
+    }
+    const queued = this.takeQueuedMessage(
       (item) => item.id === request.params.requestId
     );
-    if (!queuedRequest) {
+    if (!queued) {
       this.protocolAdapter.emitResponse(request.id, {});
       return;
     }
+    const queuedRequest = queued.request;
 
     if (request.params.action === ResolveQueuedUserMessageAction.UpdateQueue) {
       const queuePlacement = resolveQueuePlacement(
         request.params.queuePlacement
       );
       this.messageQueue.unshift({
-        kind: 'message',
+        ...queued,
         request: {
           ...queuedRequest,
           params: {
@@ -3086,49 +5290,779 @@ export class JsonRpcStreamingExecRunner {
         void this.processRequestQueue();
       }
     } else {
-      this.releaseAdmittedTurn(queuedRequest);
+      this.releaseAdmittedTurn(
+        queuedRequest.params.messageId,
+        queuedRequest.admission
+      );
+      // The delete is this request's last frame, and the only one that tells
+      // a client other than the deleter to drop the copy it would send again.
+      const sessionId = this.sessionController.getSessionId();
+      if (sessionId) {
+        this.protocolAdapter.emitUserMessageSettled({
+          sessionId,
+          requestId: queuedRequest.id,
+          turnId: queuedRequest.params.messageId,
+        });
+      }
     }
+    this.settleTurnlessWorkingState();
 
     this.protocolAdapter.emitResponse(request.id, {});
   }
 
   /**
-   * A queued message removed before it ran never gets a durable outcome, so
-   * its admission ends here; otherwise every later copy of the same stable ID
-   * is acked and dropped, or waited on, forever.
+   * A message its turn refused was never taken, so nothing the turn stores
+   * settles what this host holds for it: a client's request is handed back
+   * unsent, ending its admission, and a background completion delivery under
+   * its id is handed back for the injector to retry. Both end as the turn
+   * refuses it, before the turn completes, so a resend under the same id that
+   * follows the turn's end is a fresh submission.
    */
-  private releaseAdmittedTurn(request: AcceptedAddUserMessageRequest): void {
-    this.admittedTurnRequests.delete(request.params.messageId);
+  private releaseRefusedMessage(refusal: SubmittedMessageRefusedError): void {
+    const admission = this.admittedTurnRequests.get(refusal.messageId);
+    if (admission && admission.request.id === refusal.requestId) {
+      this.handBackAdmittedRequest(
+        { ...admission.request, admission },
+        refusal.message
+      );
+    }
+    const delivery = this.pendingCompletionDeliveries.get(refusal.messageId);
+    if (delivery) this.settleCompletionDelivery(delivery, refusal);
+  }
+
+  /**
+   * The refusal of a prompt that the session it was taken in would refuse to
+   * save for the active organization, worded as a turn would refuse it, in
+   * the user's language. The refusal belongs to `turnSessionId`: when a load
+   * replaces that session first or meanwhile, there is none, and the
+   * prompt's save decides.
+   */
+  private async organizationRefusal({
+    messageId,
+    requestId,
+    role,
+    turnSessionId,
+  }: {
+    messageId: string;
+    requestId: AcceptedAddUserMessageRequest['id'];
+    role: MessageRole | undefined;
+    turnSessionId: string | null;
+  }): Promise<OrganizationRefusal | undefined> {
+    const sessionService = getSessionService();
+    if (
+      turnSessionId === null ||
+      this.sessionController.getSessionId() !== turnSessionId
+    ) {
+      return undefined;
+    }
+    const turnSession: TurnSession = {
+      sessionId: turnSessionId,
+      generation: sessionService.getCurrentSessionGeneration(),
+      turnId: messageId,
+    };
+    if (
+      !(await sessionService.refusesMessageForActiveOrganization({
+        id: messageId,
+        role: role ?? MessageRole.User,
+      }))
+    ) {
+      return undefined;
+    }
+    const lng = await loadUserLocale(
+      getSettingsService().getLanguagePreference()
+    );
+    if (
+      this.workerLifecycle.isShuttingDown ||
+      this.isTurnSessionGone(turnSession)
+    ) {
+      return undefined;
+    }
+    return {
+      refusal: new SubmittedMessageNotSavedError(
+        getI18n().t('errors:agent.submittedMessageNotSavedOtherOrganization', {
+          lng,
+        }),
+        { refusal: undefined, messageId, requestId }
+      ),
+      turnSession,
+    };
+  }
+
+  /**
+   * Ends a request's admission when its turn settles without a durable
+   * outcome: it is removed before it runs, handed back, refused, fails before
+   * any session is loaded, or ends having stored neither its prompt nor its
+   * outcome. Otherwise every later copy of the same stable ID is acked and
+   * dropped, or waited on, forever, and a completion delivery that only waits
+   * on this turn is settled as discarded. Only the request's own admission is
+   * released: a host switch can admit another session's turn under the same
+   * id while this copy's checks are still in flight.
+   */
+  private releaseAdmittedTurn(
+    turnId: string,
+    admission: TurnAdmission | undefined
+  ): void {
+    if (!admission || this.admittedTurnRequests.get(turnId) !== admission) {
+      return;
+    }
+    this.admittedTurnRequests.delete(turnId);
+    const delivery = this.pendingCompletionDeliveries.get(turnId);
+    if (delivery?.waiterOnly) {
+      this.settleCompletionDelivery(delivery, new MetaError('Turn discarded'));
+    }
+  }
+
+  /**
+   * Settles admitted requests from the outcome of the completion that answers
+   * them, before that completion is published. A durable outcome completes a
+   * request. A stored prompt keeps its admission, so a resend is confirmed
+   * with that row instead of running the turn again. A request that stored
+   * neither, as when a full disk refuses the turn and fails both writes, ends
+   * here, and a resend runs the turn. Returns the requests completed.
+   */
+  private settleAdmissions(
+    requests: readonly AcceptedAddUserMessageRequest[],
+    { sessionId, storedTurnIds }: TurnOutcome
+  ): AcceptedAddUserMessageRequest[] {
+    return requests.filter(({ params: { messageId }, admission }) => {
+      if (
+        !admission ||
+        this.admittedTurnRequests.get(messageId) !== admission
+      ) {
+        return false;
+      }
+      if (storedTurnIds.has(messageId)) {
+        this.markStableTurnCompleted(sessionId, messageId, admission);
+        return true;
+      }
+      if (!getSessionService().hasPersistedMessage(messageId, sessionId)) {
+        this.releaseAdmittedTurn(messageId, admission);
+      }
+      return false;
+    });
+  }
+
+  /**
+   * A queued message's run adopts its pending entry; any other run enters
+   * above the run it opened inside. The run stays live until its own
+   * completion reports an outcome, which settles exactly what the run took,
+   * or until it has completed without reporting one.
+   */
+  private readonly openRun = (
+    complete: (stopReason: AgentTurnStopReason) => Promise<void>,
+    sessionId: string
+  ): OpenedTurn => {
+    const pending = this.liveRuns.at(-1);
+    const run: PhysicalRun =
+      pending && !pending.complete ? pending : { requests: [] };
+    if (run !== pending) this.liveRuns.push(run);
+    run.complete = complete;
+    run.sessionId = sessionId;
+    // A run opens before its loop takes anything, so what it holds now is
+    // the request whose turn it runs.
+    const own = new Set(run.requests);
+    let absorbed: AcceptedAddUserMessageRequest[] = [];
+    const leave = (): void => {
+      this.liveRuns = this.liveRuns.filter((live) => live !== run);
+    };
+    return {
+      settle: (outcome) => {
+        leave();
+        absorbed = this.settleAdmissions(run.requests, outcome).filter(
+          (request) => !own.has(request)
+        );
+      },
+      close: () => {
+        leave();
+        // The completion names the run's own turn. A prompt the run took in
+        // ended with it under another id, so its sender is told here, once
+        // the completion that says how is on the wire.
+        for (const request of absorbed.splice(0)) {
+          this.protocolAdapter.emitUserMessageSettled({
+            sessionId,
+            requestId: request.id,
+            turnId: request.params.messageId,
+          });
+        }
+      },
+    };
+  };
+
+  /**
+   * Takes back an owed completion or an automation's event no model step
+   * will read: its session is no longer the current one, or a stop came
+   * before its turn. Nothing is recorded under its id, so its producer can
+   * deliver it again: a local delivery is rejected, and a forwarded copy's
+   * or an event's admission is released.
+   */
+  private withdrawUnreadItem(item: DrainableQueuedItem): void {
+    if (item.kind === 'background_completion') {
+      this.settleCompletionDelivery(
+        item.delivery,
+        new MetaError(
+          'Background completion withdrawn before a model step read it'
+        )
+      );
+    } else {
+      this.releaseAdmittedTurn(
+        item.request.params.messageId,
+        item.request.admission
+      );
+    }
+  }
+
+  /**
+   * A queued AskUser record is written only into the session that asked its
+   * set, and only once: the set is resolved exactly when its record is in
+   * that session's transcript.
+   */
+  private isAskUserRecordWritable({
+    request,
+    sessionId,
+  }: AskUserRecordItem): boolean {
+    return (
+      sessionId === this.sessionController.getSessionId() &&
+      !getSessionService().hasPersistedMessage(request.params.messageId)
+    );
+  }
+
+  /** The queued item the queue processor is running as this turn. */
+  private activeQueuedItem(messageId: string): DrainableQueuedItem | null {
+    const item = this.activeQueueItem;
+    return item &&
+      isDrainableQueuedItem(item) &&
+      item.request.params.messageId === messageId
+      ? item
+      : null;
+  }
+
+  /** The queued AskUser record the queue processor is running as this turn. */
+  private activeAskUserRecord(messageId: string): AskUserRecordItem | null {
+    const item = this.activeQueuedItem(messageId);
+    return item?.kind === 'ask_user_record' ? item : null;
+  }
+
+  /**
+   * Takes the user's answers to (or dismissal of) a queued AskUser set: queues
+   * its record, the user message named after its AskUser call, and saves the
+   * same text at once as the set's receipt. An answer reaches a running turn
+   * at its next boundary or starts one; a dismissal is only recorded, so it
+   * never wakes the agent. The set stays pending until its receipt or its
+   * record is in the transcript.
+   */
+  private enqueueQueuedAskUserRecord({
+    toolCallId,
+    answers,
+    respondedBy,
+  }: QueuedAskUserResponse): void {
+    const set = getPendingQueuedAskUserSet(toolCallId);
+    if (!set) return;
+    // The answering response, not the question's turn or a later queue host,
+    // owns this record. Capture before the receipt's asynchronous write.
+    const requestAttribution = getClientRequestAttribution();
+    const messageId = getAskUserAnswerMessageId(toolCallId);
+    if (getSessionService().hasPersistedMessage(messageId)) {
+      this.protocolAdapter.resolveQueuedAskUserSet(messageId);
+      return;
+    }
+    markQueuedAskUserSetSubmitted(toolCallId);
+    if (!this.countedQueuedAskUserResolutions.has(toolCallId)) {
+      this.countedQueuedAskUserResolutions.set(toolCallId, set.sessionId);
+      recordQueuedAskUserResolved({
+        sessionId: set.sessionId,
+        outcome: answers
+          ? QueuedAskUserMetricOutcome.Answered
+          : QueuedAskUserMetricOutcome.Dismissed,
+        askedAt: set.askedAt,
+      });
+    }
+    const record: QueuedAskUserRecord = answers
+      ? {
+          toolCallId,
+          resolution: QueuedAskUserResolution.Answered,
+          answers: answers.map(({ question, answer }) => ({
+            question,
+            answer,
+          })),
+        }
+      : {
+          toolCallId,
+          resolution: QueuedAskUserResolution.Dismissed,
+          questions: set.questions.map(({ question }) => question),
+        };
+    const text = formatQueuedAskUserRecord(record);
+    // Queued before the receipt's write starts: a blocking answer sent right
+    // after this response must find the record ahead of its result.
+    this.queueQueuedAskUserRecord(set.sessionId, toolCallId, text, {
+      wakesAgent: answers !== undefined,
+      requestAttribution,
+      respondedBy,
+    });
+    void this.saveQueuedAskUserReceipt(
+      set.sessionId,
+      record,
+      text,
+      requestAttribution,
+      respondedBy
+    );
+    if (!this.isProcessing && !this.activeCompaction) {
+      void this.processRequestQueue();
+    }
+  }
+
+  private queueQueuedAskUserRecord(
+    sessionId: string,
+    toolCallId: string,
+    text: string,
+    {
+      wakesAgent,
+      requestAttribution,
+      respondedBy,
+    }: {
+      wakesAgent: boolean;
+      requestAttribution: ClientRequestAttribution | undefined;
+      respondedBy?: MessageAuthor;
+    }
+  ): void {
+    const messageId = getAskUserAnswerMessageId(toolCallId);
+    this.messageQueue.push({
+      kind: 'ask_user_record',
+      sessionId,
+      requestAttribution,
+      request: {
+        ...this.oneShotEnvelope(),
+        id: messageId,
+        method: DroidServerMethod.ADD_USER_MESSAGE,
+        params: {
+          messageId,
+          role: MessageRole.User,
+          visibility: MessageVisibility.Both,
+          text,
+          // The record's author opens the turn it wakes, or joins the
+          // running turn it is folded into as a contributor.
+          ...(respondedBy && { author: respondedBy }),
+          ...(wakesAgent
+            ? { queuePlacement: QueuePlacement.EndOfTurn }
+            : { skipAgentLoop: true }),
+        },
+      },
+    });
+  }
+
+  private queuedAskUserRecordIds(): Set<string> {
+    return new Set(
+      this.messageQueue.flatMap((item) =>
+        item.kind === 'ask_user_record' ? [item.request.params.messageId] : []
+      )
+    );
+  }
+
+  /**
+   * Saves the user's answers to (or dismissal of) a queued set into its
+   * session's transcript as they arrive, as a receipt the model never reads:
+   * the record the model reads waits for the next boundary, and a worker exit
+   * before then would lose it. The receipt resolves the set, and a load that
+   * finds a receipt without its record writes the record, authored by whoever
+   * the receipt names. A receipt that cannot be written leaves the set to its
+   * record, as before receipts.
+   */
+  private async saveQueuedAskUserReceipt(
+    sessionId: string,
+    record: QueuedAskUserRecord,
+    text: string,
+    requestAttribution: ClientRequestAttribution | undefined,
+    respondedBy: MessageAuthor | undefined
+  ): Promise<void> {
+    if (
+      this.sessionController.getSessionId() !== sessionId ||
+      isQueuedAskUserSetResolved(record.toolCallId)
+    ) {
+      return;
+    }
+    const sessionService = getSessionService();
+    const now = Date.now();
+    const content = [{ type: MessageContentBlockType.Text, text } as const];
+    try {
+      // A receipt resolves its set for good, so a record a turn may still
+      // refuse as too large, which asks the set again, gets none.
+      if (
+        findPossibleTurnModelWindowOverflow({
+          id: getAskUserAnswerMessageId(record.toolCallId),
+          role: MessageRole.User,
+          visibility: MessageVisibility.Both,
+          content,
+          createdAt: now,
+          updatedAt: now,
+        })
+      ) {
+        logInfo(
+          '[Daemon] Queued AskUser receipt skipped for a record that may exceed the model window',
+          { sessionId }
+        );
+        return;
+      }
+      await sessionService.appendMessage({
+        id: getAskUserReceiptMessageId(record.toolCallId),
+        role: MessageRole.System,
+        ...systemNoticeMarker(MessageVisibility.UserOnly),
+        visibility: MessageVisibility.UserOnly,
+        content,
+        ...(respondedBy && { author: respondedBy }),
+        createdAt: now,
+        updatedAt: now,
+      });
+    } catch (error) {
+      logException(error, '[Daemon] Failed to write a queued AskUser receipt', {
+        sessionId,
+      });
+      this.queuedAskUserReceiptFailures += 1;
+      return;
+    }
+    if (this.sessionController.getSessionId() === sessionId) {
+      this.receiptedQueuedAskUserRecords.set(record.toolCallId, {
+        sessionId,
+        record,
+        requestAttribution,
+        respondedBy,
+        retried: false,
+      });
+    }
+  }
+
+  /**
+   * Queues once more, persist-only, each record a receipt saved that is not
+   * in the transcript once the queue settles (its write failed): the receipt
+   * resolved the set, so it is never asked again. A record that fails again
+   * waits for the session's next load.
+   */
+  private retryReceiptedQueuedAskUserRecords(): void {
+    const sessionId = this.sessionController.getSessionId();
+    if (
+      !sessionId ||
+      this.isAgentLoopInProgress ||
+      this.receiptedQueuedAskUserRecords.size === 0
+    ) {
+      return;
+    }
+    const queued = this.queuedAskUserRecordIds();
+    let retried = false;
+    for (const [toolCallId, receipted] of this.receiptedQueuedAskUserRecords) {
+      const messageId = getAskUserAnswerMessageId(toolCallId);
+      if (
+        receipted.sessionId !== sessionId ||
+        getSessionService().hasPersistedMessage(messageId)
+      ) {
+        this.receiptedQueuedAskUserRecords.delete(toolCallId);
+        continue;
+      }
+      if (queued.has(messageId) || receipted.retried) continue;
+      this.receiptedQueuedAskUserRecords.set(toolCallId, {
+        ...receipted,
+        retried: true,
+      });
+      this.queueQueuedAskUserRecord(
+        sessionId,
+        toolCallId,
+        formatQueuedAskUserRecord(receipted.record),
+        {
+          wakesAgent: false,
+          requestAttribution: receipted.requestAttribution,
+          respondedBy: receipted.respondedBy,
+        }
+      );
+      retried = true;
+      logInfo('[Daemon] Queued AskUser record queued again after its receipt', {
+        sessionId,
+      });
+    }
+    if (retried && !this.isProcessing && !this.activeCompaction) {
+      void this.processRequestQueue();
+    }
+  }
+
+  /**
+   * Asks again, under a new request id, the queued sets the user resolved
+   * whose record never reached the transcript: a failed append drops the
+   * record with the turn that carried it. A set is accounted for while a
+   * client can still answer it, its record is queued, or a turn that may
+   * carry the record is running. A set whose request the daemon failed waits
+   * for the session's next load instead.
+   */
+  private reaskUnrecordedQueuedAskUserSets(): void {
+    const sessionId = this.sessionController.getSessionId();
+    if (!sessionId || this.isAgentLoopInProgress) return;
+    const asked = new Set(
+      this.protocolAdapter
+        .getPendingAskUserRequests()
+        .map(({ requestId }) => requestId)
+    );
+    const queued = this.queuedAskUserRecordIds();
+    for (const set of getPendingQueuedAskUserSets(sessionId)) {
+      if (
+        set.requestId === undefined ||
+        asked.has(set.requestId) ||
+        queued.has(getAskUserAnswerMessageId(set.toolCallId))
+      ) {
+        continue;
+      }
+      // Clients drop the old request; its set is asked again under a new one.
+      this.protocolAdapter.notifyAskUserResolved([set.requestId]);
+      emitQueuedAskUserRequest(sessionId, set);
+      logInfo('[Daemon] Queued AskUser set asked again after a failed record', {
+        sessionId,
+      });
+    }
+  }
+
+  /**
+   * Whether this worker takes an automation's event for `sessionId`: the
+   * session is the current one, and no request that replaces the current
+   * session has been read and not yet answered. Such a request makes its
+   * session current many awaits before it answers, or fails and leaves the
+   * current one in place.
+   */
+  private takesEventsFor(sessionId: string): boolean {
+    return (
+      sessionId === this.sessionController.getSessionId() &&
+      !getSessionService().isSessionSwitchPending()
+    );
+  }
+
+  /**
+   * Whether the turn of an item bound to one session can no longer start
+   * there. A load may have completed while the turn was prepared, so the
+   * session read for the turn and the one current now must both still be
+   * its owner. A load still in flight stops an event too: the turn would
+   * store its prompt in the session that load makes current.
+   */
+  private hasLeftOwnSession(
+    item: DrainableQueuedItem,
+    turnSessionId: string | null
+  ): boolean {
+    return (
+      isBoundElsewhere(item, turnSessionId) ||
+      isBoundElsewhere(item, this.sessionController.getSessionId()) ||
+      (item.kind === 'session_event' && !this.takesEventsFor(item.sessionId))
+    );
+  }
+
+  /**
+   * Keeps session-owned queued state to the session being initialized or
+   * loaded: another session's queued AskUser sets, requests and records, and
+   * the forwarded copies of its owed completions, leave this process with it.
+   * Such a copy leaves no outcome under its id, so its producer delivers it
+   * again.
+   */
+  private retainQueuedSession(sessionId: string): void {
+    if (this.queuedAskUserRestored?.sessionId !== sessionId) {
+      this.queuedAskUserRestored = undefined;
+    }
+    retainQueuedAskUserSession(sessionId);
+    this.protocolAdapter.dropQueuedAskUserRequestsOutsideSession(sessionId);
+    this.messageQueue = this.messageQueue.filter(
+      (item) => item.kind !== 'ask_user_record' || item.sessionId === sessionId
+    );
+    for (const copy of this.drainQueuedMessagesMatching(
+      (item) => item.kind === 'message' && isBoundElsewhere(item, sessionId)
+    )) {
+      this.withdrawUnreadItem(copy);
+    }
+    for (const [toolCallId, receipted] of this.receiptedQueuedAskUserRecords) {
+      if (receipted.sessionId !== sessionId) {
+        this.receiptedQueuedAskUserRecords.delete(toolCallId);
+      }
+    }
+    for (const [toolCallId, countedIn] of this
+      .countedQueuedAskUserResolutions) {
+      if (countedIn !== sessionId) {
+        this.countedQueuedAskUserResolutions.delete(toolCallId);
+      }
+    }
+  }
+
+  /**
+   * Asks the queued sets a loaded session leaves pending that no client can
+   * answer here already (a restarted process, a session switch, or a request
+   * the daemon failed), and writes the records whose receipts it holds
+   * without them. The first load of the session in this process reads them
+   * from its transcript; a reload reads them from what this process kept.
+   */
+  private async restoreQueuedAskUserSets(
+    sessionId: string,
+    loadedMessages: readonly FactoryDroidMessage[]
+  ): Promise<void> {
+    this.retainQueuedSession(sessionId);
+    if (
+      this.queuedAskUserRestored?.sessionId === sessionId &&
+      this.queuedAskUserRestored.receiptFailures ===
+        this.queuedAskUserReceiptFailures
+    ) {
+      this.askUnaskedQueuedAskUserSets(
+        sessionId,
+        getPendingQueuedAskUserSets(sessionId)
+      );
+      this.queueUndeliveredQueuedAskUserRecords(sessionId, [
+        ...this.receiptedQueuedAskUserRecords.values(),
+      ]);
+      return;
+    }
+    // Whether the session offers queued sets now does not decide restoring:
+    // one asked while it did is still owed to the agent after the flag turns
+    // off or reads differently. The scan reads the whole transcript, so a
+    // session that does not offer them scans only when its loaded history
+    // shows a queued set.
+    if (
+      !isQueuedAskUserOffered(sessionId) &&
+      !historyShowsQueuedAskUserSets(loadedMessages)
+    ) {
+      return;
+    }
+    const transcriptPath =
+      getSessionService().getSessionTranscriptPath(sessionId);
+    if (!transcriptPath) return;
+    const receiptFailures = this.queuedAskUserReceiptFailures;
+    let calls;
+    try {
+      calls = await readQueuedAskUserCalls(transcriptPath);
+    } catch (error) {
+      logException(
+        error,
+        '[Daemon] Failed to read pending queued AskUser sets',
+        { sessionId }
+      );
+      return;
+    }
+    if (this.sessionController.getSessionId() !== sessionId) return;
+    this.queuedAskUserRestored = { sessionId, receiptFailures };
+    this.askUnaskedQueuedAskUserSets(sessionId, calls.pending);
+    this.queueUndeliveredQueuedAskUserRecords(
+      sessionId,
+      calls.undelivered.map((record) => ({
+        sessionId,
+        record,
+        // Receipts keep who answered but not the calling client, and a load's
+        // caller did not answer the question, so a recovered record's caller
+        // is unknown.
+        requestAttribution: undefined,
+        respondedBy: calls.receiptAuthors.get(record.toolCallId),
+        retried: false,
+      }))
+    );
+  }
+
+  /** Asks each pending set no client can answer and no response resolved. */
+  private askUnaskedQueuedAskUserSets(
+    sessionId: string,
+    sets: readonly QueuedAskUserSet[]
+  ): void {
+    // A transcript read may predate a receipt or record written while it read.
+    for (const set of sets) {
+      if (
+        getPendingQueuedAskUserSet(set.toolCallId)?.requestId === undefined &&
+        !isQueuedAskUserSetResolved(set.toolCallId)
+      ) {
+        emitQueuedAskUserRequest(sessionId, set);
+      }
+    }
+  }
+
+  /**
+   * Queues persist-only the session's receipted records that never followed
+   * (a worker exit, a session switch, or a failed write before the
+   * boundary): the model reads each with its next request, and none starts a
+   * turn on its own.
+   */
+  private queueUndeliveredQueuedAskUserRecords(
+    sessionId: string,
+    receipted: readonly ReceiptedQueuedAskUserRecord[]
+  ): void {
+    const queued = this.queuedAskUserRecordIds();
+    let restored = 0;
+    for (const found of receipted) {
+      // What this process holds for a record knows which client answered; a
+      // receipt read back from the transcript does not.
+      const entry =
+        this.receiptedQueuedAskUserRecords.get(found.record.toolCallId) ??
+        found;
+      const { record } = entry;
+      const messageId = getAskUserAnswerMessageId(record.toolCallId);
+      if (getSessionService().hasPersistedMessage(messageId)) continue;
+      // A record already queued is held too: its write may still fail, and
+      // the retry and later reloads write it from what is held.
+      if (queued.has(messageId)) {
+        this.receiptedQueuedAskUserRecords.set(record.toolCallId, entry);
+        continue;
+      }
+      this.queueQueuedAskUserRecord(
+        sessionId,
+        record.toolCallId,
+        formatQueuedAskUserRecord(record),
+        {
+          wakesAgent: false,
+          requestAttribution: entry.requestAttribution,
+          respondedBy: entry.respondedBy,
+        }
+      );
+      this.receiptedQueuedAskUserRecords.set(record.toolCallId, {
+        ...entry,
+        retried: false,
+      });
+      restored++;
+    }
+    if (restored === 0) return;
+    logInfo('[Daemon] Queued AskUser records restored from their receipts', {
+      sessionId,
+      count: restored,
+    });
+    if (!this.isProcessing && !this.activeCompaction) {
+      void this.processRequestQueue();
+    }
+  }
+
+  /**
+   * Refuse the turns this process delivers to itself that are not owed work
+   * (a tool-catalog wake, a still-running reminder, a Script notice) and
+   * that `refused` takes: reject their deliveries and drop their copies.
+   */
+  private refuseSelfDeliveries(
+    refused: (delivery: CompletionDelivery) => boolean
+  ): void {
+    const discarded = new MetaError(
+      'Queued background completion discarded by interrupt'
+    );
+    for (const delivery of [...this.pendingCompletionDeliveries.values()]) {
+      if (delivery.owedTo === undefined && refused(delivery)) {
+        this.settleCompletionDelivery(delivery, discarded);
+      }
+    }
   }
 
   /**
    * Drain queued ADD_USER_MESSAGE requests on interrupt and emit a
-   * QUEUED_MESSAGES_DISCARDED notification with all drained steering prompt
-   * text. End-of-loop queued prompts are removed from the executable daemon
-   * queue, but remain paused in the client's SSM queue. Peer mission
-   * sessions' messages stay queued as persist-only messages instead.
+   * QUEUED_MESSAGES_DISCARDED notification naming every drained request and
+   * listing, in queue order, the ones {@link stoppedPromptDisposition} hands
+   * back. A prompt it persists stays queued as a persist-only message
+   * instead, and owed background completions stay queued for the turn that
+   * follows the stop.
    */
   private drainQueueAndNotify(): void {
-    // Queued background completions are owed work, not user steering: reject
-    // their deliveries (the injector re-delivers) and drop their messages
-    // before the drain, so the discarded-steering notice never carries
-    // completion text and the delivery cannot wait forever on a turn that
-    // will never run.
-    this.rejectPendingCompletionDeliveries(
-      new MetaError('Queued background completion discarded by interrupt')
-    );
+    // The other turns this process delivers to itself are neither owed work
+    // nor the user's steering: refuse them all before the drain, so the
+    // discarded-steering notice never carries them and no delivery waits
+    // forever on a turn that will never run.
+    this.refuseSelfDeliveries(() => true);
     if (this.messageQueue.length === 0) return;
 
-    // A peer mission session's message is neither the user's steering to hand
-    // back as a draft nor a reason for Stop to start another turn. It stays
-    // queued as a persist-only message, in its place and without a placement,
-    // so the interrupted turn's successor records it with its attribution the
-    // way daemon-owned notices already are.
+    // A prompt the stop persists is no reason for Stop to start another
+    // turn. It stays queued as a persist-only message, in its place and
+    // without a placement, so the interrupted turn's successor records it
+    // with its attribution the way daemon-owned notices already are.
     this.messageQueue = this.messageQueue.map((item) => {
       if (
-        item.kind !== 'message' ||
-        item.request.params.sender === undefined ||
-        item.request.params.skipAgentLoop
+        !isDrainableQueuedItem(item) ||
+        item.request.params.skipAgentLoop ||
+        stoppedPromptDisposition(item.request.params) !==
+          StoppedPromptDisposition.Persist
       ) {
         return item;
       }
@@ -3146,40 +6080,35 @@ export class JsonRpcStreamingExecRunner {
     // Persist-only messages are daemon-owned context such as launch and branch
     // notices, not user steering. Keep them queued so the interrupted turn's
     // successor records them instead of restoring their hidden text as a draft.
-    const drainedMessages = this.drainInterruptibleQueuedMessages();
-    for (const drainedMessage of drainedMessages) {
-      this.releaseAdmittedTurn(drainedMessage);
+    const drained = this.drainInterruptibleQueuedMessages();
+    for (const { request } of drained) {
+      this.releaseAdmittedTurn(request.params.messageId, request.admission);
     }
+    // No client queued an automation's event, so no notice names it.
+    const drainedMessages = drained.flatMap((item) =>
+      item.kind === 'session_event' ? [] : [item.request]
+    );
 
     if (drainedMessages.length === 0) return;
 
-    // A loop tick is not the user's steering: an interrupt drops it (the
-    // loop fires again at its next boundary) instead of restoring its prompt
-    // into the composer, where Enter would send it as a user message.
     const steeringMessages = drainedMessages.filter(
       (drainedMessage) =>
-        resolveQueuePlacement(drainedMessage.params.queuePlacement) !==
-          QueuePlacement.EndOfLoop &&
-        drainedMessage.params.userMessageSource !== SessionOrigin.Automation
+        stoppedPromptDisposition(drainedMessage.params) ===
+        StoppedPromptDisposition.HandBack
     );
-    const restoredSteeringText = steeringMessages
-      .map((drainedMessage) => drainedMessage.params.text.trim())
-      .filter(Boolean)
-      .join('\n');
-    const restoredSteeringCount = steeringMessages.length;
-    const restoredRequestId =
-      steeringMessages.length === 1 ? steeringMessages[0]?.id : undefined;
-
     logInfo('[Daemon] JSON-RPC drained queued messages on interrupt', {
       count: drainedMessages.length,
-      totalMessages: restoredSteeringCount,
+      totalMessages: steeringMessages.length,
     });
 
-    if (!restoredSteeringText && !restoredRequestId) return;
-
     agentEventBus.emit(AgentEvent.QueuedMessagesDiscarded, {
-      text: restoredSteeringText,
-      ...(restoredRequestId && { requestId: restoredRequestId }),
+      drainedRequestIds: drainedMessages.map(
+        (drainedMessage) => drainedMessage.id
+      ),
+      messages: steeringMessages.map((drainedMessage) => ({
+        requestId: drainedMessage.id,
+        text: drainedMessage.params.text.trim(),
+      })),
     });
   }
 
@@ -3191,18 +6120,24 @@ export class JsonRpcStreamingExecRunner {
    * one-shot sequence needs it, because a failed `initialize_session` must not
    * be followed by a prompt for a session that was never created.
    */
-  private async executeRequest(request: ClientRequest): Promise<boolean> {
-    const requestAttribution = request._meta?.requestAttribution;
-    return await runRequestStore(
-      requestAttribution
-        ? getRequestAttributionLogContext(requestAttribution)
-        : {},
-      () => this.executeRequestInContext(request)
+  private async executeRequest(
+    request: ClientRequest,
+    requestAttribution: ClientRequestAttribution | undefined,
+    turnSessionId: string | null
+  ): Promise<boolean> {
+    return await runWithAttribution(requestAttribution, () =>
+      this.executeRequestInContext(request, turnSessionId)
     );
   }
 
+  /**
+   * `turnSessionId` is the session an add_user_message turn's outcomes are
+   * recorded in, chosen by the caller before anything it awaited could switch
+   * sessions; null for every other method.
+   */
   private async executeRequestInContext(
-    request: ClientRequest
+    request: ClientRequest,
+    turnSessionId: string | null
   ): Promise<boolean> {
     // Extract parent context from incoming request for trace propagation
     const incomingParentContext = (request._meta as TraceContextMeta)
@@ -3216,9 +6151,45 @@ export class JsonRpcStreamingExecRunner {
 
     // Run within parent context so CLI spans become children of daemon spans
     await OtelTracing.runInContext(parentContext, async () => {
+      // Tracked from arrival until the response below is written, so a
+      // delegated turn that ends meanwhile keeps the host alive to send it.
+      const settleSessionSwitch =
+        request.method === DroidServerMethod.INITIALIZE_SESSION ||
+        request.method === DroidServerMethod.LOAD_SESSION
+          ? getSessionService().beginSessionSwitch(request.params.sessionId)
+          : undefined;
       try {
-        this.pendingRequestCount++;
+        this.workerLifecycle.open(request);
         const sessionId = tryExtractSessionId(request.params);
+        // Session ids name files under the Factory home, some of them sourced
+        // as shell code. An empty id names none: initialize_session replaces
+        // it with a generated one.
+        if (sessionId && !validateSessionId(sessionId)) {
+          succeeded = false;
+          this.emitError(request.id, {
+            code: JsonRpcErrorCode.INVALID_PARAMS,
+            message: 'Invalid sessionId',
+          });
+          return;
+        }
+        // A replaced session's id reaches hooks as a session id, so it takes
+        // the same rule; a session cannot replace itself.
+        const startCause =
+          request.method === DroidServerMethod.INITIALIZE_SESSION
+            ? request.params.startCause
+            : undefined;
+        if (
+          startCause?.source === 'clear' &&
+          (!validateSessionId(startCause.previousSessionId) ||
+            startCause.previousSessionId === sessionId)
+        ) {
+          succeeded = false;
+          this.emitError(request.id, {
+            code: JsonRpcErrorCode.INVALID_PARAMS,
+            message: 'Invalid startCause.previousSessionId',
+          });
+          return;
+        }
 
         await OtelTracing.trace(
           SpanName.CLI_RPC_REQUEST,
@@ -3246,6 +6217,7 @@ export class JsonRpcStreamingExecRunner {
                       messageId: request.params.messageId,
                     },
                   },
+                  turnSessionId,
                   // Remote RPCs own their turn. The synthesized one-shot exec
                   // request has no remote parent, so attach its turn directly
                   // to cli.exec rather than rooting a second Factory trace.
@@ -3262,6 +6234,9 @@ export class JsonRpcStreamingExecRunner {
               case DroidServerMethod.RESOLVE_QUEUED_USER_MESSAGE:
                 this.processResolveQueuedUserMessage(request);
                 break;
+              case DroidServerMethod.CLEAR_ATTENTION_REQUEST:
+                this.processClearAttentionRequest(request);
+                break;
 
               case DroidServerMethod.INTERRUPT_SESSION:
                 await this.handleInterruptSession(request);
@@ -3269,6 +6244,11 @@ export class JsonRpcStreamingExecRunner {
 
               case DroidServerMethod.CLOSE_SESSION:
                 await this.handleCloseSession(request);
+                break;
+
+              // Routed here only once the worker has agreed to it.
+              case DroidServerMethod.UNLOAD_SESSION:
+                await this.closeSession(request);
                 break;
 
               case DroidServerMethod.KILL_WORKER_SESSION:
@@ -3380,6 +6360,14 @@ export class JsonRpcStreamingExecRunner {
                 await this.handleCompactSession(request);
                 break;
 
+              case DroidServerMethod.GET_HANDOFF_SUMMARY:
+                await this.handleGetHandoffSummary(request);
+                break;
+
+              case DroidServerMethod.SUMMARIZE_FOR_MEMBERS:
+                await this.handleSummarizeForMembers(request);
+                break;
+
               case DroidServerMethod.FORK_SESSION:
                 await this.handleForkSession(request);
                 break;
@@ -3394,6 +6382,19 @@ export class JsonRpcStreamingExecRunner {
 
               case DroidServerMethod.KILL_BACKGROUND_PROCESS:
                 await this.handleKillBackgroundProcess(request);
+                break;
+
+              case DroidServerMethod.ADD_MESSAGE_REACTION:
+              case DroidServerMethod.REMOVE_MESSAGE_REACTION:
+                this.handleMessageReaction(request);
+                break;
+
+              case DroidServerMethod.GET_BACKGROUND_WORK:
+                this.protocolAdapter.emitResponse(request.id, {
+                  backgroundWork: countOwedBackgroundWork(
+                    request.params.sessionId
+                  ),
+                });
                 break;
 
               default:
@@ -3414,6 +6415,7 @@ export class JsonRpcStreamingExecRunner {
               // factory.session.origin is owned by the parent that
               // spawned this child; stamping here would double-count.
             },
+            isExpectedError: (error) => error instanceof ModelRefusedError,
           }
         );
       } catch (error) {
@@ -3426,46 +6428,33 @@ export class JsonRpcStreamingExecRunner {
               method: request.method,
             }
           );
-        } else {
+        } else if (!(error instanceof ModelRefusedError)) {
           logException(error, '[Daemon] JSON-RPC error processing request');
         }
-        // Capture before the failure notification: its outcome stamp can
-        // settle the delivery and drop the map entry mid-await.
-        let isSyntheticCompletionTurn = false;
+        let queued: DrainableQueuedItem | null = null;
         if (request.method === DroidServerMethod.ADD_USER_MESSAGE) {
           const turnId = request.params.messageId;
-          if (turnId) {
-            isSyntheticCompletionTurn = this.isSyntheticCompletionTurn(turnId);
-            await this.notifyAcceptedMessageFailure(error, turnId);
+          queued = turnId ? this.activeQueuedItem(turnId) : null;
+          // A queued AskUser record is no turn anyone waits on, so a failure
+          // stamps no outcome for it: its set stays pending and is asked again.
+          if (turnId && queued?.kind !== 'ask_user_record') {
+            await this.notifyAcceptedMessageFailure(error, {
+              sessionId: turnSessionId,
+              turnId,
+              requests: queued && isTurnItem(queued) ? [queued.request] : [],
+            });
+            // Commit the resting state after the failed turn's completion,
+            // as sharedAgentRunner does for a turn that ran.
+            this.commitRestingWorkingState();
           }
         }
-        // Synthetic completion turns have no originating client request, so
-        // emitting an error response for their id would hand the paired
-        // client a reply to a request it never sent.
-        if (!isSyntheticCompletionTurn) {
-          const isSessionNotFound = error instanceof SessionNotFoundError;
-          this.emitError(request.id, {
-            code: isSessionNotFound
-              ? JsonRpcErrorCode.ENTITY_NOT_FOUND
-              : JsonRpcErrorCode.INTERNAL_ERROR,
-            message:
-              error instanceof Error
-                ? LLMError.getLocalDiagnosticMessage(error)
-                : String(error),
-            // Host resource exhaustion in this worker (disk full while writing
-            // the session file) reaches the daemon's dispatch classifier only
-            // through `data`; `message` is free text to it.
-            ...(isHostResourceErrno(error)
-              ? {
-                  data: {
-                    reason: JsonRpcInternalErrorReason.HostResourcesExhausted,
-                  } satisfies InternalErrorData,
-                }
-              : {}),
-          });
+        if (answersClient(queued)) {
+          this.workerLifecycle.answer(request);
+          this.emitRequestError(request.id, error);
         }
       } finally {
-        this.pendingRequestCount--;
+        this.workerLifecycle.settle(request);
+        settleSessionSwitch?.();
       }
     });
 
@@ -3474,31 +6463,40 @@ export class JsonRpcStreamingExecRunner {
 
   private async notifyAcceptedMessageFailure(
     error: unknown,
-    turnId: string
+    {
+      sessionId,
+      turnId,
+      requests,
+    }: {
+      sessionId: string | null;
+      turnId: string;
+      requests: readonly AcceptedAddUserMessageRequest[];
+    }
   ): Promise<void> {
-    const sessionId = this.sessionController.getSessionId();
+    // A sessionless failure has nowhere to store an outcome or a prompt.
     if (!sessionId) {
+      for (const { params, admission } of requests) {
+        this.releaseAdmittedTurn(params.messageId, admission);
+      }
       return;
     }
+    // The error goes first, as it does on every other failing path: a client
+    // reads an error into the turn that is running now, so it must arrive
+    // before the completion that ends this turn and moves the session on.
+    agentEventBus.emit(AgentEvent.AgentError, { error, sessionId });
     try {
       await emitAgentTurnCompletedNotification({
         sessionId,
         reason: classifyAgentTurnCompletionReason(error),
         turnId,
+        callbacks: {
+          onTurnOutcome: (outcome) => this.settleAdmissions(requests, outcome),
+        },
       });
     } catch (notificationError) {
       logException(
         notificationError,
         '[Daemon] JSON-RPC failed to emit accepted-message terminal notification',
-        { sessionId }
-      );
-    }
-    try {
-      agentEventBus.emit(AgentEvent.AgentError, { error, sessionId });
-    } catch (eventError) {
-      logException(
-        eventError,
-        '[Daemon] JSON-RPC failed to emit accepted-message agent error',
         { sessionId }
       );
     }
@@ -3512,7 +6510,6 @@ export class JsonRpcStreamingExecRunner {
     modelId?: string;
     autonomyMode?: AutonomyMode;
     interactionMode?: DroidInteractionMode;
-    autonomyLevel?: AutonomyLevel;
     specModeModelId?: string | null;
     /**
      * Additional tool opt-ins from session state. Each ID feeds the
@@ -3520,23 +6517,21 @@ export class JsonRpcStreamingExecRunner {
      * acts as a restrictive allowlist.
      */
     additiveToolIds?: string[];
-    /** Restrictive: tools to subtract from the default set. */
+    /** Restrictive: tools to remove; `resolveToolSelection` applies it. */
     disabledToolIds?: string[];
-    /** Restrictive allowlist: agent may only use these tools (pure intersection). */
+    /** Restrictive allowlist; `resolveToolSelection` applies it. */
     restrictToolIds?: string[];
-    skipPermissionsUnsafe?: boolean;
     depth?: number;
   }) {
-    const resolvedSettings = resolveInteractionSettingsWithLegacyFallback({
-      autonomyMode: params.autonomyMode,
-      interactionMode: params.interactionMode,
-      autonomyLevel: params.autonomyLevel,
-    });
-    const autoLevel =
-      resolvedSettings.autonomyLevel &&
-      resolvedSettings.autonomyLevel !== AutonomyLevel.Off
-        ? resolvedSettings.autonomyLevel
-        : undefined;
+    // Interaction mode in force (or previewed by list_tools), with legacy
+    // autonomyMode fallback; autonomy level does not filter protocol tools.
+    const resolvedSettings = resolveInteractionSettingsWithLegacyFallback(
+      {
+        autonomyMode: params.autonomyMode,
+        interactionMode: params.interactionMode,
+      },
+      undefined
+    );
     // Unlike the exec CLI's `--spec-model` flag, the session's
     // `specModeModelId` is a persistent model preference (eagerly copied from
     // global settings at session creation), not a spec-mode activation signal.
@@ -3549,8 +6544,6 @@ export class JsonRpcStreamingExecRunner {
         outputFormat: OutputFormat.Text,
         listTools: false,
         model: params.modelId,
-        auto: autoLevel,
-        skipPermissionsUnsafe: params.skipPermissionsUnsafe,
         useSpec: isSpecModeActive,
         specModel: isSpecModeActive
           ? (params.specModeModelId ?? undefined)
@@ -3570,7 +6563,7 @@ export class JsonRpcStreamingExecRunner {
         persistEnabledSpecialTools: false,
         ignoreUnknownToolOverrides: true,
         ignoreUnknownRestrictTools: true,
-        taskAvailableAtAnyAutonomy: true,
+        allToolsAtAnyAutonomy: true,
       }
     );
   }
@@ -3591,7 +6584,7 @@ export class JsonRpcStreamingExecRunner {
       getExecRuntimeConfig().getSkipAllConfirmations();
     getExecRuntimeConfig().setSkipAllConfirmations(skipPermissionsUnsafe);
 
-    if (this.oneShotParams?.execToolPolicyOptions) {
+    if (this.oneShotParams) {
       getExecRuntimeConfig().setAllowedToolIdsProvider(
         createExecAllowedToolIdsProvider(
           this.oneShotParams.execToolPolicyOptions
@@ -3622,14 +6615,14 @@ export class JsonRpcStreamingExecRunner {
     const settings = this.sessionController.getSettings();
     const selection = this.buildResolvedToolSelection({
       modelId: settings.modelId,
-      autonomyMode: settings.autonomyMode,
-      interactionMode: settings.interactionMode,
-      autonomyLevel: settings.autonomyLevel,
+      // Spec tooling follows the interaction mode in force (a run override
+      // included), not the saved one the settings snapshot carries.
+      autonomyMode: sessionService.getCurrentAutonomyMode(),
+      interactionMode: sessionService.getInteractionMode(),
       specModeModelId: settings.specModeModelId,
       additiveToolIds: enabledToolIds,
       disabledToolIds,
       restrictToolIds,
-      skipPermissionsUnsafe,
       depth: getExecRuntimeConfig().getDepth(),
     });
 
@@ -3656,6 +6649,10 @@ export class JsonRpcStreamingExecRunner {
       machineId: request.params.machineId,
       cwd: request.params.cwd,
     });
+
+    if (request.params.fusion === true) {
+      await this.assertFusionInitializeParams(request.params);
+    }
 
     // Track init so same-session loads wait for local creation.
     const trackingSessionId = request.params.sessionId;
@@ -3704,24 +6701,16 @@ export class JsonRpcStreamingExecRunner {
         allowSubagentsInScripts,
         skipPermissionsUnsafe,
         mcpOAuthCallbackUri,
-        blockOnMcpLoad,
+        blockOnStartupLoad,
         autoRejectPermissionRequests,
         disableBuiltinSkills,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
+        importedHistory,
+        startCause,
+        fusion,
+        clientCapabilities,
       } = request.params;
-
-      this.blockOnMcpLoad = blockOnMcpLoad;
-      this.lastMcpStatusNoticeKey = undefined;
-      this.noticedToolsUnavailableServers.clear();
-
-      // Select relay callbacks for remote sessions and loopback for local ones.
-      await getMcpService().setRemoteCallbackUri(mcpOAuthCallbackUri);
-
-      const hasDecoupledAutonomyFields = hasDecoupledInteractionSettings({
-        interactionMode,
-        autonomyLevel,
-      });
 
       const normalizedSessionId = requestSessionId || generateUUID();
       const normalizedMissionId =
@@ -3754,72 +6743,176 @@ export class JsonRpcStreamingExecRunner {
           : {}),
       };
 
+      // The create moves the open session into the requested folder before
+      // it can refuse the id, and nothing moves it back, so whether the id can
+      // start there is asked first, as the create will ask it from there.
+      const currentSessionId = this.sessionController.getSessionId();
+      let existingSessionPath: string | null | undefined;
+      if (requestSessionId && currentSessionId) {
+        let folder: string | undefined;
+        try {
+          folder = cwd
+            ? resolveWorkingDirectoryPath(cwd)
+            : getAgentWorkingDirectory();
+        } catch {
+          // The create reports a folder it cannot resolve.
+        }
+        if (folder !== undefined) {
+          existingSessionPath = await getSessionService().findTranscriptToAdopt(
+            {
+              sessionId: requestSessionId,
+              cwd: folder,
+              searchFrom: folder,
+              importsHistory: Boolean(importedHistory),
+            }
+          );
+        }
+      }
+
+      // Only direct fresh SDK starts enforce strict model selection; internal
+      // child spawns (subagents, mission workers), same-ID joins, imported
+      // copies, and automations keep legacy fallback.
+      const isSameSessionJoin = Boolean(
+        requestSessionId && currentSessionId === requestSessionId
+      );
+      const isStrictSdkSessionStart =
+        getAttributedClientType() === ClientType.SDK &&
+        !isSameSessionJoin &&
+        !existingSessionPath &&
+        !callingMetadata.callingSessionId &&
+        !missionMetadata &&
+        !missionV2Metadata &&
+        !importedHistory &&
+        sessionSource?.platform !== SessionPlatform.Automation &&
+        sessionOriginHint !== SessionOrigin.Automation;
+      const strictModelOverrides = isStrictSdkSessionStart
+        ? await this.sessionController.preflightStrictModelSelection({
+            sessionId: requestSessionId,
+            cwd,
+            importedHistory,
+            skipAdoptCheck: existingSessionPath === null,
+            initialSettings: {
+              ...(modelId !== undefined && { modelId }),
+              ...(specModeModelId !== undefined && { specModeModelId }),
+            },
+          })
+        : undefined;
+
+      this.noticedToolsUnavailableServers.clear();
+
+      // Select relay callbacks for remote sessions and loopback for local ones.
+      await getMcpService().setRemoteCallbackUri(mcpOAuthCallbackUri);
+
+      const hasDecoupledAutonomyFields = hasDecoupledInteractionSettings({
+        interactionMode,
+        autonomyLevel,
+      });
+
+      const startRows: FactoryDroidMessage[] = [];
+      // Set when the create replaced the previous session. Then what the
+      // request does not send is empty; otherwise it stays as the running or
+      // adopted session has it.
+      const start = { fresh: false };
+      if (this.sessionController.getSessionId() !== normalizedSessionId) {
+        getMissionMachineRemovalEnforcer().reset();
+      }
       const createSessionStart = performance.now();
-      const sessionId = await this.sessionController
-        .createSession({
-          sessionId: normalizedSessionId,
-          cwd,
-          workspaceId,
-          machineId,
-          // The initialize wire field is a free string for back-compat; values
-          // are always SessionLocation members in practice.
-          sessionLocation: sessionLocation as SessionLocation | undefined,
-          sessionSource,
-          sessionOriginHint,
-          tags: normalizedTags,
-          ...(privacyLevel ? { privacyLevel } : {}),
-          ...callingMetadata,
-          title,
-          enabledToolIds: mergeAdditionalToolIds({
-            additionalToolIds,
-            enabledToolIds,
-          }),
-          disabledToolIds,
-          restrictToolIds,
-          autoRejectPermissionRequests: autoRejectPermissionRequests ?? false,
-          ...(disableBuiltinSkills !== undefined
-            ? { disableBuiltinSkills }
-            : {}),
-          initialSettings: {
-            ...(!hasDecoupledAutonomyFields &&
-              autonomyMode !== undefined && { autonomyMode }),
-            ...(interactionMode !== undefined && { interactionMode }),
-            ...(autonomyLevel !== undefined && { autonomyLevel }),
-            ...(modelId !== undefined && { modelId }),
-            ...(reasoningEffort !== undefined && { reasoningEffort }),
-            ...(specModeModelId !== undefined && { specModeModelId }),
-            ...(specModeReasoningEffort !== undefined && {
-              specModeReasoningEffort,
+      const sessionId = await this.hookConfigWatch.hold(() =>
+        this.sessionController
+          .createSession({
+            sessionId: normalizedSessionId,
+            cwd,
+            workspaceId,
+            machineId,
+            // The initialize wire field is a free string for back-compat; values
+            // are always SessionLocation members in practice.
+            sessionLocation: sessionLocation as SessionLocation | undefined,
+            sessionSource,
+            sessionOriginHint,
+            tags: normalizedTags,
+            ...(privacyLevel ? { privacyLevel } : {}),
+            ...callingMetadata,
+            title,
+            enabledToolIds: mergeAdditionalToolIds({
+              additionalToolIds,
+              enabledToolIds,
             }),
-            ...(missionSettings !== undefined && { missionSettings }),
-            ...(compactionThresholdCheckEnabled !== undefined && {
-              compactionThresholdCheckEnabled,
+            disabledToolIds,
+            restrictToolIds,
+            ...(this.oneShotParams && {
+              runAutonomy: this.oneShotParams.runAutonomy,
             }),
-            ...(toolExecutionMode != null && { toolExecutionMode }),
-            ...(allowSubagentsInScripts !== undefined && {
-              allowSubagentsInScripts,
-            }),
-            ...((systemPrompt ?? systemPromptOverride) !== undefined && {
-              systemPrompt: systemPrompt ?? systemPromptOverride,
-            }),
-          },
-        })
-        .then((createdSessionId) => {
-          recordRuntimeLatency(
-            Metric.CLI_JSONRPC_INIT_CREATE_SESSION_LATENCY,
-            createSessionStart,
-            { outcome: 'success' }
-          );
-          return createdSessionId;
-        })
-        .catch((error) => {
-          recordRuntimeLatency(
-            Metric.CLI_JSONRPC_INIT_CREATE_SESSION_LATENCY,
-            createSessionStart,
-            { outcome: 'error' }
-          );
-          throw error;
-        });
+            skipPermissionsUnsafe,
+            autoRejectPermissionRequests: autoRejectPermissionRequests ?? false,
+            ...(disableBuiltinSkills !== undefined
+              ? { disableBuiltinSkills }
+              : {}),
+            importedHistory,
+            startCause,
+            hasActiveLiveTurn: () => this.hasActiveLiveTurn(),
+            onStartRow: (row) => {
+              startRows.push(row);
+            },
+            onFreshStart: () => {
+              start.fresh = true;
+            },
+            initialSettings: {
+              ...(!hasDecoupledAutonomyFields &&
+                autonomyMode !== undefined && { autonomyMode }),
+              ...(interactionMode !== undefined && { interactionMode }),
+              ...(autonomyLevel !== undefined && { autonomyLevel }),
+              ...(modelId !== undefined && { modelId }),
+              ...(reasoningEffort !== undefined && { reasoningEffort }),
+              ...(specModeModelId !== undefined && { specModeModelId }),
+              ...(strictModelOverrides ?? {}),
+              ...(specModeReasoningEffort !== undefined && {
+                specModeReasoningEffort,
+              }),
+              ...(missionSettings !== undefined && { missionSettings }),
+              ...(compactionThresholdCheckEnabled !== undefined && {
+                compactionThresholdCheckEnabled,
+              }),
+              ...(toolExecutionMode != null && { toolExecutionMode }),
+              ...(allowSubagentsInScripts !== undefined && {
+                allowSubagentsInScripts,
+              }),
+              ...((systemPrompt ?? systemPromptOverride) !== undefined && {
+                systemPrompt: systemPrompt ?? systemPromptOverride,
+              }),
+              ...(fusion === true && {
+                modelId: FUSION_PRESET.lead.modelId,
+                reasoningEffort:
+                  reasoningEffort ?? FUSION_PRESET.lead.reasoningEffort,
+                fusion: true,
+              }),
+            },
+          })
+          .then((createdSessionId) => {
+            recordRuntimeLatency(
+              Metric.CLI_JSONRPC_INIT_CREATE_SESSION_LATENCY,
+              createSessionStart,
+              { outcome: 'success' }
+            );
+            return createdSessionId;
+          })
+          .catch((error) => {
+            recordRuntimeLatency(
+              Metric.CLI_JSONRPC_INIT_CREATE_SESSION_LATENCY,
+              createSessionStart,
+              { outcome: 'error' }
+            );
+            throw error;
+          })
+          .finally(() => {
+            void getMissionMachineRemovalEnforcer().reconcile();
+          })
+      );
+      recordNonBlockingAskUserDeclaration(sessionId, clientCapabilities);
+      this.retainQueuedSession(sessionId);
+      this.startupLoadOverride =
+        blockOnStartupLoad === undefined
+          ? undefined
+          : { sessionId, block: blockOnStartupLoad };
 
       // Custom models are read from settings when this call starts, and
       // createSession is what prepares settings for the session's cwd.
@@ -3865,8 +6958,12 @@ export class JsonRpcStreamingExecRunner {
         // Hosted agents do not inherit the parent's hydrated dynamic tools.
         // Join this scope's catalog before freezing a protocol allowlist.
         await this.ensureToolsReadyUnlessOwnerLost();
-        this.applyStructuredOutputFormat(structuredOutputFormat);
-        this.applyProtocolToolSelection({ skipPermissionsUnsafe });
+        this.applyStructuredOutputFormat(
+          structuredOutputFormat === undefined && start.fresh
+            ? null
+            : structuredOutputFormat
+        );
+        this.applyProtocolToolSelection();
       } catch (error) {
         toolSelectionOutcome = 'error';
         throw error;
@@ -3895,21 +6992,37 @@ export class JsonRpcStreamingExecRunner {
         );
       }
 
-      // Register SDK-provided MCP servers (mirrors ACP adapter pattern)
-      if (request.params.mcpServers && request.params.mcpServers.length > 0) {
-        const mcpService = getMcpService();
+      // Register SDK-provided MCP servers (mirrors ACP adapter pattern). A
+      // fresh start without any replaces an earlier session's with none.
+      const mcpServers = request.params.mcpServers ?? [];
+      const mcpService = getMcpService();
+      if (
+        mcpServers.length > 0 ||
+        (start.fresh && mcpService.hasClientMcpConfigs())
+      ) {
         await mcpService.start();
-        const clientConfigs = mergeJsonRpcMcpConfigs(
-          request.params.mcpServers,
-          {}
+        await mcpService.setMergedMcpConfigs(
+          mergeJsonRpcMcpConfigs(mcpServers, {})
         );
-        await mcpService.setMergedMcpConfigs(clientConfigs);
         await mcpService.stopWatching();
       }
 
       const availableModels = await availableModelsPromise;
       const settings = this.sessionController.getSettings();
       this.subscribeToAssociatedPermissionRequests(sessionId);
+      // Without imported history the answer is the rows the start reported
+      // so far, read below with nothing awaited before the response: a notice
+      // written later is an event after it, and a later hook row has no
+      // event of its own, so a client gets it with its next load.
+      const messageWindow = importedHistory
+        ? getClientSessionSnapshotWindow(
+            getConversationStateManager().getAllMessages(),
+            {},
+            (messageId) => getSessionService().hasPersistedMessage(messageId)
+          )
+        : { messages: startRows, hasOlderMessages: false };
+      this.watchAvailableModels(availableModels);
+      this.scheduleIdleOrgSettingsRefresh();
 
       const responseEmitStart = performance.now();
       let responseEmitOutcome = 'success';
@@ -3917,12 +7030,17 @@ export class JsonRpcStreamingExecRunner {
         this.protocolAdapter.emitResponse(request.id, {
           sessionId,
           hostId: this.sessionController.getSessionHostId(),
-          session: { messages: [], ...(title !== undefined && { title }) },
+          session: {
+            messages: messageWindow.messages.map(projectProgressUpdatesAsText),
+            ...(title !== undefined && { title }),
+          },
+          ...(messageWindow.hasOlderMessages && { hasOlderMessages: true }),
           settings: this.toProtocolSessionSettings(settings),
           availableModels,
           ...(request.params.mcpServers && {
             mcpServers: request.params.mcpServers,
           }),
+          enforcesQueueOwnership: true,
           ...callingMetadata,
         });
       } catch (error) {
@@ -3942,20 +7060,22 @@ export class JsonRpcStreamingExecRunner {
       // catalog and skills are built in that window instead of on its
       // critical path. A failure only costs the eager build; the turn then
       // builds read-through as before.
-      void prepareSessionTurnContext(sessionId).catch((error: unknown) => {
-        logWarn(
-          '[Daemon] JSON-RPC failed to prepare the session turn context',
-          {
-            sessionId,
-            cause: error,
-          }
-        );
-      });
+      if (!this.isUnattendedConfigSession())
+        void prepareSessionTurnContext(sessionId).catch((error: unknown) => {
+          logWarn(
+            '[Daemon] JSON-RPC failed to prepare the session turn context',
+            {
+              sessionId,
+              cause: error,
+            }
+          );
+        });
       void this.emitCurrentMcpStatus();
       this.replayToolsUnavailableNotices();
       resolveInit?.();
     } catch (error) {
-      initializeOutcome = 'error';
+      initializeOutcome =
+        error instanceof ModelRefusedError ? 'refused' : 'error';
       rejectInit?.(error);
       throw error;
     } finally {
@@ -3976,12 +7096,9 @@ export class JsonRpcStreamingExecRunner {
 
   private async handleLoadSession(request: LoadSessionRequest): Promise<void> {
     const loadStart = performance.now();
-    let loadOutcome = 'success';
+    let loadOutcome = 'error';
     try {
-      await this.loadSession(request);
-    } catch (error) {
-      loadOutcome = 'error';
-      throw error;
+      if (await this.loadSession(request)) loadOutcome = 'success';
     } finally {
       recordRuntimeLatency(Metric.CLI_JSONRPC_LOAD_SESSION_LATENCY, loadStart, {
         outcome: loadOutcome,
@@ -3989,12 +7106,16 @@ export class JsonRpcStreamingExecRunner {
     }
   }
 
-  private async loadSession(request: LoadSessionRequest): Promise<void> {
+  /** Resolves false when it refused the load in place of answering it. */
+  private async loadSession(request: LoadSessionRequest): Promise<boolean> {
+    if (request.params.sessionId !== this.sessionController.getSessionId()) {
+      this.configPullWait?.abort();
+      this.preTurnWait?.abort();
+    }
     logInfo('[Daemon] JSON-RPC handling load_session', {
       droidRequestId: request.id,
       sessionId: request.params.sessionId,
     });
-
     const {
       sessionId,
       mcpOAuthCallbackUri,
@@ -4006,18 +7127,18 @@ export class JsonRpcStreamingExecRunner {
       structuredOutputFormat,
     } = request.params;
 
-    // load_session carries no blockOnMcpLoad override, and MCP notice dedup
-    // state is per-session; clear both so a previously initialized session's
-    // gate opt-in or suppressed notice cannot leak into the loaded session.
-    this.blockOnMcpLoad = undefined;
-    this.lastMcpStatusNoticeKey = undefined;
+    // MCP notice dedup state is per-session; clear it so a previously
+    // initialized session's suppressed notice cannot leak into the loaded one.
     this.noticedToolsUnavailableServers.clear();
 
     // Serialize with any in-flight init for this session.
     const pendingInit = this.initializingSessions.get(sessionId);
     if (pendingInit) {
       try {
-        await pendingInit;
+        await OtelTracing.traceSessionLoadPhase(
+          SessionLoadPhase.InitializeWait,
+          () => pendingInit
+        );
       } catch (error) {
         logWarn(
           '[Daemon] JSON-RPC initialize_session failed before load_session; continuing',
@@ -4029,24 +7150,34 @@ export class JsonRpcStreamingExecRunner {
     // Update callback ownership (may change on reconnect from another surface).
     await getMcpService().setRemoteCallbackUri(mcpOAuthCallbackUri);
 
-    // Load session via controller (sets up settings sync, changes directory, loads mission state)
-    const loadedSession = await this.sessionController.loadSession({
+    if (this.sessionController.getSessionId() !== sessionId) {
+      getMissionMachineRemovalEnforcer().reset();
+    }
+    // Before the load, so the tool catalog it leads to is built for every
+    // client that has opened the session, this one included.
+    recordNonBlockingAskUserDeclaration(
       sessionId,
-      loadAllMessages: request.params.loadAllMessages,
-      sessionOriginHint: request.params.sessionOriginHint,
-      autoRejectPermissionRequests: autoRejectPermissionRequests ?? false,
-      ...(disableBuiltinSkills !== undefined ? { disableBuiltinSkills } : {}),
-      sessionSource: request.params.sessionSource,
-      sessionLocation: request.params.sessionLocation,
-      // The runner authoritatively knows whether the current session has a
-      // turn queued or in flight; a load for that session must never rewrite
-      // live conversation state from disk (AC-597).
-      hasActiveLiveTurn: () =>
-        this.isAgentLoopInProgress ||
-        this.isProcessing ||
-        this.interruptAgent !== null ||
-        this.messageQueue.length > 0,
-    });
+      request.params.clientCapabilities
+    );
+    // Load session via controller (sets up settings sync, changes directory, loads mission state)
+    const loadedSession = await this.hookConfigWatch
+      .hold(() =>
+        this.sessionController.loadSession({
+          sessionId,
+          loadAllMessages: request.params.loadAllMessages,
+          sessionOriginHint: request.params.sessionOriginHint,
+          autoRejectPermissionRequests: autoRejectPermissionRequests ?? false,
+          ...(disableBuiltinSkills !== undefined
+            ? { disableBuiltinSkills }
+            : {}),
+          sessionSource: request.params.sessionSource,
+          sessionLocation: request.params.sessionLocation,
+          hasActiveLiveTurn: () => this.hasActiveLiveTurn(),
+        })
+      )
+      .finally(() => {
+        void getMissionMachineRemovalEnforcer().reconcile();
+      });
 
     // Custom models are read from settings when this call starts, and
     // loadSession is what prepares settings for the session's cwd.
@@ -4078,7 +7209,9 @@ export class JsonRpcStreamingExecRunner {
       });
     }
 
-    await this.ensureToolsReadyUnlessOwnerLost();
+    await OtelTracing.traceSessionLoadPhase(SessionLoadPhase.ToolsReady, () =>
+      this.ensureToolsReadyUnlessOwnerLost()
+    );
     this.applyStructuredOutputFormat(structuredOutputFormat);
     this.applyProtocolToolSelection();
 
@@ -4092,64 +7225,171 @@ export class JsonRpcStreamingExecRunner {
     // Register SDK-provided MCP servers (mirrors ACP adapter pattern)
     if (request.params.mcpServers && request.params.mcpServers.length > 0) {
       const mcpService = getMcpService();
-      await mcpService.start();
+      await OtelTracing.traceSessionLoadPhase(
+        SessionLoadPhase.ClientMcpServers,
+        () => mcpService.start()
+      );
       const clientConfigs = mergeJsonRpcMcpConfigs(
         request.params.mcpServers,
         {}
       );
-      await mcpService.setMergedMcpConfigs(clientConfigs);
+      await OtelTracing.traceSessionLoadPhase(
+        SessionLoadPhase.ClientMcpServers,
+        () => mcpService.setMergedMcpConfigs(clientConfigs)
+      );
       await mcpService.stopWatching();
     }
 
-    const availableModels = await availableModelsPromise;
+    const availableModels = await OtelTracing.traceSessionLoadPhase(
+      SessionLoadPhase.AvailableModels,
+      () => availableModelsPromise
+    );
     // A mission orchestrator's restore record lives in the mission directory;
     // read it so the loaded settings report hasPendingStandardRestore correctly.
     await hasPendingStandardRestore({
       sessionId,
       sessionService: getSessionService(),
     });
-    // Read settings/cwd after loadSession and protocol overrides are applied.
+    this.subscribeToAssociatedPermissionRequests(sessionId);
+    await OtelTracing.traceSessionLoadPhase(
+      SessionLoadPhase.AskUserRestore,
+      () => this.restoreQueuedAskUserSets(sessionId, loadedSession.messages)
+    );
+    this.scheduleIdleOrgSettingsRefresh();
+
+    const turnId = request.params.agentTurnOutcomeTurnId;
+    const agentTurnOutcome = turnId
+      ? await OtelTracing.traceSessionLoadPhase(
+          SessionLoadPhase.TurnOutcome,
+          () => getSessionService().readAgentTurnOutcome({ sessionId, turnId })
+        )
+      : undefined;
+    const messageReactions = await OtelTracing.traceSessionLoadPhase(
+      SessionLoadPhase.MessageReactions,
+      () => getSessionService().getMessageReactions()
+    );
+    // The worker owns only its current conversation, request queue and settings.
+    // Do not mix a saved load result with the worker that replaced it.
+    const current = readSessionForReply(loadedSession);
+    if (!current) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.REQUEST_CANCELLED,
+        message:
+          'Another session became current before this load could finish.',
+      });
+      return false;
+    }
+    // Any service or process may have written the mission's state since the
+    // load read it, so the reply carries the state file as it is now. A
+    // mission with no state file keeps the load's snapshot.
+    const mission = current.missionSnapshot;
+    const saved =
+      mission &&
+      getMissionFileService(
+        current.decompMissionId ?? current.sessionId
+      ).readStateSync();
+    if (mission && saved) {
+      current.missionSnapshot = { ...mission, state: saved.state };
+    }
+    // Persisted subagent tool-use summaries so the Task renderer can show real
+    // counts after child sessions close or the parent session reloads, and a
+    // Task child's own record so a client attaching to it settles its status
+    // even when the child's completion was broadcast before the attach. Read
+    // before the resume below is queued: a ledger that cannot be read fails
+    // the load, and a resume queued by a failed load is never started.
+    const invocations = getLoadSessionInvocationSummaries(sessionId);
+    const queuesPendingToolResume =
+      this.hasResumablePendingTools() && !this.isResumePendingToolsActive();
+    if (queuesPendingToolResume) {
+      // Push onto the same queue user messages use so replay goes through one
+      // ordered state machine (avoids the prior fire-and-forget +
+      // isAgentLoopInProgress race).
+      this.messageQueue.push({
+        kind: 'resume_pending_tools',
+        requestAttribution: getClientRequestAttribution(),
+      });
+      // The snapshot reports this state, so the queue's resting commit is a
+      // real transition however the replay ends, including when it never
+      // starts. A live turn keeps its own state.
+      if (this.sessionController.getWorkingState() === DroidWorkingState.Idle) {
+        this.sessionController.setWorkingState(DroidWorkingState.ExecutingTool);
+      }
+    }
+
+    // The models key records the routed pick this reply carries, so a change
+    // after it is pushed.
+    this.watchAvailableModels(availableModels);
+    this.protocolAdapter.emitResponse(
+      request.id,
+      OtelTracing.traceSessionLoadPhase(SessionLoadPhase.Reply, () =>
+        this.loadSessionReply(request, {
+          loadedSession: current,
+          availableModels,
+          agentTurnOutcome,
+          messageReactions,
+          ...invocations,
+        })
+      )
+    );
+    // The result tells only its caller the session's working state, while
+    // the daemon lists what working-state reports told it.
+    this.protocolAdapter.reconcile();
+
+    logInfo('[Daemon] JSON-RPC session loaded', { sessionId });
+    this.registerSessionTurnHost(sessionId);
+    // Runs once the loaded session is current, so its children's activity is
+    // published for it, the loaded Idle's re-tell included. This worker is
+    // the only recoverer of its background children. Only a hosting daemon's
+    // registry proves a recorded child exited: a top-level stream exec embeds
+    // a daemon that restarts empty.
+    const recovery =
+      getBackgroundTaskCompletionInjector().recoverParentBackgroundChildren(
+        sessionId,
+        getParentDeliveryEligibleTaskInvocationIds,
+        { reconcileStale: getTuiDaemonAdapter().reachesHostingDaemon() }
+      );
+    this.backgroundChildRecoveries.add(recovery);
+    void recovery.finally(() => {
+      this.backgroundChildRecoveries.delete(recovery);
+    });
+    void this.emitCurrentMcpStatus();
+    this.replayToolsUnavailableNotices();
+
+    if (queuesPendingToolResume && !this.isProcessing) {
+      void this.processRequestQueue();
+    }
+    return true;
+  }
+
+  /** Reads the worker's live fields in the synchronous step that sends its reply. */
+  private loadSessionReply(
+    request: LoadSessionRequest,
+    awaited: Pick<LoadSessionResult, 'availableModels' | 'agentTurnOutcome'> &
+      ReturnType<typeof getLoadSessionInvocationSummaries> & {
+        loadedSession: LoadedSessionResult;
+        messageReactions: NonNullable<LoadSessionResult['messageReactions']>;
+      }
+  ): LoadSessionResult {
+    const { sessionId } = request.params;
+    const { availableModels, agentTurnOutcome, messageReactions } = awaited;
+    const { loadedSession, subagentInvocations, taskInvocation } = awaited;
     const settings = this.sessionController.getSettings();
     const currentCwd = getAgentWorkingDirectory();
-    this.subscribeToAssociatedPermissionRequests(sessionId);
-
-    // Get pending permissions and ask-user requests for page refresh restoration
     const pendingPermissions = this.protocolAdapter.getPendingPermissions();
     const pendingAskUserRequests =
       this.protocolAdapter.getPendingAskUserRequests();
     const pendingPickOptionsRequests =
       this.protocolAdapter.getPendingPickOptionsRequests();
-
-    // Get queued user messages for page refresh restoration
     const queuedMessages = this.messageQueue.flatMap((item) =>
       item.kind === 'message'
         ? [{ requestId: item.request.id, ...item.request.params }]
         : []
     );
 
-    // Pending elicitation state is rehydrated as Pending and resumed below.
-    // Cap the client-facing history to the most recent messages; the full
-    // agent context is already loaded into the ConversationStateManager, and
-    // shipping thousands of messages produces a relay frame too large to
-    // deliver (surfaces as a spurious "computer disconnected"). The client
-    // sends its render budget via messageLimit; omitted falls back to the
-    // worker default.
-    const messageWindow = getClientSessionMessageWindow(
-      loadedSession.messages,
-      request.params.messageLimit
-    );
+    // The oracle's rows for the session's Scripts still streaming.
+    const scriptOracles = getScriptOracle().snapshot(sessionId);
+    if (isWorkstreamDocCollabM2Enabled()) loadAttentionRequests(sessionId);
 
-    // Persisted subagent tool-use summaries so the Task renderer can show real
-    // counts after child sessions close or the parent session reloads.
-    const subagentInvocations =
-      getSubagentInvocationSummariesForParent(sessionId);
-
-    const agentTurnOutcome = request.params.agentTurnOutcomeTurnId
-      ? await getSessionService().readAgentTurnOutcome({
-          sessionId,
-          turnId: request.params.agentTurnOutcomeTurnId,
-        })
-      : undefined;
     const hasResumablePendingTools = this.hasResumablePendingTools();
     const reportedWorkingState = this.sessionController.getWorkingState();
     // An automation run whose Task children keep it running reports
@@ -4157,15 +7397,24 @@ export class JsonRpcStreamingExecRunner {
     // working-state notifications.
     const loadWorkingState =
       reportedWorkingState === DroidWorkingState.Idle &&
-      (hasResumablePendingTools ||
-        getSessionService().isDaemonIdleHeld(sessionId))
+      getSessionService().isDaemonIdleHeld(sessionId)
         ? DroidWorkingState.ExecutingTool
         : reportedWorkingState;
+    const workingState =
+      loadWorkingState === DroidWorkingState.Authenticating
+        ? DroidWorkingState.Thinking
+        : loadWorkingState;
+
+    const messageWindow = getClientSessionSnapshotWindow(
+      cloneLiveSessionMessages(getConversationStateManager().getAllMessages()),
+      request.params,
+      (messageId) => getSessionService().hasPersistedMessage(messageId)
+    );
 
     // Build result object
     const result: LoadSessionResult = {
       session: {
-        messages: messageWindow.messages,
+        messages: messageWindow.messages.map(projectProgressUpdatesAsText),
         title: loadedSession.title,
       },
       ...(request.params.agentTurnOutcomeTurnId && {
@@ -4186,21 +7435,31 @@ export class JsonRpcStreamingExecRunner {
       ...(pendingPickOptionsRequests.length > 0 && {
         pendingPickOptionsRequests,
       }),
+      ...(scriptOracles && { scriptOracles }),
       ...(queuedMessages.length > 0 && { queuedMessages }),
-      pendingMessageRequestIds: [...this.admittedTurnRequests.values()],
+      queuedMessagesSnapshot: this.getQueuedMessagesSnapshot(),
+      enforcesQueueOwnership: true,
+      ...(messageReactions.length > 0 && { messageReactions }),
+      pendingAttentionRequests: getAttentionRequests(sessionId),
+      // A client's own requests only: no client sent an event's hand-over.
+      pendingMessageRequestIds: [...this.admittedTurnRequests.values()].flatMap(
+        (admission) =>
+          admission.kind === 'message' ? [admission.request.id] : []
+      ),
+      // True while a turn owns the session: its agent loop runs, or a
+      // pending-tool replay is queued or running. Clients that predate
+      // pendingMessageRequestIds read it as "a missing queued message was
+      // drained into that turn", so an out-of-turn prompt or a manual
+      // compaction reports false. A resting Idle reports false too: the loop
+      // flag clears only after the turn's Idle commit, and the daemon-sdk
+      // controller reads this flag when the state is Idle.
       isAgentLoopInProgress:
-        this.isAgentLoopInProgress || hasResumablePendingTools,
-      workingState:
-        loadWorkingState === DroidWorkingState.Authenticating
-          ? DroidWorkingState.Thinking
-          : loadWorkingState,
-      activity:
-        loadWorkingState === DroidWorkingState.Authenticating
-          ? loadWorkingState
-          : undefined,
+        workingState !== DroidWorkingState.Idle &&
+        (this.isAgentLoopInProgress || hasResumablePendingTools),
+      workingState,
+      activity: reportedActivity(sessionId, loadWorkingState),
       backgroundWork: countOwedBackgroundWork(sessionId),
-      backgroundProcesses:
-        backgroundProcessTracker.getSessionSnapshot(sessionId),
+      backgroundProcesses: sessionBackgroundProcesses(sessionId),
       cwd: currentCwd,
       ...(loadedSession.callingSessionId && {
         callingSessionId: loadedSession.callingSessionId,
@@ -4213,6 +7472,9 @@ export class JsonRpcStreamingExecRunner {
       ...(loadedSession.lastCallTokenUsage && {
         lastCallTokenUsage: loadedSession.lastCallTokenUsage,
       }),
+      ...(loadedSession.contextUsageRatio !== undefined && {
+        contextUsageRatio: loadedSession.contextUsageRatio,
+      }),
       ...(loadedSession.decompSessionType && {
         decompSessionType: loadedSession.decompSessionType,
       }),
@@ -4220,33 +7482,9 @@ export class JsonRpcStreamingExecRunner {
         mission: loadedSession.missionSnapshot,
       }),
       ...(subagentInvocations.length > 0 && { subagentInvocations }),
+      ...(taskInvocation && { taskInvocation }),
     };
-
-    this.protocolAdapter.emitResponse(request.id, result);
-
-    logInfo('[Daemon] JSON-RPC session loaded', { sessionId });
-    this.registerSessionTurnHost(sessionId);
-    // Runs once the loaded session is current, so its children's activity is
-    // published for it. This worker is the only recoverer of its background
-    // children. Only a hosting daemon's registry proves a recorded child
-    // exited: a top-level stream exec embeds a daemon that restarts empty.
-    void getBackgroundTaskCompletionInjector().recoverParentBackgroundChildren(
-      sessionId,
-      getParentDeliveryEligibleTaskInvocationIds,
-      { reconcileStale: getTuiDaemonAdapter().reachesHostingDaemon() }
-    );
-    void this.emitCurrentMcpStatus();
-    this.replayToolsUnavailableNotices();
-
-    if (hasResumablePendingTools && !this.isResumePendingToolsActive()) {
-      // Push onto the same queue user messages use so replay goes through one
-      // ordered state machine (avoids the prior fire-and-forget +
-      // isAgentLoopInProgress race).
-      this.messageQueue.push({ kind: 'resume_pending_tools' });
-      if (!this.isProcessing) {
-        void this.processRequestQueue();
-      }
-    }
+    return result;
   }
 
   /**
@@ -4274,25 +7512,22 @@ export class JsonRpcStreamingExecRunner {
     ) {
       return;
     }
-    this.interruptAgent = null;
-    if (!this.pendingInterrupt) {
-      this.wasInterrupted = false;
-    }
+    this.markTurnStart();
     // Resume can be the first agent turn of a fresh worker process, so it
     // takes the same pre-turn org-policy join as processUserMessage. A
     // resumed pending-tools turn is not a user message, so it has no message
     // id to attribute the join or the gate to. The resume runs under the
     // session current once the join ends (a load_session can land mid-join),
     // so the sample is keyed when the step ends, as in prepareUserTurn.
-    await recordPreTurnStep(
-      PreTurnStep.OrgPolicyJoin,
-      () => getSessionService().joinOrgPolicyBeforeTurn(),
-      (outcome) => ({
+    await recordPreTurnStep({
+      step: PreTurnStep.OrgPolicyJoin,
+      run: () => this.joinOrgPolicyBeforeTurn(undefined),
+      labelsOf: (outcome) => ({
         sessionId: this.sessionController.getSessionId() ?? undefined,
         turnId: undefined,
         outcome,
-      })
-    );
+      }),
+    });
     if (this.workerLifecycle.isShuttingDown) {
       return;
     }
@@ -4300,7 +7535,15 @@ export class JsonRpcStreamingExecRunner {
     // the gate resolves the connector catalog under that same key and the
     // resumed loop's build joins it.
     const turnId = resolveResumedTurnId();
-    await this.awaitMcpReadinessBeforeAgentTurnIfEnabled(turnId);
+    let mcpStatusWarning: McpStatusWarning | undefined;
+    if (this.needsConfigPullBeforeTurn()) {
+      const readiness = await this.awaitFirstTurnReadiness(turnId);
+      if (!readiness.admitted) return;
+      ({ mcpStatusWarning } = readiness);
+    } else {
+      mcpStatusWarning =
+        await this.awaitMcpReadinessBeforeAgentTurnIfEnabled(turnId);
+    }
     if (!this.beginAgentLoop()) {
       return;
     }
@@ -4313,28 +7556,25 @@ export class JsonRpcStreamingExecRunner {
           getIdeClient: () => getAgentIdeClient() ?? undefined,
           getIdeState: () => getAgentIdeState() ?? this.ideState,
           turnId,
+          mcpStatusWarning,
         },
         {
-          onInterruptReady: (interruptFn) => {
-            this.interruptAgent = interruptFn;
-
-            // Apply pre-start interrupt latch.
-            if (this.workerLifecycle.isShuttingDown || this.pendingInterrupt) {
-              this.pendingInterrupt = false;
-              void interruptFn().catch((error) => {
-                logException(
-                  error,
-                  '[Daemon] JSON-RPC pending interrupt handler failed during resume'
-                );
-              });
-            }
-          },
+          onInterruptReady: (interruptFn) =>
+            this.registerInterruptHandler(interruptFn),
           drainAllQueuedUserMessages: () => this.drainQueuedMessages(),
           drainEndOfLoopQueuedUserMessage: () =>
             this.drainEndOfLoopQueuedMessage(),
-          getTurnCompletionReason: (defaultReason) =>
-            this.getTurnCompletionReason(defaultReason),
-          handOffSpecToClient: (payload) => this.handOffSpecToClient(payload),
+          onSubmittedMessageRefused: (refusal) =>
+            this.releaseRefusedMessage(refusal),
+          onTurnOpened: this.openRun,
+          getTurnCompletion: (defaultReason, turnExit) =>
+            this.getTurnCompletion(defaultReason, turnExit),
+          getProcessStop: () => this.getProcessStop(),
+          handOffSpecToClient: (payload, planningSessionId) =>
+            this.handOffSpecToClient(payload, planningSessionId),
+          onSpecHandoffSessionLoaded: () => this.applyProtocolToolSelection(),
+          commitRestingWorkingState: () =>
+            this.protocolAdapter.commitRestingWorkingState(),
         }
       );
     } catch (err) {
@@ -4358,131 +7598,105 @@ export class JsonRpcStreamingExecRunner {
     );
   }
 
-  private async executeUserPromptSubmitHooks(params: {
-    prompt: string;
-    hasImages: boolean;
-    messageId: string;
-  }): Promise<{ prompt: string; hookContext?: string; blocked: boolean }> {
-    const sessionService = getSessionService();
-    const sessionId = this.sessionController.getSessionId() ?? 'unknown';
-    const transcriptPath = sessionService.getSessionTranscriptPath() || '';
-    const hookResults = await executeHooksWithDisplay(
-      HookEventName.UserPromptSubmit,
-      {
-        session_id: sessionId,
-        transcript_path: transcriptPath,
-        cwd: getAgentWorkingDirectory(),
-        permission_mode: getPermissionModeString(
-          sessionService.getCurrentAutonomyMode()
-        ),
-        hook_event_name: HookEventName.UserPromptSubmit,
-        message_id: params.messageId,
-        prompt: params.prompt,
-        has_images: params.hasImages,
-      },
-      undefined,
-      { sessionId }
-    );
-
-    let prompt = params.prompt;
-    const hookContexts: string[] = [];
-    const getHookContext = () =>
-      hookContexts.length > 0 ? hookContexts.join('\n\n') : undefined;
-
-    for (const result of hookResults) {
-      if (isUserPromptSubmitBlock(result)) {
-        // The reason becomes the ERROR notification's message, which the
-        // daemon records as the failure detail of a hook-rejected automation
-        // run, so a hook that explains itself is quoted verbatim whatever its
-        // exit code; only the fallback text depends on it.
-        const reason =
-          (result.decision === 'block' ? result.reason : undefined) ||
-          result.stderr ||
-          result.stopReason ||
-          result.systemMessage ||
-          (result.exitCode === 3
-            ? 'User prompt submission aborted by hook'
-            : 'User prompt submission blocked by hook');
-        // Idle follows in the caller, once the rejection is a durable turn
-        // outcome.
-        this.sessionController.setWorkingState(
-          DroidWorkingState.StreamingAssistantMessage
-        );
-        agentEventBus.emit(AgentEvent.AgentError, {
-          error: new Error(reason),
-          sessionId,
-        });
-        return { prompt, hookContext: getHookContext(), blocked: true };
-      }
-
-      const updatedPrompt = result.hookSpecificOutput?.updatedInput?.prompt;
-      if (typeof updatedPrompt === 'string') {
-        prompt = updatedPrompt;
-      }
-
-      const additionalContext = getHookAdditionalContext(result);
-      if (additionalContext) {
-        hookContexts.push(additionalContext);
-      }
-    }
-
-    return { prompt, hookContext: getHookContext(), blocked: false };
-  }
-
   private async processUserMessage(
     request: AcceptedAddUserMessageRequest,
+    turnSessionId: string | null,
     factoryTraceParentContext?: Context
   ): Promise<void> {
     logInfo('[Daemon] JSON-RPC processing user message');
     this.ensureSessionInitialized();
 
-    const resolved = await this.resolveDeferredUserMessageParams(
-      request.params,
-      request.id
-    );
     try {
+      // Slash prompts read skill/custom-command contents during resolution,
+      // before prepareUserTurn. Join Pull before taking that snapshot. An
+      // unattended session joins its startup Pull before any turn, an
+      // automation's event's included; what an event skips is only the join
+      // a prompt that opens with an unregistered command waits for, since it
+      // resolves no command.
+      const kind = this.activeQueuedItem(request.params.messageId)?.kind;
+      const unattendedJoin =
+        !request.params.skipAgentLoop && this.needsConfigPullBeforeTurn();
+      const refreshCommands =
+        !unattendedJoin &&
+        (await this.needsConfigPullForCommand(request.params, kind));
+      if (refreshCommands)
+        logInfo(
+          '[Daemon] Prompt opens with an unknown command; joining configuration Pull',
+          { sessionId: this.sessionController.getSessionId() ?? undefined }
+        );
+      const firstTurnReadiness =
+        unattendedJoin || refreshCommands
+          ? await this.awaitFirstTurnReadiness(
+              request.params.messageId,
+              lateToolCatalogTurnId(
+                request.params.messageId,
+                request.lateToolCatalogWake
+              ),
+              [request],
+              { refreshCommands }
+            )
+          : undefined;
+      if (firstTurnReadiness?.admitted === false) return;
+      const resolved = await this.resolveDeferredUserMessageParams(
+        request,
+        kind
+      );
       if (this.workerLifecycle.isShuttingDown) {
         return;
       }
       if (!resolved) {
-        const sessionId = this.sessionController.getSessionId();
-        if (sessionId) {
+        // Resolution already handed the prompt back and ended its admission,
+        // so a reload does not report it pending. The error outcome below ends
+        // its turn: as after a hook veto, a resend under the same stable id is
+        // answered as that finished turn and not run.
+        if (turnSessionId) {
           await emitAgentTurnCompletedNotification({
-            sessionId,
+            sessionId: turnSessionId,
             reason: AgentTurnCompletionReason.Error,
             turnId: request.params.messageId,
+            callbacks: {
+              onTurnOutcome: (outcome) =>
+                this.settleAdmissions([request], outcome),
+            },
           });
         }
         return;
       }
-      await this.runResolvedUserMessage(
-        request,
-        resolved,
-        factoryTraceParentContext
-      );
+      await this.runResolvedUserMessage(request, resolved, {
+        turnSessionId,
+        factoryTraceParentContext,
+        firstTurnReadiness,
+      });
     } finally {
       this.discardPendingNotices();
     }
   }
 
   /**
-   * The pre-turn window: the org-policy join, a mission agent taking up its
-   * mission's model settings, the prompt-submit hooks, and attachment
-   * preparation, each recorded when it ends. load_session is
-   * dispatched outside the user-message queue, so the current session can
-   * move while these await: each record names the session current when its
-   * step ended, and the files and the turn name the session read after image
-   * preparation and before file processing. A load landing during
-   * processFileAttachments therefore leaves the attachments record naming
-   * the newer session while the files and the turn keep the one read.
-   * Returns undefined when the turn must not start; the steps that ran by
-   * then are already recorded.
+   * The pre-turn window: the org-policy join, the check that the session
+   * would save the prompt for the active organization, a mission agent
+   * taking up its mission's model settings, the prompt-submit hooks, and
+   * attachment preparation, each step but the check recorded when it ends.
+   * load_session is dispatched outside the user-message queue, so the
+   * current session can move while these await: each record names the
+   * session current when its step ended, and the files and the turn name
+   * the session read after image preparation and before file processing. A
+   * load landing during processFileAttachments therefore leaves the
+   * attachments record naming the newer session while the files and the
+   * turn keep the one read. The prompt-submit hooks see `request` as sent,
+   * and a veto, or a stop that reaches the hooks before one blocks, ends the
+   * turn in `turnSessionId`, the session it started in. A veto hands back
+   * `request` as sent, so a command comes back as typed rather than as its
+   * expansion in `params`, and a stop does with it what
+   * {@link stoppedPromptDisposition} says. Returns undefined when the turn
+   * must not start; the steps that ran by then are already recorded.
    */
   private async prepareUserTurn(
-    activeRequest: AcceptedAddUserMessageRequest
+    request: AcceptedAddUserMessageRequest,
+    params: AcceptedAddUserMessageRequest['params'],
+    turnSessionId: string | null
   ): Promise<PreparedUserTurn | undefined> {
-    const { messageId, text, content, images, imagePaths, files } =
-      activeRequest.params;
+    const { messageId, text, content, images, imagePaths, files } = params;
     const keysNow = () => ({
       sessionId: this.sessionController.getSessionId() ?? undefined,
       turnId: messageId,
@@ -4495,11 +7709,11 @@ export class JsonRpcStreamingExecRunner {
     // hook config and receives the pre-clamp permission mode. Bounded like
     // the renderlessExecRunner join; skipAgentLoop persistence stays
     // join-free.
-    await recordPreTurnStep(
-      PreTurnStep.OrgPolicyJoin,
-      () => getSessionService().joinOrgPolicyBeforeTurn(),
-      (outcome) => ({ ...keysNow(), outcome })
-    );
+    await recordPreTurnStep({
+      step: PreTurnStep.OrgPolicyJoin,
+      run: () => this.joinOrgPolicyBeforeTurn(messageId),
+      labelsOf: (outcome) => ({ ...keysNow(), outcome }),
+    });
     if (this.workerLifecycle.isShuttingDown) {
       return undefined;
     }
@@ -4509,63 +7723,166 @@ export class JsonRpcStreamingExecRunner {
       getSessionService().getCurrentSessionTags()
     );
     if (missionIdentity?.kind === MissionV2SessionKind.Agent) {
-      await recordPreTurnStep(
-        PreTurnStep.MissionAgentSettings,
-        () => this.adoptMissionAgentModelSettings(missionIdentity),
-        (outcome) => ({ ...keysNow(), outcome })
-      );
+      await recordPreTurnStep({
+        step: PreTurnStep.MissionAgentSettings,
+        run: () => this.adoptMissionAgentModelSettings(missionIdentity),
+        labelsOf: (outcome) => ({ ...keysNow(), outcome }),
+      });
       if (this.workerLifecycle.isShuttingDown) {
         return undefined;
       }
     }
-    const promptHookResult = await recordPreTurnStep(
-      PreTurnStep.PromptSubmitHooks,
-      () =>
-        this.executeUserPromptSubmitHooks({
-          prompt: text,
-          hasImages:
-            (content?.some(
-              (block) => block.type === MessageContentBlockType.Image
-            ) ??
-              false) ||
-            (images?.length ?? 0) > 0 ||
-            (imagePaths?.length ?? 0) > 0,
-          messageId,
-        }),
-      keysNow
-    );
-    if (promptHookResult.blocked) {
-      if (!this.workerLifecycle.isShuttingDown) {
-        agentEventBus.emit(AgentEvent.ProjectNotification, {
-          notification: {
-            type: SessionNotificationType.QUEUED_MESSAGES_DISCARDED,
-            text,
-            requestId: activeRequest.id,
+    // The joins awaited, and a load may have replaced the session meanwhile.
+    // A bound item that lost its session is admitted nowhere: the hooks
+    // would read its text, and spend the stop a SessionStart hook left
+    // pending, in a session it was never meant for.
+    const item = this.activeQueuedItem(messageId);
+    if (item && this.hasLeftOwnSession(item, turnSessionId)) {
+      this.withdrawUnreadItem(item);
+      return undefined;
+    }
+    const hookSessionId = this.sessionController.getSessionId() ?? 'unknown';
+    // A queued AskUser record answers a tool call, so nothing admits it: no
+    // hook decides on it, and its own save decides its organization.
+    // Admission follows the join: whether an additional organization may
+    // write depends on Cloud Sync, which hydrated policy can turn off.
+    const decision = this.activeAskUserRecord(messageId)
+      ? undefined
+      : await this.admitPrompt(
+          {
+            sessionId: hookSessionId,
+            prompt: request.params.text,
+            hasImages:
+              (content?.some(
+                (block) => block.type === MessageContentBlockType.Image
+              ) ??
+                false) ||
+              (images?.length ?? 0) > 0 ||
+              (imagePaths?.length ?? 0) > 0,
+            messageId,
+            role: params.role,
+            visibility: params.visibility,
+            userMessageSource: params.userMessageSource,
           },
-        });
-        // A load_session can clear the current id across its own awaits, so a
-        // veto landing then has no session to complete a turn for.
-        const sessionId = this.sessionController.getSessionId();
-        if (sessionId) {
-          await emitAgentTurnCompletedNotification({
-            sessionId,
+          { requestId: request.id, turnSessionId }
+        );
+    if (decision?.kind === 'stopped' && item && boundTo(item) !== undefined) {
+      this.withdrawUnreadItem(item);
+      return undefined;
+    }
+    if (decision && decision.kind !== 'admitted') {
+      // Streaming, a veto's error, then Idle only after the durable completion.
+      this.sessionController.setWorkingState(
+        DroidWorkingState.StreamingAssistantMessage
+      );
+      // What the sender gets back, and how the turn completes: decided here,
+      // applied in the one stretch below.
+      let handBack: { reason?: string } | undefined;
+      let completion: () => TurnCompletion;
+      switch (decision.kind) {
+        case 'blocked':
+          agentEventBus.emit(AgentEvent.AgentError, {
+            error: new HookStopError(decision.reason, decision.noticeAppended),
+            sessionId: hookSessionId,
+          });
+          handBack = { reason: decision.reason };
+          completion = () => ({
             reason: AgentTurnCompletionReason.PromptRejected,
+          });
+          break;
+        case 'stopped': {
+          const disposition = stoppedPromptDisposition(request.params);
+          if (
+            disposition === StoppedPromptDisposition.Persist &&
+            !this.workerLifecycle.isShuttingDown &&
+            answersClient(this.activeQueuedItem(messageId))
+          ) {
+            await this.persistWithoutTurn(
+              request,
+              undefined,
+              turnSessionId ?? undefined
+            );
+          }
+          handBack =
+            disposition === StoppedPromptDisposition.HandBack ? {} : undefined;
+          completion = () =>
+            this.resolveTurnCompletion(AgentTurnCompletionReason.Cancelled);
+          break;
+        }
+        case 'refused':
+          // Shown unstored, as a turn shows a refused save: the session may
+          // not take the notice either.
+          showUnstoredSystemNotice(
+            (action) => getConversationStateManager().updateAction(action),
+            decision.refusal.message
+          );
+          agentEventBus.emit(AgentEvent.AgentError, {
+            error: decision.refusal,
+            sessionId: decision.turnSession.sessionId,
+            userMessage: decision.refusal.message,
+          });
+          completion = () => ({
+            reason: AgentTurnCompletionReason.PromptRejected,
+          });
+          break;
+        default:
+          return assertNever(decision);
+      }
+      // Nothing awaits between this lifecycle read and the hand-back and
+      // completion it guards, so no shutdown lands between them.
+      if (!this.workerLifecycle.isShuttingDown) {
+        if (decision.kind === 'refused') {
+          // Released as a turn releases a message whose save it refused,
+          // a completion delivery under its id included.
+          this.releaseRefusedMessage(decision.refusal);
+        } else if (answersClient(this.activeQueuedItem(messageId))) {
+          this.stopPublishListeners(request.id);
+          if (handBack) {
+            this.handBackQueuedMessage(
+              request.id,
+              request.params.text,
+              handBack.reason
+            );
+          }
+          this.releaseAdmittedTurn(messageId, request.admission);
+        }
+        if (turnSessionId) {
+          await emitAgentTurnCompletedNotification({
+            sessionId: turnSessionId,
+            ...completion(),
             turnId: messageId,
+            // A refusal stores no outcome, so a resend runs once the
+            // session can take it.
+            refusals:
+              decision.kind === 'refused' ? [decision.refusal] : undefined,
+            callbacks: {
+              onTurnOutcome: (outcome) =>
+                this.settleAdmissions([request], outcome),
+            },
           });
         }
       }
       // Same ordering as a turn's finally in sharedAgentRunner: Idle only
       // after the durable completion, so no reader pairs an idle child with
       // a rejection it has not seen yet.
-      this.sessionController.setWorkingState(DroidWorkingState.Idle);
+      this.commitRestingWorkingState();
+      if (decision.kind === 'refused') {
+        // The prompt's turn, for the delegated finish: it reads the stops
+        // since, and finishes as after a turn that failed.
+        this.markTurnStart();
+        await this.finishDelegatedTurnIfOwed(
+          decision.turnSession,
+          decision.refusal
+        );
+      }
       return undefined;
     }
     if (this.workerLifecycle.isShuttingDown) {
       return undefined;
     }
-    return await recordPreTurnStep(
-      PreTurnStep.Attachments,
-      async () => {
+    return await recordPreTurnStep({
+      step: PreTurnStep.Attachments,
+      run: async () => {
         const compressedImages = content
           ? []
           : await this.getImagesForLLM({ images, imagePaths });
@@ -4577,8 +7894,11 @@ export class JsonRpcStreamingExecRunner {
         const sessionId = this.sessionController.getSessionId()!;
         return {
           sessionId,
-          prompt: promptHookResult.prompt,
-          hookContext: promptHookResult.hookContext,
+          generation: getSessionService().getCurrentSessionGeneration(),
+          prompt: text,
+          content,
+          mentions: params.mentions,
+          hookContext: decision?.hookContext,
           compressedImages,
           processedFiles: await this.sessionController.processFileAttachments(
             sessionId,
@@ -4586,20 +7906,593 @@ export class JsonRpcStreamingExecRunner {
           ),
         };
       },
-      keysNow
+      labelsOf: keysNow,
+    }).catch((error: unknown) => {
+      // The client has shown this prompt streaming since it sent it, but only
+      // a change of working state goes out, and no turn has changed the state.
+      // Reporting the turn started lets the failure path's resting commit,
+      // after the turn's completion, end it. Only a client's own message
+      // streams on the client, a worker shutting down starts no turn, and a
+      // state change goes out under the current session, which a load may
+      // have replaced.
+      if (
+        turnSessionId &&
+        this.sessionController.getSessionId() === turnSessionId &&
+        !this.workerLifecycle.isShuttingDown &&
+        answersClient(this.activeQueuedItem(messageId))
+      ) {
+        this.sessionController.setWorkingState(
+          DroidWorkingState.StreamingAssistantMessage
+        );
+      }
+      throw error;
+    });
+  }
+
+  /**
+   * Admits a prompt as the work a stop interrupts: first whether its
+   * session's organization refuses it ({@link organizationRefusal}), then its
+   * prompt-submit hooks. A stop that reaches the check outranks its refusal,
+   * as one that reaches the hooks first stops them. A stop that finds no
+   * handler only latches, and the latch is read once the loop starts, after
+   * the hooks answer: a hook still deciding would outlive the stop and its
+   * late verdict would apply. No loop follows a stopped admission, so the
+   * stop interrupts Scripts as one at idle does, those of the prompt's own
+   * session: a load while the hooks decide replaces the current session but
+   * not the one that was stopped.
+   */
+  private async admitPrompt(
+    options: Omit<
+      Parameters<typeof runUserPromptSubmitHooks>[0],
+      'abortSignal'
+    >,
+    owner: {
+      requestId: AcceptedAddUserMessageRequest['id'];
+      turnSessionId: string | null;
+    }
+  ): Promise<PromptAdmission> {
+    const admission = new AbortController();
+    const stop = async (): Promise<void> => admission.abort();
+    // A stop latched earlier in preparation stops the prompt before its
+    // check, and its hooks before they spawn.
+    this.registerInterruptHandler(stop);
+    try {
+      const refused = admission.signal.aborted
+        ? undefined
+        : await this.organizationRefusal({
+            messageId: options.messageId,
+            role: options.role,
+            ...owner,
+          });
+      if (refused && !admission.signal.aborted) {
+        return { kind: 'refused', ...refused };
+      }
+      return await runUserPromptSubmitHooks({
+        ...options,
+        abortSignal: admission.signal,
+      });
+    } finally {
+      if (this.interruptAgent === stop) this.interruptAgent = null;
+      // A stop latches its cause before it calls this handler, a queue
+      // item's and a one-shot exec's main turn's alike. The main turn's
+      // lands before any Script of its session runs.
+      if (admission.signal.aborted && this.interruptReason !== undefined) {
+        await this.interruptIdleSessionScripts(
+          options.sessionId,
+          this.interruptReason
+        );
+      }
+    }
+  }
+
+  /**
+   * The session ambient mode holds a message in, when it holds one: a
+   * message a person typed in a multiplayer app conversation that the
+   * decision model judged is not for Droid, an agent's message an
+   * orchestrator can read on its next turn, or a top-level session's agent's
+   * turn-failure notice, whose watch note wakes it. Each is stored without a
+   * turn.
+   * Messages steered into a running turn never get here, and neither do ones
+   * admission could refuse, since a held message skips it.
+   */
+  private async getAmbientHoldSession(
+    request: AcceptedAddUserMessageRequest
+  ): Promise<TurnSession | undefined> {
+    if (this.activeAskUserRecord(request.params.messageId)) return undefined;
+    if (mayRefusePrompt()) return undefined;
+    const sessionService = getSessionService();
+    const sessionTags = sessionService.getCurrentSessionTags();
+    if (hasBtwForkSessionTag(sessionTags)) {
+      return undefined;
+    }
+    const sessionId = this.sessionController.getSessionId();
+    if (!sessionId) return undefined;
+    // Captured before the decision call: load_session runs outside the queue
+    // and can switch sessions while the hold awaits.
+    const holdSession: TurnSession = {
+      sessionId,
+      generation: sessionService.getCurrentSessionGeneration(),
+    };
+    const identity = sessionService.getMissionV2Identity();
+    if (isHeldTopLevelAgentNotice(request.params, identity?.kind)) {
+      // Unwatched, nothing else wakes the top-level session for the failure.
+      const watched =
+        identity !== undefined &&
+        (await isWatchedByTopLevelSession({
+          topLevelSessionId: identity.missionId,
+          sessionId: request.params.sender.sessionId,
+        }));
+      return watched && !this.workerLifecycle.isShuttingDown
+        ? holdSession
+        : undefined;
+    }
+    const config = readAppAmbientConfig();
+    if (!config) return undefined;
+    if (isWorkstreamWakeCandidate(request.params)) {
+      const gate = this.getWorkstreamWakeGate(sessionId);
+      const mode = gate?.mode ?? AmbientMode.Off;
+      if (!gate || mode === AmbientMode.Off) return undefined;
+      const verdict = gate.admit({
+        messageId: request.params.messageId,
+        senderSessionId: request.params.sender.sessionId,
+        text: request.params.text,
+        agentTurnFailed: isAgentTurnFailedNotice(request.params),
+      });
+      // A shadow decision is only recorded, so the message does not wait for it.
+      if (mode === AmbientMode.Shadow) return undefined;
+      return (await verdict) === AmbientVerdict.Silent &&
+        !this.workerLifecycle.isShuttingDown
+        ? holdSession
+        : undefined;
+    }
+    const missionKind = sessionService.getMissionV2Identity()?.kind;
+    const { hold } = await evaluateAppAmbientGate({
+      message: request.params,
+      history: getConversationStateManager().getAllMessages(),
+      sessionId,
+      sessionKind:
+        missionKind === MissionV2SessionKind.Orchestrator
+          ? AppAmbientSessionKind.Orchestrator
+          : missionKind === MissionV2SessionKind.Agent
+            ? AppAmbientSessionKind.Agent
+            : AppAmbientSessionKind.Session,
+      droidBusy: false,
+      config,
+      sessionTags,
+      callModel: createAppAmbientModelCall(sessionId),
+    });
+    return hold && !this.workerLifecycle.isShuttingDown
+      ? holdSession
+      : undefined;
+  }
+
+  /**
+   * The wake gate for the orchestrator session `sessionId`, when it is the
+   * current one; undefined otherwise. Created whatever the config says, so
+   * messages deferred before the config went off or missing still wake the
+   * orchestrator.
+   */
+  private getWorkstreamWakeGate(
+    sessionId: string
+  ): WorkstreamWakeGate | undefined {
+    const sessionService = getSessionService();
+    const identity = sessionService.getMissionV2Identity();
+    const isOrchestrator =
+      identity?.kind === MissionV2SessionKind.Orchestrator &&
+      this.sessionController.getSessionId() === sessionId;
+    if (this.workstreamWake?.sessionId === sessionId && isOrchestrator) {
+      return this.workstreamWake.gate;
+    }
+    this.workstreamWake?.gate.dispose();
+    this.workstreamWake = undefined;
+    if (!isOrchestrator || !identity) return undefined;
+    const gate = createWorkstreamWakeGate({
+      sessionId,
+      identity,
+      readHistory: () => getConversationStateManager().getAllMessages(),
+      onDeadline: (oldestMessageId) =>
+        this.wakeForDeferredAgentMessages(sessionId, oldestMessageId),
+    });
+    this.workstreamWake = { sessionId, gate };
+    return gate;
+  }
+
+  /**
+   * Starts the orchestrator's turn for agent messages deferred past their
+   * deadline. A running turn or queue drain ends first; it may already have
+   * read them, which the gate checks again then.
+   */
+  private wakeForDeferredAgentMessages(
+    sessionId: string,
+    oldestMessageId: string
+  ): void {
+    const current = this.workstreamWake;
+    if (
+      current?.sessionId !== sessionId ||
+      this.sessionController.getSessionId() !== sessionId ||
+      this.workerLifecycle.isShuttingDown
+    ) {
+      return;
+    }
+    const busy =
+      this.activeTurnSettledPromise ??
+      (this.isProcessing ? this.requestQueueSettledPromise : undefined);
+    if (busy) {
+      void busy.then(() => {
+        if (this.workstreamWake === current) current.gate.checkDeadline();
+      });
+      return;
+    }
+    this.admitBackgroundCompletionTurn(sessionId, {
+      requestAttribution: undefined,
+      messageId: getWorkstreamWakeDeadlineMessageId(oldestMessageId),
+      text: wrapInSystemReminder(WORKSTREAM_DEADLINE_REMINDER_TEXT),
+      role: MessageRole.User,
+      visibility: MessageVisibility.LLMOnly,
+    }).promise.catch((error: unknown) => {
+      logWarn('[Daemon] Workstream wake deadline turn failed', {
+        sessionId,
+        cause: error,
+      });
+    });
+  }
+
+  /** Whether a load has replaced, or is replacing, `session`. */
+  private isTurnSessionGone({ sessionId, generation }: TurnSession): boolean {
+    return getSessionService().isSessionGone({ sessionId, generation });
+  }
+
+  /**
+   * Stores a message ambient mode held as its turn would have, images and
+   * files included, so later turns (and Send's) read them, then its notice.
+   * Held messages are never slash commands, so there is no prompt to resolve.
+   */
+  private async holdForAmbientMode(
+    request: AcceptedAddUserMessageRequest,
+    publishSystemMessages: ResolvedUserMessage['publishSystemMessages'],
+    holdSession: TurnSession
+  ): Promise<void> {
+    // A held message starts no turn, so it misses the flags refresh before
+    // one; without this, a session that only gets held messages would keep
+    // the ambient config it had at its last turn.
+    void fetchFeatureFlags().catch((error: unknown) => {
+      logWarn('[Daemon] Failed to refresh feature flags for a held message', {
+        cause: error,
+      });
+    });
+    // A session loaded during the decision or the attachment step would take
+    // the message and its notice, so it goes back to the client unsent.
+    if (this.isTurnSessionGone(holdSession)) {
+      this.handBackAdmittedRequest(request);
+      return;
+    }
+    const { text, content, images, imagePaths, files } = request.params;
+    let attachments: Awaited<ReturnType<typeof this.prepareQueuedAttachments>>;
+    try {
+      attachments = await this.prepareQueuedAttachments({
+        images,
+        imagePaths,
+        files,
+      });
+    } catch (error) {
+      // Only a person's or an agent's message is held: neither gate passes a
+      // completion or an AskUser record.
+      this.handBackUnpreparedMessage(request, error);
+      return;
+    }
+    if (this.isTurnSessionGone(holdSession)) {
+      this.handBackAdmittedRequest(request);
+      return;
+    }
+    const storedContent =
+      attachments.images.length > 0 || attachments.files?.length
+        ? buildUserMessageContentWithAttachedImageReminder({
+            text,
+            content,
+            images: attachments.images,
+            files: attachments.files,
+            sessionTags: getSessionService().getCurrentSessionTags(),
+          })
+        : undefined;
+    const stored = await this.persistStateOnlyMessage(
+      request,
+      publishSystemMessages,
+      storedContent
     );
+    // A held prompt is never published as a UserMessage, so it mirrors once
+    // stored instead.
+    const event = stored && toRemoteDelegationUserMessageEvent(request.params);
+    if (event) mirrorStoredPrompt(holdSession.sessionId, event);
+    // A deferred agent message reads to the orchestrator like a steered one,
+    // so only a person's held message gets the notice and the reminder.
+    if (request.params.sender === undefined) {
+      await this.persistAmbientHeldNotice(request.params.messageId);
+    } else if (
+      stored &&
+      request.params.sender.kind !== WORK_UPDATE_SENDER_KIND &&
+      this.workstreamWake?.sessionId === holdSession.sessionId
+    ) {
+      this.workstreamWake.gate.recordDeferred({
+        messageId: request.params.messageId,
+        senderSessionId: request.params.sender.sessionId,
+        text: request.params.text,
+      });
+      // The armed deadline reads as awaiting background work.
+      this.protocolAdapter.reconcile();
+    }
+  }
+
+  /**
+   * The marker clients read to mark a held message, and the reminder that
+   * tells Droid the message was not for it, so a later turn does not answer
+   * it unasked. The marker is left out only when the org's app surface turns
+   * notices off, so no client of any version shows it then. The reminder
+   * always is. A config that went missing since the hold reads as the
+   * schema's defaults.
+   */
+  private async persistAmbientHeldNotice(messageId: string): Promise<void> {
+    if (!getSessionService().hasPersistedMessage(messageId)) return;
+    const config =
+      readAppAmbientConfig() ??
+      DYNAMIC_CONFIG_SCHEMAS[MULTIPLAYER_AMBIENT_MODE].parse({});
+    if (config.surfaces[AmbientSurface.App].showNotices) {
+      persistSystem(
+        (action) => getConversationStateManager().updateAction(action),
+        AMBIENT_HELD_NOTICE_TEXT,
+        MessageVisibility.UserOnly,
+        { messageId: getAmbientHeldNoticeId(messageId) }
+      );
+    }
+    await persistLlmOnlyReminder(
+      (action) => getConversationStateManager().updateAction(action),
+      wrapInSystemReminder(AMBIENT_HELD_REMINDER_TEXT),
+      {
+        sessionId: this.sessionController.getSessionId() ?? undefined,
+        harnessReminder: HarnessReminder.AmbientHeld,
+      }
+    );
+  }
+
+  /**
+   * Persists a message without running the agent, into the transcript and the
+   * in-memory history the next turn reads. Returns whether this call added it
+   * to that history. It does not for a row its session already stores, which
+   * a retry of a held prompt names: the row stays as stored and the history
+   * gains no second copy. Nor does it for a queued AskUser record its session
+   * cannot take, which is not written, or when a session switched in while
+   * the append ran, which keeps its own history. The message carries the
+   * request id, which is how a client learns its queued copy was consumed. A
+   * Ledger orchestrator's progress reminder follows a message it owes one
+   * for, as it would in a turn, so the next turn sees the two together.
+   */
+  private async persistWithoutTurn(
+    {
+      id: requestId,
+      params: {
+        messageId,
+        text,
+        content,
+        role = MessageRole.User,
+        visibility = MessageVisibility.Both,
+        userMessageSource,
+        sender,
+        author,
+        mentions,
+        docCommentThread,
+        replyTo,
+      },
+    }: AcceptedAddUserMessageRequest,
+    /** Overrides the content built from `text`/`content`, e.g. with attachments. */
+    storedContent?: ContentBlock[],
+    /** The session the message was taken in, when a load may have replaced it since. */
+    owner?: string
+  ): Promise<boolean> {
+    const askUserRecord = this.activeAskUserRecord(messageId);
+    if (askUserRecord && !this.isAskUserRecordWritable(askUserRecord)) {
+      return false;
+    }
+    const sessionId = owner ?? this.sessionController.getSessionId();
+    if (
+      getSessionService().hasPersistedMessage(messageId, sessionId ?? undefined)
+    ) {
+      return false;
+    }
+    const messageContent = storedContent ??
+      content ?? [{ type: MessageContentBlockType.Text, text } as const];
+    const message: FactoryDroidMessage = {
+      id: messageId,
+      role,
+      content: messageContent,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      visibility,
+      ...(userMessageSource ? { userMessageSource } : {}),
+      ...(sender ? { sender } : {}),
+      ...(author ? { author } : {}),
+      ...(mentions ? { mentions } : {}),
+      ...(docCommentThread ? { docCommentThread } : {}),
+      ...(replyTo ? { replyTo } : {}),
+    };
+    if (askUserRecord && this.refuseOversizedQueuedAskUserRecord(message)) {
+      return false;
+    }
+    if (owner === undefined) {
+      await getSessionService().appendMessage(message, { requestId });
+    } else {
+      const sessionPath = getSessionService().getSessionTranscriptPath(owner);
+      if (sessionPath === null) {
+        logWarn('[Daemon] Dropped a message: its session has no transcript', {
+          sessionId: owner,
+        });
+        return false;
+      }
+      await getSessionService().appendMessageToSession(message, {
+        sessionId: owner,
+        sessionPath,
+        id: messageId,
+        meta: { requestId },
+      });
+    }
+    if (this.sessionController.getSessionId() !== sessionId) return false;
+    getConversationStateManager().updateAction({
+      type: 'ADD_USER_MESSAGE',
+      content: messageContent,
+      id: messageId,
+      role,
+      visibility,
+      ...(sender ? { sender } : {}),
+      ...(author ? { author } : {}),
+      ...(mentions ? { mentions } : {}),
+      ...(docCommentThread ? { docCommentThread } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(userMessageSource ? { userMessageSource } : {}),
+    });
+    for (const reminder of getMessageReminders(
+      getSessionService().getCurrentSessionTags(),
+      message,
+      { workstreamTasks: () => getSessionService().getWorkstreamTasks() }
+    )) {
+      if (
+        !(await persistLlmOnlyReminder(
+          (action) => getConversationStateManager().updateAction(action),
+          reminder.text,
+          {
+            sessionId: sessionId ?? undefined,
+            harnessReminder: reminder.harnessReminder,
+          }
+        ))
+      ) {
+        break;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Stores a message that runs no turn. No turn outcome will settle its
+   * admission, so storing it does: a reload stops reporting it pending, and a
+   * resend of its stable id confirms the stored row instead of running a
+   * state-only command again. A held row is not appended again. A message its
+   * session did not take publishes nothing and only ends its admission.
+   * Returns whether this call stored it.
+   */
+  private async persistStateOnlyMessage(
+    request: AcceptedAddUserMessageRequest,
+    publishSystemMessages: ResolvedUserMessage['publishSystemMessages'],
+    storedContent?: ContentBlock[]
+  ): Promise<boolean> {
+    const sessionId = this.sessionController.getSessionId();
+    const alreadyStored = getSessionService().hasPersistedMessage(
+      request.params.messageId
+    );
+    const stored =
+      !alreadyStored && (await this.persistWithoutTurn(request, storedContent));
+    const persisted = alreadyStored || stored;
+    if (persisted) publishSystemMessages?.();
+    if (persisted && sessionId) {
+      this.markStableTurnCompleted(
+        sessionId,
+        request.params.messageId,
+        request.admission
+      );
+    } else {
+      this.releaseAdmittedTurn(request.params.messageId, request.admission);
+    }
+    return stored;
+  }
+
+  /**
+   * Refuses a queued AskUser record a turn may refuse as larger than the
+   * model window, as a turn refuses a user message it would insert: a record
+   * written here is not inserted by its turn, and one written without a turn
+   * reaches the next turn's history unchecked. Nothing is written, the user
+   * sees why, and the set is asked again once the queue settles. A record
+   * whose receipt is saved is never refused: the receipt resolved its set.
+   */
+  private refuseOversizedQueuedAskUserRecord(
+    message: FactoryDroidMessage
+  ): boolean {
+    const toolCallId = parseAskUserAnswerMessageId(message.id);
+    if (
+      toolCallId === undefined ||
+      getSessionService().hasPersistedMessage(
+        getAskUserReceiptMessageId(toolCallId)
+      )
+    ) {
+      return false;
+    }
+    const oversized = findPossibleTurnModelWindowOverflow(message);
+    if (!oversized) return false;
+    logWarn(
+      '[Daemon] Queued AskUser record refused as larger than the model window',
+      {
+        modelId: oversized.modelId,
+        tokens: oversized.tokens,
+        limit: oversized.limit,
+      }
+    );
+    persistSystem(
+      (action) => getConversationStateManager().updateAction(action),
+      formatUserMessageTooLargeNotice(oversized),
+      MessageVisibility.UserOnly
+    );
+    return true;
+  }
+
+  /**
+   * The client only knew it sent a prompt, so it optimistically started
+   * streaming; a prompt handled without a turn must report its resting state
+   * or the client stays stuck.
+   */
+  private reportPromptHandledWithoutTurn(): void {
+    this.sessionController.setWorkingState(
+      DroidWorkingState.StreamingAssistantMessage
+    );
+    this.commitRestingWorkingState();
+  }
+
+  /**
+   * A delegation runs headless on its own computer, so no client is attached
+   * to send it the catalog refresh that follows a connector settings change:
+   * its worker would keep the catalog it listed at startup until it exits.
+   * Each message a person sends to one therefore starts a refresh, which the
+   * turn's readiness gate and agent loop already wait for, so a connector
+   * linked mid-thread reaches the turn that follows. An LLM-only turn (a
+   * background completion, a tool-catalog wake) continues work whose catalog
+   * has already settled, and a Task child inherits the delegation tag but
+   * listed its catalog when it was spawned.
+   */
+  private refreshConnectorCatalogForDelegationMessage(
+    visibility: MessageVisibility | undefined
+  ): void {
+    const tags = getSessionService().getCurrentSessionTags();
+    if (
+      visibility === MessageVisibility.LLMOnly ||
+      !hasRemoteDelegationsSessionTag(tags) ||
+      hasSubagentSessionTag(tags)
+    ) {
+      return;
+    }
+    void this.sessionController.refreshConnectorToolCatalog();
   }
 
   private async runResolvedUserMessage(
     request: AcceptedAddUserMessageRequest,
     resolved: ResolvedUserMessage,
-    factoryTraceParentContext?: Context
+    {
+      turnSessionId,
+      factoryTraceParentContext,
+      firstTurnReadiness,
+    }: {
+      turnSessionId: string | null;
+      factoryTraceParentContext?: Context;
+      /** Set when the turn's readiness wait already ran, ahead of resolution. */
+      firstTurnReadiness?: Extract<FirstTurnReadiness, { admitted: true }>;
+    }
   ): Promise<void> {
     const activeRequest = { ...request, params: resolved.params };
     const {
       messageId,
-      text,
-      content,
       outputFormat,
       skipAgentLoop,
       role,
@@ -4607,84 +8500,122 @@ export class JsonRpcStreamingExecRunner {
       userMessageSource,
       sender,
       author,
-      chatSettingsCatalog,
+      docCommentThread,
+      activeFile,
+      replyTo,
     } = activeRequest.params;
+    const queuedItem = this.activeQueuedItem(messageId);
+    // Nobody typed an automation's event, and it is stored only in the
+    // session it was handed over for.
+    const event = queuedItem?.kind === 'session_event' ? queuedItem : undefined;
 
-    chatSettingsCatalogService.replace(chatSettingsCatalog);
+    // A record answers a tool call; it changes no settings.
+    if (!this.activeAskUserRecord(messageId)) {
+      getChatSettingsCatalogService().adoptFromMessage(activeRequest.params);
+    }
+
+    const ambientHoldSession = skipAgentLoop
+      ? undefined
+      : await this.getAmbientHoldSession(request);
+
+    // Note: the enqueueRequest() caller already sent a success response for
+    // this request.id, so the early returns below emit no other one.
+
+    // A held message is stored with its attachments, the held notice, and
+    // Droid's reminder, but starts no turn.
+    if (ambientHoldSession) {
+      await this.holdForAmbientMode(
+        activeRequest,
+        resolved.publishSystemMessages,
+        ambientHoldSession
+      );
+      this.reportPromptHandledWithoutTurn();
+      return;
+    }
 
     // When skipAgentLoop is set, persist the message without running the agent.
     // Used by bash mode and daemon-owned notices that should not start a turn.
     if (skipAgentLoop) {
-      const sessionService = getSessionService();
-      const messageContent = content ?? [
-        { type: MessageContentBlockType.Text, text } as const,
-      ];
-      const messageRole = role ?? MessageRole.User;
-      const messageVisibility = visibility ?? MessageVisibility.Both;
-      const message: FactoryDroidMessage = {
-        id: activeRequest.params.messageId,
-        role: messageRole,
-        content: messageContent,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        visibility: messageVisibility,
-        ...(userMessageSource ? { userMessageSource } : {}),
-        ...(sender ? { sender } : {}),
-        ...(author ? { author } : {}),
-      };
-      await sessionService.appendMessage(message, {
-        requestId: activeRequest.id,
-      });
-      // Also add to the in-memory ConversationStateManager so the agent
-      // loop sees this message in conversation history on the next turn.
-      getConversationStateManager().updateAction({
-        type: 'ADD_USER_MESSAGE',
-        content: messageContent,
-        id: message.id,
-        role: messageRole,
-        visibility: messageVisibility,
-        ...(sender ? { sender } : {}),
-        ...(author ? { author } : {}),
-      });
-      resolved.publishSystemMessages?.();
-      // The client only knew it sent a prompt, so it optimistically started
-      // streaming; a state-only command must report idle or it stays stuck.
+      await this.persistStateOnlyMessage(
+        activeRequest,
+        resolved.publishSystemMessages
+      );
+      // A resolved slash command can set skipAgentLoop on a prompt the client
+      // sent without it; that client also needs to hear the turn ended. Idle
+      // is not a terminal frame, though: it is also published when an
+      // unrelated turn ends, so a client that waits for its own turn to end
+      // would wait forever. End the turn the client thinks it started.
       if (!request.params.skipAgentLoop) {
-        this.sessionController.setWorkingState(
-          DroidWorkingState.StreamingAssistantMessage
-        );
-        this.sessionController.setWorkingState(DroidWorkingState.Idle);
+        this.reportPromptHandledWithoutTurn();
+        const sessionId = this.sessionController.getSessionId();
+        if (sessionId) {
+          await emitAgentTurnCompletedNotification({
+            sessionId,
+            reason: AgentTurnCompletionReason.Completed,
+            turnId: messageId,
+          });
+        }
       }
-      // Note: the enqueueRequest() caller already sent a success response for
-      // this request.id, so we only return here without emitting another one.
       return;
     }
 
     if (this.workerLifecycle.isShuttingDown) {
       return;
     }
-    const prepared = await this.prepareUserTurn(activeRequest);
+    this.refreshConnectorCatalogForDelegationMessage(visibility);
+    const prepared = await this.prepareUserTurn(
+      request,
+      activeRequest.params,
+      turnSessionId
+    );
     if (!prepared || this.workerLifecycle.isShuttingDown) {
       return;
     }
     const {
       sessionId,
+      generation,
       prompt: finalPrompt,
+      content,
+      mentions: turnMentions,
       hookContext,
       compressedImages,
       processedFiles,
     } = prepared;
 
-    // Reset interrupt state for new execution, but preserve a pre-start latch
-    // set by interrupt_session while this queued request was being prepared.
-    this.interruptAgent = null;
-    if (!this.pendingInterrupt) {
-      this.wasInterrupted = false;
+    this.markTurnStart();
+    const mcpStatusWarning = firstTurnReadiness
+      ? firstTurnReadiness.mcpStatusWarning
+      : await this.awaitMcpReadinessBeforeAgentTurnIfEnabled(
+          messageId,
+          lateToolCatalogTurnId(messageId, request.lateToolCatalogWake)
+        );
+    // The pre-turn steps awaited, so the session or the record's disposition
+    // may have changed since the queue took it.
+    if (this.activeAskUserRecord(messageId)) {
+      // A turn writes its own message best-effort and calls the model even
+      // when that write fails, which would deliver an answer whose set is then
+      // asked again. So the record is persisted first, and only a record
+      // persisted into the session still current wakes the agent; the turn
+      // finds it persisted and does not insert it again.
+      if (
+        !(await this.persistWithoutTurn(activeRequest)) ||
+        !getSessionService().hasPersistedMessage(messageId)
+      ) {
+        return;
+      }
+      // A Stop while the record's turn was being prepared stops that turn
+      // before it starts, as it does for a record still queued at the Stop.
+      if (this.interruptReason !== undefined) {
+        return;
+      }
     }
-    await this.awaitMcpReadinessBeforeAgentTurnIfEnabled(
-      messageId,
-      lateToolCatalogTurnId(messageId, request.lateToolCatalogWake)
-    );
+    // Like a record, an owed completion or an event starts only in its own
+    // session, which the hooks and the readiness wait may have outlasted.
+    const startingItem = this.activeQueuedItem(messageId);
+    if (startingItem && this.hasLeftOwnSession(startingItem, sessionId)) {
+      this.withdrawUnreadItem(startingItem);
+      return;
+    }
     if (!this.beginAgentLoop()) {
       return;
     }
@@ -4715,7 +8646,10 @@ export class JsonRpcStreamingExecRunner {
       );
       if (releaseFile && isDelegatedRuntime) {
         const deadline = performance.now() + 30_000;
-        while (!this.pendingInterrupt && !this.workerLifecycle.isShuttingDown) {
+        while (
+          this.interruptReason === undefined &&
+          !this.workerLifecycle.isShuttingDown
+        ) {
           try {
             await fs.access(
               path.resolve(getAgentWorkingDirectory(), releaseFile)
@@ -4765,9 +8699,10 @@ export class JsonRpcStreamingExecRunner {
       return;
     }
     // Shutdown can begin while the turn is being prepared. A process-hosted
-    // worker still runs it so the pending interrupt reports it cancelled to its
-    // parent. An in-process worker's owner has already recorded its exit, so
-    // starting the turn would overwrite that outcome.
+    // worker still runs it, stopped for the shutdown as its handler arms, so
+    // its parent hears that the process exit ended it. An in-process worker's
+    // owner has already recorded its exit, so starting the turn would
+    // overwrite that outcome.
     if (
       this.workerLifecycle.isShuttingDown &&
       this.processHost.kind === AgentProcessHostKind.InProcess
@@ -4799,35 +8734,38 @@ export class JsonRpcStreamingExecRunner {
           visibility,
           outputFormat,
           hookContext,
+          mcpStatusWarning,
           userMessageSource,
           sender,
           author,
+          mentions: turnMentions,
+          docCommentThread,
+          replyTo,
           lateToolCatalogWake: request.lateToolCatalogWake,
+          activeFile,
+          ...(event && { literalText: true, boundSessionId: event.sessionId }),
           factoryTraceParentContext,
           getIdeClient,
           getIdeState: () => getAgentIdeState() ?? this.ideState,
         },
         {
-          onInterruptReady: (interruptFn) => {
-            this.interruptAgent = interruptFn;
-
-            // If an interrupt was requested before the handler was ready, execute it now
-            if (this.workerLifecycle.isShuttingDown || this.pendingInterrupt) {
-              this.pendingInterrupt = false;
-              void interruptFn().catch((error) => {
-                logException(
-                  error,
-                  '[Daemon] JSON-RPC pending interrupt handler failed'
-                );
-              });
-            }
-          },
+          onInterruptReady: (interruptFn) =>
+            this.registerInterruptHandler(interruptFn),
           drainAllQueuedUserMessages: () => this.drainQueuedMessages(),
           drainEndOfLoopQueuedUserMessage: () =>
             this.drainEndOfLoopQueuedMessage(),
-          getTurnCompletionReason: (defaultReason) =>
-            this.getTurnCompletionReason(defaultReason),
-          handOffSpecToClient: (payload) => this.handOffSpecToClient(payload),
+          onSubmittedMessageRefused: (refusal) =>
+            this.releaseRefusedMessage(refusal),
+          onTurnOpened: this.openRun,
+          getTurnCompletion: (defaultReason, turnExit) =>
+            this.getTurnCompletion(defaultReason, turnExit),
+          getProcessStop: () => this.getProcessStop(),
+          getMissingApproverSource: () => this.missingApproverSource,
+          handOffSpecToClient: (payload, planningSessionId) =>
+            this.handOffSpecToClient(payload, planningSessionId),
+          onSpecHandoffSessionLoaded: () => this.applyProtocolToolSelection(),
+          commitRestingWorkingState: () =>
+            this.protocolAdapter.commitRestingWorkingState(),
         }
       );
 
@@ -4853,9 +8791,24 @@ export class JsonRpcStreamingExecRunner {
       this.finishAgentLoop();
     }
 
-    // Delegated sessions exit after a completed turn unless interrupted for follow-up.
-    if (this.shouldExitAfterDelegatedTurn() && !this.wasInterrupted) {
-      await this.finishDelegatedTurn(turnError);
+    // Delegated sessions exit after a completed turn unless the exit was
+    // withdrawn while it ran.
+    await this.finishDelegatedTurnIfOwed(
+      { sessionId, generation, turnId: messageId },
+      turnError
+    );
+  }
+
+  /** Finishes a delegated session's turn, unless its exit was withdrawn. */
+  private async finishDelegatedTurnIfOwed(
+    turnSession: TurnSession,
+    turnError: unknown
+  ): Promise<void> {
+    if (
+      !this.delegatedExitWithdrawn(turnSession) &&
+      this.shouldExitAfterDelegatedTurn()
+    ) {
+      await this.finishDelegatedTurn(turnSession, turnError);
     }
   }
 
@@ -4864,16 +8817,59 @@ export class JsonRpcStreamingExecRunner {
    * without submitting a handoff first get a bounded in-process nudge turn;
    * if the handoff is still missing afterwards, a structured WorkerFailed
    * entry is written so the orchestrator can tell "model never handed off"
-   * apart from a real process crash (AC-902). Then the process self-exits.
+   * apart from a real process crash (AC-902). Then the process self-exits,
+   * unless queued work took precedence or a stop or a replaced session
+   * withdrew the exit, at the turn's end or while the handoff guard was
+   * awaiting the mission files. `turnSession` is the session the turn started
+   * under, not the controller's current one. `handoffDecided` marks a replay
+   * of a finish whose guard already ran: it commits the exit without asking
+   * the guard again, so one turn writes one no-handoff record.
    */
-  private async finishDelegatedTurn(turnError?: unknown): Promise<void> {
-    if (await this.deferDelegatedExitForMissingHandoff(turnError)) {
+  private async finishDelegatedTurn(
+    turnSession: TurnSession,
+    turnError?: unknown,
+    handoffDecided = false
+  ): Promise<void> {
+    if (
+      this.deferDelegatedTurnBehindQueuedWork(
+        turnSession,
+        turnError,
+        handoffDecided
+      )
+    ) {
+      return;
+    }
+    if (!handoffDecided) {
+      if (
+        await this.deferDelegatedExitForMissingHandoff(turnSession, turnError)
+      ) {
+        return;
+      }
+      // The guard's mission-file awaits are where late input is acknowledged
+      // and where a stop or a session switch can land after the guard's own
+      // recheck; the exit is committed only here, so both are checked again.
+      // A deferred replay carries `handoffDecided`, so the record the guard
+      // just wrote is never written a second time.
+      if (
+        this.deferDelegatedTurnBehindQueuedWork(turnSession, turnError, true)
+      ) {
+        return;
+      }
+    }
+    if (this.delegatedExitWithdrawn(turnSession)) {
+      logInfo('[Daemon] JSON-RPC delegated exit withdrawn before shutdown', {
+        sessionId: turnSession.sessionId,
+      });
       return;
     }
 
     logInfo(
       '[Daemon] JSON-RPC delegated session exiting after completing turn'
     );
+    // The host keeps running for a while after stop() stops reading requests;
+    // without this, a request sent in that window (a resume of this session)
+    // would reach a host that never answers it.
+    this.protocolAdapter.emitDisconnect();
     // The turn-completed notification may still sit in the stdout queue; the
     // process host's exit drains it before process.exit() (AC-597).
     await this.stop();
@@ -4881,15 +8877,46 @@ export class JsonRpcStreamingExecRunner {
   }
 
   /**
+   * Work still queued when a delegated turn is about to exit (such as
+   * end-of-loop input a turn that failed early left untaken) goes first. The
+   * queue processor this turn ran under takes it next and finishes the
+   * deferred turn, with this turn's error, once the queue runs dry without
+   * another turn having finished; a queued item that becomes a turn replaces
+   * the record with that turn's result. `handoffDecided` travels with the
+   * record so the replay does not run the mission handoff guard a second
+   * time. Returns true when the finish was handed back that way.
+   */
+  private deferDelegatedTurnBehindQueuedWork(
+    turnSession: TurnSession,
+    turnError: unknown,
+    handoffDecided: boolean
+  ): boolean {
+    this.deferredDelegatedTurn =
+      this.messageQueue.length > 0
+        ? {
+            ...turnSession,
+            turnError,
+            handoffDecided,
+            requestAttribution: getClientRequestAttribution(),
+          }
+        : null;
+    return this.deferredDelegatedTurn !== null;
+  }
+
+  /**
    * Mission-worker handoff guard for the delegated self-exit path.
    *
-   * Returns true when a nudge turn was queued and the process must stay
-   * alive. Returns false when the session should proceed to exit; in the
-   * no-handoff terminal case this also records a WorkerFailed entry with
-   * `failureReason: ExitedWithoutHandoff` (best-effort) so the MissionRunner
-   * classifies the exit as an incomplete handoff instead of a crash.
+   * Returns true when the process must stay alive: a nudge turn was queued,
+   * or the exit was withdrawn while the progress log was read, in which case
+   * neither a nudge nor a WorkerFailed entry follows. Returns false when the
+   * session may proceed to exit; in the no-handoff terminal case this also
+   * records a WorkerFailed entry with `failureReason: ExitedWithoutHandoff`
+   * (best-effort) so the MissionRunner classifies the exit as an incomplete
+   * handoff instead of a crash. The caller rechecks the withdrawal after
+   * that append before committing to the exit.
    */
   private async deferDelegatedExitForMissingHandoff(
+    turnSession: TurnSession,
     turnError?: unknown
   ): Promise<boolean> {
     const tags = getSessionService().getCurrentSessionTags() ?? [];
@@ -4897,14 +8924,14 @@ export class JsonRpcStreamingExecRunner {
       return false;
     }
 
-    const sessionId = this.sessionController.getSessionId();
+    const { sessionId } = turnSession;
     const missionSessionId = getSessionService().getDecompMissionId();
-    if (!sessionId || !missionSessionId) {
+    if (!missionSessionId) {
       return false;
     }
 
     const missionFileService = getMissionFileService(missionSessionId);
-    let hasHandoff: boolean;
+    let hasHandoff: boolean | undefined;
     try {
       const progressLog = await missionFileService.readProgressLog();
       hasHandoff = progressLog.some(
@@ -4913,16 +8940,23 @@ export class JsonRpcStreamingExecRunner {
           entry.workerSessionId === sessionId
       );
     } catch (error) {
-      // Never block the exit path on a progress-log read failure; the
-      // orchestrator-side classification will fall back to the crash branch.
       logWarn(
         '[Daemon] JSON-RPC failed to read mission progress log before delegated exit',
         { sessionId, cause: error }
       );
-      return false;
     }
 
-    if (hasHandoff) {
+    if (this.delegatedExitWithdrawn(turnSession)) {
+      logInfo(
+        '[Daemon] JSON-RPC delegated exit withdrawn during the handoff check',
+        { sessionId }
+      );
+      return true;
+    }
+
+    // Never block the exit path on a progress-log read failure; the
+    // orchestrator-side classification will fall back to the crash branch.
+    if (hasHandoff !== false) {
       return false;
     }
 
@@ -4941,7 +8975,11 @@ export class JsonRpcStreamingExecRunner {
           maxAttempts: MAX_MISSION_HANDOFF_NUDGES,
         }
       );
-      this.messageQueue.push({ kind: 'mission_handoff_nudge' });
+      this.messageQueue.push({
+        kind: 'mission_handoff_nudge',
+        turnSession,
+        requestAttribution: getClientRequestAttribution(),
+      });
       if (!this.isProcessing) {
         void this.processRequestQueue();
       }
@@ -4967,13 +9005,14 @@ export class JsonRpcStreamingExecRunner {
       });
       logInfo(
         '[Daemon] JSON-RPC recorded WorkerFailed (exited without handoff) before delegated exit',
-        { sessionId }
+        { sessionId, messageId: turnSession.turnId }
       );
     } catch (error) {
       logWarn(
         '[Daemon] JSON-RPC failed to record WorkerFailed before delegated exit',
         {
           sessionId,
+          messageId: turnSession.turnId,
           cause: error,
         }
       );
@@ -4987,51 +9026,61 @@ export class JsonRpcStreamingExecRunner {
    * Mirrors processResumePendingTools' lifecycle so queued items stay
    * serialized, then re-enters the delegated exit path (which records the
    * structured no-handoff failure if the model still did not hand off).
+   * `turnSession` is the session the nudge was queued for; the nudge is
+   * dropped if that session's delegated exit was withdrawn by the time its
+   * turn would start.
    */
-  private async processMissionHandoffNudge(): Promise<void> {
-    const sessionId = this.sessionController.getSessionId() ?? undefined;
+  private async processMissionHandoffNudge(
+    turnSession: TurnSession
+  ): Promise<void> {
     const turnId = generateUUID();
 
-    this.interruptAgent = null;
-    if (!this.pendingInterrupt) {
-      this.wasInterrupted = false;
+    this.markTurnStart();
+    const mcpStatusWarning =
+      await this.awaitMcpReadinessBeforeAgentTurnIfEnabled(turnId);
+    // The guard that queued the nudge had already passed its own withdrawal
+    // check; a load can activate another session between that check and
+    // here, including during the readiness wait. A stop that lands in that
+    // wait latches for this item and stops the turn when its handler arms.
+    if (this.delegatedExitWithdrawn(turnSession)) {
+      logInfo(
+        '[Daemon] JSON-RPC handoff nudge dropped; delegated exit withdrawn before its turn',
+        { sessionId: turnSession.sessionId }
+      );
+      return;
     }
-    await this.awaitMcpReadinessBeforeAgentTurnIfEnabled(turnId);
     this.beginAgentLoop();
-    // Mirrors processRequestQueue: the shutdown path needs a turn id to
-    // attribute a forced terminal notification to.
-    this.activeTurnId = turnId;
 
     let turnError: unknown;
     try {
       const result = await runAgentWithSession(
         {
           prompt: MISSION_HANDOFF_NUDGE_PROMPT,
+          role: MessageRole.User,
+          visibility: MessageVisibility.LLMOnly,
           permissionHandler: this.permissionHandler,
           systemPromptOverride: this.getSystemPromptOverride(),
           messageId: turnId,
+          mcpStatusWarning,
           getIdeClient: () => getAgentIdeClient() ?? undefined,
           getIdeState: () => getAgentIdeState() ?? this.ideState,
         },
         {
-          onInterruptReady: (interruptFn) => {
-            this.interruptAgent = interruptFn;
-
-            if (this.pendingInterrupt) {
-              this.pendingInterrupt = false;
-              void interruptFn().catch((error) => {
-                logException(
-                  error,
-                  '[Daemon] JSON-RPC pending interrupt handler failed during handoff nudge'
-                );
-              });
-            }
-          },
+          onInterruptReady: (interruptFn) =>
+            this.registerInterruptHandler(interruptFn),
           drainAllQueuedUserMessages: () => this.drainQueuedMessages(),
           drainEndOfLoopQueuedUserMessage: () =>
             this.drainEndOfLoopQueuedMessage(),
-          getTurnCompletionReason: (defaultReason) =>
-            this.getTurnCompletionReason(defaultReason),
+          onSubmittedMessageRefused: (refusal) =>
+            this.releaseRefusedMessage(refusal),
+          onTurnOpened: this.openRun,
+          getTurnCompletion: (defaultReason, turnExit) =>
+            this.getTurnCompletion(defaultReason, turnExit),
+          getProcessStop: () => this.getProcessStop(),
+          onSpecHandoffSessionLoaded: () => this.applyProtocolToolSelection(),
+          commitRestingWorkingState: () =>
+            this.protocolAdapter.commitRestingWorkingState(),
+          getMissingApproverSource: () => this.missingApproverSource,
         }
       );
 
@@ -5044,16 +9093,13 @@ export class JsonRpcStreamingExecRunner {
       turnError = error;
       logWarn('[Daemon] JSON-RPC handoff nudge turn failed', {
         cause: error,
-        sessionId,
+        sessionId: turnSession.sessionId,
       });
     } finally {
       this.finishAgentLoop();
-      this.activeTurnId = undefined;
     }
 
-    if (this.shouldExitAfterDelegatedTurn() && !this.wasInterrupted) {
-      await this.finishDelegatedTurn(turnError);
-    }
+    await this.finishDelegatedTurnIfOwed(turnSession, turnError);
   }
 
   private shouldExitAfterDelegatedTurn(): boolean {
@@ -5062,20 +9108,40 @@ export class JsonRpcStreamingExecRunner {
   }
 
   /**
+   * A delegated turn's self-exit is withdrawn by a stop (the worker stays
+   * alive for follow-up), by a load or initialize request for another session
+   * that has not settled, or by a change of the active session since the turn
+   * started. Comparing the SessionService generation rather than ids keeps the
+   * exit withdrawn even if the same session is loaded back before the exit is
+   * committed. The check runs after the turn, after the handoff guard's
+   * awaits, and right before `stop()`, which disposes the wire before its
+   * first await, so no request can arrive or be acknowledged after the last
+   * check.
+   */
+  private delegatedExitWithdrawn(turnSession: TurnSession): boolean {
+    const sessionService = getSessionService();
+    return (
+      this.stopRequestedSinceTurnStart ||
+      sessionService.isSessionSwitchPending() ||
+      sessionService.getCurrentSessionGeneration() !== turnSession.generation
+    );
+  }
+
+  /**
    * The primary pause-on-interrupt lives in AgentLoop.stopAgent so every exec
    * mode pauses the mission when a turn is stopped. The runner-side calls
    * remain for two reasons: they guarantee the mission is already paused when
-   * each interrupt RPC response resolves (stopAgent can settle after a
-   * duplicate interrupt's join), and they cover paths where stopAgent never
-   * runs (no active execution, or a pendingInterrupt latch for a turn that
-   * settles without the interrupt handler becoming ready). pauseMissionRunner
+   * each interrupt RPC response resolves (stopAgent can settle after it),
+   * and they cover paths where stopAgent never runs (no active execution, or
+   * a stop latched for a turn that settles without the interrupt handler
+   * becoming ready). pauseMissionRunner
    * is idempotent: it dedupes in-flight pauses and only transitions active
    * mission states.
    */
   private async pauseMissionAfterInterrupt(
     isDelegatedSession: boolean
   ): Promise<void> {
-    if (isDelegatedSession) {
+    if (isDelegatedSession || isSideChatSession()) {
       return;
     }
     const sessionId = this.sessionController.getSessionId();
@@ -5098,6 +9164,16 @@ export class JsonRpcStreamingExecRunner {
   private async handleAppendMessages(
     request: AppendMessagesRequest
   ): Promise<void> {
+    if (
+      request.params.messages.some(({ id }) => isReservedClientMessageId(id))
+    ) {
+      logWarn('[Daemon] JSON-RPC append refused for a reserved message id');
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: 'A message id uses a prefix reserved for CLI-authored records',
+      });
+      return;
+    }
     this.ensureSessionInitialized();
     const sessionService = getSessionService();
     await sessionService.appendMessages(request.params.messages, {
@@ -5112,18 +9188,15 @@ export class JsonRpcStreamingExecRunner {
    * is persisted here because no agent turn will end to publish it.
    */
   private async interruptIdleSessionScripts(
-    sessionId: string | null | undefined
+    sessionId: string | null | undefined,
+    reason: InterruptReason
   ): Promise<void> {
     const scriptRuns = getScriptRunsIfStarted();
     if (!sessionId || !scriptRuns) return;
     try {
-      await scriptRuns.interruptSession(sessionId);
-      await scriptRuns.publishInterruptNotice(sessionId, (text) =>
-        persistSystem(
-          (action) => getConversationStateManager().updateAction(action),
-          text,
-          MessageVisibility.LLMOnly
-        )
+      await scriptRuns.interruptSession(sessionId, reason);
+      await scriptRuns.publishInterruptNotice(sessionId, (action) =>
+        getConversationStateManager().updateAction(action)
       );
     } catch (error) {
       logWarn('[Daemon] JSON-RPC failed to interrupt idle session Scripts', {
@@ -5135,66 +9208,83 @@ export class JsonRpcStreamingExecRunner {
   private async handleInterruptSession(
     request: InterruptSessionRequest
   ): Promise<void> {
+    this.configPullWait?.abort();
+    this.preTurnWait?.abort();
     const sessionId = this.sessionController.getSessionId();
+    const reason = request.params.reason ?? InterruptReason.User;
 
     logInfo('[Daemon] JSON-RPC handling interrupt_session', {
       sessionId: sessionId ?? undefined,
+      reason,
       isActive: this.isAgentLoopInProgress,
       isLoading: this.isProcessing,
       count: this.messageQueue.length,
       // eslint-disable-next-line factory/no-nested-log-metadata -- interrupt-handler state flags consumed as a unit
       value: {
         hasInterruptHandler: !!this.interruptAgent,
-        pendingInterrupt: this.pendingInterrupt,
+        latchedStop: this.interruptReason,
       },
     });
 
-    // Cancel pending interactive requests immediately
-    this.protocolAdapter.rejectAllPendingPermissions();
-    this.protocolAdapter.rejectAllPendingAskUserRequests();
-    this.protocolAdapter.rejectAllPendingPickOptionsRequests();
+    // A user's stop cancels pending interactive requests immediately, as the
+    // user's answer. A shutdown is no one's answer: the stop's abort settles
+    // them, and their tool calls read as interrupted.
+    if (reason === InterruptReason.User) {
+      this.protocolAdapter.rejectAllPendingPermissions();
+      this.protocolAdapter.rejectAllPendingAskUserRequests();
+      this.protocolAdapter.rejectAllPendingPickOptionsRequests();
+    }
 
     const tags = getSessionService().getCurrentSessionTags() ?? [];
     const isDelegatedSession = isDelegatedTurnExitSession(tags);
 
     // A stop withdraws the tool-catalog wake the last turn left armed before
-    // the paths below diverge: a persist-only message or a queue drain counts
-    // as active execution, yet no running loop consumes the arm.
+    // the paths below diverge: processing a persist-only message counts as
+    // active execution, yet no running loop consumes the arm.
     if (sessionId) takeLateToolCatalogWake(sessionId);
 
-    const hasActiveExecution =
-      this.isAgentLoopInProgress ||
-      this.interruptAgent !== null ||
-      this.isProcessing ||
-      this.messageQueue.length > 0;
+    // Compression and queued messages have no agent loop to stop Scripts.
+    // Cancel them before choosing who owns the remaining interruption.
+    this.activeCompaction?.controller.abort();
+    this.drainQueueAndNotify();
 
-    if (!hasActiveExecution) {
-      await this.interruptIdleSessionScripts(sessionId);
+    // Before any await: the stop binds the item running at its receipt, and
+    // that item alone.
+    const firstStop =
+      this.interruptReason === undefined && this.processStopCause === undefined;
+    const stopAgent = this.stopTurn(this.activeQueueItem, reason);
+    if (firstStop && this.interruptReason === InterruptReason.Shutdown) {
+      this.daemonShutdownStoppedTurn = true;
+    }
+
+    if (!stopAgent && !this.isAgentLoopInProgress && !this.isProcessing) {
+      // ScriptRuns withholds the runs it stops from the owed count before its
+      // first await, so starting the stop first keeps the resting Idle from
+      // reporting them as background work the session still waits on.
+      const scriptsInterrupted = this.interruptIdleSessionScripts(
+        sessionId,
+        reason
+      );
+      this.settleTurnlessWorkingState();
+      // Delegated sessions stay alive after interrupt for follow-up messages.
+      if (isDelegatedSession) {
+        this.stopRequestedSinceTurnStart = true;
+      }
+      await scriptsInterrupted;
       await this.pauseMissionAfterInterrupt(isDelegatedSession);
-      this.sessionController.setWorkingState(DroidWorkingState.Idle);
       // No active execution - return success anyway (idempotent)
       this.protocolAdapter.emitResponse(request.id, {});
       logInfo('[Daemon] JSON-RPC no active execution to interrupt');
 
-      // Delegated sessions stay alive after interrupt for follow-up messages.
-      if (isDelegatedSession) {
-        this.wasInterrupted = true;
-      }
       return;
     }
 
-    if (this.activeInterruptPromise) {
-      try {
-        await this.activeInterruptPromise;
-      } catch (error) {
-        logWarn(
-          '[Daemon] JSON-RPC duplicate interrupt_session joined failed interrupt',
-          {
-            cause: error,
-          }
-        );
-      }
+    const stopInFlight = this.activeInterruptPromise;
+    if (stopInFlight) {
+      // The join is for what is running. The mission is the one this stop
+      // arrived under, which a session loaded since may have changed.
       await this.pauseMissionAfterInterrupt(isDelegatedSession);
+      await stopInFlight;
       this.protocolAdapter.emitResponse(request.id, {});
       logInfo(
         '[Daemon] JSON-RPC duplicate interrupt_session joined active interrupt'
@@ -5202,50 +9292,29 @@ export class JsonRpcStreamingExecRunner {
       return;
     }
 
-    // Mark active turns as interrupted so their completion reason is Cancelled.
-    // Delegated sessions also use this flag to skip post-turn exit.
-    this.wasInterrupted = true;
+    this.stopRequestedSinceTurnStart = true;
 
+    const answered = Promise.withResolvers<void>();
+    this.activeInterruptPromise = answered.promise;
     try {
-      const interruptPromise = (async () => {
-        if (this.interruptAgent) {
-          const stopAgent = this.interruptAgent();
-          this.interruptAgent = null;
-          this.pendingInterrupt = false;
-          if (isDelegatedSession) {
-            await stopAgent;
-          } else {
-            void stopAgent.catch((error) => {
-              logWarn(
-                '[Daemon] JSON-RPC interactive interrupt cleanup failed',
-                {
-                  cause: error,
-                }
-              );
-            });
-          }
-        } else {
-          // Handler not ready yet: only latch interrupts for a turn that is
-          // actively preparing/running, not for queue-only drains.
-          this.pendingInterrupt =
-            this.isProcessing || this.isAgentLoopInProgress;
-        }
+      if (isDelegatedSession) {
+        await stopAgent;
+      } else {
+        void stopAgent?.catch((error) => {
+          logWarn('[Daemon] JSON-RPC interactive interrupt cleanup failed', {
+            cause: error,
+          });
+        });
+      }
 
-        // Drain queued user messages and emit notification so the client
-        // can restore the text into the chat input.
-        this.drainQueueAndNotify();
-
-        // Interactive clients need an immediate acknowledgement so Escape
-        // never waits on durable tool cleanup. The turn continues cancelling
-        // in the background and publishes its final structured tool result.
-        // Delegated workers retain the stronger completion barrier because
-        // their caller uses this response as a child-lifecycle boundary.
-        if (isDelegatedSession) {
-          await this.activeTurnSettledPromise;
-        }
-      })();
-      this.activeInterruptPromise = interruptPromise;
-      await interruptPromise;
+      // Interactive clients need an immediate acknowledgement so Escape
+      // never waits on durable tool cleanup. The turn continues cancelling
+      // in the background and publishes its final structured tool result.
+      // Delegated workers retain the stronger completion barrier because
+      // their caller uses this response as a child-lifecycle boundary.
+      if (isDelegatedSession) {
+        await this.activeTurnSettledPromise;
+      }
 
       // Await the pause before responding so the mission is already Paused
       // when the client's interrupt RPC resolves.
@@ -5254,7 +9323,6 @@ export class JsonRpcStreamingExecRunner {
       this.protocolAdapter.emitResponse(request.id, {});
       logInfo('[Daemon] JSON-RPC session interrupted successfully');
     } catch (error) {
-      this.interruptAgent = null;
       if (
         error instanceof ToolAbortError ||
         (error instanceof Error && error.name === 'ToolAbortError')
@@ -5283,7 +9351,10 @@ export class JsonRpcStreamingExecRunner {
         message: error instanceof Error ? error.message : String(error),
       });
     } finally {
-      this.activeInterruptPromise = null;
+      if (this.activeInterruptPromise === answered.promise) {
+        this.activeInterruptPromise = null;
+      }
+      answered.resolve();
     }
   }
 
@@ -5309,22 +9380,42 @@ export class JsonRpcStreamingExecRunner {
    */
   private async awaitMcpReadinessBeforeAgentTurnIfEnabled(
     turnId: string | undefined,
-    catalogTurnId: string | undefined = turnId
-  ): Promise<void> {
+    catalogTurnId?: string,
+    startup?: { configuration: Promise<boolean>; signal: AbortSignal }
+  ): Promise<McpStatusWarning | undefined> {
     this.refreshMcpListeners();
-    if (!this.isBlockOnMcpLoadEnabled()) {
-      return;
+    if (!this.isBlockOnStartupLoadEnabled()) {
+      return undefined;
     }
-    await this.awaitMcpReadinessBeforeAgentTurn(turnId, catalogTurnId);
+    const gate = await recordPreTurnStep({
+      step: PreTurnStep.McpReadiness,
+      run: () =>
+        this.awaitMcpReadinessBeforeAgentTurn(
+          turnId,
+          catalogTurnId ?? turnId,
+          startup
+        ),
+      labelsOf: ({ outcome }) => ({
+        sessionId: this.sessionController.getSessionId() ?? undefined,
+        turnId,
+        outcome: mcpReadinessStepOutcome(outcome),
+      }),
+    });
+    return gate.mcpStatusWarning;
   }
 
   /** The gate yields to an interrupt or shutdown as one, whichever leg holds. */
-  private isReadinessGateReleased(): boolean {
-    return this.pendingInterrupt || this.workerLifecycle.isShuttingDown;
+  private isReadinessGateReleased(sessionId?: string): boolean {
+    return (
+      this.interruptReason !== undefined ||
+      this.workerLifecycle.isShuttingDown ||
+      (sessionId !== undefined &&
+        this.sessionController.getSessionId() !== sessionId)
+    );
   }
 
   /**
-   * One gate, one deadline, one sample: the turn waits for MCP readiness and
+   * One MCP deadline and sample: the turn waits for MCP readiness and
    * for its own connector catalog resolution, both run against the same
    * deadline, so an opted-in session's first request carries the full tool
    * catalog. An interrupt or shutdown releases the whole gate. The recorded
@@ -5334,22 +9425,33 @@ export class JsonRpcStreamingExecRunner {
    * outlasted its last read. The deadline is on the monotonic clock
    * (`performance.now()`), like the connector memo's bound and the MCP
    * service's settle deadlines, so a wall-clock correction can neither
-   * stretch nor cut the hold.
+   * stretch nor cut the hold. Resolves with the gate's outcome and, for the
+   * turn to carry, what its status record found wrong; it never rejects,
+   * since the turn proceeds whatever held it.
    */
   private async awaitMcpReadinessBeforeAgentTurn(
     turnId: string | undefined,
-    catalogTurnId: string | undefined
-  ): Promise<void> {
+    catalogTurnId: string | undefined,
+    startup?: { configuration: Promise<boolean>; signal: AbortSignal }
+  ): Promise<{
+    outcome: McpReadinessGateResult['outcome'];
+    mcpStatusWarning: McpStatusWarning | undefined;
+  }> {
     const timeoutMs = getMcpBlockingLoadTimeoutMs();
     const gateStartedAt = performance.now();
     const deadline = gateStartedAt + timeoutMs;
     const sessionId = this.sessionController.getSessionId() ?? undefined;
+    const released = () =>
+      this.isReadinessGateReleased(startup ? sessionId : undefined) ||
+      startup?.signal.aborted === true;
 
     // Resolved under the turn's own key and bounded by this deadline, so the
     // turn's catalog build joins a memo that records the listing the gate
     // waited for instead of starting another resolution (which would blank
-    // those tools) or waiting its cold-turn bound again after the gate.
-    // Never rejects, and short-circuits when airgapped. Only a memo still
+    // those tools) or waiting its cold-turn bound again after the gate. The
+    // hold is for the catalog as it is now, so a recent snapshot does not
+    // release it: the gate waits for the live catalog that snapshot ran ahead
+    // of. Never rejects, and short-circuits when airgapped. Only a memo still
     // pending when the gate begins can hold it: one that had already settled
     // (a wake continuing a turn whose catalog published) is not this gate's
     // wait, whatever outcome it recorded.
@@ -5366,6 +9468,7 @@ export class JsonRpcStreamingExecRunner {
         sessionId,
         turnId: catalogTurnId,
         waitMs: timeoutMs,
+        blocking: true,
       }).then((resolution) => {
         connectorResolution = resolution;
         connectorPending = false;
@@ -5380,6 +9483,7 @@ export class JsonRpcStreamingExecRunner {
       deadline,
       sessionId,
       turnId,
+      signal: startup?.signal,
     });
     let { outcome, lastHold } = mcpLeg;
     const connectorTimedOut = async (): Promise<void> => {
@@ -5389,7 +9493,7 @@ export class JsonRpcStreamingExecRunner {
         '[Daemon] JSON-RPC proceeding without the full connector catalog after the readiness timeout',
         { timeout: timeoutMs }
       );
-      if (mcpLeg.outcome === 'start_failed' || this.isReadinessGateReleased()) {
+      if (mcpLeg.outcome === 'start_failed' || released()) {
         return;
       }
       // The MCP leg's last read predates the whole connector wait, so MCP is
@@ -5404,6 +9508,7 @@ export class JsonRpcStreamingExecRunner {
         deadline: performance.now(),
         sessionId,
         turnId,
+        signal: startup?.signal,
       });
       if (mcpLeg.lastHold !== undefined) {
         outcome = mcpLeg.outcome;
@@ -5416,21 +9521,13 @@ export class JsonRpcStreamingExecRunner {
     // of the clock: a listing that answered (with a catalog or with none to
     // expose) released the leg, while a bound that expired is this gate's
     // timeout even when MCP let go at the poll that landed on the deadline.
-    if (
-      connectorHeld &&
-      !this.isReadinessGateReleased() &&
-      outcome !== 'timed_out'
-    ) {
+    if (connectorHeld && !released() && outcome !== 'timed_out') {
       const connectorHeldAfterMcp = connectorPending;
       if (connectorPending) {
         lastHold = McpReadinessHoldReason.ConnectorCatalog;
       }
-      while (
-        connectorPending &&
-        !this.isReadinessGateReleased() &&
-        performance.now() < deadline
-      ) {
-        await readinessPoll(
+      while (connectorPending && !released() && performance.now() < deadline) {
+        await settleWithin(
           connectorLeg,
           Math.min(MCP_READINESS_POLL_INTERVAL_MS, deadline - performance.now())
         );
@@ -5440,7 +9537,7 @@ export class JsonRpcStreamingExecRunner {
         // so its own timeout lands in the same tick. An interrupt that ended
         // the wait instead is recorded below, with every other interrupted
         // connector wait.
-        if (!this.isReadinessGateReleased()) {
+        if (!released()) {
           await connectorTimedOut();
         }
       } else if (
@@ -5449,7 +9546,7 @@ export class JsonRpcStreamingExecRunner {
         await connectorTimedOut();
       } else if (
         connectorHeldAfterMcp &&
-        !this.isReadinessGateReleased() &&
+        !released() &&
         outcome !== 'start_failed'
       ) {
         // A server toggled on while the connector leg held is a hold the MCP
@@ -5466,6 +9563,7 @@ export class JsonRpcStreamingExecRunner {
           deadline,
           sessionId,
           turnId,
+          signal: startup?.signal,
         });
         outcome = mcpLeg.outcome;
         lastHold = mcpLeg.lastHold ?? lastHold;
@@ -5480,7 +9578,7 @@ export class JsonRpcStreamingExecRunner {
     // MCP leg had let go; an MCP leg interrupted while holding keeps its own.
     // The loop an interrupted turn now runs stops at once; its catalog build
     // must not inherit a memo still waiting out this gate's deadline.
-    if (connectorPending && this.isReadinessGateReleased()) {
+    if (connectorPending && released()) {
       if (outcome !== 'interrupted') {
         outcome = 'interrupted';
         lastHold = McpReadinessHoldReason.ConnectorCatalog;
@@ -5488,20 +9586,45 @@ export class JsonRpcStreamingExecRunner {
       abandonConnectorLeg();
     }
 
+    let durationMs = performance.now() - gateStartedAt;
+    if (startup) {
+      // Pull can add servers after the first MCP read. Its own wait is
+      // separately bounded and recorded; it never gives MCP a fresh deadline.
+      const admitted = await startup.configuration;
+      if (!admitted || released()) {
+        outcome = 'interrupted';
+      } else if (mcpLeg.outcome !== 'start_failed') {
+        const recheckStartedAt = performance.now();
+        mcpLeg = await this.awaitMcpReadiness({
+          timeoutMs,
+          deadline,
+          sessionId,
+          turnId,
+          signal: startup.signal,
+        });
+        durationMs += performance.now() - recheckStartedAt;
+        // A spent MCP budget stays timed out even if Pull's longer wait
+        // let its servers finish in the meantime.
+        if (outcome !== 'timed_out') outcome = mcpLeg.outcome;
+        lastHold = mcpLeg.lastHold ?? lastHold;
+      }
+    }
+
     // The gate's status record is the read the MCP leg's latest run ended
     // on, published once however many times that leg ran.
-    if (mcpLeg.notification !== undefined) {
+    let mcpStatusWarning: McpStatusWarning | undefined;
+    if ((!startup || !released()) && mcpLeg.notification !== undefined) {
       const { notification } = mcpLeg;
       if (notification.summary.total > 0 || notification.summary.configError) {
         agentEventBus.emit(AgentEvent.McpStatusChanged, { notification });
       }
-      this.persistMcpStatusNoticeIfNeeded(notification, {
+      mcpStatusWarning = buildMcpStatusWarning(notification, {
+        sessionId,
         timedOut: mcpLeg.timedOut,
         timeoutMs,
       });
     }
 
-    const durationMs = performance.now() - gateStartedAt;
     // Join keys ride the per-event leg only; `holdReason` is the cause that
     // last held the turn, so a gate that never held carries none.
     Metrics.recordHistogram(Metric.MCP_READINESS_GATE_HOLD_MS, durationMs, {
@@ -5519,6 +9642,7 @@ export class JsonRpcStreamingExecRunner {
       sessionId,
       messageId: turnId,
     });
+    return { outcome, mcpStatusWarning };
   }
 
   private async awaitMcpReadiness({
@@ -5526,11 +9650,13 @@ export class JsonRpcStreamingExecRunner {
     deadline,
     sessionId,
     turnId,
+    signal,
   }: {
     timeoutMs: number;
     deadline: number;
     sessionId: string | undefined;
     turnId: string | undefined;
+    signal?: AbortSignal;
   }): Promise<McpReadinessGateResult> {
     const mcpService = getMcpService();
     let startSettled = false;
@@ -5597,7 +9723,8 @@ export class JsonRpcStreamingExecRunner {
         const remainingMs = deadline - performance.now();
         if (
           currentHold === undefined ||
-          this.isReadinessGateReleased() ||
+          this.isReadinessGateReleased(signal ? sessionId : undefined) ||
+          signal?.aborted ||
           remainingMs <= 0
         ) {
           break;
@@ -5620,7 +9747,9 @@ export class JsonRpcStreamingExecRunner {
     }
 
     const interrupted =
-      currentHold !== undefined && this.isReadinessGateReleased();
+      currentHold !== undefined &&
+      (this.isReadinessGateReleased(signal ? sessionId : undefined) ||
+        signal?.aborted === true);
     const timedOut = currentHold !== undefined && !interrupted;
     const outcome: McpReadinessGateResult['outcome'] =
       notification === undefined
@@ -5647,57 +9776,13 @@ export class JsonRpcStreamingExecRunner {
     return { outcome, lastHold, notification, timedOut };
   }
 
-  private persistMcpStatusNoticeIfNeeded(
-    notification: Awaited<ReturnType<typeof buildMcpStatusNotification>>,
-    options: { timedOut: boolean; timeoutMs: number }
-  ): void {
-    const noticeKey = buildMcpStatusNoticeKey(notification, options.timedOut);
-    if (noticeKey === undefined) {
-      // A later failure is a new episode, even if its text matches the old one.
-      this.lastMcpStatusNoticeKey = undefined;
-      return;
-    }
-    if (
-      noticeKey === this.lastMcpStatusNoticeKey &&
-      !shouldReannounceMcpStatusNotice({
-        notification,
-        timedOut: options.timedOut,
-        history: getConversationStateManager().getAllMessages(),
-      })
-    ) {
-      return;
-    }
-
-    const notice = buildMcpStatusSystemNotice(notification, options);
-    const llmContext = buildMcpStatusLlmContext(notification, options);
-    if (!notice && !llmContext) {
-      return;
-    }
-
-    this.lastMcpStatusNoticeKey = noticeKey;
-    if (notice) {
-      persistSystem(
-        (action) => getConversationStateManager().updateAction(action),
-        notice,
-        MessageVisibility.UserOnly
-      );
-    }
-
-    if (llmContext) {
-      getConversationStateManager().updateAction({
-        type: 'ADD_CONTEXT_MESSAGE',
-        content: [
-          { type: MessageContentBlockType.Text, text: llmContext } as const,
-        ],
-      });
-    }
-  }
-
   private beginAgentLoop(): boolean {
     if (this.workerLifecycle.isShuttingDown) {
       return false;
     }
     this.isAgentLoopInProgress = true;
+    this.workstreamWake?.gate.turnStarted();
+    this.protocolAdapter.reconcile();
     this.activeTurnSettledPromise = new Promise<void>((resolve) => {
       this.activeTurnSettledResolve = resolve;
     });
@@ -5708,50 +9793,130 @@ export class JsonRpcStreamingExecRunner {
     this.discardPendingNotices();
     this.isAgentLoopInProgress = false;
     this.interruptAgent = null;
-    this.pendingInterrupt = false;
 
     const resolve = this.activeTurnSettledResolve;
     this.activeTurnSettledPromise = null;
     this.activeTurnSettledResolve = null;
     resolve?.();
+    // A one-shot run's turn bypasses the queue, whose end settles every
+    // other turn.
+    this.settleTurnlessWorkingState();
+  }
+
+  /**
+   * A turn running when machines are removed announces the edit at its next
+   * request, but a final response makes none. Once the turn settles with no
+   * machines notice persisted since the edit and no turn to follow, the
+   * orchestrator is woken as an idle one is. Removals the turn hasn't
+   * announced share one wake: the first wake's notice carries them all.
+   */
+  private async wakeForMachineRemovalAfterTurn(
+    before: MissionV2SessionTagMetadata,
+    after: MissionV2SessionTagMetadata,
+    editor: MentionableMember | undefined,
+    turnSettled: Promise<void>
+  ): Promise<void> {
+    const announcedAtEdit = findLatestMissionMachinesNoticeKey(
+      getConversationStateManager().getAllMessages()
+    );
+    // An edit that removes nothing, such as an add, takes no credit for the
+    // removals the wake announces.
+    const editors = isMachineRemovalEdit({ before, after }) ? [editor] : [];
+    const owed = this.machineRemovalWakeAfterTurn;
+    if (owed?.turnSettled === turnSettled) {
+      if (owed.announcedAtEdit !== announcedAtEdit) {
+        owed.before = before;
+        owed.editors = [];
+        owed.announcedAtEdit = announcedAtEdit;
+      }
+      owed.after = after;
+      owed.editors.push(...editors);
+      return;
+    }
+    const wake = {
+      turnSettled,
+      before,
+      after,
+      editors,
+      announcedAtEdit,
+    };
+    this.machineRemovalWakeAfterTurn = wake;
+    await turnSettled;
+    if (this.machineRemovalWakeAfterTurn === wake) {
+      this.machineRemovalWakeAfterTurn = undefined;
+    }
+    if (
+      this.hasActiveLiveTurn() ||
+      findLatestMissionMachinesNoticeKey(
+        getConversationStateManager().getAllMessages()
+      ) !== wake.announcedAtEdit
+    ) {
+      return;
+    }
+    await wakeOrchestratorForMachineRemoval({
+      before: wake.before,
+      after: wake.after,
+      editors: wake.editors,
+    });
   }
 
   private async handleCloseSession(
     request: CloseSessionRequest
   ): Promise<void> {
+    await this.closeSession(request, request.params.reason);
+  }
+
+  /**
+   * Stops this worker being its session, then answers the request and stops
+   * the worker. Everything up to `isClosing` happens in the step that calls
+   * this, so no turn can start here once it has been called.
+   */
+  private async closeSession(
+    request: ClientRequest,
+    reason?: CloseSessionRequest['params']['reason']
+  ): Promise<void> {
+    const { id: requestId, method } = request;
+    this.configPullWait?.abort();
+    this.preTurnWait?.abort();
     logInfo('[Daemon] JSON-RPC handling close_session', {
       sessionId: this.sessionController.getSessionId() ?? undefined,
-      reason: request.params.reason,
+      method,
+      reason,
     });
+    this.hookConfigWatch.close();
     const sessionId = this.sessionController.getSessionId();
     if (sessionId) {
-      clearPromptCachePromotion(sessionId);
+      releaseIdlePromptCachePrefix(sessionId);
     }
+    this.recordSessionClosePendingQueuedAskUserSets();
     this.unregisterSessionTurnHost();
+    this.isClosing = true;
     this.protocolAdapter.rejectAllPendingPermissions();
     this.protocolAdapter.rejectAllPendingAskUserRequests();
     this.protocolAdapter.rejectAllPendingPickOptionsRequests();
 
-    const interruptAgent = this.interruptAgent;
-    if (interruptAgent) {
-      this.interruptAgent = null;
-      this.pendingInterrupt = false;
-      this.wasInterrupted = true;
-      void interruptAgent().catch((error) => {
-        logWarn(
-          '[Daemon] JSON-RPC failed to interrupt active turn while closing',
-          {
-            cause: error,
-          }
-        );
-      });
-    } else if (
-      !this.activeInterruptPromise &&
-      (this.isProcessing || this.isAgentLoopInProgress)
-    ) {
-      this.pendingInterrupt = true;
-      this.wasInterrupted = true;
+    // The daemon's drain sends no close_session: it names its shutdown in
+    // interrupt_session, then closes the transport. A close this worker
+    // dispatches once its own exit has begun names that exit, not a user.
+    const stopCause = this.workerLifecycle.isShuttingDown
+      ? InterruptReason.Shutdown
+      : InterruptReason.User;
+    const compaction = this.activeCompaction;
+    compaction?.controller.abort();
+    if (this.isProcessing || this.isAgentLoopInProgress) {
+      this.stopRequestedSinceTurnStart = true;
     }
+    void this.stopTurn(this.activeQueueItem, stopCause)?.catch((error) => {
+      logWarn(
+        '[Daemon] JSON-RPC failed to interrupt active turn while closing',
+        {
+          cause: error,
+        }
+      );
+    });
+    // No turn starts once the session is closing, so nothing it still
+    // writes waits for disk space.
+    getSessionService().endDiskWaits();
 
     try {
       const activeTurn =
@@ -5767,16 +9932,25 @@ export class JsonRpcStreamingExecRunner {
           );
         });
       }
+      await Promise.all([compaction?.settled, this.requestQueueSettledPromise]);
       await getSessionService().releaseBackgroundChildStatus();
       await getSessionService().executeSessionEndHooks({
-        reason: request.params.reason ?? 'other',
+        reason: reason ?? 'other',
         owner: 'agent',
       });
-      this.protocolAdapter.emitResponse(request.id, {});
+      this.workerLifecycle.answer(request);
+      this.protocolAdapter.emitResponse(requestId, {});
       void Promise.resolve().then(() => this.stop());
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC error closing session');
-      this.emitError(request.id, {
+      this.workerLifecycle.answer(request);
+      if (method === DroidServerMethod.UNLOAD_SESSION) {
+        // It agreed, so it is gone to its caller: it answers as agreed and stops.
+        this.protocolAdapter.emitResponse(requestId, {});
+        void Promise.resolve().then(() => this.stop());
+        return;
+      }
+      this.emitError(requestId, {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
         message: error instanceof Error ? error.message : String(error),
       });
@@ -5784,15 +9958,31 @@ export class JsonRpcStreamingExecRunner {
   }
 
   /**
+   * A pending prompt lives only in this runner; a handoff moves the client to
+   * a new session, where it could no longer see or answer the prompt. A
+   * background tool can raise one while a handoff is being prepared, so each
+   * handoff asks again where it commits.
+   */
+  private pendingPromptHandoffRefusal(): string | undefined {
+    return this.protocolAdapter.hasPendingPrompts()
+      ? 'Answer the pending prompts before handing off to a new session.'
+      : undefined;
+  }
+
+  /**
    * A client that opted in starts the handoff session itself: create it without
    * switching to it and tell the client its ID and opening prompt. A creation
-   * failure rejects so the turn fails, instead of running in place, because the
-   * client is not following an in-place session switch. Once the user stops the
-   * turn, the client hears nothing, so it never starts the implementation; this
-   * still resolves true so the caller does not run the handoff in place.
+   * failure, or a prompt pending in this runner, rejects so the turn fails,
+   * instead of running in place, because the client is not following an
+   * in-place session switch. Once the user stops the turn, nothing is created
+   * and the client hears nothing, so it never starts the implementation; this
+   * still resolves true so the caller does not run the handoff in place. Both
+   * are checked where the session would be written, after which nothing
+   * awaits before the client hears of it.
    */
   private async handOffSpecToClient(
-    payload: ApprovedSpecNewSessionPayload
+    payload: ApprovedSpecNewSessionPayload,
+    planningSessionId: string
   ): Promise<boolean> {
     const clientSpecHandoff = this.protocolAdapter.consumeClientSpecHandoff();
     if (!clientSpecHandoff) {
@@ -5802,21 +9992,35 @@ export class JsonRpcStreamingExecRunner {
     if (!sessionId) {
       return false;
     }
-    if (this.wasInterrupted) {
-      return true;
-    }
-    const { newSessionId, handoff } =
-      await createDetachedSpecHandoffSession(payload);
-    if (this.wasInterrupted) {
-      logInfo(
-        '[Daemon] JSON-RPC spec handoff session not announced after interrupt',
-        {
-          sessionId,
-          newSessionId,
+    const stopped = new MetaError('The turn was stopped.', { sessionId });
+    let created: Awaited<ReturnType<typeof createDetachedSpecHandoffSession>>;
+    try {
+      created = await createDetachedSpecHandoffSession(
+        payload,
+        getSessionService().getToolRestrictions(planningSessionId),
+        () => {
+          if (this.stopRequestedSinceTurnStart) throw stopped;
+          const refusal = this.pendingPromptHandoffRefusal();
+          if (refusal) throw new MetaError(refusal, { sessionId });
         }
       );
+    } catch (error) {
+      if (!this.stopRequestedSinceTurnStart) throw error;
+      if (error === stopped) {
+        logInfo(
+          '[Daemon] JSON-RPC spec handoff session not created after interrupt',
+          { sessionId }
+        );
+      } else {
+        logException(
+          error,
+          '[Daemon] JSON-RPC spec handoff session creation failed after interrupt',
+          { sessionId }
+        );
+      }
       return true;
     }
+    const { newSessionId, handoff } = created;
     this.protocolAdapter.emitSpecHandoffSessionCreated({
       sessionId,
       newSessionId,
@@ -5830,33 +10034,98 @@ export class JsonRpcStreamingExecRunner {
     return true;
   }
 
-  private getTurnCompletionReason(
-    defaultReason: AgentTurnCompletionReason
-  ): AgentTurnCompletionReason {
-    const reason = this.resolveTurnCompletionReason(defaultReason);
-    this.lastTurnCompletionReason = reason;
-    if (this.oneShotParams && !isSuccessfulTurnCompletionReason(reason)) {
-      this.turnFailureSinceLastCheck ??= reason;
+  private getTurnCompletion(
+    defaultReason: AgentTurnCompletionReason,
+    turnExit?: AgentTurnExit
+  ): TurnCompletion {
+    const completion = this.resolveTurnCompletion(defaultReason, turnExit);
+    this.lastTurnCompletionReason = completion.reason;
+    if (
+      this.oneShotParams &&
+      !isSuccessfulTurnCompletionReason(completion.reason)
+    ) {
+      this.turnFailureSinceLastCheck ??= completion.reason;
     }
-    return reason;
+    return completion;
   }
 
-  private resolveTurnCompletionReason(
-    defaultReason: AgentTurnCompletionReason
-  ): AgentTurnCompletionReason {
-    // Checked before `wasInterrupted`: failing without an approver interrupts
-    // the loop to unwind it, so the interrupt latch is set too and would
-    // otherwise mask the more specific reason.
-    if (this.didFailForMissingApprover) {
-      return AgentTurnCompletionReason.NoApproverAvailable;
+  /**
+   * Why this runner's process stopped its turn. A worker names the first stop
+   * it was sent. An embedded runner's wire closes only after its host process
+   * starts to exit, so the host's exit names the cause.
+   */
+  private getProcessStop(): ProcessStop {
+    const ownCause = this.daemonShutdownStoppedTurn
+      ? InterruptReason.Shutdown
+      : this.processStopCause;
+    const exitCause = getShutdownCoordinator().exitCause;
+    return {
+      cause: this.ownsProcess
+        ? (ownCause ?? exitCause)
+        : (exitCause ?? ownCause),
+      timedOut: this.shutdownTimedOut,
+      waitKind: this.processStopWait?.kind,
+    };
+  }
+
+  /**
+   * Keeps the user wait, or its absence, the turn's first process stop finds
+   * in the innermost live run's session.
+   */
+  private noteProcessStopWait(): void {
+    const sessionId = this.liveRuns.at(-1)?.sessionId;
+    this.processStopWait ??= {
+      kind: sessionId ? getOpenAgentWaitKind(sessionId) : undefined,
+    };
+  }
+
+  private resolveTurnCompletion(
+    defaultReason: AgentTurnCompletionReason,
+    turnExit?: AgentTurnExit
+  ): TurnCompletion {
+    // Checked before the stop latch: failing without an approver interrupts
+    // the loop to unwind it, which would otherwise read as a stop.
+    if (this.missingApproverSource !== undefined) {
+      return { reason: AgentTurnCompletionReason.NoApproverAvailable };
     }
-    if (this.wasInterrupted) {
-      return AgentTurnCompletionReason.Cancelled;
+    // A shutdown's stop and an exit signal say the same thing: the turn's own
+    // process is exiting.
+    const processExit: TurnCompletion = {
+      reason: AgentTurnCompletionReason.ProcessExit,
+      stopReason: AgentTurnStopReason.Exit,
+    };
+    const cause = this.interruptReason;
+    switch (cause) {
+      case InterruptReason.User:
+        return { reason: AgentTurnCompletionReason.Cancelled };
+      case InterruptReason.Shutdown:
+        return processExit;
+      case undefined:
+        return this.didReceiveProcessExitSignal &&
+          !this.finishedAfterInputClosed(defaultReason, turnExit)
+          ? processExit
+          : { reason: defaultReason };
+      default:
+        return assertNever(cause);
     }
-    if (this.didReceiveProcessExitSignal) {
-      return AgentTurnCompletionReason.ProcessExit;
-    }
-    return defaultReason;
+  }
+
+  /**
+   * Closing the input lets the active turn run on. A turn that finishes on
+   * its own with its reply saved counts as completed. Only an input close
+   * or a signal sets the process-exit mark. A signal, owner loss or the
+   * shutdown deadline sets the exit cause before it stops the turn.
+   */
+  private finishedAfterInputClosed(
+    defaultReason: AgentTurnCompletionReason,
+    turnExit?: AgentTurnExit
+  ): boolean {
+    return (
+      defaultReason === AgentTurnCompletionReason.Completed &&
+      turnExit?.ending === AgentTurnEnding.Finished &&
+      getShutdownCoordinator().exitCause === undefined &&
+      !getSessionService().isTranscriptFrozen()
+    );
   }
 
   /**
@@ -5870,27 +10139,31 @@ export class JsonRpcStreamingExecRunner {
   private failTurnWithoutApprover(
     source: MissingApproverSource
   ): PermissionResponse {
-    if (!this.didFailForMissingApprover) {
-      this.didFailForMissingApprover = true;
-      const settings = this.sessionController.getSettings();
+    if (this.missingApproverSource === undefined) {
+      this.missingApproverSource = source;
+      const sessionService = getSessionService();
       logWarn(
         '[Daemon] JSON-RPC one-shot run cannot answer a client request; failing the turn',
         {
           sessionId: this.sessionController.getSessionId() ?? undefined,
           source,
-          // The autonomy level is what decided the request had to be asked at
-          // all, so it is the first thing to check when a run fails here.
-          autonomyLevel: settings.autonomyLevel,
-          interactionMode: settings.interactionMode,
+          // The autonomy in force (a run override included, not the saved
+          // settings) is what decided the request had to be asked at all, so
+          // it is the first thing to check when a run fails here.
+          autonomyLevel: sessionService.getAutonomyLevel(),
+          interactionMode: sessionService.getInteractionMode(),
         }
       );
     }
-    void this.interruptAgent?.().catch((error) => {
-      logException(
-        error,
-        '[Daemon] JSON-RPC failed to interrupt turn after missing approver'
-      );
-    });
+    // No approver is no shutdown: the asked-for answer reads as declined.
+    void this.stopTurn(this.activeQueueItem, InterruptReason.User)?.catch(
+      (error) => {
+        logException(
+          error,
+          '[Daemon] JSON-RPC failed to interrupt turn after missing approver'
+        );
+      }
+    );
     return {
       outcome: ToolConfirmationOutcome.Cancel,
       approvedToolIds: [],
@@ -5905,6 +10178,9 @@ export class JsonRpcStreamingExecRunner {
   private setupOneShotAskUserGuard(): void {
     this.oneShotAskUserCleanup = subscribeToMultipleAgentEvents({
       [AgentEvent.AskUserRequest]: (params) => {
+        // A queued question set does not block the turn; it just stays
+        // unanswered.
+        if (params.blocking === false) return;
         agentEventBus.emit(AgentEvent.AskUserResponse, {
           requestId: params.requestId,
           result: { cancelled: true, answers: [] },
@@ -5940,8 +10216,9 @@ export class JsonRpcStreamingExecRunner {
       workerSessionId,
     });
 
-    // Need an active execution to interrupt
-    if (!this.interruptAgent) {
+    // Need an active execution to interrupt. A turn is one until it unwinds,
+    // even after another stop has taken its handler.
+    if (!this.isAgentLoopInProgress && !this.activeCompaction) {
       this.emitError(request.id, {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
         message: 'No active execution to interrupt',
@@ -5950,13 +10227,13 @@ export class JsonRpcStreamingExecRunner {
     }
 
     try {
-      // Create interrupt callback that will cancel the current execution
+      // Read at receipt: the callback runs once the worker's kill settles,
+      // when the turn or compaction running may be one that started since.
+      const item = this.activeQueueItem;
+      const compaction = this.activeCompaction;
       const interruptCallback = async () => {
-        if (this.interruptAgent) {
-          await this.interruptAgent();
-          this.interruptAgent = null;
-          this.pendingInterrupt = false;
-        }
+        compaction?.controller.abort();
+        await this.stopTurn(item, InterruptReason.User);
       };
 
       // Kill worker session and interrupt orchestrator via SessionController
@@ -6074,11 +10351,11 @@ export class JsonRpcStreamingExecRunner {
   private recordMissionAgentSettingsTakenUp(
     mission: MissionV2AgentModelSettings
   ): void {
-    const tags = setMissionV2AgentModelSettings(
+    const patch = missionV2AgentModelSettingsPatch(
       getSessionService().getCurrentSessionTags(),
       mission
     );
-    if (tags) this.sessionController.setTags(tags);
+    if (patch) this.sessionController.patchTags(patch);
   }
 
   /**
@@ -6124,16 +10401,33 @@ export class JsonRpcStreamingExecRunner {
       const rejection = await this.getModelPolicyRejection({
         requestedModelId: modelId,
         slotLabel: 'model',
-        rejectionMessage: 'Model not allowed by organization policy',
+        rejectionMessage: getModelPolicyRejectionMessage('model'),
       });
       if (rejection) return rejection;
       if (!isCurrent()) return undefined;
       if (modelId !== currentModelId) {
+        // Like the Droid Core swap, taking up a Droid Core agent model
+        // remembers the Standard model it replaces, so the agent returns to
+        // it once its workstream lifts the Core model and Standard usage is
+        // available.
+        const sessionService = getSessionService();
+        const standardToRestore =
+          isDroidCoreModel(modelId) && isStandardPoolModel(currentModelId)
+            ? {
+                model: sessionService.getDisplayModel(),
+                reasoningEffort: sessionService.getDisplayReasoningEffort(),
+              }
+            : undefined;
         const result = await this.sessionController.switchModel(
           modelId,
           agentReasoningEffort
         );
         if (!result.success) return result.error || 'Failed to switch model';
+        // The switch can wait on a compaction, during which a load_session
+        // may make another session current.
+        if (standardToRestore && isCurrent()) {
+          recordStandardModelsToRestore(sessionService, standardToRestore);
+        }
         this.initModelWithCredentialNotice(
           resolveActiveModel(getSessionService())
         );
@@ -6156,6 +10450,73 @@ export class JsonRpcStreamingExecRunner {
     logInfo('[Daemon] JSON-RPC handling update_session_settings');
     this.ensureSessionInitialized();
 
+    const sessionService = getSessionService();
+    if (request.params.missionMachines !== undefined) {
+      // Read first: the edit refuses another session's tags, so a session
+      // loaded during the awaits below can't take it.
+      const sessionId = this.sessionController.getSessionId() ?? undefined;
+      await sessionService.captureLegacyMissionMachinesPromptBaseline();
+      // Set by the write, which runs inside the edit.
+      const written: {
+        before?: MissionV2SessionTagMetadata;
+        after?: MissionV2SessionTagMetadata;
+      } = {};
+      // The daemon names only a member it verified; the account's own edits,
+      // and every edit through an older daemon, carry no author.
+      const { author } = request.params;
+      const editor = author && buildAgentMentionRoster([author]).members[0];
+      try {
+        await editMissionMachines({
+          sessionId,
+          edit: request.params.missionMachines,
+          editor,
+          readTags: () => sessionService.getCurrentSessionTags(),
+          writeTags: (editedTags) => {
+            written.before = getMissionV2SessionTagMetadata(
+              sessionService.getCurrentSessionTags()
+            );
+            sessionService.setTags(editedTags, { missionMachineEdit: true });
+            void getMissionMachineRemovalEnforcer().reconcile();
+            written.after = getMissionV2SessionTagMetadata(editedTags);
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof MissionMachineEditError)) throw error;
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.INVALID_PARAMS,
+          message: error.userMessage,
+          ...(error.data && { data: error.data }),
+        });
+        return;
+      }
+      this.protocolAdapter.emitSettingsUpdatedAck(request.id);
+      this.protocolAdapter.emitResponse(request.id, {});
+      const { before, after } = written;
+      if (before && after) {
+        // Per edit: a remove and an add-back between two machines notices
+        // leave a state the next notice can't tell from before the removal.
+        getMissionMachineRemovalEnforcer().noteMachinesAddedBack({
+          before,
+          after,
+        });
+        if (!this.hasActiveLiveTurn()) {
+          void wakeOrchestratorForMachineRemoval({
+            before,
+            after,
+            editors: [editor],
+          });
+        } else if (this.activeTurnSettledPromise) {
+          void this.wakeForMachineRemovalAfterTurn(
+            before,
+            after,
+            editor,
+            this.activeTurnSettledPromise
+          );
+        }
+      }
+      return;
+    }
+
     const {
       modelId: rawModelId,
       reasoningEffort,
@@ -6166,15 +10527,24 @@ export class JsonRpcStreamingExecRunner {
       specModeReasoningEffort,
       missionSettings,
       tags,
+      tagPatch,
       compactionTokenLimit,
       compactionThresholdCheckEnabled,
       additionalToolIds,
       enabledToolIds,
       disabledToolIds,
       restrictToolIds,
+      author,
+      fusion,
     } = request.params;
 
-    const sessionService = getSessionService();
+    if (tags !== undefined && tagPatch !== undefined) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: 'Send either tags or tagPatch, not both',
+      });
+      return;
+    }
 
     // Pin moving aliases (tier aliases, version wildcards) and reject unknown
     // ids before anything validates or stores them, so the session runs a
@@ -6205,6 +10575,14 @@ export class JsonRpcStreamingExecRunner {
       }
     }
 
+    if (fusion === true) {
+      // applyFusionSelection checks again; this early check gives a blocked
+      // lead the Fusion INVALID_PARAMS error instead of the model switch's
+      // generic policy INTERNAL_ERROR.
+      assertFusionSessionEligible(sessionService);
+      assertFusionLeadModel(modelId, 'modelId');
+    }
+
     const shouldCheckModelNotices =
       interactionMode !== undefined ||
       modelId !== undefined ||
@@ -6222,21 +10600,20 @@ export class JsonRpcStreamingExecRunner {
     // launched would still be rejected (AC-847). Re-pull the policy
     // (rate-limited, single-flight) when a requested model is currently
     // rejected, and fail closed here when it stays rejected: switchModel
-    // performs provider-switch compaction (persisting a summary / locked
-    // provider) before its own policy check, so a still-blocked model must
-    // not reach it. Each id is resolved the same way the downstream setter
+    // performs provider-switch compaction (persisting a summary) before its
+    // own policy check, so a still-blocked model must not reach it. Each id is resolved the same way the downstream setter
     // resolves it, so this check accepts and rejects exactly what the
     // setter's own validation would.
     for (const { requestedModelId, slotLabel, rejectionMessage } of [
       {
         requestedModelId: modelId,
         slotLabel: 'model',
-        rejectionMessage: 'Model not allowed by organization policy',
+        rejectionMessage: getModelPolicyRejectionMessage('model'),
       },
       {
         requestedModelId: specModeModelId,
         slotLabel: 'specModeModel',
-        rejectionMessage: 'Spec mode model not allowed by organization policy',
+        rejectionMessage: getModelPolicyRejectionMessage('specModeModel'),
       },
     ]) {
       if (!requestedModelId) continue;
@@ -6255,12 +10632,34 @@ export class JsonRpcStreamingExecRunner {
     }
 
     const previousModelSettings = this.sessionController.getSettings();
+    // Picking another model leaves Fusion; re-sending the current one (as
+    // clients echo settings back) or changing the effort does not.
+    const leavesFusion =
+      fusion === false ||
+      (fusion === undefined &&
+        sessionService.getFusion() &&
+        modelId !== undefined &&
+        modelId !== previousModelSettings.modelId);
+
     // Handle model switch with compaction via SessionController
-    if (modelId !== undefined) {
+    if (fusion === true) {
+      const result =
+        await this.sessionController.applyFusionSelection(reasoningEffort);
+      if (!result.success) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.INTERNAL_ERROR,
+          message: result.error || 'Failed to switch to the Fusion model',
+        });
+        return;
+      }
+    } else if (modelId !== undefined) {
       if (modelId !== previousModelSettings.modelId) {
+        // The daemon sets the author only for a person it verified on someone
+        // else's session, so a switch on your own session writes no notice.
         const result = await this.sessionController.switchModel(
           modelId,
-          reasoningEffort
+          reasoningEffort,
+          author ? { changeNotice: { changedBy: author.name } } : {}
         );
         if (!result.success) {
           this.emitError(request.id, {
@@ -6276,20 +10675,52 @@ export class JsonRpcStreamingExecRunner {
     } else if (reasoningEffort !== undefined) {
       this.sessionController.setReasoningEffort(reasoningEffort);
     }
+    if (leavesFusion) {
+      this.sessionController.leaveFusion();
+    }
+
+    // The daemon sets the author only for a person it verified on someone
+    // else's session, so a change on your own session writes no notice. The
+    // worker's i18n starts in English and the transcript stores rendered
+    // text, so the notice renders in the saved locale.
+    const autonomyNoticeLocale =
+      author && autonomyLevel !== undefined
+        ? await loadUserLocale(getSettingsService().getLanguagePreference())
+        : undefined;
 
     // Apply other settings
     const hasDecoupledAutonomyFields = hasDecoupledInteractionSettings({
       interactionMode,
       autonomyLevel,
     });
+    const appliesLegacyAutonomyMode =
+      autonomyLevel === undefined &&
+      !hasDecoupledAutonomyFields &&
+      autonomyMode !== undefined;
+    // The mode and the spec slot pick the active model without a switch, and
+    // the legacy autonomyMode carries the mode too.
+    const activeModelBeforeModeChange =
+      shouldCheckModelNotices || appliesLegacyAutonomyMode
+        ? sessionService.getDisplayActiveModel()
+        : undefined;
 
     if (interactionMode !== undefined) {
       this.sessionController.setInteractionMode(interactionMode);
     }
 
     if (autonomyLevel !== undefined) {
-      this.sessionController.setAutonomyLevel(autonomyLevel);
-    } else if (!hasDecoupledAutonomyFields && autonomyMode !== undefined) {
+      this.sessionController.setAutonomyLevel(
+        autonomyLevel,
+        autonomyNoticeLocale !== undefined
+          ? {
+              changeNotice: {
+                changedBy: author?.name,
+                lng: autonomyNoticeLocale,
+              },
+            }
+          : {}
+      );
+    } else if (appliesLegacyAutonomyMode) {
       this.sessionController.setAutonomyMode(autonomyMode);
     }
 
@@ -6306,6 +10737,17 @@ export class JsonRpcStreamingExecRunner {
       if (specModeReasoningEffort !== null) {
         sessionService.setSpecModeReasoningEffort(specModeReasoningEffort);
       }
+    }
+
+    // Nothing above serializes the history for the new active model, so the
+    // lock follows it, once every change has landed, only within one wire
+    // format.
+    if (activeModelBeforeModeChange !== undefined) {
+      sessionService.syncLockedModelProvider({
+        fromModelId: activeModelBeforeModeChange,
+        toModelId: sessionService.getDisplayActiveModel(),
+        historySerialized: false,
+      });
     }
 
     if (shouldCheckModelNotices) {
@@ -6330,11 +10772,9 @@ export class JsonRpcStreamingExecRunner {
 
     // Update tags if provided (needed for tool filtering)
     if (tags !== undefined) {
-      logInfo('[Daemon] JSON-RPC updating session tags for tool filtering', {
-        sessionId: this.sessionController.getSessionId() ?? undefined,
-        sessionTags: serializeSessionTagsForLog(tags),
-      });
       this.sessionController.setTags(tags);
+    } else if (tagPatch !== undefined) {
+      this.sessionController.patchTags(tagPatch);
     } else {
       logInfo('[Daemon] JSON-RPC no tags provided in updateSessionSettings', {
         sessionId: this.sessionController.getSessionId() ?? undefined,
@@ -6434,8 +10874,21 @@ export class JsonRpcStreamingExecRunner {
       });
       return;
     }
-    const resolvedPath = await changeSessionWorkingDirectory(trimmedPath);
+    let resolvedPath: string | null;
+    try {
+      resolvedPath = await this.hookConfigWatch.hold(() =>
+        changeSessionWorkingDirectory(trimmedPath)
+      );
+    } catch (error) {
+      if (!(error instanceof CheckoutRemovalInProgressError)) throw error;
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.CONFLICT,
+        message: `${error.message}: ${resolvedTarget}`,
+      });
+      return;
+    }
     this.refreshMcpListeners();
+    this.watchAvailableModels();
     if (!resolvedPath) {
       this.emitError(request.id, {
         code: JsonRpcErrorCode.INVALID_PARAMS,
@@ -6620,7 +11073,8 @@ export class JsonRpcStreamingExecRunner {
   /**
    * Handle droid.list_mcp_registry request
    *
-   * Returns the list of available MCP servers from the hardcoded registry.
+   * Returns the MCP servers Prem's catalog lists, or the bundled registry
+   * when Prem has none for this organization.
    */
   private async handleListMcpRegistry(
     request: ListMcpRegistryRequest
@@ -6628,10 +11082,18 @@ export class JsonRpcStreamingExecRunner {
     logInfo('[Daemon] JSON-RPC handling list_mcp_registry');
 
     try {
-      const registryServers = getRegistryServers();
+      const registryServers = await loadRegistryServers();
+      // Only a Prem catalog (gate on) lists blocked servers as blocked; the
+      // bundled list goes out as before, with no `blockedByPolicy`.
+      const shownServers = isRegistryServedByPrem()
+        ? markRegistryServersByPolicy(
+            registryServers,
+            await getAgentMcpSettingsManager().getMcpPolicy()
+          )
+        : registryServers;
 
       // Transform to the schema format
-      const servers = registryServers.map((server) => ({
+      const servers = shownServers.map((server) => ({
         name: server.name,
         displayName: server.displayName,
         description: server.description,
@@ -6643,6 +11105,7 @@ export class JsonRpcStreamingExecRunner {
         command: server.type === 'stdio' ? server.command : undefined,
         args: server.type === 'stdio' ? server.args : undefined,
         note: server.note,
+        ...(server.blockedByPolicy && { blockedByPolicy: true }),
       }));
 
       // Emit success response
@@ -6770,11 +11233,10 @@ export class JsonRpcStreamingExecRunner {
       const selection = this.buildResolvedToolSelection({
         modelId: request.params.modelId ?? currentSettings.modelId,
         autonomyMode:
-          request.params.autonomyMode ?? currentSettings.autonomyMode,
+          request.params.autonomyMode ??
+          sessionService.getCurrentAutonomyMode(),
         interactionMode:
-          request.params.interactionMode ?? currentSettings.interactionMode,
-        autonomyLevel:
-          request.params.autonomyLevel ?? currentSettings.autonomyLevel,
+          request.params.interactionMode ?? sessionService.getInteractionMode(),
         specModeModelId:
           request.params.specModeModelId ?? currentSettings.specModeModelId,
         additiveToolIds:
@@ -6784,17 +11246,35 @@ export class JsonRpcStreamingExecRunner {
           request.params.disabledToolIds ?? sessionService.getDisabledToolIds(),
         restrictToolIds:
           request.params.restrictToolIds ?? sessionService.getRestrictToolIds(),
-        skipPermissionsUnsafe:
-          request.params.skipPermissionsUnsafe ??
-          getExecRuntimeConfig().getSkipAllConfirmations(),
         depth: request.params.depth,
       });
 
+      // Settings in the request can be previewed, but the session's role and
+      // side-chat boundary are fixed, so a tool either refuses is never
+      // reported as allowed.
+      const roleAdmits = sessionToolPredicate();
+      const admittedIds = new Set(
+        selection.tools
+          .filter(
+            (tool) =>
+              roleAdmits(tool) &&
+              !isToolNameRefusedInSideChat(tool.llmId, undefined)
+          )
+          .map((tool) => tool.id)
+      );
       this.protocolAdapter.emitResponse(request.id, {
-        tools: buildToolCatalogResponse(selection, {
-          includeSchemas: request.params.includeSchemas,
-          toolIds: request.params.toolIds,
-        }),
+        tools: buildToolCatalogResponse(
+          {
+            ...selection,
+            allowed: new Set(
+              [...selection.allowed].filter((id) => admittedIds.has(id))
+            ),
+          },
+          {
+            includeSchemas: request.params.includeSchemas,
+            toolIds: request.params.toolIds,
+          }
+        ),
       });
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC failed to list tools');
@@ -6935,16 +11415,14 @@ export class JsonRpcStreamingExecRunner {
    * through the daemon to this handler.
    */
   private handleSubmitMcpAuthCode(request: SubmitMcpAuthCodeRequest): void {
-    const { serverName, code, state } = request.params;
-
     logInfo('[Daemon] JSON-RPC handling submit_mcp_auth_code', {
-      name: serverName,
-      hasState: Boolean(state),
+      name: request.params.serverName,
+      hasState: Boolean(request.params.state),
     });
 
     try {
       const mcpService = getMcpService();
-      const resolved = mcpService.submitAuthCode({ serverName, code, state });
+      const resolved = mcpService.submitAuthCode(request.params);
 
       this.protocolAdapter.emitResponse(request.id, { success: resolved });
     } catch (error) {
@@ -6960,21 +11438,9 @@ export class JsonRpcStreamingExecRunner {
   }
 
   private handleSubmitMcpAuthError(request: SubmitMcpAuthErrorRequest): void {
-    const {
-      serverName,
-      error: providerError,
-      errorDescription,
-      state,
-    } = request.params;
-
     try {
       const mcpService = getMcpService();
-      const resolved = mcpService.submitAuthError({
-        serverName,
-        error: providerError,
-        errorDescription,
-        state,
-      });
+      const resolved = mcpService.submitAuthError(request.params);
 
       this.protocolAdapter.emitResponse(request.id, { success: resolved });
     } catch (error) {
@@ -7004,9 +11470,16 @@ export class JsonRpcStreamingExecRunner {
         resolution.records.map((record) => [record.skill.filePath, record])
       );
 
+      const { skillName } = request.params;
       const includeContent = request.params.includeContent !== false;
+      const listedSkills =
+        skillName === undefined
+          ? resolution.effectiveSkills
+          : resolution.effectiveSkills.filter(
+              (skill) => skill.metadata.name === skillName
+            );
       const skills = await Promise.all(
-        resolution.effectiveSkills.map(async (skill) => {
+        listedSkills.map(async (skill) => {
           const record = recordsByFilePath.get(skill.filePath);
 
           return {
@@ -7022,6 +11495,7 @@ export class JsonRpcStreamingExecRunner {
               resources: await getSkillResources(skill.filePath),
             }),
             disabledBy: record?.disabledBy,
+            frontmatterIssues: skill.validationResult.frontmatterIssues,
             pluginId: skill.pluginId,
             pluginScope: skill.pluginScope,
           };
@@ -7119,7 +11593,9 @@ export class JsonRpcStreamingExecRunner {
     this.ensureSessionInitialized();
 
     try {
-      const contextStats = await getContextStats();
+      const contextStats = await getContextStats(
+        this.getSystemPromptOverride()
+      );
       this.protocolAdapter.emitResponse(request.id, contextStats);
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC failed to get context stats');
@@ -7142,7 +11618,9 @@ export class JsonRpcStreamingExecRunner {
     try {
       const { buildContextBreakdown } =
         await import('@/services/contextBreakdown');
-      const breakdown = await buildContextBreakdown();
+      const breakdown = await buildContextBreakdown(
+        this.getSystemPromptOverride()
+      );
       this.protocolAdapter.emitResponse(request.id, breakdown);
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC failed to get context breakdown');
@@ -7212,14 +11690,16 @@ export class JsonRpcStreamingExecRunner {
         messageId
       );
 
+      // Each action is named by the entry it acts on, the key execute_rewind
+      // selects the recorded action by: one path can name several entries.
       this.protocolAdapter.emitResponse(request.id, {
         availableFiles: snapshotInfo.availableFiles.map((f) => ({
-          filePath: f.filePath,
+          filePath: recordedEntry(f),
           contentHash: f.contentHash,
           size: f.size,
         })),
         createdFiles: snapshotInfo.createdFiles.map((f) => ({
-          filePath: f.filePath,
+          filePath: recordedEntry(f),
         })),
         evictedFiles: snapshotInfo.evictedFiles.map((f) => ({
           filePath: f.filePath,
@@ -7239,44 +11719,14 @@ export class JsonRpcStreamingExecRunner {
   private async handleExecuteRewind(
     request: ExecuteRewindRequest
   ): Promise<void> {
-    const { messageId, filesToRestore, filesToDelete, forkTitle } =
-      request.params;
+    const { messageId, forkTitle } = request.params;
     logInfo('[Daemon] JSON-RPC handling execute_rewind', { messageId });
     this.ensureSessionInitialized();
 
     try {
-      const snapshotService = getFileSnapshotService();
       const sessionService = getSessionService();
       const currentSessionId = sessionService.getCurrentSessionId()!;
-      let restoredCount = 0;
-      let deletedCount = 0;
-      let failedRestoreCount = 0;
-      let failedDeleteCount = 0;
-
-      if (filesToRestore.length > 0) {
-        const restoreResult = await snapshotService.restoreFiles(
-          filesToRestore.map((f) => ({
-            filePath: f.filePath,
-            contentHash: f.contentHash,
-            size: f.size,
-            capturedAt: 0,
-          }))
-        );
-        restoredCount = restoreResult.restored.length;
-        failedRestoreCount = restoreResult.failed.length;
-      }
-
-      if (filesToDelete.length > 0) {
-        const deleteResult = await snapshotService.deleteCreatedFiles(
-          filesToDelete.map((f) => ({
-            filePath: f.filePath,
-            createdAt: 0,
-          }))
-        );
-        deletedCount = deleteResult.deleted.length;
-        failedDeleteCount = deleteResult.failed.length;
-      }
-
+      // A failed fork must leave the user's files as they were.
       const newSessionId = await sessionService.forkSession(
         currentSessionId,
         { kind: 'beforeMessage', messageId },
@@ -7297,27 +11747,70 @@ export class JsonRpcStreamingExecRunner {
         }
       );
 
+      const result = await getFileSnapshotService().rewindFiles(
+        currentSessionId,
+        request.params
+      );
       this.protocolAdapter.emitResponse(request.id, {
         newSessionId,
-        restoredCount,
-        deletedCount,
-        failedRestoreCount,
-        failedDeleteCount,
+        ...result,
       });
 
       logInfo('[Daemon] JSON-RPC rewind executed', {
         newSessionId,
-        count: restoredCount,
-        deletedCount,
+        count: result.restoredCount,
+        deletedCount: result.deletedCount,
       });
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC failed to execute rewind');
-      this.emitError(request.id, {
-        code: JsonRpcErrorCode.INTERNAL_ERROR,
-        message:
-          error instanceof Error ? error.message : 'Failed to execute rewind',
-      });
+      this.emitRequestError(request.id, error);
     }
+  }
+
+  /**
+   * Whether new compaction work is refused before it reserves: a queued turn
+   * runs first, and close aborts only the reservation it snapshots, so work
+   * reserved after close begins would outlive the session.
+   */
+  private isCompactionAdmissionClosed(): boolean {
+    return this.isClosing || this.messageQueue.length > 0;
+  }
+
+  /**
+   * Whether the session is closing, or a turn, a queued item, or a compaction
+   * or summary is running or admitted. A summary would see the session change
+   * under it, and an unload would cut that work off. A close counts for good:
+   * a prompt the queue processor took while the close began is dropped
+   * without ending, and nothing here runs it again.
+   */
+  private isSessionBusy(): boolean {
+    return this.isClosing || this.getTurnPhase() !== TurnPhase.None;
+  }
+
+  /**
+   * Whether anything the worker would cut off by unloading is in flight: a
+   * request it has read and not finished, the session is busy, a request of
+   * its own waits for its response, the answer to a child's relayed
+   * permission is still on its way to the child, a load's recovery of
+   * background children is running, a hook batch is executing for the
+   * session, or it owes background work.
+   */
+  private hasWorkInFlight(): boolean {
+    if (
+      this.workerLifecycle.hasOpenRequests ||
+      this.isSessionBusy() ||
+      this.protocolAdapter.hasOutstandingRequests() ||
+      this.relayingRequestIds.size > 0 ||
+      this.backgroundChildRecoveries.size > 0
+    ) {
+      return true;
+    }
+    const sessionId = this.sessionController.getSessionId();
+    return (
+      sessionId !== null &&
+      (getHookService().isExecutingFor(sessionId) ||
+        countOwedBackgroundWork(sessionId) > 0)
+    );
   }
 
   private async handleCompactSession(
@@ -7329,32 +11822,111 @@ export class JsonRpcStreamingExecRunner {
     });
     this.ensureSessionInitialized();
 
+    const sessionId = this.sessionController.getSessionId()!;
     let ownsCompaction = false;
+    let refusal: string | undefined;
+    // Only the request that published Compacting may clear it. A turn that
+    // starts compacting during the unwind wait owns the state instead, and its
+    // Stop affordance must survive this request's busy rejection.
+    let publishedCompaction = false;
+    const compactionSettled = Promise.withResolvers<void>();
+    const reservation = {
+      controller: new AbortController(),
+      settled: compactionSettled.promise,
+    };
+    // Owner loss aborts directly: shutdown's one interrupt may land mid-wait.
+    const signal = AbortSignal.any([
+      reservation.controller.signal,
+      this.workerLifecycle.ownerLossSignal,
+    ]);
+    // Runs before the reply: a client that sends its next turn on the reply
+    // must not see this compaction's Idle arrive after that turn starts.
+    const releaseCompaction = (): void => {
+      if (this.activeCompaction !== reservation) return;
+      this.activeCompaction = undefined;
+      this.workerLifecycle.clearActiveRequest(reservation.settled);
+      compactionSettled.resolve();
+      // Published Compacting is this request's to clear, even with a follow-up
+      // queued behind it. Unpublished, it owns no state (a turn compacting
+      // through the unwind wait may), so only a session left with no work
+      // rests: the queue that released the wait settled under this
+      // reservation and could not.
+      if (publishedCompaction) {
+        this.commitRestingWorkingState();
+      } else {
+        this.settleTurnlessWorkingState();
+      }
+    };
     try {
       const sessionService = getSessionService();
-      const sessionId = this.sessionController.getSessionId()!;
       if (
-        this.compactionInProgress ||
-        this.isProcessing ||
-        this.isAgentLoopInProgress ||
-        this.messageQueue.length > 0 ||
-        this.sessionController.getWorkingState() !== DroidWorkingState.Idle
+        this.activeCompaction ||
+        this.sessionController.getWorkingState() ===
+          DroidWorkingState.CompactingConversation
       ) {
         this.emitError(request.id, {
-          code: JsonRpcErrorCode.INVALID_PARAMS,
-          message: 'Wait for the current turn to finish before compressing.',
+          code: JsonRpcErrorCode.CONFLICT,
+          message: 'Session compaction is already in progress.',
         });
         return;
       }
+      const rejectBusy = (): void =>
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.INVALID_PARAMS,
+          message: 'Wait for the current turn to finish before compacting.',
+        });
+      if (this.isCompactionAdmissionClosed()) {
+        rejectBusy();
+        return;
+      }
+      // Checked before the summary is written and again where the successor
+      // would be persisted, after which nothing awaits before the response.
+      const refuseHandoff = () => {
+        refusal =
+          mode === 'handoff' ? this.pendingPromptHandoffRefusal() : undefined;
+        if (refusal) throw new MetaError(refusal, { sessionId });
+      };
+      refuseHandoff();
 
-      this.compactionInProgress = true;
+      // Reserved before the unwind wait: the queue drain stops at an active
+      // compaction, so a follow-up sent while a stopped turn unwinds queues
+      // behind this compaction instead of running first.
+      this.activeCompaction = reservation;
+      this.protocolAdapter.reconcile();
       ownsCompaction = true;
-      const session = await sessionService.loadSession(sessionId, {
-        autoRejectPermissionRequests:
-          sessionService.autoRejectPermissionRequests(),
-      });
-      const messages = session.messages;
+      if (this.stopRequestedSinceTurnStart) {
+        await settleWithin(
+          this.requestQueueSettledPromise,
+          INTERRUPTED_TURN_RELEASE_TIMEOUT_MS
+        );
+      }
+      signal.throwIfAborted();
+      // Messages queued during the wait sit behind this reservation, so only
+      // a turn still running or starting refuses it here.
+      if (this.isProcessing || this.isAgentLoopInProgress) {
+        releaseCompaction();
+        rejectBusy();
+        return;
+      }
+
+      this.workerLifecycle.setActiveRequest(reservation.settled);
+      // Published before the slow read so Stop shows once it can cancel.
+      publishedCompaction = true;
+      // No turn can run from here until the release, so this compaction is
+      // the only holder of the session's compress bracket: a stopped turn
+      // that unwound its own compaction during the wait has already ended
+      // its bracket. A handoff summarizes into a new session and leaves this
+      // one as it was.
+      if (mode !== 'handoff') beginSessionCompression(sessionId);
+      this.sessionController.setWorkingState(
+        DroidWorkingState.CompactingConversation
+      );
+      // A read of the current transcript, not a load: a load enters the
+      // session again, replacing its live settings and attribution.
+      const messages = await sessionService.readSessionMessages(sessionId);
+      signal.throwIfAborted();
       if (messages.length === 0) {
+        releaseCompaction();
         this.emitError(request.id, {
           code: JsonRpcErrorCode.INVALID_PARAMS,
           message: 'Nothing to compact — the conversation is empty.',
@@ -7375,6 +11947,7 @@ export class JsonRpcStreamingExecRunner {
       const summarize = createSummarizer();
       const systemInfo = await getCompactionSystemInfo().catch(() => undefined);
 
+      signal.throwIfAborted();
       const compactionResult = await (
         mode === 'handoff' ? compactToNewSession : compactCurrentSession
       )({
@@ -7382,29 +11955,29 @@ export class JsonRpcStreamingExecRunner {
         messages,
         summarize,
         systemInfo,
+        signal,
         customInstructions,
+        beforePersist: refuseHandoff,
       });
-
-      if (!compactionResult) {
-        this.emitError(request.id, {
-          code: JsonRpcErrorCode.INTERNAL_ERROR,
-          message: 'Failed to generate summary for compaction.',
-        });
-        return;
+      if (compactionResult === 'refused') {
+        signal.throwIfAborted();
+        refusal = 'A PreCompact hook blocked this compaction.';
+        throw new MetaError(refusal, { sessionId });
       }
 
-      this.protocolAdapter.emitResponse(request.id, {
-        newSessionId: compactionResult.newSessionId,
-        removedCount: compactionResult.removedCount,
-      });
       if (mode !== 'handoff') {
         agentEventBus.emit(AgentEvent.SessionCompacted, {
           sessionId,
           summaryId: compactionResult.compactionSummaryId,
           removedCount: compactionResult.removedCount,
-          visibleBoundaryMessageId: compactionResult.visibleBoundaryMessageId,
+          hiddenThroughMessageId: compactionResult.hiddenThroughMessageId,
         });
       }
+      releaseCompaction();
+      this.protocolAdapter.emitResponse(request.id, {
+        newSessionId: compactionResult.newSessionId,
+        removedCount: compactionResult.removedCount,
+      });
 
       logInfo('[Daemon] JSON-RPC session compacted', {
         oldSessionId: sessionId,
@@ -7412,19 +11985,161 @@ export class JsonRpcStreamingExecRunner {
         count: compactionResult.removedCount,
       });
     } catch (error) {
+      releaseCompaction();
+      if (refusal) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.INVALID_PARAMS,
+          message: refusal,
+        });
+        return;
+      }
+      if (signal.aborted) {
+        logInfo('[Daemon] JSON-RPC compact_session cancelled');
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.REQUEST_CANCELLED,
+          message: 'Session compaction was cancelled.',
+        });
+        return;
+      }
       logException(error, '[Daemon] JSON-RPC failed to compact session');
+      this.emitRequestError(request.id, error);
+    } finally {
+      if (publishedCompaction && mode !== 'handoff') {
+        endSessionCompression(sessionId);
+      }
+      if (
+        ownsCompaction &&
+        this.messageQueue.length > 0 &&
+        !this.isProcessing
+      ) {
+        void this.processRequestQueue();
+      }
+    }
+  }
+
+  /**
+   * Summarizes the session exactly as `/handoff` does, for a shared copy
+   * that carries the summary instead of the transcript, and writes nothing.
+   * Refused with `CONFLICT` while a turn is running or queued.
+   */
+  private async handleGetHandoffSummary(
+    request: GetHandoffSummaryRequest
+  ): Promise<void> {
+    logInfo('[Daemon] JSON-RPC handling get_handoff_summary');
+    this.ensureSessionInitialized();
+
+    let ownsCompaction = false;
+    const summarySettled = Promise.withResolvers<void>();
+    // Holds the compaction slot so turns queue behind the summary, and so
+    // Stop, close and owner loss cancel it as they cancel a compaction.
+    const reservation = {
+      controller: new AbortController(),
+      settled: summarySettled.promise,
+    };
+    const signal = AbortSignal.any([
+      reservation.controller.signal,
+      this.workerLifecycle.ownerLossSignal,
+    ]);
+    try {
+      const sessionService = getSessionService();
+      const sessionId = this.sessionController.getSessionId()!;
+      if (this.isSessionBusy()) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.CONFLICT,
+          message: 'Wait for the current turn to finish before summarizing.',
+        });
+        return;
+      }
+
+      this.activeCompaction = reservation;
+      this.protocolAdapter.reconcile();
+      ownsCompaction = true;
+      const messages = await sessionService.readSessionMessages(sessionId);
+      signal.throwIfAborted();
+      if (messages.length === 0) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.INVALID_PARAMS,
+          message: 'Nothing to summarize — the conversation is empty.',
+        });
+        return;
+      }
+
+      const [
+        { summarizeForSharedCopy },
+        { createSummarizer },
+        { getSystemInfo: getCompactionSystemInfo },
+      ] = await Promise.all([
+        import('@/hooks/compaction/flows'),
+        import('@/hooks/compaction/Summarizer'),
+        import('@/utils/systemInfo'),
+      ]);
+      const compactionState = await summarizeForSharedCopy({
+        sessionId,
+        messages,
+        summarize: createSummarizer(),
+        systemInfo: await getCompactionSystemInfo().catch(() => undefined),
+        signal,
+      });
+      if (!compactionState) {
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.INTERNAL_ERROR,
+          message: 'Failed to generate a handoff summary.',
+        });
+        return;
+      }
+      this.protocolAdapter.emitResponse(request.id, { compactionState });
+    } catch (error) {
+      if (signal.aborted) {
+        logInfo('[Daemon] JSON-RPC get_handoff_summary cancelled');
+        this.emitError(request.id, {
+          code: JsonRpcErrorCode.REQUEST_CANCELLED,
+          message: 'Summarizing was cancelled.',
+        });
+        return;
+      }
+      logException(error, '[Daemon] JSON-RPC failed to summarize session');
       this.emitError(request.id, {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
         message:
-          error instanceof Error ? error.message : 'Failed to compact session',
+          error instanceof Error
+            ? error.message
+            : 'Failed to summarize session',
       });
     } finally {
       if (ownsCompaction) {
-        this.compactionInProgress = false;
+        this.activeCompaction = undefined;
+        summarySettled.resolve();
+        this.settleTurnlessWorkingState();
         if (this.messageQueue.length > 0 && !this.isProcessing) {
           void this.processRequestQueue();
         }
       }
+    }
+  }
+
+  /** Writes the short summary people joining a shared copy read first. */
+  private async handleSummarizeForMembers(
+    request: SummarizeForMembersRequest
+  ): Promise<void> {
+    logInfo('[Daemon] JSON-RPC handling summarize_for_members');
+    this.ensureSessionInitialized();
+    try {
+      const { summarizeForMembers } =
+        await import('@/hooks/compaction/membersSummary');
+      const text = await summarizeForMembers({
+        handoffSummary: request.params.handoffSummary,
+        sessionId: this.sessionController.getSessionId()!,
+      });
+      this.protocolAdapter.emitResponse(request.id, { text });
+    } catch (error) {
+      logException(error, '[Daemon] JSON-RPC failed to summarize for members');
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INTERNAL_ERROR,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Failed to summarize for members',
+      });
     }
   }
 
@@ -7475,11 +12190,7 @@ export class JsonRpcStreamingExecRunner {
       });
     } catch (error) {
       logException(error, '[Daemon] JSON-RPC failed to fork session');
-      this.emitError(request.id, {
-        code: JsonRpcErrorCode.INTERNAL_ERROR,
-        message:
-          error instanceof Error ? error.message : 'Failed to fork session',
-      });
+      this.emitRequestError(request.id, error);
     }
   }
 
@@ -7488,6 +12199,15 @@ export class JsonRpcStreamingExecRunner {
   ): Promise<void> {
     logInfo('[Daemon] JSON-RPC handling rename_session');
     this.ensureSessionInitialized();
+
+    if (sanitizeManualSessionTitle(request.params.title) === undefined) {
+      logWarn('[Daemon] JSON-RPC rename refused for a blank title');
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: 'Session title is blank',
+      });
+      return;
+    }
 
     try {
       const sessionService = getSessionService();
@@ -7534,17 +12254,69 @@ export class JsonRpcStreamingExecRunner {
     this.protocolAdapter.emitResponse(request.id, {});
   }
 
+  /**
+   * Stops the one background Script run a client named by its row, as a
+   * stop of the idle agent stops them all, and resolves whether it cancelled
+   * the run. A running turn publishes the run's notice as it ends, and the
+   * stop can land after that step, so the notice is also published once the
+   * turn has settled: at once when there is none.
+   *
+   * The notifications the run had queued here are refused as the stop takes
+   * the run, as a stop of the agent refuses every such turn, so the model
+   * reads none of them ahead of the notice and WaitForScript still returns
+   * them. A turn that goes on keeps a copy it has already taken: refused
+   * too, it would be read there and again from a retry or a wait.
+   */
+  private async stopBackgroundScript(
+    sessionId: string,
+    toolUseId: string
+  ): Promise<boolean> {
+    const scriptRuns = getScriptRunsIfStarted();
+    if (!scriptRuns) return false;
+    const stopped = await scriptRuns.interruptSession(
+      sessionId,
+      InterruptReason.User,
+      {
+        only: toolUseId,
+        held: (run) =>
+          this.refuseSelfDeliveries(
+            (delivery) =>
+              isScriptNotificationOf(run, delivery.messageId) &&
+              this.messageQueue.some(
+                (item) =>
+                  item.kind === 'background_completion' &&
+                  item.delivery === delivery
+              )
+          ),
+      }
+    );
+    if (stopped.length === 0) return false;
+    void Promise.resolve(this.activeTurnSettledPromise)
+      .then(() =>
+        scriptRuns.publishInterruptNotice(sessionId, (action) =>
+          getConversationStateManager().updateAction(action)
+        )
+      )
+      .catch((error: unknown) => {
+        logWarn('[Daemon] JSON-RPC failed to publish a stopped Script notice', {
+          cause: error,
+        });
+      });
+    return true;
+  }
+
   private async handleKillBackgroundProcess(
     request: KillBackgroundProcessRequest
   ): Promise<void> {
     this.ensureSessionInitialized();
     const sessionId = getSessionService().getCurrentSessionId();
     try {
+      const { processId } = request.params;
       const killed = sessionId
-        ? await backgroundProcessTracker.killSessionProcess(
+        ? (await backgroundProcessTracker.killSessionProcess(
             sessionId,
-            request.params.processId
-          )
+            processId
+          )) || (await this.stopBackgroundScript(sessionId, processId))
         : false;
       logInfo('[Daemon] JSON-RPC handled kill_background_process', {
         succeeded: killed,
@@ -7565,48 +12337,55 @@ export class JsonRpcStreamingExecRunner {
     }
   }
 
+  private handleMessageReaction(
+    request: AddMessageReactionRequest | RemoveMessageReactionRequest
+  ): void {
+    this.ensureSessionInitialized();
+    const { messageId, emoji, author } = request.params;
+    const outcome = getSessionService().appendMessageReaction({
+      action:
+        request.method === DroidServerMethod.ADD_MESSAGE_REACTION
+          ? MessageReactionAction.Add
+          : MessageReactionAction.Remove,
+      messageId,
+      emoji,
+      userId: author.userId,
+      ...(author.name !== undefined && { name: author.name }),
+    });
+    if (outcome.kind === 'not_reactable') {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_REQUEST,
+        message: 'This message cannot take reactions',
+      });
+      return;
+    }
+    if (outcome.kind === 'emoji_limit') {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_REQUEST,
+        message: `A message can carry at most ${MAX_MESSAGE_REACTION_EMOJI} different emoji`,
+      });
+      return;
+    }
+    if (outcome.kind === 'changed') {
+      agentEventBus.emit(AgentEvent.ProjectNotification, {
+        notification: {
+          type: SessionNotificationType.MESSAGE_REACTIONS_CHANGED,
+          messageId,
+          reactions: outcome.reactions.filter(
+            (reaction) => reaction.messageId === messageId
+          ),
+        },
+      });
+    }
+    this.protocolAdapter.emitResponse(request.id, {});
+  }
+
   // ============================================================================
   // HELPERS
   // ============================================================================
 
-  /**
-   * Resolve this session's behavioral prompt for the next turn.
-   *
-   * The base prompt is derived from session tags rather than carried on the
-   * wire, so it always matches the running binary and survives resume; only a
-   * caller-supplied {@link SystemPromptConfig} (persisted in session settings) can
-   * replace or extend it.
-   */
   private getSystemPromptOverride(): string | undefined {
-    const sessionService = getSessionService();
-    const sessionTags = sessionService.getCurrentSessionTags();
-    const decompSessionType = getDecompSessionTypeFromTags(sessionTags);
-    const missionId =
-      decompSessionType === DecompSessionType.Worker
-        ? sessionService.getDecompMissionId()
-        : undefined;
-    const missionFileService = missionId
-      ? getMissionFileService(missionId)
-      : null;
-    const missionDir = missionFileService?.getMissionDir();
-    const workerSessionId =
-      decompSessionType === DecompSessionType.Worker
-        ? (this.sessionController.getSessionId() ?? undefined)
-        : undefined;
-    const feature = workerSessionId
-      ? (missionFileService?.getFeatureForWorkerSessionSync(workerSessionId) ??
-        undefined)
-      : undefined;
-    const override: string | undefined =
-      decompSessionType === DecompSessionType.Orchestrator
-        ? `${getSystemPrompt()}\n\n${getOrchestratorSystemPrompt()}`
-        : decompSessionType === DecompSessionType.Worker
-          ? `${getExecSystemPrompt()}\n\n${getWorkerSystemPrompt(missionDir, feature)}`
-          : hasExecSessionTag(sessionTags)
-            ? getExecSystemPrompt()
-            : undefined;
-
-    return resolveSessionSystemPrompt(override);
+    return resolveTurnSystemPrompt(this.sessionController.getSessionId());
   }
 
   private ensureSessionInitialized(): void {
@@ -7661,14 +12440,67 @@ export class JsonRpcStreamingExecRunner {
       migrationActive: settings.migrationActive,
       hasPendingStandardRestore: settings.hasPendingStandardRestore,
       migrationDirectory: settings.migrationDirectory,
+      ...(settings.fusion !== undefined && { fusion: settings.fusion }),
       ...this.getSandboxStatus(),
     };
+  }
+
+  /**
+   * Rejects an initialize request that asks for Fusion when the new session
+   * could not use it, or names a model other than the preset lead.
+   */
+  private async assertFusionInitializeParams(
+    params: InitializeSessionRequest['params']
+  ): Promise<void> {
+    try {
+      // Eligibility reads flags; a cold process must not reject on defaults.
+      await fetchFeatureFlags();
+    } catch (error) {
+      logWarn('[Daemon] Feature flag fetch failed before Fusion check', {
+        cause: error,
+      });
+    }
+    assertFusionContextEligible({
+      callingSessionId:
+        params.callingMetadata?.callingSessionId ??
+        getSubagentCallingMetadata(params.tags).callingSessionId,
+      tags: params.tags,
+      decompSessionType: params.decompSessionType,
+      isMissionMode: params.interactionMode === DroidInteractionMode.Mission,
+    });
+    assertFusionLeadModel(params.modelId, 'modelId');
   }
 
   private getSandboxStatus(): { sandbox?: SandboxStatus } {
     const status = getSandboxService().getStatus();
     if (!status.enabled) return {};
     return { sandbox: status };
+  }
+
+  private emitRequestError(requestId: string | null, error: unknown): void {
+    if (error instanceof ModelRefusedError) {
+      this.emitError(requestId, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: error.userMessage,
+      });
+      return;
+    }
+    this.emitError(requestId, {
+      code:
+        error instanceof SessionNotFoundError
+          ? JsonRpcErrorCode.ENTITY_NOT_FOUND
+          : error instanceof CheckoutRemovalInProgressError
+            ? JsonRpcErrorCode.CONFLICT
+            : error instanceof FusionSelectionError
+              ? JsonRpcErrorCode.INVALID_PARAMS
+              : JsonRpcErrorCode.INTERNAL_ERROR,
+      message:
+        error instanceof Error
+          ? LLMError.getLocalDiagnosticMessage(error)
+          : String(error),
+      // The daemon classifies host exhaustion from data, never free text.
+      data: getHostResourceErrorData(error),
+    });
   }
 
   private emitError(requestId: string | null, error: JsonRpcError): void {
@@ -7700,8 +12532,18 @@ export class JsonRpcStreamingExecRunner {
     event: JsonRpcWireCloseEvent,
     resolve: () => void
   ): Promise<void> {
+    // Sampled before anything awaits: the daemon kills a worker a few seconds
+    // after closing its transport.
+    this.recordSessionClosePendingQueuedAskUserSets();
+    this.processStopCause ??= event.signal ?? event.reason;
+    this.noteProcessStopWait();
     switch (event.reason) {
       case JsonRpcWireCloseReason.OutputClosed:
+        logWarn('[Daemon] JSON-RPC output failed, shutting down', {
+          cause: event.error,
+        });
+        this.requestOwnerLossShutdown(resolve);
+        return;
       case JsonRpcWireCloseReason.ParentDisconnected:
       case JsonRpcWireCloseReason.PeerClosed:
         logWarn('[Daemon] JSON-RPC parent disconnected, shutting down');
@@ -7736,7 +12578,9 @@ export class JsonRpcStreamingExecRunner {
     // A daemon restart closes the worker's stdin. Pending user prompts must
     // remain unfinished so load_session can rerun and rebind them.
     if (
-      this.protocolAdapter.getPendingAskUserRequests().length > 0 ||
+      this.protocolAdapter
+        .getPendingAskUserRequests()
+        .some((request) => request.blocking !== false) ||
       this.protocolAdapter.getPendingPermissions().length > 0
     ) {
       getSessionService().freezeTranscript();
@@ -7745,15 +12589,6 @@ export class JsonRpcStreamingExecRunner {
     this.wire.closeInput();
     await this.shutdown();
     resolve();
-  }
-
-  private setupOneShotWireHandler(resolve: () => void): void {
-    this.wireCloseUnsubscribe = this.wire.onClose((event) => {
-      if (event.reason !== JsonRpcWireCloseReason.Signal) {
-        return;
-      }
-      void this.handleWireClose(event, resolve);
-    });
   }
 
   private requestOwnerLossShutdown(resolve: () => void): void {
@@ -7772,6 +12607,15 @@ export class JsonRpcStreamingExecRunner {
           logException(error, '[Daemon] Could not hand off live processes');
         })
       );
+      // A POSIX terminal's release ends what left its command's process
+      // group only if it begins while the command runs, and the courier ends
+      // the command on its own schedule. So the release begins in this turn,
+      // and the hand-off above keeps a terminal from the courier until a
+      // read has linked its family to it; shutdown joins the release. A
+      // Windows release sweeps the family of a wrapper that has exited.
+      if (process.platform !== 'win32') {
+        void this.releaseTerminals();
+      }
     }
     this.wire.closeInput();
     void this.recordOwnerRequestedStop()
@@ -7789,14 +12633,26 @@ export class JsonRpcStreamingExecRunner {
   }
 
   /**
-   * An owner that stops the turn as it exits (a TUI does) asked for that
-   * stop, so the turn records its cancellation before the transcript
-   * freezes, and resume finds the turn cancelled rather than in flight. The
-   * process holds its exit for the record. A worker runs no exit schedule,
-   * so the wait carries its own bound.
+   * Begins the release of every terminal in the calling turn. A failure,
+   * thrown or rejected, is logged here, so nothing after the call is skipped.
+   */
+  private async releaseTerminals(): Promise<void> {
+    try {
+      await getTerminalService().releaseAll();
+    } catch (error) {
+      logException(error, '[Daemon] Could not release terminals');
+    }
+  }
+
+  /**
+   * An owner that asks for a stop of the turn as it exits (a TUI does) gets
+   * the turn's record of that stop before the transcript freezes, so resume
+   * finds the turn stopped rather than in flight. The process holds its exit
+   * for the record. A worker runs no exit schedule, so the wait carries its
+   * own bound.
    */
   private recordOwnerRequestedStop(): Promise<void> {
-    if (!this.wasInterrupted || !this.activeTurnSettledPromise) {
+    if (!this.stopRequestedSinceTurnStart || !this.activeTurnSettledPromise) {
       return Promise.resolve();
     }
     const recorded = this.waitForActiveTurnToSettle(
@@ -7811,7 +12667,20 @@ export class JsonRpcStreamingExecRunner {
       const responseResult = JsonRpcBaseResponseSchema.safeParse(parsed);
       if (!responseResult.success) return;
 
-      this.protocolAdapter.tryHandleToolingResponse(responseResult.data);
+      const response = responseResult.data;
+      // Responses bypass executeRequest. Establish the answering caller before
+      // the adapter synchronously queues a non-blocking AskUser record: on
+      // origin stdio the only possible answerer is the origin; on worker
+      // stdio the daemon forwarded the answering client's caller, if any.
+      void runWithAttribution(
+        resolveIngressAttribution(response._meta?.requestAttribution),
+        async () => this.protocolAdapter.tryHandleToolingResponse(response)
+      ).catch((error: unknown) => {
+        logException(
+          error,
+          '[Daemon] JSON-RPC error handling tooling response'
+        );
+      });
       return;
     }
 
@@ -7859,43 +12728,77 @@ export class JsonRpcStreamingExecRunner {
     });
   }
 
+  /**
+   * Samples the session's queued sets still waiting on the user once, as the
+   * worker lets go of the session: on close_session, or when an idle reap,
+   * daemon shutdown, owner loss or signal only closes its transport.
+   */
+  private recordSessionClosePendingQueuedAskUserSets(): void {
+    const sessionId = this.sessionController.getSessionId();
+    if (!sessionId || this.sessionClosePendingSampledFor === sessionId) return;
+    this.sessionClosePendingSampledFor = sessionId;
+    recordPendingQueuedAskUserSets(
+      sessionId,
+      QueuedAskUserPendingPhase.SessionClose
+    );
+  }
+
   private shutdown(
     mode: WorkerShutdownMode = WorkerShutdownMode.Graceful
   ): Promise<void> {
+    this.configPullWait?.abort();
+    // A graceful shutdown stops no turn, and whoever asked for it gives the
+    // worker less time than a wait for disk space can take.
+    getSessionService().endDiskWaits();
+    this.preTurnWait?.abort();
     return this.workerLifecycle.requestShutdown(mode, () =>
       this.performShutdown()
     );
   }
 
   private async performShutdown(): Promise<void> {
+    this.recordSessionClosePendingQueuedAskUserSets();
     // Release the turn-host slot before consuming the queue: a queued
     // background completion never ran, so stamping a failure outcome for it
     // below would read as "delivered" to the injector's durable-completion
     // check. Rejecting keeps the completion owed and hands it to the
     // injector's retry on the next live host.
     this.unregisterSessionTurnHost();
+    // A queued AskUser record is not a turn anyone waits on, so it is dropped
+    // here. The session's next load writes it from its receipt, or asks its
+    // set again when no receipt was saved.
     const queuedMessages = this.messageQueue.flatMap((item) =>
-      item.kind === 'message' ? [item.request] : []
+      item.kind === 'message' ? [item] : []
     );
     this.messageQueue = [];
-    for (const request of queuedMessages) {
-      await this.notifyAcceptedMessageFailure(
-        new MetaError(
-          'Child process shut down before starting the queued turn'
-        ),
-        request.params.messageId
+    // Read once: a load landing while an outcome is written must not take
+    // the outcomes of the turns after it.
+    const sessionId = this.sessionController.getSessionId();
+    for (const item of queuedMessages) {
+      const error = new MetaError(
+        'Child process shut down before starting the queued turn'
       );
+      // A client's forwarded copy of such a completion is owed the same way,
+      // so it gets the client-facing error without the outcome stamp.
+      if (item.owedTo === undefined) {
+        await this.notifyAcceptedMessageFailure(error, {
+          sessionId,
+          turnId: item.request.params.messageId,
+          requests: [item.request],
+        });
+      } else if (sessionId) {
+        agentEventBus.emit(AgentEvent.AgentError, { error, sessionId });
+      }
     }
     logInfo('[Daemon] JSON-RPC shutting down', {
       length: this.messageQueue.length,
-      count: this.pendingRequestCount,
       isLoading: this.isProcessing,
     });
 
     // A SessionStart command can outlive the session's startup wait budget.
     // Abort and join it before waiting for active requests: the scope's
     // disposal would otherwise wait behind this runner's shutdown.
-    await getSessionService().cancelSessionStartHookExecutions();
+    await getSessionService().endSessionStartHooks();
 
     const SHUTDOWN_TIMEOUT_MS = 30000;
     const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS;
@@ -7922,10 +12825,28 @@ export class JsonRpcStreamingExecRunner {
     if (this.hasPendingShutdownWork()) {
       logWarn('[Daemon] JSON-RPC shutdown timeout - forcing exit', {
         length: this.messageQueue.length,
-        count: this.pendingRequestCount,
         isLoading: this.isProcessing,
       });
-      await this.emitProcessExitCompletionForActiveTurn();
+      this.shutdownTimedOut = true;
+      if (didRequestInterrupt) {
+        await this.completeOpenTurnOnExit();
+      } else {
+        // A graceful shutdown stopped nothing, so a turn still running here
+        // would keep working after its exit completion. This shutdown ends in
+        // the worker's exit, so it marks the process exit first, as owner
+        // loss does, and a tool that ignores the stop is recorded cancelled
+        // without its settle grace. An embedded runner shares its host's
+        // shutdown coordinator, where the mark would start the host's own
+        // exit. The stop and the flush share one settle bound.
+        if (this.ownsProcess) {
+          getShutdownCoordinator().markExitTriggered(ShutdownTrigger.Other);
+        }
+        const settleDeadline = Date.now() + TURN_COMPLETION_SETTLE_TIMEOUT_MS;
+        await this.interruptActiveRequestBefore(settleDeadline);
+        await this.flushTurnCompletionBeforeExit(
+          Math.max(0, settleDeadline - Date.now())
+        );
+      }
     }
 
     await this.stop();
@@ -7954,13 +12875,18 @@ export class JsonRpcStreamingExecRunner {
     return (
       this.messageQueue.length > 0 ||
       this.isProcessing ||
-      this.pendingRequestCount > 0 ||
+      this.workerLifecycle.hasOpenRequests ||
+      this.activeCompaction !== undefined ||
       this.workerLifecycle.getActiveRequest() !== undefined
     );
   }
 
   private async interruptActiveRequestBefore(deadline: number): Promise<void> {
-    if (!this.interruptAgent) {
+    const stopAgent = this.stopTurn(
+      this.activeQueueItem,
+      InterruptReason.Shutdown
+    );
+    if (!stopAgent) {
       return;
     }
 
@@ -7968,7 +12894,7 @@ export class JsonRpcStreamingExecRunner {
       let timeout: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          this.interruptAgent(),
+          stopAgent,
           new Promise<void>((resolve) => {
             timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
           }),

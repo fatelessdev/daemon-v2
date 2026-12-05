@@ -3,6 +3,7 @@ import fs from 'fs/promises';
 import path from 'path';
 
 import { ToolExecutionErrorType } from '@factory/common/session';
+import { applyPatchCliTool } from '@factory/droid-core/tools/definitions/cli';
 import {
   FileEncoding,
   FileOperation,
@@ -11,11 +12,16 @@ import {
   decodeBufferWithMetadata,
   encodeContentWithMetadata,
 } from '@factory/droid-core/tools/utils';
+import { splitPatchHunks } from '@factory/droid-core/tools/utils/apply-patch';
 import { FileEditResult } from '@factory/droid-core/tools/utils/types';
-import { SandboxOperationType } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  SandboxOperationType,
+  ToolConfirmationType,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn, MetaError } from '@factory/logging';
 import { Metrics } from '@factory/logging/metrics';
 import { Metric } from '@factory/logging/metrics/enums';
+import { retryTransientRename } from '@factory/runtime/json-store';
 import {
   getErrorCode,
   isUnsupportedDirectoryFsyncErrno,
@@ -26,8 +32,16 @@ import {
   getDiffLineStats,
 } from '@factory/utils/text';
 
-import { FileDiffFormat, FileEditFailureKind } from '@/agent/file-edit/enums';
+import {
+  AtomicWriteRefusal,
+  FileDiffFormat,
+  FileEditFailureKind,
+} from '@/agent/file-edit/enums';
 import type {
+  ApprovedWrite,
+  DecidedFile,
+  Destination,
+  FileReadWithMetadata,
   FileWriteDiff,
   FileWriteResult,
   WriteFileContentParams,
@@ -41,9 +55,14 @@ import { getFileTimestampTracker } from '@/services/FileTimestampTracker';
 import { getSandboxService } from '@/services/SandboxService';
 import type { FileObservation } from '@/services/types';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
+import { getCustomerTelemetrySessionId } from '@/telemetry/customer/CustomerTelemetryContext';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
+import { recordSessionGitBranch } from '@/tools/executors/client/trackGitOperations';
+import type { ShownToolConfirmation } from '@/tools/types';
 import { generateUnifiedDiff } from '@/utils/diff-utils';
 
+import type { FileReadMetadata } from '@factory/droid-core/tools/utils/types';
+import type { ApplyPatchFileConfirmation } from '@factory/droid-sdk-core/protocol/droid';
 import type { DiffLineStats } from '@factory/utils/text';
 import type { Stats } from 'fs';
 
@@ -60,19 +79,12 @@ export function failureKindToErrorType(
   failureKind: FileEditFailureKind | undefined
 ): ToolExecutionErrorType {
   return failureKind === FileEditFailureKind.Validation ||
-    failureKind === FileEditFailureKind.Encoding
+    failureKind === FileEditFailureKind.Encoding ||
+    failureKind === FileEditFailureKind.Approval
     ? ToolExecutionErrorType.InvalidParameterLLMError
     : ToolExecutionErrorType.ToolInternalError;
 }
 
-// Encoding metadata decoded from the file on disk before it is written back.
-interface FileMetadataEntry {
-  encoding: FileEncoding;
-  /** Canonical charset name when encoding is FileEncoding.Legacy */
-  legacyEncoding?: string;
-  lineEndings: LineEnding;
-  hadBOM: boolean;
-}
 const fileEditStateDescriptor = createAgentServiceDescriptor({
   name: 'FileEditState',
   lifecycle: 'agent',
@@ -96,6 +108,15 @@ type FileGroundTruth = {
   wasCreated: boolean;
   observed?: FileObservation;
 };
+
+/**
+ * The one way a tool path names a file: a confirmation previews, and an
+ * executor writes, `resolveAgentPath(input)`, so the two agree on which
+ * file an approval is for.
+ */
+export function resolveAgentPath(filePath: string): string {
+  return path.resolve(getAgentWorkingDirectory(), filePath);
+}
 
 /**
  * Drops read/created tracking and the baseline for a file removed from disk,
@@ -208,21 +229,27 @@ function hasFileBeenCreated(filePath: string): boolean {
   return createdFiles.has(absolutePath);
 }
 
-export async function resolveFileGroundTruth(
-  filePath: string
+/**
+ * What is at a path and what the session recorded about it. `stat` is the
+ * one look taken: `observeStat` pairs it with a tracker mark and untracks a
+ * file it finds gone; plain `fs.stat` records nothing.
+ */
+async function observeFileGroundTruth(
+  filePath: string,
+  stat: (target: string) => Promise<Stats | (Stats & FileObservation)>
 ): Promise<FileGroundTruth> {
   const absolutePath = path.resolve(getAgentWorkingDirectory(), filePath);
   const wasRead = hasFileBeenRead(absolutePath);
   const wasCreated = hasFileBeenCreated(absolutePath);
 
   try {
-    const stats = await observeStat(absolutePath);
+    const stats = await stat(absolutePath);
     return {
       absolutePath,
       kind: stats.isDirectory() ? 'directory' : 'file',
       wasRead,
       wasCreated,
-      observed: stats,
+      ...('observedAt' in stats ? { observed: stats } : {}),
     };
   } catch (error) {
     if (getErrorCode(error) === 'ENOENT') {
@@ -236,6 +263,19 @@ export async function resolveFileGroundTruth(
 
     throw error;
   }
+}
+
+/**
+ * `observeFileGroundTruth` for a caller about to act on the file: its look
+ * untracks a tracked file that is gone from disk, so stale session state
+ * can't vouch for a later file recreated at the same path. A caller that
+ * only shows the file (a confirmation the user may decline) peeks instead,
+ * so that whatever it finds is still tracked for the action it previews.
+ */
+export function resolveFileGroundTruth(
+  filePath: string
+): Promise<FileGroundTruth> {
+  return observeFileGroundTruth(filePath, observeStat);
 }
 
 export async function validateFileForCreate(
@@ -261,10 +301,21 @@ export async function validateFileForCreate(
   return { success: true, message: fileGroundTruth.absolutePath };
 }
 
+/** The refusal for an edit to a file that changed since it was last read. */
+export function modifiedSinceReadError(filePath: string): string {
+  return `Error: File "${filePath}" has been modified externally since it was last read. Please use the Read tool to get the latest version before editing.`;
+}
+
+/**
+ * Checks that `filePath` is a file the session may edit. A regular file
+ * changed on disk since it was last read is refused with `changedSinceRead`,
+ * for a caller that can decide from its current content whether the edit
+ * still applies; a caller that ignores the tag refuses.
+ */
 export async function validateFileForEdit(
   filePath: string,
   toolCallId?: string
-): Promise<FileEditResult> {
+): Promise<FileEditResult & { changedSinceRead?: true }> {
   if (!filePath || typeof filePath !== 'string') {
     return {
       success: false,
@@ -316,9 +367,16 @@ export async function validateFileForEdit(
     fileGroundTruth.absolutePath
   );
   if (hasChanged) {
+    // Recovering means reading the file: a path replaced by a FIFO or a
+    // device could block that read, so only a regular file is tagged.
+    const isRegularFile = await fs.stat(fileGroundTruth.absolutePath).then(
+      (stats) => stats.isFile(),
+      () => false
+    );
     return {
       success: false,
-      message: `Error: File "${filePath}" has been modified externally since it was last read. Please use the Read tool to get the latest version before editing.`,
+      message: modifiedSinceReadError(filePath),
+      ...(isRegularFile && { changedSinceRead: true }),
     };
   }
 
@@ -326,20 +384,104 @@ export async function validateFileForEdit(
 }
 
 /**
- * Reads a file and returns LF-normalized, BOM-stripped content along with
- * encoding metadata (encoding, line endings, BOM presence).
+ * Where `filePath` leads now (see {@link Destination}). Only ENOENT means no
+ * file is there; any other failure leaves the destination unknown and is
+ * thrown. A caller about to act records the look, untracking a file it
+ * finds gone; a preview's look records nothing.
  */
-export async function readFileWithMetadata(filePath: string): Promise<{
-  content?: string;
-  rawBuffer?: Buffer;
-  error?: string;
-  exists?: boolean;
-  encoding?: FileEncoding;
-  legacyEncoding?: string;
-  lineEndings?: LineEnding;
-  hadBOM?: boolean;
-}> {
-  const fileGroundTruth = await resolveFileGroundTruth(filePath);
+async function destinationAt(
+  filePath: string,
+  record: boolean
+): Promise<Destination> {
+  const parent = path.dirname(filePath);
+  let target: string;
+  try {
+    target = await (record
+      ? observeFile<string>(filePath, fs.realpath)
+      : fs.realpath(filePath));
+  } catch (error) {
+    if (getErrorCode(error) !== 'ENOENT' || parent === filePath) throw error;
+    const above = await destinationAt(parent, false);
+    const entry = path.join(above.target, path.basename(filePath));
+    return {
+      entry,
+      target: entry,
+      exists: false,
+      ancestor: above.exists ? above.target : above.ancestor,
+    };
+  }
+  const entry =
+    parent === filePath
+      ? target
+      : path.join(await fs.realpath(parent), path.basename(filePath));
+  return { entry, target, exists: true };
+}
+
+/** `destinationAt` for a confirmation preview, whose look records nothing. */
+export function peekDestination(filePath: string): Promise<Destination> {
+  return destinationAt(filePath, false);
+}
+/**
+ * The paths a file-mutation call writes: an ApplyPatch's sources and move
+ * destinations, otherwise its `file_path`. None for an input this cannot
+ * parse, which the ApplyPatch executor parses as strictly and refuses.
+ */
+export function fileWriteTargets(
+  toolId: string,
+  input: Record<string, unknown>
+): string[] {
+  if (toolId !== applyPatchCliTool.id) {
+    return typeof input.file_path === 'string' && input.file_path
+      ? [input.file_path]
+      : [];
+  }
+  if (typeof input.input !== 'string') return [];
+  try {
+    return splitPatchHunks(input.input, { strict: true }).flatMap(
+      ({ filePath, moveTo }) => (moveTo ? [filePath, moveTo] : [filePath])
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The entry a write to `filePath` creates, for a preview that found no file
+ * there to read. Undefined when something is there after all, a directory or
+ * a file it could not read: a preview decides no file there, so it
+ * authorizes no write.
+ */
+export async function peekMissingFile(
+  filePath: string
+): Promise<(DecidedFile & { exists: false }) | undefined> {
+  const destination = await peekDestination(filePath);
+  return destination.exists ? undefined : destination;
+}
+
+/**
+ * The file `source` is once renamed into `destination`: the entry it was
+ * renamed into, leading to that entry itself or, for a moved symlink, still
+ * to the file it named, with the same bytes.
+ */
+export function renamedInto(
+  source: DecidedFile & { exists: true },
+  destination: Destination
+): DecidedFile & { exists: true } {
+  return {
+    entry: destination.entry,
+    target: source.target === source.entry ? destination.entry : source.target,
+    exists: true,
+    bytes: source.bytes,
+  };
+}
+
+async function readFileWithMetadataAt(
+  filePath: string,
+  record: boolean
+): Promise<FileReadWithMetadata> {
+  const fileGroundTruth = await (record
+    ? resolveFileGroundTruth(filePath)
+    : observeFileGroundTruth(filePath, fs.stat));
 
   if (fileGroundTruth.kind === 'missing') {
     return {
@@ -355,14 +497,23 @@ export async function readFileWithMetadata(filePath: string): Promise<{
     };
   }
 
+  const { absolutePath } = fileGroundTruth;
+  const missing = {
+    error: `Error: File "${filePath}" does not exist.`,
+    exists: false,
+  };
   let buf: Buffer | undefined;
   try {
-    buf = await observeFile<Buffer>(fileGroundTruth.absolutePath, fs.readFile);
+    const destination = await destinationAt(absolutePath, record);
+    if (!destination.exists) return missing;
+    buf = record
+      ? await observeFile(absolutePath, () => fs.readFile(destination.target))
+      : await fs.readFile(destination.target);
     const meta = await decodeBufferWithMetadata(buf);
 
     return {
       content: meta.content,
-      rawBuffer: buf,
+      decided: { ...destination, bytes: buf },
       exists: true,
       encoding: meta.encoding,
       legacyEncoding: meta.legacyEncoding,
@@ -370,13 +521,9 @@ export async function readFileWithMetadata(filePath: string): Promise<{
       hadBOM: meta.hadBOM,
     };
   } catch (error) {
-    // Only the read can prove absence; an ENOENT from the decoder is ordinary.
-    if (buf === undefined && getErrorCode(error) === 'ENOENT') {
-      return {
-        error: `Error: File "${filePath}" does not exist.`,
-        exists: false,
-      };
-    }
+    // Only the realpath or the read can prove absence; an ENOENT from the
+    // decoder is ordinary.
+    if (buf === undefined && getErrorCode(error) === 'ENOENT') return missing;
     logWarn('[Tool] Failed to read file', { cause: error });
     return {
       error: `Error reading file: ${error instanceof Error ? error.message : 'Unknown error'}`,
@@ -384,41 +531,87 @@ export async function readFileWithMetadata(filePath: string): Promise<{
   }
 }
 
+/**
+ * Reads a file and returns LF-normalized, BOM-stripped content along with
+ * encoding metadata (encoding, line endings, BOM presence).
+ */
+export function readFileWithMetadata(
+  filePath: string
+): Promise<FileReadWithMetadata> {
+  return readFileWithMetadataAt(filePath, true);
+}
+
+/**
+ * `readFileWithMetadata` for a caller that shows a file without acting on
+ * it: its looks record no observation and untrack nothing, so the session
+ * state a later write resolves against is exactly as if this read had not
+ * happened.
+ */
+export function peekFileWithMetadata(
+  filePath: string
+): Promise<FileReadWithMetadata> {
+  return readFileWithMetadataAt(filePath, false);
+}
+
+/**
+ * New files should have trailing newline by convention.
+ * CreateCliExecutor can also opt into this for overwrite flows.
+ * Append in the content's own line-ending style so an as-is/auto CRLF
+ * write does not introduce a stray LF (mixed endings).
+ */
+export function withTrailingNewline(content: string): string {
+  if (content.endsWith('\n')) {
+    return content;
+  }
+  const trailingNewline = content.includes('\r\n') ? '\r\n' : '\n';
+  return `${content}${trailingNewline}`;
+}
+
+// A later Read refreshes only the read tracker, never the approval, so
+// recovery is a new call the user approves again.
+const APPROVED_FILE_CHANGED =
+  'Error: Nothing was written. The file no longer yields the content the user approved: it changed since the user approved its preview, or an earlier hunk this one builds on was not applied, so that approval no longer applies. Inspect the current file, then retry in a new call so the user can approve a fresh preview.';
+
+/**
+ * Why a write must not happen under the confirmation the user approved:
+ * nothing it can execute under was previewed for it (`null`), or `actual`
+ * (the file the caller decided the write replaces and the content it would
+ * land) is not what the preview showed, because the file holds other bytes
+ * than the preview read (even bytes that decode to the same text), its path
+ * now leads elsewhere, to a file where there was none or to none where there
+ * was one, or an earlier hunk this one was previewed through did not leave
+ * the bytes its own preview writes, or a move's destination now leads
+ * elsewhere than the preview resolved. Undefined when the write matches, or
+ * when no confirmation was shown.
+ */
+export function approvedWriteError(
+  approved: ApprovedWrite | null | undefined,
+  actual: ApprovedWrite
+): string | undefined {
+  if (approved === undefined) {
+    return undefined;
+  }
+  if (approved === null) {
+    return 'Error: This change was not previewed when the user approved the call, so it was not applied. Retry it in its own call so the user can see it.';
+  }
+  const { decided, moveTo } = approved;
+  const sameDestination = (a?: Destination, b?: Destination) =>
+    a?.entry === b?.entry && a?.target === b?.target && a?.exists === b?.exists;
+  const matches =
+    actual.newContent === approved.newContent &&
+    sameDestination(actual.decided, decided) &&
+    sameDestination(actual.moveTo, moveTo) &&
+    (!actual.decided.exists ||
+      !decided.exists ||
+      actual.decided.bytes.equals(decided.bytes));
+  return matches ? undefined : APPROVED_FILE_CHANGED;
+}
+
 // Creation mode for brand-new files. The kernel applies the process umask, so
 // the result is usually 0644, like shell redirection and Codex's apply_patch.
 // Existing files instead start from their original mode, so the temp file is
 // never more readable than the file it replaces.
 const NEW_FILE_MODE = 0o666;
-// Transient rename failures on Windows (antivirus / Search Indexer holding a
-// handle on the destination) surface as these codes; retry briefly.
-const RENAME_RETRY_CODES = new Set(['EACCES', 'EPERM', 'EBUSY']);
-const RENAME_MAX_ATTEMPTS = 10;
-const RENAME_RETRY_DELAY_MS = 100;
-
-/**
- * Renames a file, retrying transient lock errors that occur on Windows when
- * antivirus or the Search Indexer briefly holds the destination open. On
- * POSIX, rename atomically replaces the destination and succeeds first try.
- */
-export async function renameWithRetry(from: string, to: string): Promise<void> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      await fs.rename(from, to);
-      return;
-    } catch (error) {
-      const code =
-        error !== null && typeof error === 'object' && 'code' in error
-          ? String((error as NodeJS.ErrnoException).code)
-          : '';
-      if (!RENAME_RETRY_CODES.has(code) || attempt >= RENAME_MAX_ATTEMPTS) {
-        throw error;
-      }
-      await new Promise((resolve) => {
-        setTimeout(resolve, RENAME_RETRY_DELAY_MS);
-      });
-    }
-  }
-}
 
 /**
  * Best-effort fsync of a directory so a rename into it is durable across a
@@ -443,87 +636,191 @@ async function fsyncDirectoryBestEffort(dir: string): Promise<void> {
 }
 
 /**
- * Writes a buffer to a file atomically using a temp file + rename pattern.
- *
- * Cross-platform guarantees (macOS / Linux / Windows / Windows+WSL):
- * - The temp file is created in the SAME directory as the target so the
- *   rename never crosses filesystems (avoids EXDEV; matters for WSL writing
- *   to /mnt/c and for targets on a different mount than os.tmpdir()).
- * - The temp file is created with an unguessable name via exclusive open
- *   ('wx'), so a pre-planted symlink can't redirect the write. Its creation
- *   mode is the original file's mode, or 0666 minus the umask for new files,
- *   so the bytes are never more readable than the final file.
- * - rename is retried on transient Windows lock errors; on POSIX it is atomic.
- * - Symlinks are resolved so we write the target, preserving the link.
- * - Original file permissions are restored best-effort (no-op where the
- *   platform/filesystem ignores chmod, e.g. Windows or /mnt/c on WSL).
- *
- * @param targetPath - The final file path
- * @param buf - The buffer to write
- * @param target - 'new': not expected on disk; 'existing': copy its mode;
- *   'pinned': caller holds its bytes; a pinned target found gone is not
- *   recreated and yields 'missing' instead of the written file's observation.
+ * A preview a user approves for one write: an Edit or Create confirmation
+ * (a Create that replaces a file is previewed as an Edit), or one file of an
+ * ApplyPatch confirmation.
  */
-async function writeAtomic(
-  targetPath: string,
-  buf: Buffer,
-  target: 'new' | 'existing' | 'pinned'
-): Promise<FileObservation | 'missing'> {
-  let resolvedTarget = targetPath;
-  const pinned = target === 'pinned';
-  // Looks at the input are keyed on its path; gone is untracked in any mode.
+type WritePreview =
+  | ShownToolConfirmation<
+      ToolConfirmationType.Edit | ToolConfirmationType.Create
+    >
+  | ApplyPatchFileConfirmation;
 
-  // Resolve symlink: write to the real target, not the symlink itself
-  try {
-    const lstat = await observeFile<Stats>(targetPath, fs.lstat);
-    if (lstat.isSymbolicLink()) {
-      resolvedTarget = await observeFile<string>(targetPath, fs.realpath);
-    }
-  } catch (error) {
-    if (pinned && getErrorCode(error) === 'ENOENT') return 'missing';
-    // File may not exist yet (new file), proceed with targetPath as-is
+/**
+ * What each write preview decided its write replaces: the file it read, the
+ * entry where it found none (see `peekMissingFile`), or, for a patch hunk
+ * previewed through an earlier hunk's result, the file that hunk's write
+ * leaves; and, for a move, the destination it lands in. Kept off the wire,
+ * as no client uses it. A preview without one authorizes no write.
+ */
+export const previewDecidedFiles = new WeakMap<
+  WritePreview,
+  Omit<ApprovedWrite, 'newContent'>
+>();
+
+/**
+ * What a preview the user approved authorizes its write to do: replace the
+ * file it decided with the content it showed landing there. `null` when it
+ * decided no file or computed no content.
+ */
+export function approvedWriteOf(preview: WritePreview): ApprovedWrite | null {
+  const decision = previewDecidedFiles.get(preview);
+  const newContent =
+    'type' in preview && preview.type === ToolConfirmationType.Create
+      ? preview.content
+      : preview.newContent;
+  return decision && newContent !== undefined
+    ? { ...decision, newContent }
+    : null;
+}
+
+/**
+ * What the confirmation the user decided on showed for an Edit or Create of
+ * `filePath`. A preview of another file showed nothing for it (the call was
+ * redirected between prompt and execution); without a file preview nothing
+ * was shown.
+ */
+export function approvedWriteFor(
+  confirmation: ShownToolConfirmation | undefined,
+  filePath: string
+): ApprovedWrite | null | undefined {
+  if (
+    confirmation?.type !== ToolConfirmationType.Edit &&
+    confirmation?.type !== ToolConfirmationType.Create
+  ) {
+    return undefined;
   }
+  return confirmation.filePath === filePath
+    ? approvedWriteOf(confirmation)
+    : null;
+}
 
-  // Capture original permissions before writing
-  let originalMode: number | undefined;
-  if (target !== 'new') {
+/**
+ * Why `filePath` no longer leads to the destination a bound write or move
+ * was decided against: no file is there where one was (`Missing`), or the
+ * path leads elsewhere, to other bytes, or to anything at all where no file
+ * was (`Changed`).
+ */
+export async function decidedFileMismatch(
+  filePath: string,
+  decided: DecidedFile
+): Promise<AtomicWriteRefusal | undefined> {
+  const { entry, target, exists } = await destinationAt(filePath, true);
+  if (!decided.exists) {
+    if (target !== decided.target) return AtomicWriteRefusal.Changed;
+    // A dangling symlink leads to no file, yet a write there replaces it.
     try {
-      const stats = await fs.stat(resolvedTarget);
-      originalMode = stats.mode;
+      await fs.lstat(target);
+      return AtomicWriteRefusal.Changed;
     } catch (error) {
-      // The resolved path gone says nothing about an alias repointed since
-      // it was resolved; one look at the input decides which one is missing.
-      if (getErrorCode(error) === 'ENOENT') {
-        const inputGone = await observeFile(targetPath, fs.stat).then(
-          () => false,
-          (cause: unknown) => getErrorCode(cause) === 'ENOENT'
-        );
-        if (pinned) {
-          if (inputGone) return 'missing';
-          throw error;
-        }
-      }
-      // File doesn't exist or can't be stat'd, skip permission preservation
+      if (getErrorCode(error) === 'ENOENT') return undefined;
+      throw error;
     }
   }
+  if (!exists) return AtomicWriteRefusal.Missing;
+  if (entry !== decided.entry || target !== decided.target) {
+    return AtomicWriteRefusal.Changed;
+  }
+  let current: Buffer;
+  try {
+    current = await fs.readFile(target);
+  } catch (error) {
+    if (getErrorCode(error) !== 'ENOENT') throw error;
+    // Gone since it was resolved; whether the path still leads to a file
+    // says which.
+    return (await destinationAt(filePath, true)).exists
+      ? AtomicWriteRefusal.Changed
+      : AtomicWriteRefusal.Missing;
+  }
+  return current.equals(decided.bytes) ? undefined : AtomicWriteRefusal.Changed;
+}
 
-  const targetDir = path.dirname(resolvedTarget);
+/**
+ * Removes a prepared temporary file the write will not rename into place. A
+ * file already gone needs nothing; any other failure leaves the proposed
+ * bytes beside the target, so it is reported while the write's own outcome
+ * stands.
+ */
+async function removeTempFile(tempPath: string): Promise<void> {
+  try {
+    await fs.unlink(tempPath);
+  } catch (error) {
+    if (getErrorCode(error) !== 'ENOENT') {
+      logWarn('[Tool] Atomic write failed to remove its temporary file', {
+        cause: error,
+      });
+    }
+  }
+}
+
+/**
+ * Creates the directories a new file's destination lacks, one at a time
+ * below the ancestor it was resolved under, never through the path: each
+ * must be a directory of its own before the next is made in it, so a
+ * component that has become anything else since, a link to a directory
+ * included, refuses the write (`Changed`) with nothing created through it.
+ */
+export async function createMissingDirectories({
+  target,
+  ancestor,
+}: Extract<Destination, { exists: false }>): Promise<
+  AtomicWriteRefusal | undefined
+> {
+  let directory = ancestor;
+  for (const name of path
+    .relative(ancestor, path.dirname(target))
+    .split(path.sep)) {
+    if (!name) continue;
+    directory = path.join(directory, name);
+    try {
+      await fs.mkdir(directory);
+    } catch (error) {
+      if (getErrorCode(error) !== 'EEXIST') throw error;
+    }
+    if (!(await fs.lstat(directory)).isDirectory()) {
+      return AtomicWriteRefusal.Changed;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Replaces the entry `destination` with a file of `bytes` by renaming a
+ * temporary file over it, so a symlink there is replaced, never written
+ * through. The temporary file is created beside it (a rename never crosses
+ * filesystems), exclusively (nothing planted there is written through),
+ * under a short name independent of the destination's, so it fits wherever
+ * the destination's does, and with `mode` before any byte lands in it, so
+ * the bytes are never more readable than the file; `mode` is then set
+ * exactly, best-effort, or, when not given, is 0666 minus the umask. Its
+ * bytes are flushed before the rename and the rename into the directory
+ * after it, best-effort. The rename is retried on transient Windows lock
+ * errors, with `beforeRename` checked before every attempt: a refusal it
+ * returns replaces nothing.
+ *
+ * @returns the replacement's observation, or the refusal `beforeRename`
+ *   returned
+ */
+export async function replaceEntry(
+  destination: string,
+  bytes: Buffer,
+  mode: number | undefined,
+  beforeRename?: () => Promise<AtomicWriteRefusal | undefined>
+): Promise<FileObservation | AtomicWriteRefusal> {
   const tempPath = path.join(
-    targetDir,
-    `.${path.basename(resolvedTarget)}.${crypto.randomBytes(6).toString('hex')}.tmp`
+    path.dirname(destination),
+    `.${crypto.randomBytes(6).toString('hex')}.tmp`
   );
 
-  // Exclusive create ('wx'): fails if anything already exists at tempPath
-  // (defeating symlink pre-creation).
   let handle: fs.FileHandle | undefined;
   let mtime: Date;
   try {
-    handle = await fs.open(tempPath, 'wx', originalMode ?? NEW_FILE_MODE);
-    await handle.writeFile(buf);
-    // Restore the exact original mode (umask may have stripped bits on create).
-    if (originalMode !== undefined) {
+    handle = await fs.open(tempPath, 'wx', mode ?? NEW_FILE_MODE);
+    await handle.writeFile(bytes);
+    // The umask may have stripped bits on create.
+    if (mode !== undefined) {
       try {
-        await handle.chmod(originalMode);
+        await handle.chmod(mode);
       } catch (error) {
         logWarn('[Tool] Atomic write failed to restore file permissions', {
           cause: error,
@@ -548,11 +845,7 @@ async function writeAtomic(
         // Ignore close errors
       }
     }
-    try {
-      await fs.unlink(tempPath);
-    } catch {
-      // Ignore cleanup errors
-    }
+    await removeTempFile(tempPath);
     throw error;
   } finally {
     if (handle) {
@@ -564,17 +857,23 @@ async function writeAtomic(
     }
   }
 
+  let mismatch: AtomicWriteRefusal | undefined;
   try {
     // Closed (Windows finalizes mtime on close) but not yet replaceable.
     ({ mtime } = await fs.stat(tempPath));
-    await renameWithRetry(tempPath, resolvedTarget);
+    mismatch = await retryTransientRename(async () => {
+      const found = await beforeRename?.();
+      if (found) return found;
+      await fs.rename(tempPath, destination);
+      return undefined;
+    });
   } catch (error) {
-    try {
-      await fs.unlink(tempPath);
-    } catch {
-      // Ignore cleanup errors
-    }
+    await removeTempFile(tempPath);
     throw error;
+  }
+  if (mismatch) {
+    await removeTempFile(tempPath);
+    return mismatch;
   }
   // Taken after the rename, so a look that found the target gone is older.
   const observedAt = getFileTimestampTracker().mark();
@@ -582,8 +881,73 @@ async function writeAtomic(
   // Persist the rename in the parent directory so the new entry survives a
   // crash. Best-effort: directory fsync is unsupported on some platforms
   // (notably Windows) and filesystems, where it surfaces as EPERM/EINVAL/etc.
-  await fsyncDirectoryBestEffort(path.dirname(resolvedTarget));
+  await fsyncDirectoryBestEffort(path.dirname(destination));
   return { mtime, observedAt };
+}
+
+/**
+ * Writes a buffer atomically (see replaceEntry) to the file `decided`
+ * resolved its path to, so a symlink on the way is kept, not replaced.
+ *
+ * - A new file's missing directories are created below the ancestor its
+ *   destination was resolved under (see createMissingDirectories).
+ * - An existing file keeps its mode, best-effort (no-op where the
+ *   platform/filesystem ignores chmod, e.g. Windows or /mnt/c on WSL).
+ * - A bound write re-checks its path against the destination it was decided
+ *   against after the temp file is prepared and before every rename attempt,
+ *   so a write that landed meanwhile is kept, and a path repointed elsewhere
+ *   leaves both destinations as they are. A write landing between that check
+ *   and the rename syscall is still replaced: no portable compare-and-rename
+ *   exists.
+ *
+ * @param filePath - The path the write was decided from: looks at it are
+ *   recorded, and a bound write is refused unless it still leads to
+ *   `decided` right before the rename
+ * @param decided - The file the write replaces, or the entry it creates
+ * @param buf - The buffer to write
+ * @param bound - Whether the write is bound to `decided`; an unbound write
+ *   lands there regardless
+ * @returns the written file's observation and real path, or why a bound
+ *   write was refused
+ */
+async function writeAtomic(
+  filePath: string,
+  decided: DecidedFile,
+  buf: Buffer,
+  bound: boolean
+): Promise<(FileObservation & { target: string }) | AtomicWriteRefusal> {
+  const destination = decided.target;
+
+  // Capture original permissions before writing
+  let originalMode: number | undefined;
+  if (!decided.exists) {
+    const refusal = await createMissingDirectories(decided);
+    if (refusal) return refusal;
+  } else {
+    try {
+      originalMode = (await observeFile(filePath, () => fs.stat(destination)))
+        .mode;
+    } catch (error) {
+      if (getErrorCode(error) !== 'ENOENT') throw error;
+      // Gone since it was resolved: a bound file is not recreated, and an
+      // unbound one is written as a new file.
+      if (bound) {
+        const mismatch = await decidedFileMismatch(filePath, decided);
+        if (mismatch) return mismatch;
+        throw error;
+      }
+    }
+  }
+
+  const replaced = await replaceEntry(
+    destination,
+    buf,
+    originalMode,
+    bound ? () => decidedFileMismatch(filePath, decided) : undefined
+  );
+  return typeof replaced === 'object'
+    ? { ...replaced, target: destination }
+    : replaced;
 }
 
 // With uniform LF terminators, strict and whitespace-ignoring matching are
@@ -603,6 +967,81 @@ function canReusePatchStats(before: string, after: string): boolean {
 }
 
 /**
+ * What a write replaces in `decided`, decoded: the file's content with the
+ * encoding, line endings and BOM a write keeps unless its caller names
+ * others, or, where no file is, empty content and the UTF-8, LF, BOM-less
+ * encoding a created file gets.
+ */
+export function decodeReplaced(
+  decided: DecidedFile
+): Promise<FileReadMetadata> {
+  return decided.exists
+    ? decodeBufferWithMetadata(decided.bytes)
+    : Promise.resolve({
+        content: '',
+        encoding: FileEncoding.Utf8,
+        lineEndings: LineEnding.LF,
+        hadBOM: false,
+      });
+}
+
+/**
+ * What a write of LF-normalized `content` over `replaced` (decoded, see
+ * `decodeReplaced`) lands: the content after the newline rule, and its
+ * bytes, with encoding, line endings and BOM taken from `options` over
+ * `replaced`'s own, or the reason that encoding cannot hold the content.
+ */
+export async function plannedWrite(
+  content: string,
+  replaced: FileReadMetadata,
+  isNewFile: boolean,
+  options: Pick<
+    WriteFileContentParams,
+    | 'ensureTrailingNewline'
+    | 'encoding'
+    | 'legacyEncoding'
+    | 'lineEndings'
+    | 'hadBOM'
+    | 'lineEndingMode'
+  >
+): Promise<{ content: string; bytes: Buffer | UnencodableContentError }> {
+  const landed =
+    isNewFile || options.ensureTrailingNewline
+      ? withTrailingNewline(content)
+      : content;
+  // Encoding and legacy charset name must come from the same source so a
+  // Legacy marker is never paired with another source's charset name.
+  const { encoding, legacyEncoding } =
+    options.encoding === undefined
+      ? replaced
+      : { encoding: options.encoding, legacyEncoding: options.legacyEncoding };
+  // 'as-is', and 'auto' for new files or explicit-CRLF output, pass LF so
+  // encodeContentWithMetadata leaves line endings as the model wrote them.
+  const asIs =
+    options.lineEndingMode === 'as-is' ||
+    (options.lineEndingMode === 'auto' &&
+      (isNewFile || landed.includes('\r\n')));
+  try {
+    return {
+      content: landed,
+      bytes: await encodeContentWithMetadata(landed, {
+        encoding,
+        legacyEncoding,
+        lineEndings: asIs
+          ? LineEnding.LF
+          : (options.lineEndings ?? replaced.lineEndings),
+        hadBOM: options.hadBOM ?? replaced.hadBOM,
+      }),
+    };
+  } catch (error) {
+    if (error instanceof UnencodableContentError) {
+      return { content: landed, bytes: error };
+    }
+    throw error;
+  }
+}
+
+/**
  * Writes content to a file atomically, preserving encoding, line endings,
  * and BOM when metadata is provided.
  *
@@ -617,10 +1056,13 @@ function canReusePatchStats(before: string, after: string): boolean {
  *   'preserve' restores metadata line endings. 'as-is' writes content line
  *   endings unchanged. 'auto' writes new files as-is, preserves existing file
  *   line endings when model output is LF-only, and trusts explicit CRLF output.
- * @param params.expectedOldContentBuffer - Raw bytes the edit was computed
- *   against. When provided for an existing file, the write is aborted if the
- *   file's current bytes no longer match, guarding against a concurrent
- *   modification (TOCTOU) clobbering another process's change.
+ * @param params.decided - The file the caller read and computed the write
+ *   against. The write replaces exactly that file: it is refused unless the
+ *   path still leads to it, holding the same bytes, right before the rename
+ *   that replaces it, and a file gone since is not recreated. A write
+ *   landing between that last check and the rename can still be replaced,
+ *   as no portable compare-and-rename exists. Without it, the write decides
+ *   at its own look.
  */
 export async function writeFileContent(
   params: WriteFileContentParams
@@ -629,15 +1071,9 @@ export async function writeFileContent(
     filePath,
     content,
     toolCallId,
-    ensureTrailingNewline = false,
-    encoding,
-    legacyEncoding,
-    lineEndings,
-    hadBOM,
-    lineEndingMode = 'preserve',
-    expectedOldContentBuffer,
     diffFormat = FileDiffFormat.Lines,
     toolName,
+    approved,
   } = params;
 
   try {
@@ -651,131 +1087,119 @@ export async function writeFileContent(
     }
 
     const isNewFile = fileGroundTruth.kind === 'missing';
-    // Pinned bytes are expected on disk; a file gone since is not recreated.
-    const pinned = expectedOldContentBuffer !== undefined;
+    const pinned = params.decided !== undefined;
+    // A pinned or approved write is bound to the file it was decided against
+    // (or to its absence), and refused if that no longer holds.
+    const bound = pinned || approved !== undefined;
     const deletedSinceRead: FileWriteResult = {
       success: false,
       message: `Error: File "${filePath}" was deleted since it was read. Please read it again before editing.`,
     };
+    const changedSinceRead: FileWriteResult = {
+      success: false,
+      message: `Error: File "${filePath}" changed on disk since it was read. Please read it again before editing.`,
+    };
+    // An approved write whose file is no longer what the preview showed; the
+    // pinned refusals take precedence when both bindings hold.
+    const approvedFileChanged: FileWriteResult = {
+      success: false,
+      message: APPROVED_FILE_CHANGED,
+      failureKind: FileEditFailureKind.Approval,
+    };
+    // A pinned file gone since it was read is not recreated.
     if (isNewFile && pinned) {
       return deletedSinceRead;
     }
-    let oldContent = '';
-    let oldContentBuffer: Buffer | undefined;
-
-    // For existing files, read old content with metadata to preserve encoding
-    let existingMetadata: FileMetadataEntry | undefined;
-    if (!isNewFile) {
-      let buf: Buffer;
-      try {
-        buf = await observeFile<Buffer>(
-          fileGroundTruth.absolutePath,
-          fs.readFile
-        );
-      } catch (error) {
-        if (!pinned || getErrorCode(error) !== 'ENOENT') throw error;
-        return deletedSinceRead;
-      }
-
-      // Preimage guard: if the caller pinned the bytes the edit was computed
-      // against, abort when the file changed underneath us so we don't clobber
-      // a concurrent modification. Compared here, immediately before the write,
-      // to keep the race window as small as Node's filesystem APIs allow.
-      if (
-        expectedOldContentBuffer !== undefined &&
-        !buf.equals(expectedOldContentBuffer)
-      ) {
-        return {
-          success: false,
-          message: `Error: File "${filePath}" changed on disk since it was read. Please read it again before editing.`,
-        };
-      }
-
-      oldContentBuffer = buf;
-      const meta = await decodeBufferWithMetadata(buf);
-      oldContent = meta.content;
-      existingMetadata = {
-        encoding: meta.encoding,
-        legacyEncoding: meta.legacyEncoding,
-        lineEndings: meta.lineEndings,
-        hadBOM: meta.hadBOM,
-      };
+    let decided: DecidedFile;
+    if (params.decided) {
+      decided = params.decided;
     } else {
-      // If it's a new file, ensure parent directories exist
-      const parentDir = path.dirname(fileGroundTruth.absolutePath);
-      try {
-        await fs.access(parentDir);
-      } catch {
-        // Parent directory doesn't exist, create it recursively
-        await fs.mkdir(parentDir, { recursive: true });
+      // Decided at the writer's own look: a new file as the entry it creates
+      // and the ancestor its missing directories are created under, an
+      // existing one as the file there with its bytes.
+      const destination = await destinationAt(
+        fileGroundTruth.absolutePath,
+        true
+      );
+      // A file that appeared or went away since the first look is not what
+      // an approved preview showed.
+      if (destination.exists === isNewFile) {
+        if (approved !== undefined) return approvedFileChanged;
+        throw new MetaError(
+          destination.exists
+            ? 'File appeared before it was created'
+            : 'File disappeared before it was written',
+          { path: filePath }
+        );
+      }
+      if (destination.exists) {
+        let bytes: Buffer;
+        try {
+          bytes = await observeFile(fileGroundTruth.absolutePath, () =>
+            fs.readFile(destination.target)
+          );
+        } catch (error) {
+          if (approved === undefined || getErrorCode(error) !== 'ENOENT') {
+            throw error;
+          }
+          return approvedFileChanged;
+        }
+        decided = { ...destination, bytes };
+      } else {
+        decided = destination;
       }
     }
 
-    // Resolve encoding metadata: explicit params > on-disk metadata > defaults.
-    // Encoding and legacy charset name must come from the same source so a
-    // Legacy marker is never paired with another source's charset name.
-    const encodingSource: Pick<
-      FileMetadataEntry,
-      'encoding' | 'legacyEncoding'
-    > =
-      encoding !== undefined
-        ? { encoding, legacyEncoding }
-        : (existingMetadata ?? { encoding: FileEncoding.Utf8 });
-    const effectiveEncoding = encodingSource.encoding;
-    const effectiveLegacyEncoding = encodingSource.legacyEncoding;
-    const effectiveLineEndings =
-      lineEndings ?? existingMetadata?.lineEndings ?? LineEnding.LF;
-    const effectiveHadBOM = hadBOM ?? existingMetadata?.hadBOM ?? false;
+    // Decode the replaced file's content and metadata to preserve encoding.
+    const replaced = await decodeReplaced(decided);
+    const oldContent = replaced.content;
+    const { content: contentToWrite, bytes } = await plannedWrite(
+      content,
+      replaced,
+      isNewFile,
+      params
+    );
 
-    // New files should have trailing newline by convention.
-    // CreateCliExecutor can also opt into this for overwrite flows.
-    // Append in the content's own line-ending style so an as-is/auto CRLF
-    // write does not introduce a stray LF (mixed endings).
-    let contentToWrite = content;
-    if ((isNewFile || ensureTrailingNewline) && !content.endsWith('\n')) {
-      const trailingNewline = content.includes('\r\n') ? '\r\n' : '\n';
-      contentToWrite = `${content}${trailingNewline}`;
+    // Checked once the newline rule has run, against the file this write is
+    // decided against, which binds the rename below: the file replaced is
+    // the one the user saw, byte for byte, and the content written is the
+    // content the user approved.
+    const refusal = approvedWriteError(approved, {
+      newContent: contentToWrite,
+      decided,
+    });
+    if (refusal) {
+      return {
+        success: false,
+        message: refusal,
+        failureKind: FileEditFailureKind.Approval,
+      };
+    }
+    if (bytes instanceof UnencodableContentError) {
+      // LLM-correctable: the model can rewrite new content with charset-
+      // representable characters, so classify as an encoding failure
+      // (distinct from mission-artifact 'validation').
+      return {
+        success: false,
+        message: `Error: ${bytes.message}. Rewrite the new content using only characters representable in ${bytes.charsetName}, or convert the file to UTF-8 first.`,
+        failureKind: FileEditFailureKind.Encoding,
+      };
     }
 
-    // Encode content: restore BOM and encoding, and restore line endings
-    // unless the policy says to leave the model's line endings untouched.
-    // 'as-is', and 'auto' for new files or explicit-CRLF output, pass LF so
-    // encodeContentWithMetadata leaves line endings as the model wrote them.
-    const shouldWriteLineEndingsAsIs =
-      lineEndingMode === 'as-is' ||
-      (lineEndingMode === 'auto' &&
-        (isNewFile || contentToWrite.includes('\r\n')));
-    let encodedBuf: Buffer;
-    try {
-      encodedBuf = await encodeContentWithMetadata(contentToWrite, {
-        encoding: effectiveEncoding,
-        legacyEncoding: effectiveLegacyEncoding,
-        lineEndings: shouldWriteLineEndingsAsIs
-          ? LineEnding.LF
-          : effectiveLineEndings,
-        hadBOM: effectiveHadBOM,
-      });
-    } catch (error) {
-      if (error instanceof UnencodableContentError) {
-        // LLM-correctable: the model can rewrite new content with charset-
-        // representable characters, so classify as an encoding failure
-        // (distinct from mission-artifact 'validation').
-        return {
-          success: false,
-          message: `Error: ${error.message}. Rewrite the new content using only characters representable in ${error.charsetName}, or convert the file to UTF-8 first.`,
-          failureKind: FileEditFailureKind.Encoding,
-        };
-      }
-      throw error;
-    }
-
-    // Write atomically: temp file + rename, with symlink and permission preservation
+    // Write atomically: temp file + rename, with symlink and permission
+    // preservation.
     const observed = await writeAtomic(
       fileGroundTruth.absolutePath,
-      encodedBuf,
-      isNewFile ? 'new' : pinned ? 'pinned' : 'existing'
+      decided,
+      bytes,
+      bound
     );
-    if (observed === 'missing') return deletedSinceRead;
+    if (observed === AtomicWriteRefusal.Missing) {
+      return pinned ? deletedSinceRead : approvedFileChanged;
+    }
+    if (observed === AtomicWriteRefusal.Changed) {
+      return approved && !pinned ? approvedFileChanged : changedSinceRead;
+    }
 
     // Touch trigger file so embedded VS Code SCM view refreshes.
     // Written inside .git/ so it doesn't appear as an untracked file.
@@ -832,11 +1256,11 @@ export async function writeFileContent(
       case FileDiffFormat.Lines:
         artifact = {
           diffFormat,
-          diffLines: generateUnifiedDiff(oldContent, content, 3),
+          diffLines: generateUnifiedDiff(oldContent, contentToWrite, 3),
         };
         lineStats =
           before === oldContent.replace(/\r\n/g, '\n') &&
-          after === content.replace(/\r\n/g, '\n')
+          after === contentToWrite.replace(/\r\n/g, '\n')
             ? getDiffLineStats(artifact.diffLines)
             : getDiffLineStats(generateUnifiedDiff(before, after, 0));
         break;
@@ -877,6 +1301,7 @@ export async function writeFileContent(
       [AttributeName.OPERATION]: operation,
       [AttributeName.FILE_EXTENSION]: fileExtension,
     });
+    void recordSessionGitBranch(getCustomerTelemetrySessionId() ?? undefined);
 
     // Customer telemetry: Track lines modified
     if (linesAdded > 0) {
@@ -900,11 +1325,13 @@ export async function writeFileContent(
       success: true,
       message: `File ${isNewFile ? 'created' : 'edited'} successfully: ${fileGroundTruth.absolutePath}`,
       wasNewFile: isNewFile,
+      target: observed.target,
       ...artifact,
       // Only expose prior content for overwrites so callers can snapshot it
       // for rewind. No content is retained for fresh creates.
-      ...(isNewFile ? {} : { oldContent }),
-      ...(oldContentBuffer ? { oldContentBuffer } : {}),
+      ...(decided.exists
+        ? { oldContent, oldContentBuffer: decided.bytes }
+        : {}),
     };
   } catch (error) {
     return {

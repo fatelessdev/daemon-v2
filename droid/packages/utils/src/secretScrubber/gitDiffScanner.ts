@@ -11,11 +11,13 @@ import {
   DROID_SHIELD_MAX_EXTENSION_LENGTH,
 } from '@factory/common/droid-shield';
 
+import { unquoteCStyle } from '../pull-requests/generated-files';
 import {
   buildSecretContext,
   matchesPossiblyTruncatedContextLine,
   scrubSecretContext,
 } from './context';
+import { ScanLimitExceededError } from './errors';
 import { findSecrets } from './matchSecrets';
 import { GitleaksConfigSchema, GitleaksPathAllowlistSchema } from './schema';
 
@@ -23,6 +25,7 @@ import type {
   SecretFinding,
   GitExecutor,
   GitScanOperation,
+  GitStreamExecutor,
   SecretScanContext,
   SecretScanOptions,
   SecretScanWithContextsResult,
@@ -129,8 +132,7 @@ function isAllowlistedFile(
   allowlistRegexes: RegExp[]
 ): boolean {
   if (!file) return false;
-  const normalizedPath = file.replaceAll('\\', '/');
-  return allowlistRegexes.some((regex) => regex.test(normalizedPath));
+  return allowlistRegexes.some((regex) => regex.test(file));
 }
 
 // Generated, binary-encoded, or dependency-lock content: long high-entropy
@@ -162,8 +164,22 @@ const NON_SOURCE_EXTENSIONS = new Set([
   'woff2',
   'zip',
 ]);
-const LOCK_FILE_PATTERN =
-  /(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|Cargo\.lock|poetry\.lock|Gemfile\.lock|go\.sum|composer\.lock)$/;
+const LOCK_FILE_NAMES = new Set([
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'bun.lockb',
+  'go.sum',
+]);
+
+// Keeps Git from diffing files the parser drops anyway; a push otherwise
+// re-diffs lockfile churn in every commit. Mirrors `isNonSourceFile` (`?`
+// matches `getExtension` ignoring a leading dot).
+const SKIPPED_PATH_PATHSPECS = [
+  ...[...LOCK_FILE_NAMES].map((name) => `:(top,exclude,glob)**/${name}`),
+  ...[...NON_SOURCE_EXTENSIONS].map(
+    (extension) => `:(top,exclude,glob,icase)**/?*.${extension}`
+  ),
+];
 
 function getExtension(file: string | undefined): string {
   if (!file) return '';
@@ -180,7 +196,7 @@ function isNonSourceFile(file: string | undefined): boolean {
   if (!file) return false;
   return (
     NON_SOURCE_EXTENSIONS.has(getExtension(file)) ||
-    LOCK_FILE_PATTERN.test(file)
+    LOCK_FILE_NAMES.has(file.slice(file.lastIndexOf('/') + 1))
   );
 }
 
@@ -209,129 +225,166 @@ function buildScanContext(
   };
 }
 
-function scanText(
-  text: string,
-  options?: SecretScanOptions
-): SecretScanWithContextsResult & {
+// A scanned line is held whole until it ends.
+const MAX_SCANNED_LINE_LENGTH = 64 * 1024 * 1024;
+
+// Git C-quotes a path that has a byte outside printable ASCII, `"` or `\`.
+const QUOTED_PATH = String.raw`"(?:[^"\\]|\\.)*"`;
+const DIFF_HEADER = new RegExp(
+  String.raw`^diff --(?:git (?:${QUOTED_PATH}|a\/.+?) (${QUOTED_PATH}|b\/.+)|(?:combined|cc) (.+))$`
+);
+// Git never writes a malformed quoted path; one is left unnamed, so no skip
+// rule applies to it.
+function unquoteGitPath(path: string): string | undefined {
+  if (!path.startsWith('"')) return path;
+  const bytes = unquoteCStyle(path)?.[0];
+  // A combined header's path has no `b/` prefix, so a leading BOM is its own.
+  return bytes && new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+}
+
+type LineRole = 'header' | 'scan' | 'drop';
+
+interface HunkLine {
+  kind: 'context' | 'add';
+  content: string;
+  line?: number;
+}
+
+type DiffScanResult = SecretScanWithContextsResult & {
   materialByFinding: Map<SecretFinding, string>;
+};
+
+/**
+ * Parses diff output as it arrives. Hunks of skipped files are dropped when
+ * read, and a source hunk keeps only the lines a context window can still
+ * reach, so memory does not grow with the size of the diff.
+ */
+function createDiffScanner(options?: SecretScanOptions): {
+  write: (chunk: string) => void;
+  end: () => DiffScanResult;
 } {
   const findings: SecretFinding[] = [];
   const riskContexts: SecretScanContext[] = [];
   const downgradeContexts: SecretScanContext[] = [];
   const materialByFinding = new Map<SecretFinding, string>();
-  if (!text) {
-    return { findings, riskContexts, downgradeContexts, materialByFinding };
-  }
-
   const allowlistRegexes = createAllowlistRegexes(options);
+
   let currentFile: string | undefined;
   let currentAddLine = 0;
   let inHunk = false;
-  let hunkLines: Array<{
-    kind: 'context' | 'add';
-    content: string;
-    line?: number;
-  }> = [];
-
-  function flushHunk() {
-    if (hunkLines.length === 0) return;
-    if (
-      isAllowlistedFile(currentFile, allowlistRegexes) ||
-      isNonSourceFile(currentFile)
-    ) {
-      hunkLines = [];
-      return;
-    }
-    const sourceLines = hunkLines.map((line) => line.content);
-    hunkLines.forEach((hunkLine, sourceIndex) => {
-      if (hunkLine.kind !== 'add') return;
-
-      const match = findSecrets(hunkLine.content).find(
-        ({ blocking }) => blocking
-      );
-      if (match) {
-        const contextId =
-          downgradeContexts.length < DROID_SHIELD_MAX_CONTEXTS_PER_TASK
-            ? `downgrade:${downgradeContexts.length}`
-            : undefined;
-        const finding: SecretFinding = {
-          file: currentFile,
-          line: hunkLine.line,
-          snippet: hunkLine.content.slice(0, FINDING_SNIPPET_MAX_LENGTH),
-          contextId,
-          ruleId: match.ruleId,
-        };
-        findings.push(finding);
-        materialByFinding.set(
-          finding,
-          hunkLine.content.slice(match.start, match.end)
-        );
-        if (contextId) {
-          downgradeContexts.push(
-            buildScanContext(
-              contextId,
-              currentFile,
-              hunkLine.line,
-              sourceLines,
-              sourceIndex,
-              true
-            )
-          );
-        }
-        return;
-      }
-
-      if (
-        hasCommonSecretIdentifier(hunkLine.content) &&
-        riskContexts.length < DROID_SHIELD_MAX_CONTEXTS_PER_TASK
-      ) {
-        riskContexts.push(
-          buildScanContext(
-            `risk:${riskContexts.length}`,
-            currentFile,
-            hunkLine.line,
-            sourceLines,
-            sourceIndex,
-            false
-          )
-        );
-      }
-    });
-    hunkLines = [];
-  }
-
+  let skipHunk = false;
   // Prefix column width for the current hunk. Unified diffs (@@) use 1
   // column; combined diffs (@@@, @@@@, …) use one column per parent (N-1
   // where N is the number of @ signs). Unified diff is just the degenerate
   // case, so a single classification block handles both formats.
   let prefixWidth = 1;
+  // Lines of the current hunk from DROID_SHIELD_CONTEXT_RADIUS before
+  // `next`, the first line not yet scanned, to the newest line read.
+  const window: HunkLine[] = [];
+  let next = 0;
+  let partial = '';
+  let partialRole: LineRole | undefined;
 
-  const lines = text.split('\n');
-  for (const line of lines) {
+  function scanHunkLine(index: number) {
+    const hunkLine = window[index]!;
+    if (hunkLine.kind !== 'add') return;
+    const sourceLines = () => window.map((line) => line.content);
+
+    const match = findSecrets(hunkLine.content).find(
+      ({ blocking }) => blocking
+    );
+    if (match) {
+      const contextId =
+        downgradeContexts.length < DROID_SHIELD_MAX_CONTEXTS_PER_TASK
+          ? `downgrade:${downgradeContexts.length}`
+          : undefined;
+      const finding: SecretFinding = {
+        file: currentFile,
+        line: hunkLine.line,
+        snippet: hunkLine.content.slice(0, FINDING_SNIPPET_MAX_LENGTH),
+        contextId,
+        ruleId: match.ruleId,
+      };
+      findings.push(finding);
+      materialByFinding.set(
+        finding,
+        hunkLine.content.slice(match.start, match.end)
+      );
+      if (contextId) {
+        downgradeContexts.push(
+          buildScanContext(
+            contextId,
+            currentFile,
+            hunkLine.line,
+            sourceLines(),
+            index,
+            true
+          )
+        );
+      }
+      return;
+    }
+
+    if (
+      hasCommonSecretIdentifier(hunkLine.content) &&
+      riskContexts.length < DROID_SHIELD_MAX_CONTEXTS_PER_TASK
+    ) {
+      riskContexts.push(
+        buildScanContext(
+          `risk:${riskContexts.length}`,
+          currentFile,
+          hunkLine.line,
+          sourceLines(),
+          index,
+          false
+        )
+      );
+    }
+  }
+
+  function pushHunkLine(hunkLine: HunkLine) {
+    window.push(hunkLine);
+    if (window.length - next <= DROID_SHIELD_CONTEXT_RADIUS) return;
+    scanHunkLine(next);
+    next += 1;
+    if (next > DROID_SHIELD_CONTEXT_RADIUS) {
+      window.shift();
+      next -= 1;
+    }
+  }
+
+  function flushHunk() {
+    for (; next < window.length; next += 1) scanHunkLine(next);
+    window.length = 0;
+    next = 0;
+  }
+
+  // Hunk lines start with their prefix columns and headers with `diff` or
+  // `@@`, so a line's role is known from its first characters.
+  function roleOf(text: string): LineRole {
+    if (!inHunk || text[0] === 'd' || text[0] === '@') return 'header';
+    // A line is an addition if any prefix column is '+', context if all are
+    // spaces, and removed otherwise.
+    const prefix = text.slice(0, prefixWidth);
+    return !skipHunk && (prefix.includes('+') || prefix.trim() === '')
+      ? 'scan'
+      : 'drop';
+  }
+
+  function handleHeader(line: string) {
     // File headers: `diff --git a/<old> b/<new>` for unified diffs,
     // `diff --combined <file>` / `diff --cc <file>` for merge diffs. Both
     // reset the parser to a new file.
-    const header = line.match(
-      /^diff --(?:git a\/.+? b\/(.+)|(?:combined|cc) (.+))$/
-    );
+    const header = line.match(DIFF_HEADER);
     if (header) {
       flushHunk();
-      currentFile = header[1] || header[2] || undefined;
+      currentFile = header[1]
+        ? unquoteGitPath(header[1])?.slice('b/'.length)
+        : unquoteGitPath(header[2] ?? '') || undefined;
       inHunk = false;
+      skipHunk = false;
       currentAddLine = 0;
-      continue;
-    }
-    // +++ file header — only meaningful outside hunks. Inside a hunk a line
-    // starting with +++ is a legitimate added line whose source content
-    // begins with ++ (e.g. `++const token`), not a file header.
-    if (!inHunk && line.startsWith('+++ ')) {
-      if (currentFile === undefined) {
-        const pathMatch = line.replace(/^\+\+\+\s+/, '').trim();
-        if (pathMatch !== '/dev/null') {
-          currentFile = pathMatch.replace(/^[ab]\//, '');
-        }
-      }
-      continue;
+      return;
     }
     if (line.startsWith('@@')) {
       flushHunk();
@@ -342,30 +395,65 @@ function scanText(
       const plus = line.match(/\+(\d+)(?:,(\d+))?/);
       currentAddLine = plus?.[1] !== undefined ? parseInt(plus[1], 10) : 0;
       inHunk = true;
-      continue;
+      skipHunk =
+        isAllowlistedFile(currentFile, allowlistRegexes) ||
+        isNonSourceFile(currentFile);
     }
-    if (!inHunk) continue;
+  }
 
-    // Strip the prefix column(s) and classify. A line is an addition if any
-    // prefix column is '+', context if all are spaces, and removed otherwise.
-    const prefix = line.slice(0, prefixWidth);
-    const content = line.slice(prefixWidth);
-    if (prefix.includes('+')) {
-      hunkLines.push({
-        kind: 'add',
-        content,
+  function append(piece: string) {
+    if (partialRole === 'drop') return;
+    partial += piece;
+    if (partialRole === undefined && partial.length >= prefixWidth) {
+      partialRole = roleOf(partial);
+    }
+    if (partialRole === 'drop') {
+      partial = '';
+    } else if (
+      partialRole === 'scan' &&
+      partial.length > MAX_SCANNED_LINE_LENGTH
+    ) {
+      throw new ScanLimitExceededError();
+    }
+  }
+
+  function endLine() {
+    const text = partial;
+    const role = partialRole ?? roleOf(text);
+    partial = '';
+    partialRole = undefined;
+    if (role === 'header') {
+      handleHeader(text);
+    } else if (role === 'scan') {
+      pushHunkLine({
+        kind: text.slice(0, prefixWidth).includes('+') ? 'add' : 'context',
+        content: text.slice(prefixWidth),
         line: currentAddLine || undefined,
       });
       currentAddLine += 1;
-    } else if (prefix.trim() === '') {
-      hunkLines.push({ kind: 'context', content });
-      currentAddLine += 1;
     }
-    // Removed lines (prefix has '-' without '+') are skipped.
   }
-  flushHunk();
 
-  return { findings, riskContexts, downgradeContexts, materialByFinding };
+  return {
+    write(chunk) {
+      let start = 0;
+      for (
+        let newline = chunk.indexOf('\n');
+        newline !== -1;
+        newline = chunk.indexOf('\n', start)
+      ) {
+        append(chunk.slice(start, newline));
+        endLine();
+        start = newline + 1;
+      }
+      append(chunk.slice(start));
+    },
+    end() {
+      endLine();
+      flushHunk();
+      return { findings, riskContexts, downgradeContexts, materialByFinding };
+    },
+  };
 }
 
 // Diff context width matches the classifier's context window radius so
@@ -375,10 +463,17 @@ const DIFF_CONTEXT_ARG = `--unified=${DROID_SHIELD_CONTEXT_RADIUS}`;
 // Repository config can route diff output through external drivers or
 // textconv filters (hiding content) and drop the a/ b/ prefixes the parser
 // keys file names on. Pin the output shape regardless of config.
+//
+// Similarity rename/copy detection is quadratic in file count and size, and
+// `diff.renames=copies` or `diff.renameLimit` can widen it until the read hits
+// the scanner's time limit. Exact renames stay (hash-based and cheap), so
+// pure moves remain compact; a renamed and edited file is read as a new file,
+// which scans all of its content rather than less.
 const STABLE_DIFF_ARGS = [
   '--no-ext-diff',
   '--no-textconv',
   '--no-color',
+  '--find-renames=100%',
   '--src-prefix=a/',
   '--dst-prefix=b/',
   DIFF_CONTEXT_ARG,
@@ -392,13 +487,42 @@ function remotesArg(
     : '--remotes';
 }
 
-function getGitDiffArgs(operation: GitScanOperation): string[] {
+async function getGitDiffArgs(
+  operation: GitScanOperation,
+  cwd: string,
+  execGit: GitExecutor,
+  options?: SecretScanOptions
+): Promise<string[]> {
+  const excluded = options?.excludeSkippedPaths ? SKIPPED_PATH_PATHSPECS : [];
+  // Every revision list ends with `--`: without it Git exits 128 when a
+  // file or directory in cwd shares a revision's name (`src/main/` beside
+  // `main`, or `head/` beside HEAD on a case-insensitive filesystem).
   if (operation.kind === 'commit') {
+    const paths = ['--', ...(operation.paths ?? []), ...excluded];
+    const mergeHead = (
+      await execGit({
+        args: ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
+        cwd,
+        okExitCodes: [1],
+      })
+    ).trim();
+    if (!mergeHead) {
+      return ['diff', '--cached', ...STABLE_DIFF_ARGS, ...paths];
+    }
+    // Against HEAD alone, a merge's staged diff carries everything the merged
+    // branch brings in. The combined diff against both parents keeps only
+    // what the result takes from neither: conflict resolutions and manual
+    // edits. The merged branch's own commits are scanned when they are
+    // pushed. `write-tree` records the tree the commit itself is about to.
+    const tree = (await execGit({ args: ['write-tree'], cwd })).trim();
     return [
       'diff',
-      '--cached',
+      '--cc',
       ...STABLE_DIFF_ARGS,
-      ...(operation.paths ? ['--', ...operation.paths] : []),
+      tree,
+      'HEAD',
+      mergeHead,
+      ...paths,
     ];
   }
   return [
@@ -406,10 +530,14 @@ function getGitDiffArgs(operation: GitScanOperation): string[] {
     '--no-show-signature',
     '-p',
     '--cc',
+    // A pathspec otherwise prunes side-branch commits a merge leaves out.
+    ...(excluded.length > 0 ? ['--full-history'] : []),
     ...STABLE_DIFF_ARGS,
     operation.sourceRef,
     '--not',
     remotesArg(operation),
+    '--',
+    ...excluded,
   ];
 }
 
@@ -538,6 +666,7 @@ async function baseCommits(
           'CHERRY_PICK_HEAD',
           'REVERT_HEAD',
           'REBASE_HEAD',
+          '--',
         ]
       : [
           'rev-list',
@@ -545,6 +674,7 @@ async function baseCommits(
           operation.sourceRef,
           '--not',
           remotesArg(operation),
+          '--',
         ];
   const output = await execGit({ args, cwd });
   return [
@@ -591,8 +721,8 @@ async function materialsInBase(
 }
 
 /**
- * Scan the diff a resolved git commit/push operation would introduce.
- * Requires a GitExecutor function to run git commands.
+ * Scan the diff a resolved git commit/push operation would introduce. The
+ * diff is read through `streamGit`; other git output through `execGit`.
  *
  * Only material new to the repository is reported: a secret already present
  * in the commits the operation builds on (content inherited through a merge,
@@ -603,13 +733,15 @@ export async function scanGitCommandForSecretContexts(
   operation: GitScanOperation,
   cwd: string,
   execGit: GitExecutor,
+  streamGit: GitStreamExecutor,
   options?: SecretScanOptions
 ): Promise<SecretScanWithContextsResult> {
-  const diff = await execGit({
-    args: getGitDiffArgs(operation),
-    cwd,
-  });
-  const { materialByFinding, ...result } = scanText(diff, options);
+  const scanner = createDiffScanner(options);
+  await streamGit(
+    { args: await getGitDiffArgs(operation, cwd, execGit, options), cwd },
+    scanner.write
+  );
+  const { materialByFinding, ...result } = scanner.end();
   if (result.findings.length > 0) {
     // Without proof the material already exists, every finding stands.
     const inBase = await materialsInBase(

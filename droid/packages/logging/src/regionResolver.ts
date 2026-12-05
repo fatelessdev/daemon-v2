@@ -48,3 +48,30 @@ export function isEnterpriseOrgRequest(): boolean {
   }
   return enterpriseResolver?.() ?? false;
 }
+
+// Process-global CMEK pin for callers without per-request AsyncLocalStorage
+// (CLI/daemon); CMEK is independent of region and tier, so it needs its own.
+let cmekResolver: (() => boolean | undefined) | undefined;
+
+/**
+ * Installs the process-global answer to "does the current org use CMEK?",
+ * for CLI and daemon processes that have no per-request context; the
+ * backend never needs it. The resolver is called synchronously inside every
+ * log call while metadata is redacted, so it must only read already-loaded
+ * state: no settings-service creation, I/O, or logging of its own. It
+ * returns `undefined` while the policy is unknown (before the org settings
+ * have loaded); unknown does not activate CMEK-only content redaction, and
+ * the EU and enterprise policies still apply on their own. Pass `undefined`
+ * to unregister. The pin lives for the whole process and is replaced, not
+ * stacked, by the next call.
+ */
+export function setCmekResolver(
+  resolver: (() => boolean | undefined) | undefined
+): void {
+  cmekResolver = resolver;
+}
+
+/** True only when the org's CMEK status is known and enabled. */
+export function isCmekOrgRequest(): boolean {
+  return cmekResolver?.() === true;
+}

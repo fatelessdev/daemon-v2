@@ -9,7 +9,10 @@ import {
 } from '@factory/daemon-sdk';
 
 import { COLORS } from '@/components/chat/themedColors';
-import { StyledHelpText } from '@/components/common/StyledHelpText';
+import {
+  fitHelpSegments,
+  StyledHelpText,
+} from '@/components/common/StyledHelpText';
 import type { QueuedUserMessage } from '@/hooks/types';
 import {
   displayWidth as getDisplayWidth,
@@ -31,6 +34,19 @@ interface PendingMessagesListProps {
    * stays navigable/editable.
    */
   maxVisibleItems?: number;
+  /**
+   * Keeps `maxVisibleItems` under review too, each group showing a window of
+   * its entries that keeps the selected one in view, for a host whose row
+   * budget can't take every entry.
+   */
+  windowReview?: boolean;
+  /**
+   * Keeps the review hint on one row by dropping its last shortcuts, for a
+   * host whose row budget counts the hint as one row at any width.
+   */
+  fitReviewHint?: boolean;
+  /** Leaves out the review hint, as while the shortcuts it names are elsewhere's. */
+  hideReviewHint?: boolean;
 }
 
 interface PreviewOptions {
@@ -40,6 +56,7 @@ interface PreviewOptions {
 }
 
 const MAX_PREVIEW_LINES = 3;
+const REVIEW_HINT_INDENT = 3;
 const ELLIPSIS = '…';
 const ELLIPSIS_WIDTH = getDisplayWidth(ELLIPSIS);
 const QUEUED_ACCENT_COLORS = [
@@ -60,6 +77,8 @@ interface PendingMessageGroupConfig {
   label: string;
   getAccentColor: (item: QueuedUserMessage, index: number) => string;
   getTextColor: (index: number) => string;
+  /** The group's position of its first shown entry. */
+  firstIndex: number;
   previewOptions?: PreviewOptions;
   /** "+N more" line shown when the group is capped (RENDER-030). */
   overflowLabel?: string;
@@ -321,8 +340,8 @@ function QueuedMessageGroup({
             key={item.id}
             item={item}
             width={width}
-            accentColor={group.getAccentColor(item, index)}
-            textColor={group.getTextColor(index)}
+            accentColor={group.getAccentColor(item, group.firstIndex + index)}
+            textColor={group.getTextColor(group.firstIndex + index)}
             selected={selected}
             previewOptions={group.previewOptions}
           />
@@ -343,6 +362,9 @@ export function PendingMessagesList({
   reviewActive = false,
   selectedItemId,
   maxVisibleItems,
+  windowReview = false,
+  fitReviewHint = false,
+  hideReviewHint = false,
 }: PendingMessagesListProps) {
   const { t } = useTranslation();
   const { steeringItems, queuedItems, showReviewHint } = useMemo(() => {
@@ -379,19 +401,31 @@ export function PendingMessagesList({
     [reserveMirror, t]
   );
   const groups = useMemo<PendingMessageGroupConfig[]>(() => {
-    // The cap only applies when review is inactive: review needs every row
-    // navigable/editable.
+    // Unless windowed, the cap only applies when review is inactive: review
+    // needs every row navigable/editable.
     const cap = maxVisibleItems;
-    const capActive = cap !== undefined && !reviewActive;
+    const capActive = cap !== undefined && (!reviewActive || windowReview);
     const capGroup = (
       groupItems: QueuedUserMessage[],
       formatOverflow: (count: number) => string
-    ): { items: QueuedUserMessage[]; overflowLabel?: string } => {
+    ): {
+      items: QueuedUserMessage[];
+      firstIndex: number;
+      overflowLabel?: string;
+    } => {
       if (!capActive || cap === undefined || groupItems.length <= cap) {
-        return { items: groupItems };
+        return { items: groupItems, firstIndex: 0 };
       }
+      const selectedIndex = reviewActive
+        ? groupItems.findIndex((item) => item.id === selectedItemId)
+        : -1;
+      const firstIndex = Math.min(
+        Math.max(0, selectedIndex - cap + 1),
+        groupItems.length - cap
+      );
       return {
-        items: groupItems.slice(0, cap),
+        items: groupItems.slice(firstIndex, firstIndex + cap),
+        firstIndex,
         overflowLabel: formatOverflow(groupItems.length - cap),
       };
     };
@@ -410,6 +444,7 @@ export function PendingMessagesList({
         label: t('common:pendingMessages.steeringMessages'),
         getAccentColor: () => COLORS.text.queuedSymbol,
         getTextColor: () => COLORS.text.queuedText,
+        firstIndex: steering.firstIndex,
         overflowLabel: steering.overflowLabel,
       },
       {
@@ -419,6 +454,7 @@ export function PendingMessagesList({
         getAccentColor: (_item, index) => getQueuedAccentColor(index),
         getTextColor: () => COLORS.text.queuedText,
         previewOptions: queuedPreviewOptions,
+        firstIndex: queued.firstIndex,
         overflowLabel: queued.overflowLabel,
       },
     ];
@@ -427,15 +463,26 @@ export function PendingMessagesList({
     queuedItems,
     queuedPreviewOptions,
     reviewActive,
+    selectedItemId,
     steeringItems,
     t,
+    windowReview,
   ]);
 
   if (items.length === 0) return null;
 
-  const reviewHint = reviewActive
+  const fullReviewHint = reviewActive
     ? t('common:pendingMessages.queuedReviewActiveHint')
     : t('common:pendingMessages.queuedReviewHint');
+  const reviewHint = fitReviewHint
+    ? fitHelpSegments(
+        fullReviewHint.split(' · ').map((text, index, all) => ({
+          text,
+          priority: all.length - index,
+        })),
+        width - REVIEW_HINT_INDENT
+      )
+    : fullReviewHint;
 
   return (
     <Box flexDirection="column" width={width} marginTop={1}>
@@ -448,8 +495,8 @@ export function PendingMessagesList({
           selectedItemId={selectedItemId}
         />
       ))}
-      {showReviewHint ? (
-        <Box paddingLeft={3}>
+      {showReviewHint && !hideReviewHint ? (
+        <Box paddingLeft={REVIEW_HINT_INDENT}>
           <StyledHelpText text={reviewHint} />
         </Box>
       ) : null}

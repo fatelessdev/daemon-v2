@@ -13,6 +13,10 @@ interface DynamicMessageListProps {
   showThinking?: boolean;
   permissionToolIds?: ReadonlySet<string>;
   pendingPermissionToolIds?: ReadonlySet<string>;
+  /** The live tool row that can still take calls; see getGrowingUnitId. */
+  growingUnitId?: string;
+  /** The live row that ends with the Ctrl+O hint; see getLiveHintUnitId. */
+  liveHintUnitId?: string;
   /**
    * When set, the live tail is clipped to at most this many rows (shorter
    * tails keep their natural height). Passed while a pane is open so a tall
@@ -104,6 +108,8 @@ export const DynamicMessageList = React.memo(
     showThinking,
     permissionToolIds,
     pendingPermissionToolIds,
+    growingUnitId,
+    liveHintUnitId,
     maxRows,
   }: DynamicMessageListProps) => {
     const renderedUnits = units.map((unit) =>
@@ -114,6 +120,8 @@ export const DynamicMessageList = React.memo(
         permissionToolIds,
         pendingPermissionToolIds,
         renderRegion: 'dynamic',
+        growingUnitId,
+        liveHintUnitId,
       })
     );
 

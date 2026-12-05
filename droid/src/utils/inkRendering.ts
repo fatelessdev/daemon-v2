@@ -1,5 +1,9 @@
+import { recordTranscriptReplay } from '@/telemetry/tuiDisplayMetrics';
 import { IncrementalRenderingReason } from '@/utils/enums';
-import type { IncrementalRenderingDecision } from '@/utils/types';
+import type {
+  IncrementalRenderingDecision,
+  TranscriptReplayReason,
+} from '@/utils/types';
 
 interface IncrementalRenderingOptions {
   /** Runtime emergency switch (`FACTORY_DISABLE_INCREMENTAL_RENDERING`). */
@@ -25,6 +29,8 @@ interface ClearInkOutputOptions {
 interface RefreshInkStaticOutputOptions extends ClearInkOutputOptions {
   resetStaticHeader?: () => void;
   bumpStaticKey: () => void;
+  /** Why the printed transcript is cleared and printed again, for its counter. */
+  replayReason: TranscriptReplayReason;
 }
 
 /**
@@ -87,8 +93,8 @@ export function clearInkOutput({
  * writes the clear sequence, then resets Factory's Static header state and
  * bumps the Static key so the transcript is re-emitted from scratch. Use this
  * for paths that intentionally rebuild the transcript (`/clear`, `/new`,
- * working-directory changes, settled width rebuilds, surface restores); for
- * plain clears use {@link clearInkOutput}.
+ * settled width rebuilds, surface restores); for plain clears use
+ * {@link clearInkOutput}.
  *
  * `clearTerminalSequence` must remove the whole previous transcript, not just
  * the viewport: the replay writes every committed row again, so a
@@ -100,7 +106,9 @@ export function refreshInkStaticOutput({
   invalidateOutput,
   resetStaticHeader,
   bumpStaticKey,
+  replayReason,
 }: RefreshInkStaticOutputOptions): void {
+  recordTranscriptReplay(replayReason);
   invalidateOutput?.(true);
   writeToStdout(clearTerminalSequence);
   resetStaticHeader?.();

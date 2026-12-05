@@ -3,6 +3,7 @@ import {
   ConfigRevisionSchema,
 } from '@factory/common/api/config-sync';
 import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@factory/droid-sdk-core/protocol/daemon';
+import { canonicalJsonStringify } from '@factory/utils/json';
 
 import { ConfigConflictReason } from './enums';
 import { ConfigSyncApiError, ConfigSyncError } from './errors';
@@ -16,12 +17,15 @@ import { assertValidConfigItem, validateConfigItem } from './validation';
 
 import type { ConfigSyncClient } from './ConfigSyncClient';
 import type {
+  ConfigBaseRecord,
+  ConfigFollow,
   ConfigMergeBase,
   ConfigPullResult,
   ConfigSyncInput,
   ConfigSyncReadTransport,
 } from './types';
 import type {
+  ConfigItemSummary,
   ConfigReadResponse,
   ConfigSnapshotReference,
 } from '@factory/common/api/config-sync';
@@ -34,14 +38,52 @@ export class ConfigSyncReader {
     this.reader = reader;
   }
 
+  /** One cache/correlation key for UUID aliases and explicit revisions. */
+  static snapshotKey(reference: ConfigSnapshotReference): string {
+    return `${reference.itemId.toLowerCase()}:${reference.revision ?? 'head'}`;
+  }
+
+  /** Reuse a validated installed base only when the fresh catalog head and page budget permit it. */
+  static retainedSnapshot({
+    item,
+    head,
+    record,
+    remainingBytes,
+  }: {
+    item: ConfigFollow;
+    head: ConfigItemSummary | undefined;
+    record: ConfigBaseRecord;
+    remainingBytes: number;
+  }): { snapshot: ConfigMergeBase; bytes: number } | undefined {
+    // An omitted head is not evidence of absence or permission to reuse.
+    // Pins and source-bound items retain their explicit read path.
+    if (
+      item.source ||
+      item.pin !== undefined ||
+      head?.isDeleted !== false ||
+      head.category !== item.category ||
+      record.revision !== head.revision ||
+      !ConfigRevisionSchema.safeParse(record.revision).success ||
+      !record.working ||
+      record.pendingActivation ||
+      record.state.isDeleted ||
+      canonicalJsonStringify(record.state.snapshot.metadata) !==
+        canonicalJsonStringify(head.metadata)
+    )
+      return undefined;
+    assertValidConfigItem(item.category, record.state.snapshot);
+    const snapshot = { revision: record.revision, state: record.state };
+    const bytes = Buffer.byteLength(JSON.stringify(snapshot));
+    return bytes <= remainingBytes ? { snapshot, bytes } : undefined;
+  }
+
   /** Correlate one byte-bounded response without retaining earlier payload pages. */
   static async snapshotPage(
     client: ConfigSyncClient,
     requested: ConfigSnapshotReference[]
   ) {
     const page = await client.readBatch({ items: requested });
-    const key = (reference: ConfigSnapshotReference) =>
-      `${reference.itemId}:${reference.revision ?? 'head'}`;
+    const key = ConfigSyncReader.snapshotKey;
     const requestedKeys = new Set(requested.map(key));
     const completed = new Set<string>();
     const snapshots = new Map<
@@ -59,20 +101,22 @@ export class ConfigSyncReader {
     for (const reference of page.unavailable ?? [])
       snapshots.set(accept(reference), new ConfigSyncApiError(502));
     for (const snapshot of page.items) {
+      const revisionKey = key({
+        itemId: snapshot.item.itemId,
+        revision: snapshot.snapshot.revision,
+      });
       const references = requested.filter(
         (reference) =>
-          reference.itemId === snapshot.item.itemId &&
-          (reference.revision ?? snapshot.item.revision) ===
-            snapshot.snapshot.revision
+          key({
+            ...reference,
+            revision: reference.revision ?? snapshot.item.revision,
+          }) === revisionKey
       );
       if (!references.length) throw new ConfigSyncApiError(502);
       for (const reference of references) accept(reference);
-      snapshots.set(
-        `${snapshot.item.itemId}:${snapshot.snapshot.revision}`,
-        snapshot
-      );
+      snapshots.set(revisionKey, snapshot);
       if (snapshot.snapshot.revision === snapshot.item.revision)
-        snapshots.set(`${snapshot.item.itemId}:head`, snapshot);
+        snapshots.set(key({ itemId: snapshot.item.itemId }), snapshot);
     }
     const deferred = new Set<string>();
     for (const reference of page.remaining) {
@@ -154,6 +198,16 @@ export class ConfigSyncReader {
       input,
       revision
     );
+    return this.reconcile(input, remote, revision);
+  }
+
+  /** Reconcile a validated downloaded or retained revision through the same merge rules. */
+  reconcile(
+    request: ConfigSyncInput,
+    remote: ConfigMergeBase,
+    revision?: string
+  ): ConfigPullResult {
+    const input = copyConfigSyncInput(request);
     if (!remote.state.isDeleted)
       assertValidConfigItem(input.category, remote.state.snapshot);
     const conflicts = input.local.isDeleted

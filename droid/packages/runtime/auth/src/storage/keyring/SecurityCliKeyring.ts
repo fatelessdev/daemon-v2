@@ -2,8 +2,8 @@ import { execFile } from 'child_process';
 
 import { MetaError } from '@factory/logging/errors';
 
-import { KeyringAccessError } from './errors';
 import { KeyringFailureReason } from '../common/enums';
+import { KeyringAccessError } from './errors';
 
 import type { CredentialsStorageConfig, KeytarModule } from '../common/types';
 

@@ -17,8 +17,13 @@ import {
 } from '@factory/common/session';
 import { ANTHROPIC_TOOL_NAME_MAX_LENGTH } from '@factory/droid-core/llms/client/constants';
 import { StreamingContentBlockType } from '@factory/droid-core/llms/client/enums';
-import { hasOpenAIReasoningReplayItem } from '@factory/droid-core/llms/client/openai-reasoning';
+import { isAnthropicSignedThinking } from '@factory/droid-core/llms/client/message-preparation';
+import {
+  hasOpenAIReasoningReplayItem,
+  readChatCompletionReasoningDetails,
+} from '@factory/droid-core/llms/client/openai-reasoning';
 import { sanitizeToolNameForProvider } from '@factory/droid-core/llms/client/tool-call-ids';
+import { normalizeImageMediaType } from '@factory/droid-core/messages/utils';
 import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 import {
   type ContentBlock,
@@ -26,14 +31,15 @@ import {
   DocumentSourceType,
   type FactoryDroidMessage,
   type FactoryDroidMessageWithCaching,
+  isSystemNotice,
   type MessageAuthor,
   MessageContentBlockType,
   MessageRole,
   type RedactedThinkingBlock,
+  systemNoticeMarker,
   type ToolUseBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 
-import { populatePdfDataFromDisk } from '@/services/populatePdfDataFromDisk';
 import { sanitizeToolCallId } from '@/utils/toolCallIdSanitization';
 
 import type {
@@ -42,6 +48,7 @@ import type {
   TextBlockParam,
   ToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/messages/messages';
+import type { LocallyPersistedScriptCall } from '@factory/common/session/jsonl';
 import type {
   StreamingContentBlock,
   ToolUse,
@@ -318,6 +325,7 @@ export function convertDroidMessageContentToLocallyPersistedMessageContent(
           ...(block.durationMs !== undefined && {
             durationMs: block.durationMs,
           }),
+          ...(block.progressUpdate && { progressUpdate: true }),
           thinking: block.thinking,
         };
       case MessageContentBlockType.RedactedThinking:
@@ -345,6 +353,9 @@ export function convertDroidMessageContentToLocallyPersistedMessageContent(
           result.script_execution = {
             run_id: block.scriptExecution.runId,
             outer_tool_use_id: block.scriptExecution.outerToolUseId,
+            ...(block.scriptExecution.seen === undefined
+              ? {}
+              : { seen: block.scriptExecution.seen }),
           };
         }
 
@@ -438,19 +449,32 @@ const pickDefinedFields = <T, K extends readonly (keyof T)[]>(
  * locally persisted JSONL shape. Passthrough fields are driven by
  * LOCALLY_PERSISTED_MESSAGE_FIELDS so a new persisted field is a key-list
  * addition, not an edit to a hand-maintained copy that can silently drop it.
+ * Nested calls' sites and steps, model-only results, and who
+ * answered each call are written beside their blocks, not in them, because
+ * released readers parse persisted tool_use and tool_result blocks strictly.
  */
 export function convertFactoryDroidMessageToLocallyPersistedMessage(
   message: FactoryDroidMessage
 ): LocallyPersistedDroidMessage {
+  const scriptCalls: [string, LocallyPersistedScriptCall][] = [];
+  const toolUseIds = new Set<string>();
   const respondedBy: [string, MessageAuthor][] = [];
+  const modelOnlyToolResults: string[] = [];
   if (typeof message.content !== 'string') {
     for (const block of message.content) {
-      if (
-        block.type === MessageContentBlockType.ToolResult &&
-        block.respondedBy
-      ) {
+      if (block.type === MessageContentBlockType.ToolUse) {
+        const { site, step } = block.scriptExecution ?? {};
+        // The load path gives an entry to the first tool use with its id.
+        if (site !== undefined && !toolUseIds.has(block.id)) {
+          scriptCalls.push([block.id, { site, ...(step && { step }) }]);
+        }
+        toolUseIds.add(block.id);
+      }
+      if (block.type !== MessageContentBlockType.ToolResult) continue;
+      if (block.respondedBy) {
         respondedBy.push([block.toolUseId, block.respondedBy]);
       }
+      if (block.modelOnly) modelOnlyToolResults.push(block.toolUseId);
     }
   }
   return {
@@ -460,15 +484,23 @@ export function convertFactoryDroidMessageToLocallyPersistedMessage(
       message.role === MessageRole.Assistant
         ? MessageRole.Assistant
         : MessageRole.User,
+    // Before content: session-index's locateMatches reads a line's fields only
+    // up to its last match, so a marker after content would credit the notice
+    // to the user.
+    ...(isSystemNotice(message) && systemNoticeMarker()),
     content: convertDroidMessageContentToLocallyPersistedMessageContent(
       message.content
     ),
     ...pickDefinedFields(message, LOCALLY_PERSISTED_MESSAGE_FIELDS),
     // fromEntries defines own properties, so a `__proto__` tool use id stays
     // a key instead of replacing the map's prototype.
+    ...(scriptCalls.length > 0 && {
+      scriptCalls: Object.fromEntries(scriptCalls),
+    }),
     ...(respondedBy.length > 0 && {
       responded_by: Object.fromEntries(respondedBy),
     }),
+    ...(modelOnlyToolResults.length > 0 && { modelOnlyToolResults }),
   };
 }
 
@@ -531,36 +563,6 @@ export function stripPdfDataFromMessage(
 }
 
 /**
- * Populates PDF content in all document blocks within messages.
- * Called during session load to restore PDF data for frontend display.
- */
-export async function populateMessagesWithPdfContent(
-  messages: FactoryDroidMessage[]
-): Promise<FactoryDroidMessage[]> {
-  return Promise.all(
-    messages.map(async (message) => {
-      if (typeof message.content === 'string') {
-        return message;
-      }
-
-      const updatedContent = await Promise.all(
-        message.content.map(async (block: ContentBlock) => {
-          if (block.type !== MessageContentBlockType.Document) {
-            return block;
-          }
-          return populatePdfDataFromDisk(block);
-        })
-      );
-
-      return {
-        ...message,
-        content: updatedContent,
-      };
-    })
-  );
-}
-
-/**
  * Pure function: converts StreamingContentBlock[] + ToolUse[] into ContentBlock[]
  * preserving exact interleaved ordering from the streaming API.
  *
@@ -595,17 +597,28 @@ export function getServedFallbackModelId(
   return served;
 }
 
+/**
+ * Whether a thinking block must be stored for replay even without text.
+ * OpenAI reasoning items often have no summary text but are replayed at their
+ * output position. Under `thinking.display: "updates"` ordinary Anthropic
+ * thinking arrives with no text, and Chat Completions `reasoning_details`
+ * can be encrypted-only; their signatures must still be sent back.
+ */
+export function isReplayableReasoning(block: StreamingContentBlock): boolean {
+  return (
+    block.type === StreamingContentBlockType.Thinking &&
+    (hasOpenAIReasoningReplayItem(block) ||
+      isAnthropicSignedThinking(block) ||
+      readChatCompletionReasoningDetails(block).length > 0)
+  );
+}
+
 export function convertStreamingBlocksToContentBlocks(
   contentBlocks: StreamingContentBlock[],
   toolUses: ToolUse[]
 ): ContentBlock[] {
   // A fallback-served turn arrives without the declined model's thinking and
   // tool calls (dropped by `processAnthropicChunk` at the handoff).
-  // OpenAI reasoning items often have no summary text but must still be
-  // stored: each one is replayed at its output position on later requests.
-  const isReplayableReasoning = (block: StreamingContentBlock) =>
-    block.type === StreamingContentBlockType.Thinking &&
-    hasOpenAIReasoningReplayItem(block);
   const sorted = contentBlocks
     .filter(
       (block) =>
@@ -633,6 +646,7 @@ export function convertStreamingBlocksToContentBlocks(
             ...(block.durationMs !== undefined && {
               durationMs: block.durationMs,
             }),
+            ...(block.progressUpdate && { progressUpdate: true }),
           });
         }
         break;
@@ -652,19 +666,22 @@ export function convertStreamingBlocksToContentBlocks(
           });
         }
         break;
-      case StreamingContentBlockType.Image:
-        if (block.imageData && block.imageMediaType) {
+      case StreamingContentBlockType.Image: {
+        // SVG output has no ImageBlock media type; it is never persisted as one.
+        const mediaType = normalizeImageMediaType(block.imageMediaType);
+        if (block.imageData && mediaType) {
           result.push({
             type: MessageContentBlockType.Image,
             source: {
               type: 'base64',
-              mediaType: block.imageMediaType,
+              mediaType,
               data: block.imageData,
             },
             generated: true,
           });
         }
         break;
+      }
       case StreamingContentBlockType.ToolUse:
         if (block.toolUseId) {
           const toolUse = toolUseMap.get(block.toolUseId);

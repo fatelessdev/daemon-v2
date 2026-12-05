@@ -1,8 +1,8 @@
 import { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 
+import { ConnectedAccountCredentialProvider } from '../../connected-accounts/provider';
 import { ChatGptPlanApiErrorCode } from './enums';
 import { getChatGptPlanApiErrorCode } from './utils';
-import { ConnectedAccountCredentialProvider } from '../../connected-accounts/provider';
 
 /**
  * Responses fields the ChatGPT plan route rejects with a 400, per OpenAI's
@@ -37,6 +37,11 @@ export const chatGptPlanCredentialProvider =
     // keep ToolSearch as an ordinary function tool.
     supportsClientToolSearch: false,
     unsupportedResponsesFields: CHATGPT_PLAN_UNSUPPORTED_RESPONSES_FIELDS,
+    // ChatGPT derives prompt cache affinity from this header, not from
+    // `prompt_cache_key`: OpenAI's Codex client sends it on every Responses
+    // request (`build_session_headers` in codex-rs/codex-api). Without it a
+    // session's requests miss the servers that cached its conversation.
+    sessionAffinityHeader: 'session-id',
     // OpenAI's `subscription_sharing_*` refusals (usage limit, plan
     // unavailable, ineligible account, invalid user) are not fixed by
     // resending or by a new token.

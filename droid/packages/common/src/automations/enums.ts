@@ -33,8 +33,6 @@ export enum AutomationErrorCode {
   InvalidConfig = 'INVALID_AUTOMATION_CONFIG',
   /** Automation is already in the requested state */
   AlreadyInState = 'ALREADY_IN_STATE',
-  /** A run is already in progress for this automation */
-  RunInProgress = 'RUN_IN_PROGRESS',
   /** Heartbeat execution failed */
   ExecutionFailed = 'EXECUTION_FAILED',
   /** General internal error */

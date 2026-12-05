@@ -34,6 +34,7 @@ export function SettingsPane({
           openOnMachine ? () => openOnMachine(target) : undefined
         }
         onOpenLocalSettings={wiring.onOpenLocalSettings}
+        tuiDisplay={wiring.tuiDisplay?.current}
         onClose={wiring.onSettingsClose}
         paneHeight={height}
         onRowCountChange={wiring.onSettingsRowCountChange}
@@ -47,8 +48,9 @@ export function SettingsPane({
     <SettingsList
       settings={wiring.settings}
       onManageCustomModels={customModels?.open}
-      onTranscriptRenderChanged={wiring.onSettingsTranscriptRenderChanged}
+      onThemeChanged={wiring.onSettingsThemeChanged}
       onActiveOrganizationChanged={wiring.onActiveOrganizationChanged}
+      tuiDisplay={wiring.tuiDisplay}
       editorStatus={wiring.settingsEditorStatus}
       onEditSettingsFile={wiring.onEditSettingsFile}
       onClose={wiring.onSettingsClose}

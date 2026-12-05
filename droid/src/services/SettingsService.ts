@@ -9,7 +9,9 @@ import {
   LogoAnimationMode,
   OutputStyle,
   TodoDisplayMode,
+  ToolOutputDisplay,
   ToolResultDisplay,
+  TuiDisplay,
   type StatusLineConfig,
   type TuiModelConfig,
 } from '@factory/common/cli';
@@ -52,31 +54,52 @@ import {
 } from '@factory/common/settings';
 import {
   createLegacyModelUpgradeLayerProvider,
+  resolveLegacyModelUpgrade,
   type LegacyModelUpgradeCatalog,
 } from '@factory/daemon-core/legacy-model-upgrades';
 import { DaemonUserPreferencesSyncStatus } from '@factory/droid-sdk-core/protocol/daemon';
 import { ModelID, ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
+  AnthropicConversationCacheMode,
   AutonomyLevel,
   AutonomyMode,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { logException, logInfo, logWarn, logWarnOnce } from '@factory/logging';
+import {
+  logException,
+  logInfo,
+  logWarn,
+  logWarnOnce,
+  Metric,
+  Metrics,
+} from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 import { getCachedInferenceRegion } from '@factory/runtime/auth';
 import { getFactoryHome } from '@factory/runtime/cli';
-import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
+import { getProcessEnvironment } from '@factory/runtime/environment';
+import {
+  fetchFeatureFlags,
+  getFlag,
+  subscribeFeatureFlagChanges,
+} from '@factory/runtime/feature-flags';
 import {
   buildOutputStyleCatalog,
+  canLatestModelAliasUseCustomModel,
   dropUnrecognizedModelIds,
   getImageModelCatalog,
   getImageGenerationModels,
   getEmbeddingModelCatalog,
+  getOrganizationOnlyCustomModelIds,
+  allowsSubagentModelOverrides,
   getModelCredential,
+  getPolicyAllowedSubagentSetting,
+  getUserPreferencesPrincipal,
   isCloudConfigSyncEnabled,
   OrgPolicyAuthority,
+  OrgPolicyJoin,
+  readUserPreferencesState,
   resolveChatGptPlanDefaultModel,
   startUserPreferencesSync,
   syncConnectedModelProviders,
@@ -85,10 +108,13 @@ import {
   SettingsManager,
   assertAuthoredSettings,
   resolvedSettings,
+  resolveSessionDefaultSettings,
   SettingsOrigin,
   setLegacyModelUpgradeLayerProvider,
   type AttributedOutputStyle,
+  type OrgAccessSettings,
   type OrgAuthoritySnapshot,
+  type OrgSettingsSourceRef,
   type SettingsAttributionLevel,
   type SettingsPermissionRuleSourceSet,
   type SettingsHierarchyStartupOptions,
@@ -98,6 +124,7 @@ import {
   type UserPreferencesComputerContext,
 } from '@factory/runtime/settings';
 import {
+  createHookScopeFilter,
   isPathUnderEntry,
   resolveSandboxPath,
 } from '@factory/runtime/settings';
@@ -106,17 +133,21 @@ import { deriveAutonomyMode, parseAutonomyMode } from '@factory/utils/autonomy';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
+import { canonicalJsonStringify } from '@factory/utils/json';
 import {
   CLI_MODELS,
-  getLatestModelAliasCandidates,
   dedupeModelIds,
+  FUSION_PRESET,
   isAvailableInCLI,
   isCustomModelID,
   isDroidCoreModel,
   isLatestModelAlias,
   isRouterModel,
+  loggableModelRef,
   MISSION_VALIDATION_WORKER_MODEL,
+  resolveAirgapStartingModel,
   resolveDefaultFactoryModel,
+  resolveFirstAllowedModel,
   resolveLegacyModelSelection as resolveLegacyModelSelectionCore,
   resolveModelId,
   resolveModelInputWindow,
@@ -124,15 +155,22 @@ import {
 import {
   AIRGAP_MODEL_BLOCKED_ERROR,
   findCustomModel,
-  findChatGptPlanModel,
+  getCustomModelCatalogId,
+  getCustomModelRequestId,
   isReservedCustomModelId,
   isDerivedCustomModel,
   parseCustomModelId,
+  resolveAvailableLatestModelAlias,
+  resolveCanonicalModelIdForRead,
+  resolveHardDeprecatedModelFallbackCore,
+  resolveLatestModelAliasForRead,
 } from '@factory/utils/models';
 import {
+  clampReasoningEffortForConfig,
   isByokOnlyPolicy,
   validateModelAccess as validateModelAccessShared,
 } from '@factory/utils/models/policy';
+import { sharedFolderPolicyFromMemberSettings } from '@factory/utils/organization/compliance/utils';
 import {
   SettingsProvenanceSource,
   SettingsProvenanceIntent,
@@ -148,6 +186,7 @@ import {
   domainMatchesPattern,
   mergeSandboxSettings,
   normalizeFactoryRouterRules,
+  resolveAnthropicConversationCacheMode,
   type ResolvedRoutedModelVisibility,
   resolveRoutedModelVisibility,
   SUBAGENT_INHERIT_MODEL,
@@ -165,14 +204,15 @@ import {
 import { getAvailableModels } from '@/models/availabilityCore';
 import {
   calculateNextReasoningEffortForConfig,
-  clampReasoningEffortForConfig,
   resolveTuiModelConfig,
 } from '@/models/tuiModelConfig';
 import {
+  bindAgentRuntimeScope,
   getAgentProcessHost,
   getAgentScopedService,
   getAgentRuntimeScope,
   getAgentWorkingDirectory,
+  runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
@@ -184,7 +224,10 @@ import {
   DEFAULT_COMPACTION_TOKEN_LIMIT,
   MIN_SUBAGENT_INACTIVITY_TIMEOUT_MS,
 } from '@/services/constants';
-import { CloudSessionDefaultsSettlement } from '@/services/enums';
+import {
+  CloudSessionDefaultsSettlement,
+  type HookSide,
+} from '@/services/enums';
 import { getMissionOrchestratorCompactionTokenLimit } from '@/services/mission-v2/compaction';
 import type {
   CommandPolicySettings,
@@ -193,6 +236,7 @@ import type {
   SettingManagementInfo,
 } from '@/services/types';
 import {
+  endOrgTelemetryPermission,
   refreshFactoryTelemetryConsent,
   suspendFactoryTelemetryConsent,
 } from '@/telemetry/consent';
@@ -201,6 +245,7 @@ import {
   SettingsModelChangeOrigin,
   CloudPreferencesStartup,
 } from '@/utils/enums';
+import type { ModelResolutionSettingsView } from '@/utils/modelResolution/types';
 import { validateModelAccess } from '@/utils/modelValidation';
 import { startBackgroundStartupOperation } from '@/utils/startupLatency';
 import type {
@@ -211,6 +256,7 @@ import type {
   ModelSlotLabel,
 } from '@/utils/types';
 
+import type { SharedFolderPolicyOrg } from '@factory/common/organization';
 import type { InferenceRegion } from '@factory/common/shared';
 import type { SettingsLike } from '@factory/droid-core/llms/client/types';
 import type { ComplexityTier } from '@factory/droid-core/tools/enums';
@@ -222,8 +268,10 @@ const NO_MACHINE_FAVORITES: readonly string[] = [];
 // `@/models/availability` via `@/models/availabilityCore`: the models layer
 // reads org policy and custom models back out of this service, so importing
 // it here would close an import cycle.
-const getDefaultModelIdOrFallback = (): ModelID =>
-  resolveDefaultFactoryModel(new Set(getAvailableModels())) ??
+const getDefaultModelIdOrFallback = (
+  availableModels = getAvailableModels()
+): ModelID =>
+  resolveDefaultFactoryModel(new Set(availableModels)) ??
   resolveDefaultFactoryModel(new Set(CLI_MODELS));
 
 function getSettingsFilePath(): string {
@@ -263,7 +311,11 @@ interface CloudSessionDefaultsVerdict {
  */
 interface CloudSessionDefaultsPull {
   generation: number;
-  /** Resolves on the owner's first terminal status or when the operation throws; never rejects. */
+  /**
+   * Resolves with the next verdict recorded, or the final one once recorded;
+   * never rejects. Each provisional record replaces it with the notification
+   * for the verdict after.
+   */
   settled: Promise<CloudSessionDefaultsVerdict>;
   /** End of the join budget on the monotonic clock (`performance.now()`), so a wall-clock correction cannot stretch or shorten it. */
   deadline: number;
@@ -372,6 +424,8 @@ function getModelPolicyFromSettings(settings: Settings): ModelPolicy {
     allowFactoryRouterByok:
       settings.general?.modelPolicy?.allowFactoryRouterByok,
     factoryRouterByokOnly: settings.general?.modelPolicy?.factoryRouterByokOnly,
+    disabledReasoningEfforts:
+      settings.general?.modelPolicy?.disabledReasoningEfforts,
   };
 }
 
@@ -415,6 +469,13 @@ function getLegacyModelUpgradeCatalogForSettings(
 const legacyModelUpgradeLayerProvider = createLegacyModelUpgradeLayerProvider(
   getLegacyModelUpgradeCatalogForSettings
 );
+
+/** Already-known preference state; settled is not sync success, which cloudSync reports separately. */
+type ModelPreferenceReadiness = {
+  cloudStartup: CloudPreferencesStartup;
+  cloudSync: ReturnType<UserPreferencesSyncHandle['getStatus']> | 'disabled';
+  orgPolicyAuthoritative: boolean;
+};
 
 /** Set from the settings; reads as the consent in effect. */
 interface CloudSessionSyncConsent {
@@ -478,8 +539,154 @@ const cloudSessionSyncConsentDescriptor = createAgentServiceDescriptor({
   },
 });
 
+const TOOL_OUTPUT_DISPLAY_METRIC_IDENTIFIER = 'toolOutputDisplay';
+
+const DEFAULT_TOOL_OUTPUT_DISPLAY = ToolOutputDisplay.Expanded;
+
+/**
+ * Levels that can set the tool output mode, highest precedence first. Org and
+ * dynamic levels cannot carry it until the mode names are final.
+ */
+const TOOL_OUTPUT_DISPLAY_LEVELS = [
+  SettingsLevel.Runtime,
+  SettingsLevel.Folder,
+  SettingsLevel.Project,
+  SettingsLevel.User,
+] as const;
+
+export function legacyToolResultDisplay(
+  mode: ToolOutputDisplay
+): ToolResultDisplay {
+  return mode === ToolOutputDisplay.Expanded
+    ? ToolResultDisplay.Expanded
+    : ToolResultDisplay.Compact;
+}
+
+/** With the release gate on, Compact is not a mode and reads as Concise. */
+function readCompactAsConcise(mode: ToolOutputDisplay): ToolOutputDisplay {
+  return mode === ToolOutputDisplay.Compact ? ToolOutputDisplay.Concise : mode;
+}
+
+/**
+ * One level's tool output mode. A legacy value that disagrees with the new
+ * key was written later by an older CLI, so it is the user's latest choice.
+ * A mode from a newer release reads as unset, as the read schema promises.
+ */
+function toolOutputDisplayAtLevel(
+  general: GeneralSettings
+): ToolOutputDisplay | undefined {
+  const mode = Object.values(ToolOutputDisplay).find(
+    (known) => known === general.toolOutputDisplay
+  );
+  const legacy = general.toolResultDisplay;
+  if (
+    mode !== undefined &&
+    (legacy === undefined || legacyToolResultDisplay(mode) === legacy)
+  ) {
+    return mode;
+  }
+  switch (legacy) {
+    case ToolResultDisplay.Expanded:
+      return ToolOutputDisplay.Expanded;
+    case ToolResultDisplay.Compact:
+      return ToolOutputDisplay.Compact;
+    default:
+      return undefined;
+  }
+}
+
+function selectFirstAllowedModel({
+  customModels,
+  orgDefaultModelId,
+  validateAccess,
+  filter,
+}: {
+  customModels: readonly CustomModel[];
+  orgDefaultModelId: string | undefined;
+  validateAccess: (modelId: string) => ModelValidationResult;
+  filter?: (modelId: string) => boolean;
+}): string | null {
+  const availableModelIds: ReadonlySet<string> = new Set(getAvailableModels());
+  // Run the (typically cheap) caller-supplied filter first so we
+  // short-circuit before invoking the heavier policy check.
+  const pass = (modelId: string): boolean =>
+    (!filter || filter(modelId)) &&
+    (!isCustomModelID(modelId) ||
+      findCustomModel(modelId, customModels) !== null) &&
+    (!isAvailableInCLI(modelId) || availableModelIds.has(modelId)) &&
+    validateAccess(modelId).allowed;
+  // A hard-deprecated org default is hidden from the catalog, so hand out
+  // its registered replacement to keep the org default ahead of ours.
+  const orgDefaultReplacementId = orgDefaultModelId
+    ? resolveHardDeprecatedModelFallbackCore(orgDefaultModelId, {
+        getFlag,
+        isCandidateAvailable: (id) => availableModelIds.has(id),
+        isCandidateAllowed: pass,
+      })?.fallbackModelId
+    : undefined;
+
+  return (
+    resolveFirstAllowedModel({
+      orgDefaultModelId: orgDefaultReplacementId ?? orgDefaultModelId,
+      factoryDefaultModelId: getDefaultModelIdOrFallback(),
+      customModels,
+      isAllowed: pass,
+    }) ?? null
+  );
+}
+
+/**
+ * The available, policy-allowed model a latest-model alias names right now;
+ * undefined for any other id or when it names none. Unlike a custom model the
+ * user names, a custom row backs an alias only when settings allowed to
+ * choose provider destinations define it and its credential references
+ * resolve on this machine, so the user never lands on an endpoint they did
+ * not pick or on a row that cannot start.
+ */
+function pinAvailableLatestModelAlias({
+  model,
+  available,
+  customModels,
+  settingsHierarchy,
+  settingsManager,
+  validateAccess,
+}: {
+  model: string;
+  available: readonly string[];
+  customModels: readonly CustomModel[];
+  settingsHierarchy: readonly SettingsAttributionLevel[];
+  settingsManager: Pick<SettingsManager, 'hasNoFactoryModelEntitlement'>;
+  validateAccess: (modelId: string) => ModelValidationResult;
+}): string | undefined {
+  if (!isLatestModelAlias(model)) return undefined;
+  return resolveAvailableLatestModelAlias(model, {
+    customModels,
+    factoryModelsSelectable: !settingsManager.hasNoFactoryModelEntitlement(),
+    isCandidateAvailable: (candidate) => available.includes(candidate),
+    isCandidateAllowed: (candidate) => validateAccess(candidate).allowed,
+    isCustomModelAllowed: (customModel) =>
+      canLatestModelAliasUseCustomModel(settingsHierarchy, customModel),
+  });
+}
+
 export class SettingsService implements SettingsLike {
-  private readonly scopedSettingsManager: SettingsManager | undefined;
+  /** The services subscribed to their manager: initializing or initialized. */
+  private static readonly subscribed = new Set<SettingsService>();
+
+  /**
+   * Installs, on every subscribed service, the org view its own manager
+   * holds now, ahead of that service's next hierarchy publication. One
+   * service's failure is logged and stops no other.
+   */
+  public static applyOrgAuthoritySnapshots(): void {
+    for (const service of SettingsService.subscribed) {
+      try {
+        service.applyOrgAuthoritySnapshot();
+      } catch (error) {
+        logException(error, 'Failed to apply the org authority snapshot');
+      }
+    }
+  }
 
   private disposed = false;
 
@@ -492,13 +699,23 @@ export class SettingsService implements SettingsLike {
     return !this.disposed && (this.isCurrentDirectory?.() ?? true);
   }
 
-  constructor(scopedSettingsManager?: SettingsManager) {
-    this.scopedSettingsManager = scopedSettingsManager;
+  /**
+   * `scope` makes this a cwd-scoped service: it resolves settings through
+   * its own manager and follows the root's per-home preferences pull instead
+   * of running one itself. The root is the service constructed without a
+   * scope, the one holding this process's sync lock.
+   */
+  constructor(
+    private readonly scope?: {
+      settingsManager: SettingsManager;
+      root: SettingsService;
+    }
+  ) {
     setLegacyModelUpgradeLayerProvider(legacyModelUpgradeLayerProvider);
   }
 
   private get settingsManager(): SettingsManager {
-    return this.scopedSettingsManager ?? SettingsManager.getInstance();
+    return this.scope?.settingsManager ?? SettingsManager.getInstance();
   }
 
   public getManager(): SettingsManager {
@@ -519,10 +736,10 @@ export class SettingsService implements SettingsLike {
 
   private set settings(settings: Settings) {
     this.currentSettings = settings;
-    // A replaced scope must not overwrite the consent its successor owns.
-    if (this.isCurrent()) {
-      this.cloudSessionSyncConsent.enabled =
-        settings.general?.cloudSessionSync !== false;
+    // A refresh can predate an opt-out's save. Only the user's explicit choice
+    // may re-grant upload consent.
+    if (this.isCurrent() && settings.general?.cloudSessionSync === false) {
+      this.cloudSessionSyncConsent.enabled = false;
     }
   }
 
@@ -556,17 +773,23 @@ export class SettingsService implements SettingsLike {
 
   private lastOrgPolicyRefreshAttemptAt = 0;
 
-  private pendingSettingsWrite: Promise<void> = Promise.resolve();
-
   private lastOrgPolicyRefreshSucceeded = false;
 
   private orgPolicyRefreshInflight: Promise<boolean> | null = null;
+
+  private orgPolicyForcedFollowUp: Promise<boolean> | null = null;
+
+  /** The re-pull a coded reasoning-level rejection started, until joined. */
+  private policyRejectionRefresh: Promise<boolean> | null = null;
 
   // Cached custom models from hierarchical settings
   private customModels: CustomModel[] = [];
 
   // Cached org-level settings for checking which settings are org-managed
   private orgSettings: Settings = {};
+
+  /** Where `orgSettings` came from, read with them in one snapshot. */
+  private orgSettingsSource: OrgSettingsSourceRef | null = null;
 
   // Cached hierarchy levels for per-setting source attribution. The manager
   // hands out frozen rows shared by every reader, so local writes replace
@@ -585,11 +808,16 @@ export class SettingsService implements SettingsLike {
 
   private settingsRevision = -1;
 
+  private toolOutputDisplayStateRecorded = false;
+
   /**
    * Org-authority version the cached hierarchy was resolved under; null when
    * an org commit landed mid-resolve, so the hierarchy may predate it.
    */
   private resolvedOrgAuthorityVersion: number | null = null;
+
+  /** Org-authority version `orgSettings` was last applied from. */
+  private appliedOrgAuthorityVersion: number | null = null;
 
   // Frozen resolution chain from initial settings load (used by /settings-debug)
   private debugResolutionChain: SettingsResolutionEvent[] = [];
@@ -639,37 +867,97 @@ export class SettingsService implements SettingsLike {
 
   private preferenceSyncDisabled = false;
 
-  private async resolveSettingsHierarchy(
+  private initializationOptions: SettingsInitializationOptions = {};
+
+  // Resolved when this service is disposed, releasing the waits no turn owns.
+  private ended = Promise.withResolvers<void>();
+
+  // Root only: each scoped service's re-read, run after the root owner
+  // installs pulled defaults into the shared home.
+  private readonly cloudSessionDefaultsFollowers = new Set<() => void>();
+
+  // Scoped only: the latest re-read of what the root installed, and the
+  // subscription that schedules them.
+  private cloudSessionDefaultsPropagation: Promise<void> = Promise.resolve();
+
+  private unfollowRootCloudSessionDefaults: (() => void) | undefined;
+
+  /**
+   * Installs the manager's current settings and every cache derived from
+   * them. Returns the settings it replaced, the settings it installed, how
+   * many times it read the manager again and the org-authority version it
+   * resolved under, or undefined once this service is retired. A caller that
+   * reloads the sandbox passes the installed settings, never `this.settings`
+   * read after an await: a later publication can replace them meanwhile, and
+   * the sandbox cannot undo a whole-process request, so the order of reloads
+   * matters.
+   */
+  private async publishSettingsHierarchy(
     manager: SettingsManager,
     options: SettingsInitializationOptions = {}
-  ): Promise<{
-    hierarchy: readonly SettingsAttributionLevel[];
-    settings: Settings;
-    resolutionChain: SettingsResolutionEvent[];
-    permissionRuleSources: SettingsPermissionRuleSourceSet;
-    revision: number;
-    orgAuthorityVersion: number | null;
-  }> {
+  ): Promise<
+    | {
+        previous: Settings;
+        resolved: Settings;
+        retries: number;
+        orgAuthorityVersion: number | null;
+      }
+    | undefined
+  > {
     const startupOptions: SettingsHierarchyStartupOptions | undefined =
       options.remoteReady
         ? { ...options, remoteReady: options.remoteReady }
         : undefined;
-    const versionBefore = manager.getOrgAuthoritySnapshot().version;
-    const { hierarchy, snapshot } =
-      await manager.getResolvedSettingsSnapshotWithHierarchy(startupOptions);
-    const versionAfter = manager.getOrgAuthoritySnapshot().version;
-    return {
-      hierarchy,
-      settings: snapshot.settings,
-      resolutionChain: [...snapshot.resolutionChain],
-      permissionRuleSources: snapshot.permissionRuleSources,
-      revision: snapshot.revision,
-      orgAuthorityVersion: versionBefore === versionAfter ? versionAfter : null,
-    };
+    for (let retries = 0; ; retries += 1) {
+      const versionBefore = manager.getOrgAuthoritySnapshot().version;
+      const { hierarchy, snapshot } =
+        await manager.getResolvedSettingsSnapshotWithHierarchy(startupOptions);
+      if (!this.isCurrent()) return undefined;
+      // An edit queued, or a write landed, after this read started, so it can
+      // predate a value this service already shows. The next read includes
+      // every queued edit.
+      if (snapshot.revision !== manager.getSettingsRevision()) continue;
+      const authorityAfter = manager.getOrgAuthoritySnapshot();
+      const versionAfter = authorityAfter.version;
+      const previous = this.settings;
+      const { settings } = snapshot;
+      this.settings = settings;
+      this.settingsHierarchy = hierarchy;
+      this.debugResolutionChain = [...snapshot.resolutionChain];
+      this.permissionRuleSources = snapshot.permissionRuleSources;
+      this.settingsRevision = snapshot.revision;
+      // An org commit can land during the read; the first read of a local
+      // org file always commits one. The read still reflects that commit
+      // when its org level holds the committed value, so it keeps a known
+      // version: without one, version-gated reads such as
+      // `getOrganizationOnlyCustomModelIds` stay empty until the next
+      // refresh. The hierarchy's org row carries keys set to `undefined`
+      // that the committed value lacks, so the two are compared as JSON.
+      const publishedOrgSettings = hierarchy.find(
+        (level) => level.origin === SettingsOrigin.OrgRemote
+      )?.settings;
+      const orgAuthorityVersion =
+        versionBefore === versionAfter ||
+        (authorityAfter.orgSettings !== null &&
+          publishedOrgSettings !== undefined &&
+          canonicalJsonStringify(publishedOrgSettings) ===
+            canonicalJsonStringify(authorityAfter.orgSettings))
+          ? versionAfter
+          : null;
+      this.resolvedOrgAuthorityVersion = orgAuthorityVersion;
+      this.customModels = settings.general?.customModels ?? [];
+      this.cachedModelPolicy = getModelPolicyFromSettings(settings);
+      this.applyOrgAuthoritySnapshot();
+      return { previous, resolved: settings, retries, orgAuthorityVersion };
+    }
   }
 
   private startCloudSessionDefaultsPull(manager: SettingsManager): void {
     if (!this.isCurrent() || this.preferenceSyncDisabled) return;
+    if (this.scope) {
+      this.followRootCloudSessionDefaults(manager, this.scope.root);
+      return;
+    }
     const generation = this.cloudSessionDefaultsPullGeneration;
     const isCurrent = () =>
       this.isCurrent() &&
@@ -681,17 +969,23 @@ export class SettingsService implements SettingsLike {
     this.userPreferencesSync = undefined;
     // One budget covers flag hydration and synchronization together. The
     // background owner is not cancelled when the startup join expires.
-    const first = Promise.withResolvers<CloudSessionDefaultsVerdict>();
+    let next = Promise.withResolvers<CloudSessionDefaultsVerdict>();
     const pull: CloudSessionDefaultsPull = {
       generation,
-      settled: first.promise,
+      settled: next.promise,
       deadline: performance.now() + 2_000,
     };
     // Closes over this pull's record, so a superseded owner's late attempts
     // can only ever write the record of the pull that started it.
     const record = (verdict: CloudSessionDefaultsVerdict) => {
-      if (!pull.verdict?.final) pull.verdict = verdict;
-      first.resolve(pull.verdict);
+      if (pull.verdict?.final) return;
+      pull.verdict = verdict;
+      const notified = next;
+      if (!verdict.final) {
+        next = Promise.withResolvers<CloudSessionDefaultsVerdict>();
+        pull.settled = next.promise;
+      }
+      notified.resolve(verdict);
     };
     this.cloudSessionDefaultsPull = pull;
     void startBackgroundStartupOperation(
@@ -740,15 +1034,21 @@ export class SettingsService implements SettingsLike {
             getComputerIdentity,
           }),
           isCurrent,
+          // Before the attempt records its verdict, so a scope's join that
+          // ends on it finds the scope's re-read already scheduled.
           onPullSettled: async () => {
             if (isCurrent()) {
+              for (const follow of this.cloudSessionDefaultsFollowers) follow();
               await this.refreshHooksAndModels();
             }
           },
           onSyncSettled: (report) => record(settlementForSyncReport(report)),
         });
         this.userPreferencesSync = sync;
-        await sync.waitForSettled();
+        // Session defaults are what the turn boundary consumes; the owner's
+        // status read and automatic publication finish behind them. A pull
+        // the server answered settles finally whatever the attempt does next.
+        if (await sync.waitForSessionDefaults()) record(SETTLED_FINAL);
       }
     ).then(
       () => {
@@ -774,6 +1074,91 @@ export class SettingsService implements SettingsLike {
   }
 
   /**
+   * The preferences pull is a per-home concern, so one owner per process
+   * holds the sync lock: the root service, which owns the settlement and its
+   * single startup budget. A scope adds only its own propagation: the root
+   * installs into the shared home through its own manager, which this scope's
+   * manager would otherwise learn of only through the debounced file watcher,
+   * so the scope re-reads after each install. It also asks the root's owner
+   * for a pull under its own Cloud Sync consent.
+   */
+  private followRootCloudSessionDefaults(
+    manager: SettingsManager,
+    root: SettingsService
+  ): void {
+    const generation = this.cloudSessionDefaultsPullGeneration;
+    const isCurrent = () =>
+      this.isCurrent() &&
+      generation === this.cloudSessionDefaultsPullGeneration;
+    // The root invokes this from its own async context; the re-read's
+    // sandbox leg resolves the service by ambient scope, so it must run in
+    // the scope that registered it.
+    const propagate = bindAgentRuntimeScope(() => {
+      this.cloudSessionDefaultsPropagation =
+        this.cloudSessionDefaultsPropagation
+          .then(async () => {
+            if (!isCurrent()) return;
+            manager.invalidateResolvedCache();
+            await this.refreshHooksAndModels();
+          })
+          .catch((error: unknown) => {
+            logException(
+              error,
+              'Failed to propagate cloud user preferences into a scoped service'
+            );
+          });
+    });
+    this.unfollowRootCloudSessionDefaults?.();
+    root.cloudSessionDefaultsFollowers.add(propagate);
+    this.unfollowRootCloudSessionDefaults = () =>
+      root.cloudSessionDefaultsFollowers.delete(propagate);
+    if (root.cloudSessionDefaultsPull.verdict) propagate();
+    this.requestRootCloudSessionDefaults(manager, root);
+  }
+
+  /**
+   * Asks the root's owner for one pull under this scope's Cloud Sync
+   * consent, so defaults changed on another device since the daemon started
+   * reach this session on a later turn. The request is detached, so no
+   * hosted session's first turn waits on a network sync.
+   */
+  private requestRootCloudSessionDefaults(
+    manager: SettingsManager,
+    root: SettingsService
+  ): void {
+    const generation = this.cloudSessionDefaultsPullGeneration;
+    const isCurrent = () =>
+      this.isCurrent() &&
+      generation === this.cloudSessionDefaultsPullGeneration;
+    // The root's cycle and refresh inherit the async context they start in;
+    // its sandbox leg resolves the service by ambient scope, so a scope must
+    // not lend it its own.
+    void runOutsideAgentRuntimeScope(async () => {
+      // The daemon tolerates a failed root initialization, which leaves no
+      // owner for this request to reach.
+      await root.initialize(root.initializationOptions);
+      const runtimeAuthConfig = getRuntimeAuthConfig();
+      const principal = await getUserPreferencesPrincipal(runtimeAuthConfig);
+      if (!principal || !isCurrent()) return;
+      await readUserPreferencesState({
+        ownerManager: SettingsManager.getInstance(),
+        access: {
+          settingsManager: manager,
+          runtimeAuthConfig,
+          principal,
+          isCurrent,
+        },
+        refresh: true,
+      });
+    }).catch((error: unknown) => {
+      logException(
+        error,
+        'Failed to request a cloud user preferences pull for a scoped service'
+      );
+    });
+  }
+
+  /**
    * Settlement join for the latest cloud user-preferences pull: resolves once
    * that pull has applied, skipped, or failed, or when its startup budget
    * expires while it is still outstanding (never rejects, never stays pending
@@ -782,7 +1167,63 @@ export class SettingsService implements SettingsLike {
    * boundaries consume post-pull defaults deterministically instead of racing
    * the detached arrival, and tells them which of those happened.
    */
-  public waitForCloudSessionDefaultsSettled(): Promise<CloudSessionDefaultsSettlement> {
+  public async waitForCloudSessionDefaultsSettled(): Promise<CloudSessionDefaultsSettlement> {
+    if (!this.scope) return this.waitForRootCloudSessionDefaultsSettled();
+    // The root's budget, warning, and current verdict; the turn then reads
+    // this scope's manager, so it also waits for the re-read of what the root
+    // installed, under the cap every propagation leg of the join has.
+    const settlement =
+      await this.scope.root.waitForCloudSessionDefaultsSettled();
+    if (settlement === CloudSessionDefaultsSettlement.TimedOut)
+      return settlement;
+    return (await this.joinWithinPropagationCap(
+      this.cloudSessionDefaultsPropagation
+    ))
+      ? settlement
+      : CloudSessionDefaultsSettlement.Failed;
+  }
+
+  /**
+   * The cloud session-defaults verdict without the startup budget, for work
+   * no turn waits on: resolves once a final verdict is in force, or once the
+   * root's owner has nothing left running or scheduled (a provisional
+   * verdict then stands), following a restarted pull to the record in force;
+   * a scope also waits for its re-read of what the root installed. Starts no
+   * sync, never times out, and never logs the join warning. Resolves `false`
+   * when this service ends first.
+   */
+  public waitForCloudSessionDefaultsWithoutDeadline(): Promise<boolean> {
+    const landed = this.scope
+      ? this.scope.root
+          .waitForCloudSessionDefaultsWithoutDeadline()
+          .then(async (rootLanded) => {
+            if (rootLanded) await this.cloudSessionDefaultsPropagation;
+            return rootLanded;
+          })
+      : this.waitForRootCloudSessionDefaultsWithoutDeadline();
+    return Promise.race([landed, this.ended.promise.then(() => false)]);
+  }
+
+  private async waitForRootCloudSessionDefaultsWithoutDeadline(): Promise<true> {
+    for (;;) {
+      const pull = this.cloudSessionDefaultsPull;
+      if (!pull.verdict) await pull.settled;
+      // A retry can answer the pull while the owner still has publication
+      // work scheduled, so a provisional verdict waits for whichever comes
+      // first: the verdict after it, or an idle owner, under which it stands.
+      const standing =
+        pull.verdict?.final ||
+        (await Promise.race([
+          pull.settled.then(() => false),
+          Promise.resolve(this.userPreferencesSync?.waitForIdle()).then(
+            () => true
+          ),
+        ]));
+      if (standing && this.cloudSessionDefaultsPull === pull) return true;
+    }
+  }
+
+  private waitForRootCloudSessionDefaultsSettled(): Promise<CloudSessionDefaultsSettlement> {
     const pull = this.cloudSessionDefaultsPull;
     // A provisional verdict pulled nothing. While the owner is mid-attempt
     // (its own retry, the one waitForOrgSettingsApplied requests, or the real
@@ -806,7 +1247,7 @@ export class SettingsService implements SettingsLike {
         // one in force.
         this.cloudSessionDefaultsPull.generation === pull.generation
           ? settle(verdict)
-          : this.waitForCloudSessionDefaultsSettled()
+          : this.waitForRootCloudSessionDefaultsSettled()
       )
       .catch((error: unknown) => {
         if (!isTimeoutError(error)) throw error;
@@ -820,8 +1261,15 @@ export class SettingsService implements SettingsLike {
       });
   }
 
-  /** Snapshot already-known state without joining IO; settled is not sync success, which cloudSync reports separately. */
-  public getModelPreferenceReadiness() {
+  /** Snapshot already-known state without joining IO. */
+  public getModelPreferenceReadiness(): ModelPreferenceReadiness {
+    // A scope holds no pull or sync handle of its own.
+    if (this.scope) {
+      return {
+        ...this.scope.root.getModelPreferenceReadiness(),
+        orgPolicyAuthoritative: this.isOrgPolicyAuthoritative(),
+      };
+    }
     const pull = this.cloudSessionDefaultsPull;
     const cloudStartup =
       pull.generation !== this.cloudSessionDefaultsPullGeneration
@@ -854,6 +1302,7 @@ export class SettingsService implements SettingsLike {
     if (this.initialized) return Promise.resolve();
     if (this.initializeInFlight) return this.initializeInFlight;
 
+    this.initializationOptions = options;
     if (options.startPreferenceSync === false) {
       this.preferenceSyncDisabled = true;
     }
@@ -882,11 +1331,6 @@ export class SettingsService implements SettingsLike {
     const onSettingsChanged = AsyncResource.bind(() => {
       if (!this.isCurrent()) return;
       this.refreshTelemetryConsent();
-      // A refresh can leave the org load pending, and the authoritative
-      // commit that follows may emit no further event.
-      if (!manager.isOrgPolicyAuthoritative()) {
-        this.settleTelemetryConsentAfterOrgLoad(manager);
-      }
       if (!this.initialized) {
         this.settingsChangedDuringInit = true;
         return;
@@ -898,9 +1342,36 @@ export class SettingsService implements SettingsLike {
         );
       });
     });
+    const onOrgAuthorityChanged = AsyncResource.bind(() => {
+      if (!this.isCurrent()) return;
+      const { signedOut, authority, authFailed, orgSettings } =
+        manager.getOrgAuthoritySnapshot();
+      // The org view ends when a load finds the process signed out, and when
+      // a refusal completes as Degraded with no policy to retain. A pending
+      // level, a full refresh after a refusal among them, keeps the
+      // installed view until a read answers.
+      if (
+        signedOut ||
+        (authority === OrgPolicyAuthority.Degraded &&
+          authFailed &&
+          orgSettings === null)
+      ) {
+        this.applyOrgAuthoritySnapshot();
+      }
+      // A clean cold org load commits without a settings-changed event, so
+      // telemetry consent held for a missing org snapshot settles on the
+      // authority transition itself.
+      this.refreshTelemetryConsent();
+    });
     manager.on('settings-changed', onSettingsChanged);
-    this.unsubscribeSettingsChanges = () =>
+    manager.on('org-authority-changed', onOrgAuthorityChanged);
+    SettingsService.subscribed.add(this);
+    const unsubscribe = (): void => {
+      SettingsService.subscribed.delete(this);
       manager.off('settings-changed', onSettingsChanged);
+      manager.off('org-authority-changed', onOrgAuthorityChanged);
+    };
+    this.unsubscribeSettingsChanges = unsubscribe;
     // Callers get the raw run promise (no wrapper hops); bookkeeping settles
     // detached. A failed initialization must not leave the singleton listener
     // installed — a later retry would double-subscribe and fan out duplicate
@@ -910,11 +1381,11 @@ export class SettingsService implements SettingsLike {
     void run.then(
       () => {
         this.initializeInFlight = null;
-        this.settleTelemetryConsentAfterOrgLoad(manager);
+        if (this.isCurrent()) this.refreshTelemetryConsent();
       },
       () => {
         this.initializeInFlight = null;
-        manager.off('settings-changed', onSettingsChanged);
+        unsubscribe();
       }
     );
     return run;
@@ -924,40 +1395,10 @@ export class SettingsService implements SettingsLike {
     manager: SettingsManager,
     options: SettingsInitializationOptions
   ): Promise<void> {
-    // Single call: load all hierarchy levels with attribution, then derive
-    // merged settings, resolution chain, and org settings locally. This avoids
-    // calling loadAllLevelsWithAttribution() twice.
     // Runtime settings overlays (--settings) are included in the hierarchy
     // automatically by SettingsManager.
-    const {
-      hierarchy,
-      settings: resolved,
-      resolutionChain,
-      permissionRuleSources,
-      revision,
-      orgAuthorityVersion,
-    } = await this.resolveSettingsHierarchy(manager, options);
-    if (!this.isCurrent()) return;
-    this.settings = resolved;
-    this.permissionRuleSources = permissionRuleSources;
-    this.settingsRevision = revision;
-    this.resolvedOrgAuthorityVersion = orgAuthorityVersion;
-
-    // Propagate org authority (org settings + trusted env block) through the
-    // single snapshot path.
-    this.applyOrgAuthoritySnapshot();
-
-    // Store frozen resolution chain for debug access
-    this.debugResolutionChain = resolutionChain;
-
-    // Cache model policy from resolved settings
-    this.cachedModelPolicy = getModelPolicyFromSettings(resolved);
-
-    // Cache custom models from resolved settings
-    this.customModels = resolved.general?.customModels ?? [];
-
-    // Store hierarchy for per-setting source attribution
-    this.settingsHierarchy = hierarchy;
+    const published = await this.publishSettingsHierarchy(manager, options);
+    if (!published || !this.isCurrent()) return;
 
     // Enable file watching for settings changes
     manager.enableWatching();
@@ -1030,11 +1471,35 @@ export class SettingsService implements SettingsLike {
   }
 
   /**
+   * Custom model ids only the organization's own settings define, from the
+   * hierarchy the current custom models were resolved from (see
+   * `getOrganizationOnlyCustomModelIds`). Empty while the applied org
+   * settings, which carry the Auto Model candidate overrides, come from a
+   * different org-authority version than that hierarchy: a degraded
+   * propagation join applies a newer org commit before the hierarchy catches
+   * up, and a new override must not bind to an old endpoint.
+   */
+  public getOrganizationOnlyCustomModelIds(): ReadonlySet<string> {
+    if (
+      this.resolvedOrgAuthorityVersion === null ||
+      this.resolvedOrgAuthorityVersion !== this.appliedOrgAuthorityVersion
+    ) {
+      return new Set();
+    }
+    return getOrganizationOnlyCustomModelIds(this.settingsHierarchy);
+  }
+
+  /**
    * Get the frozen settings resolution chain from initial load.
    * Used by /settings-debug to show how each setting was resolved.
    */
   public getDebugResolutionChain(): SettingsResolutionEvent[] {
     return this.debugResolutionChain;
+  }
+
+  public getAuthoredMainModelDefault(): string | undefined {
+    // Admission needs the choice before unknown ids are dropped from the normal view.
+    return resolveSessionDefaultSettings([...this.settingsHierarchy])?.model;
   }
 
   /**
@@ -1071,64 +1536,34 @@ export class SettingsService implements SettingsLike {
 
   private async applyRefreshedHierarchy(): Promise<void> {
     const manager = this.settingsManager;
-    const {
-      hierarchy,
-      settings: resolved,
-      resolutionChain,
-      permissionRuleSources,
-      revision,
-      orgAuthorityVersion,
-    } = await this.resolveSettingsHierarchy(manager);
-    if (!this.isCurrent()) return;
-    this.settingsHierarchy = hierarchy;
-    this.debugResolutionChain = resolutionChain;
+    const startedAt = performance.now();
+    const published = await this.publishSettingsHierarchy(manager);
+    if (!published || !this.isCurrent()) return;
+    const { previous, resolved, retries, orgAuthorityVersion } = published;
 
-    const previousSettings = this.settings;
-    const previousSandboxSettings = previousSettings.general?.sandbox;
-    this.settings = resolved;
-    this.permissionRuleSources = permissionRuleSources;
-    this.settingsRevision = revision;
-    this.resolvedOrgAuthorityVersion = orgAuthorityVersion;
-
-    // Late org hydration (bounded startup resolve corrected by the full
-    // fetch) must propagate org-scoped state, not just models: org-only
-    // controls and the env block otherwise stay provisional forever.
-    this.applyOrgAuthoritySnapshot();
-
-    // Update custom models after settings changes.
-    this.customModels = resolved.general?.customModels ?? [];
-
-    // Update model policy (important when org settings change). Every policy
-    // cache above must commit before the awaited sandbox leg below: the
-    // propagation join cap in waitForOrgSettingsApplied can release a
-    // degraded turn while that leg hangs, and its revalidation must still
-    // read the hydrated policy.
-    this.cachedModelPolicy = getModelPolicyFromSettings(resolved);
     // Merged settings are committed; observers must not wait on the sandbox
     // leg below, which can hang.
-    this.notifyEffectiveSettingsListeners(previousSettings);
+    this.notifyEffectiveSettingsListeners(previous);
+    // The root's owner watches only the root's manager, so a scope that opts
+    // back in asks it for the pull the restored consent is owed. A setter can
+    // replace the installed settings before this line, even from the
+    // notification above, so the check reads the current value.
     if (
-      isCloudConfigSyncEnabled(previousSettings.general?.cloudConfigSync) !==
+      this.scope &&
+      !this.preferenceSyncDisabled &&
+      !isCloudConfigSyncEnabled(previous.general?.cloudConfigSync) &&
       isCloudConfigSyncEnabled(this.settings.general?.cloudConfigSync)
     ) {
-      this.cloudSessionDefaultsPullGeneration =
-        nextCloudSessionDefaultsPullGeneration();
-      this.preferenceStartup.abort();
-      this.userPreferencesSync?.stop();
-      this.userPreferencesSync = undefined;
-      if (isCloudConfigSyncEnabled(this.settings.general?.cloudConfigSync)) {
-        this.startCloudSessionDefaultsPull(manager);
-      } else {
-        this.cloudSessionDefaultsPull = NO_PULL;
-      }
+      this.requestRootCloudSessionDefaults(manager, this.scope.root);
     }
 
     if (
-      !isDeepStrictEqual(previousSandboxSettings, resolved.general?.sandbox)
+      !isDeepStrictEqual(previous.general?.sandbox, resolved.general?.sandbox)
     ) {
       // Same fail-closed semantics as reloadOrgSettings: a late org policy
       // requiring a stricter sandbox marks enforcement unavailable rather
       // than staying silently unsandboxed.
+      const sandboxStartedAt = performance.now();
       try {
         const { getSandboxService } = await import('@/services/SandboxService');
         if (!this.isCurrent()) return;
@@ -1139,9 +1574,29 @@ export class SettingsService implements SettingsLike {
           { cause: error instanceof Error ? error.message : String(error) }
         );
       }
+      // Settled, not started: the sandbox reports its own outcome, and a
+      // reload that rejected has the warning above.
+      logInfo(
+        '[SettingsService] Sandbox reload settled after settings change',
+        {
+          durationMs: Math.round(performance.now() - sandboxStartedAt),
+        }
+      );
     }
 
-    logInfo('[SettingsService] Hooks and custom models refreshed');
+    // `retries` is how many times the publication read the manager again, and
+    // `durationMs` is the whole pass, its sandbox reload included. `state`
+    // compares this pass's own publication, not the service's field, which
+    // another publisher can have written since, with the org version the
+    // manager holds now.
+    logInfo('[SettingsService] Hooks and custom models refreshed', {
+      retries,
+      durationMs: Math.round(performance.now() - startedAt),
+      state:
+        orgAuthorityVersion === manager.getOrgAuthoritySnapshot().version
+          ? 'current'
+          : 'behind',
+    });
   }
 
   /**
@@ -1163,7 +1618,7 @@ export class SettingsService implements SettingsLike {
     }
     const record: { join: Promise<boolean>; settledVersion: number | null } = {
       join: Promise.resolve().then(async () => {
-        await manager.waitForOrgSettingsHydration();
+        await manager.waitForOrgSettingsHydration(OrgPolicyJoin.Content);
         if (!this.isCurrent()) return false;
         // The propagation pass (hooks/models refresh, hierarchy apply,
         // sandbox reinitialization) carries no deadline of its own, and every
@@ -1171,15 +1626,10 @@ export class SettingsService implements SettingsLike {
         // keeps running detached (refreshInFlight dedupes), the committed
         // snapshot still applies below, and the join resolves degraded
         // without memoizing so the next turn re-joins with a fresh cap.
-        let propagated = true;
-        try {
-          await withTimeout(
-            this.refreshInFlight ?? this.refreshHooksAndModels(),
-            SettingsService.ORG_PROPAGATION_JOIN_TIMEOUT_MS
-          );
-        } catch (error) {
-          if (!isTimeoutError(error)) throw error;
-          propagated = false;
+        const propagated = await this.joinWithinPropagationCap(
+          this.refreshInFlight ?? this.refreshHooksAndModels()
+        );
+        if (!propagated) {
           logWarn(
             '[SettingsService] Org settings propagation did not complete within the join cap; proceeding degraded'
           );
@@ -1195,7 +1645,7 @@ export class SettingsService implements SettingsLike {
           authoritative &&
           this.userPreferencesSync?.getStatus() === 'unavailable'
         ) {
-          this.userPreferencesSync.requestSync();
+          void this.userPreferencesSync.requestSync();
         }
         if (!authoritative && this.orgSettingsApplied === record) {
           // Do not memoize degraded policy as permanently applied: the
@@ -1231,10 +1681,18 @@ export class SettingsService implements SettingsLike {
     const manager = this.settingsManager;
     const snapshot = manager.getOrgAuthoritySnapshot();
     if (!this.isCurrent()) return snapshot;
+    // A refused credential's policy is never authoritative, so no consent
+    // refresh replaces the telemetry block the tracker holds. A refused
+    // snapshot that keeps no block ends whatever permission that block gave.
+    if (snapshot.authFailed && !snapshot.orgSettings?.general?.telemetry) {
+      endOrgTelemetryPermission();
+    }
     // Org-managed settings are the only trusted env source; project/folder
     // settings must not inject env vars. A null snapshot value (nothing
     // committed) propagates as {} — applyEnvBlock then removes org-owned keys.
     this.orgSettings = snapshot.orgSettings ?? {};
+    this.orgSettingsSource = snapshot.orgSettingsSource;
+    this.appliedOrgAuthorityVersion = snapshot.version;
     manager.applyEnvBlock(this.orgSettings.general?.env ?? {});
     return snapshot;
   }
@@ -1282,47 +1740,17 @@ export class SettingsService implements SettingsLike {
     // Invalidate all caches (including org settings) so they are re-fetched
     manager.refresh();
 
-    // Re-resolve the full hierarchy
-    const {
-      hierarchy,
-      settings: resolved,
-      resolutionChain,
-      permissionRuleSources,
-      revision,
-      orgAuthorityVersion,
-    } = await this.resolveSettingsHierarchy(manager);
-    if (!this.isCurrent()) return;
-    const previousSettings = this.settings;
-    this.settings = resolved;
-    this.permissionRuleSources = permissionRuleSources;
-    this.settingsRevision = revision;
-    this.resolvedOrgAuthorityVersion = orgAuthorityVersion;
-
-    // Update resolution chain
-    this.debugResolutionChain = resolutionChain;
-
-    // Re-cache model policy
-    this.cachedModelPolicy = getModelPolicyFromSettings(resolved);
-
-    // Re-cache custom models
-    this.customModels = resolved.general?.customModels ?? [];
-
-    // The new credential's org state replaces the previous org's: the
-    // snapshot path re-applies the env block (applyEnvBlock removes owned
-    // keys absent from the new block).
-    this.applyOrgAuthoritySnapshot();
-
-    // Update hierarchy for per-setting source attribution
-    this.settingsHierarchy = hierarchy;
+    // The new credential's org state replaces the previous org's.
+    const published = await this.publishSettingsHierarchy(manager);
+    if (!published || !this.isCurrent()) return;
+    const { previous, resolved } = published;
 
     this.startCloudSessionDefaultsPull(manager);
 
     // Notify subscribers so UI reflects the new org-managed values
-    this.notifyEffectiveSettingsListeners(previousSettings);
+    this.notifyEffectiveSettingsListeners(previous);
 
-    // The new credential's org load can also commit without a
-    // settings-changed event.
-    this.settleTelemetryConsentAfterOrgLoad(manager);
+    this.refreshTelemetryConsent();
 
     // Reinitialize sandbox to apply new org sandbox policies
     try {
@@ -1356,29 +1784,29 @@ export class SettingsService implements SettingsLike {
   ): Promise<void> {
     if (areAutomaticSettingsWritesDisabled()) {
       logInfo('[SettingsService] Persistence disabled. Not saving settings');
+      if (updates.general) {
+        this.settingsManager.updateUnsavedUserSettings(updates.general);
+      }
       return;
     }
     try {
       let committedFacts: SettingsProvenanceFact[] = [];
-      const write = provenance
-        ? this.settingsManager.updateLevelSettings(
-            SettingsLevel.User,
-            updates,
-            undefined,
-            ({ before, after }) => {
+      await this.settingsManager.updateLevelSettings(
+        SettingsLevel.User,
+        updates,
+        {
+          optimistic: true,
+          onCommitted:
+            provenance &&
+            (({ before, after }) => {
               committedFacts = modelPreferenceChanges(
                 before?.sessionDefaultSettings,
                 after?.sessionDefaultSettings,
                 'user'
               );
-            }
-          )
-        : this.settingsManager.updateLevelSettings(SettingsLevel.User, updates);
-      this.pendingSettingsWrite = Promise.allSettled([
-        this.pendingSettingsWrite,
-        write,
-      ]).then(() => undefined);
-      await write;
+            }),
+        }
+      );
       if (provenance && committedFacts.length) {
         logInfo('[SettingsService] Model defaults persisted', {
           operation: provenance.origin,
@@ -1422,6 +1850,11 @@ export class SettingsService implements SettingsLike {
     return this.settingsHierarchy.find(
       (level) => level.level === SettingsLevel.User
     )?.settings.general;
+  }
+
+  /** The user's own choice, without the TUI default beneath it. */
+  public getUserShowThinkingInMainView(): boolean | undefined {
+    return this.getUserGeneralSettings()?.showThinkingInMainView;
   }
 
   public getUserAllowSubagentsInScripts(): boolean | undefined {
@@ -1478,6 +1911,21 @@ export class SettingsService implements SettingsLike {
   }
 
   /**
+   * What decides whether the organization keeps shared folders on Prem, from
+   * the org settings loaded so far, CMEK included. Read from the org's own
+   * settings, never the user's Cloud Sync choice.
+   */
+  public getLoadedOrgSharedFolderPolicy(): SharedFolderPolicyOrg {
+    const snapshot = this.settingsManager.getOrgAuthoritySnapshot();
+    return sharedFolderPolicyFromMemberSettings({
+      settings: snapshot.orgSettings?.general,
+      cmekEnabled: snapshot.cmekEnabled,
+      // The member read already folds the ban into `cloudSessionSync`.
+      cloudSyncDisabledByCompliance: undefined,
+    });
+  }
+
+  /**
    * Whether sync-off session metadata may carry the session title. Only an
    * authoritative org snapshot that turns contents sync off and explicitly
    * opts in grants it; a user's own settings cannot.
@@ -1490,6 +1938,33 @@ export class SettingsService implements SettingsLike {
       orgGeneral?.cloudSessionSync === false &&
       orgGeneral.allowSessionTitleInMetadata === true
     );
+  }
+
+  /** The org's own settings for Mission Access and Workstream Access. */
+  public async getOrgAccessSettings(): Promise<OrgAccessSettings> {
+    return await this.settingsManager.readOrgAccessSettings();
+  }
+
+  /** {@link getLoadedOrgSharedFolderPolicy}, once org settings have loaded. */
+  public async getOrgSharedFolderPolicy(): Promise<SharedFolderPolicyOrg> {
+    await this.settingsManager.waitForOrgSettingsHydration();
+    // Hydration also settles on a failed load, which leaves no snapshot and
+    // is otherwise retried only by a merged-settings resolution.
+    await this.settingsManager.retryDegradedOrgLoad();
+    return this.getLoadedOrgSharedFolderPolicy();
+  }
+
+  /**
+   * {@link getOrgSharedFolderPolicy}, or undefined when the org settings could
+   * not be loaded, for a caller that settles something it can't undo. A
+   * failed load leaves an empty snapshot, which reads as allowing everything,
+   * CMEK included.
+   */
+  public async getAuthoritativeOrgSharedFolderPolicy(): Promise<
+    SharedFolderPolicyOrg | undefined
+  > {
+    const policy = await this.getOrgSharedFolderPolicy();
+    return this.settingsManager.isOrgPolicyAuthoritative() ? policy : undefined;
   }
 
   /** Organizations whose local sessions stay visible alongside the active one. */
@@ -1540,9 +2015,7 @@ export class SettingsService implements SettingsLike {
   // Model Policy Management
   // ---------------------------------------------------------------------------
 
-  /**
-   * Get effective model policy from cached settings.
-   */
+  /** Get effective model policy from cached settings. */
   public getModelPolicy(): ModelPolicy {
     return this.cachedModelPolicy;
   }
@@ -1552,8 +2025,22 @@ export class SettingsService implements SettingsLike {
    * `@/models/config`'s getTuiModelConfig reads custom models back out of
    * this service, so importing it here would close an import cycle; the
    * shared pure resolver lives in `@/models/tuiModelConfig`.
+   *
    */
   private getTuiModelConfig(model: string): TuiModelConfig {
+    return resolveTuiModelConfig(model, {
+      getCustomModels: () => this.customModels,
+      getDefaultModelId: getDefaultModelIdOrFallback,
+      getPolicy: () => this.getModelPolicy(),
+    });
+  }
+
+  /**
+   * Saved levels are clamped against this config: an organization-disabled
+   * level stays saved and steps down only when a turn runs it, so lifting
+   * the rule restores it.
+   */
+  private getTuiModelCapabilityConfig(model: string): TuiModelConfig {
     return resolveTuiModelConfig(model, {
       getCustomModels: () => this.customModels,
       getDefaultModelId: getDefaultModelIdOrFallback,
@@ -1562,7 +2049,7 @@ export class SettingsService implements SettingsLike {
 
   private resolveCanonicalCustomModelId(modelId: string): string {
     if (!isCustomModelID(modelId)) return modelId;
-    return findCustomModel(modelId, this.customModels)?.id ?? modelId;
+    return resolveCanonicalModelIdForRead(modelId, this.customModels);
   }
 
   /**
@@ -1620,26 +2107,89 @@ export class SettingsService implements SettingsLike {
     const revalidated = this.validateModelAccess(modelId);
     if (revalidated.allowed) {
       logInfo('[SettingsService] Model allowed after org policy refresh', {
-        modelId,
+        modelId: loggableModelRef(modelId),
       });
     }
     return revalidated;
   }
 
   /**
+   * Joins the re-pull a coded reasoning-level rejection started, for at most
+   * the propagation join cap, so the next turn reads the policy it brings.
+   * Only the first join after a rejection waits, so one rejection costs one
+   * wait. Other pulls are not joined: a turn never waits on them.
+   */
+  public async joinOrgSettingsRefreshInflight(): Promise<void> {
+    const inflight = this.policyRejectionRefresh;
+    if (!inflight) return;
+    this.policyRejectionRefresh = null;
+    await this.joinWithinPropagationCap(inflight);
+  }
+
+  /**
+   * Starts the re-pull a coded reasoning-level rejection calls for. Only this
+   * re-pull is joined before the next turn; ordinary pulls are not.
+   */
+  public refreshOrgSettingsAfterPolicyRejection(): Promise<boolean> {
+    const refresh = this.refreshOrgSettings({ ignoreRateLimit: true }).catch(
+      (error: unknown) => {
+        logWarn('[SettingsService] Org settings refresh failed', {
+          cause: error,
+        });
+        return false;
+      }
+    );
+    this.policyRejectionRefresh = refresh;
+    return refresh;
+  }
+
+  /**
+   * Awaits `work` for at most the propagation join cap. Resolves false when
+   * the cap expires first (the work keeps running detached); other failures
+   * propagate.
+   */
+  private async joinWithinPropagationCap(
+    work: Promise<unknown>
+  ): Promise<boolean> {
+    try {
+      await withTimeout(work, SettingsService.ORG_PROPAGATION_JOIN_TIMEOUT_MS);
+      return true;
+    } catch (error) {
+      if (!isTimeoutError(error)) throw error;
+      return false;
+    }
+  }
+
+  /**
    * Re-pull org-managed settings and re-derive the cached model policy.
    * Returns true only when a fresh authoritative org snapshot was adopted;
    * rate-limited so rejection-triggered refreshes cannot loop.
+   * `ignoreRateLimit` is for a coded server rejection: it proves the cached
+   * policy is stale even when it was pulled moments ago. Single-flight still
+   * holds, and a turn only re-sends after the user acts, so it cannot loop.
    */
-  public async refreshOrgSettings(): Promise<boolean> {
+  public async refreshOrgSettings(options?: {
+    ignoreRateLimit?: boolean;
+  }): Promise<boolean> {
     if (!this.isCurrent()) return false;
     if (this.orgPolicyRefreshInflight) {
-      return this.orgPolicyRefreshInflight;
+      if (!options?.ignoreRateLimit) return this.orgPolicyRefreshInflight;
+      // The in-flight pull may have read the policy before the rejection
+      // proved it stale, so a forced refresh pulls again once it settles.
+      // Forced callers that arrive meanwhile share that one follow-up.
+      this.orgPolicyForcedFollowUp ??= this.orgPolicyRefreshInflight.then(
+        () => {
+          this.orgPolicyForcedFollowUp = null;
+          return this.refreshOrgSettings(options);
+        }
+      );
+      return this.orgPolicyForcedFollowUp;
     }
     const now = Date.now();
     if (
+      !options?.ignoreRateLimit &&
       now - this.lastOrgPolicyRefreshAttemptAt <
-      SettingsService.ORG_POLICY_REFRESH_MIN_INTERVAL_MS
+        SettingsService.ORG_POLICY_REFRESH_MIN_INTERVAL_MS
     ) {
       // A policy pulled this recently is as fresh as another pull would be;
       // only a recent failure still refuses.
@@ -1682,15 +2232,19 @@ export class SettingsService implements SettingsLike {
    * Fallback order is designed so that when an org admin blocks a model, the
    * user ends up on the admin's intended replacement rather than a personal
    * BYOK custom model they happened to register:
-   *   1. The org-managed default model (if any), if allowed.
-   *   2. The built-in default model, if allowed.
-   *   3. The first allowed built-in CLI model.
+   *   1. The org-managed default model (if any), or its registered
+   *      replacement when it is hard-deprecated, if allowed.
+   *   2. The Factory default model, then the other default candidates in
+   *      ranking order.
+   *   3. The first other allowed concrete built-in CLI model.
    *   4. The first allowed custom model.
-   *   5. null if every candidate is blocked.
+   *   5. A router such as Auto, only when nothing else is allowed.
+   *   6. null if every candidate is blocked.
    *
    * A candidate must also resolve on this machine: an org default that names
    * a `custom:*` model this user never configured would otherwise be handed
-   * out as a "fix" and fail at send time.
+   * out as a "fix" and fail at send time, and a built-in must be enabled for
+   * this user by flags and region.
    *
    * An optional `filter` predicate is applied on top of policy validation.
    * Callers can use this to constrain the search to a subset of models
@@ -1700,27 +2254,13 @@ export class SettingsService implements SettingsLike {
   public getFirstAllowedModel(
     filter?: (modelId: string) => boolean
   ): string | null {
-    // Run the (typically cheap) caller-supplied filter first so we
-    // short-circuit before invoking the heavier policy check.
-    const pass = (modelId: string): boolean =>
-      (!filter || filter(modelId)) &&
-      (!isCustomModelID(modelId) ||
-        findCustomModel(modelId, this.customModels) !== null) &&
-      this.validateModelAccess(modelId).allowed;
-
-    const orgDefault = this.orgSettings.general?.sessionDefaultSettings?.model;
-    if (orgDefault && pass(orgDefault)) return orgDefault;
-
-    const builtInDefault = getDefaultModelIdOrFallback();
-    if (builtInDefault && pass(builtInDefault)) return builtInDefault;
-
-    const builtInFallback = CLI_MODELS.find(pass);
-    if (builtInFallback) return builtInFallback;
-
-    const customFallback = this.customModels.find((m) => pass(m.id));
-    if (customFallback) return customFallback.id;
-
-    return null;
+    return selectFirstAllowedModel({
+      customModels: this.customModels,
+      orgDefaultModelId:
+        this.orgSettings.general?.sessionDefaultSettings?.model,
+      validateAccess: (modelId) => this.validateModelAccess(modelId),
+      filter,
+    });
   }
 
   /**
@@ -1796,15 +2336,18 @@ export class SettingsService implements SettingsLike {
       (id) => this.validateModelAccess(id).allowed
     );
     if (hasBuiltIn) return true;
-    if (
-      policy.allowCustomModels &&
+    return this.hasAllowedCustomModel(policy);
+  }
+
+  /** Whether a configured custom model is allowed by org policy. */
+  public hasAllowedCustomModel(policy = this.getModelPolicy()): boolean {
+    return (
+      policy.allowCustomModels === true &&
       this.customModels.some(
-        (model) => this.validateModelAccess(model.id).allowed
+        (model) =>
+          this.validateModelAccess(getCustomModelRequestId(model)).allowed
       )
-    ) {
-      return true;
-    }
-    return false;
+    );
   }
 
   public getModelFavorites(): string[] {
@@ -1900,7 +2443,10 @@ export class SettingsService implements SettingsLike {
     sessionCustomModelIds?: readonly string[]
   ): ModelCycleCandidates {
     const customModelIds =
-      sessionCustomModelIds ?? this.customModels.map((model) => model.id);
+      sessionCustomModelIds ??
+      this.customModels.map((model) =>
+        getCustomModelCatalogId(model, this.customModels)
+      );
     const validate = (modelId: string): ModelValidationResult =>
       sessionCustomModelIds
         ? this.validateRemoteSessionModelAccess(modelId)
@@ -1985,18 +2531,28 @@ export class SettingsService implements SettingsLike {
 
   /** Setters already queued explicit patches; never save the effective view. */
   public async persistSessionDefaultSettings(): Promise<void> {
-    await this.pendingSettingsWrite;
+    await this.settingsManager.waitForOptimisticWrites();
   }
 
   private writeSubagentSetting<K extends SubagentSettingKey>(
     key: K,
     value: SubagentModelSettings[K]
   ): void {
-    this.updateSettings({
-      general: {
-        subagentModelSettings: { [key]: value },
+    this.updateUserSubagentModelSettings({ [key]: value });
+  }
+
+  /** Org tier values are soft defaults, so attribution must see the write now. */
+  private updateUserSubagentModelSettings(
+    updates: SubagentModelSettings
+  ): void {
+    const userGeneral = this.getUserGeneralSettings();
+    this.overlayUserLevelGeneral({
+      subagentModelSettings: {
+        ...userGeneral?.subagentModelSettings,
+        ...updates,
       },
     });
+    this.updateSettings({ general: { subagentModelSettings: updates } });
   }
 
   private resolveSubagentModel(
@@ -2061,8 +2617,6 @@ export class SettingsService implements SettingsLike {
         fallbackModelId: fallbackModel,
       });
 
-      this.writeSubagentSetting(settingKey, fallbackModel);
-
       return fallbackModel;
     }
 
@@ -2076,34 +2630,28 @@ export class SettingsService implements SettingsLike {
    * would shadow it and stop it following new releases.
    */
   private resolveLatestModelAliasForRead(model: string): string {
-    if (!isLatestModelAlias(model)) return model;
-    return this.pinLatestModelAlias(model) ?? getDefaultModelIdOrFallback();
+    return resolveLatestModelAliasForRead(model, {
+      pinLatestModelAlias: (id) => this.pinLatestModelAlias(id),
+      getDefaultModelId: getDefaultModelIdOrFallback,
+    });
   }
 
   /**
-   * The available, policy-allowed model a latest-model alias names right now;
-   * undefined for any other id or when it names none. Callers with their own
-   * model list (exec) pass it as `available`.
+   * {@link pinAvailableLatestModelAlias} against this service's settings.
+   * Callers with their own model list (exec) pass it as `available`.
    */
   public pinLatestModelAlias(
     model: string,
     available: readonly string[] = getAvailableModels()
   ): string | undefined {
-    for (const candidate of getLatestModelAliasCandidates(model) ?? []) {
-      if (
-        !this.settingsManager.hasNoFactoryModelEntitlement() &&
-        available.includes(candidate) &&
-        this.validateModelAccess(candidate).allowed
-      )
-        return candidate;
-      const plan = findChatGptPlanModel(
-        candidate,
-        this.customModels,
-        (id) => this.validateModelAccess(id).allowed
-      );
-      if (plan) return plan.id;
-    }
-    return undefined;
+    return pinAvailableLatestModelAlias({
+      model,
+      available,
+      customModels: this.customModels,
+      settingsHierarchy: this.settingsHierarchy,
+      settingsManager: this.settingsManager,
+      validateAccess: (modelId) => this.validateModelAccess(modelId),
+    });
   }
 
   /**
@@ -2173,13 +2721,14 @@ export class SettingsService implements SettingsLike {
       this.settings.general?.subagentModelSettings?.[settingKey];
 
     if (storedEffort !== undefined) {
+      // A subagent saves this level; its turns apply organization rules.
       return clampReasoningEffortForConfig(
-        this.getTuiModelConfig(model),
+        this.getTuiModelCapabilityConfig(model),
         storedEffort
       );
     }
 
-    return this.getTuiModelConfig(model).defaultReasoningEffort;
+    return this.getTuiModelCapabilityConfig(model).defaultReasoningEffort;
   }
 
   public hasExplicitSubagentModelForComplexity(
@@ -2191,6 +2740,15 @@ export class SettingsService implements SettingsLike {
     // The inherit sentinel resolves to the spawning session's model, so it is
     // not an explicit pinned model for reasoning-override purposes.
     return storedModel !== undefined && storedModel !== SUBAGENT_INHERIT_MODEL;
+  }
+
+  /** Whether the user stored any model for the tier, the inherit sentinel included. */
+  public isSubagentModelSetForComplexity(complexity: ComplexityTier): boolean {
+    return (
+      this.settings.general?.subagentModelSettings?.[
+        subagentModelKey(complexity)
+      ] !== undefined
+    );
   }
 
   public hasSubagentReasoningEffortOverrideForComplexity(
@@ -2208,7 +2766,7 @@ export class SettingsService implements SettingsLike {
   ): void {
     const model = this.getSubagentModelForComplexity(complexity);
     const clamped = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(model),
+      this.getTuiModelCapabilityConfig(model),
       effort
     );
 
@@ -2216,20 +2774,93 @@ export class SettingsService implements SettingsLike {
   }
 
   /**
-   * Clear any pinned model/reasoning override for a complexity tier so the tier
-   * inherits the spawning session's model (the default "Inherit" state).
+   * Clear the user's model/reasoning override for a complexity tier, so the
+   * tier falls back to the org default when one exists and otherwise inherits
+   * the spawning session's model.
    */
   public clearSubagentModelForComplexity(complexity: ComplexityTier): void {
-    this.updateSettings({
-      general: {
+    const keys = [
+      subagentModelKey(complexity),
+      subagentReasoningKey(complexity),
+    ];
+    this.updateUserSubagentModelSettings(
+      Object.fromEntries(keys.map((key) => [key, undefined]))
+    );
+    // updateSettings spread the cleared keys over the merged view; put back
+    // the values the resolver would pick without the user level until the
+    // next hierarchy refresh.
+    const restored = Object.fromEntries(
+      keys.flatMap((key) => {
+        const value =
+          this.getSubagentSettingWinningEntry(key)?.settings.general
+            ?.subagentModelSettings?.[key];
+        return value === undefined ? [] : [[key, value]];
+      })
+    );
+    if (Object.keys(restored).length > 0) {
+      this.settings.general = {
+        ...this.settings.general,
         subagentModelSettings: {
-          [subagentModelKey(complexity)]: undefined,
-          [subagentReasoningKey(complexity)]: undefined,
+          ...this.settings.general?.subagentModelSettings,
+          ...restored,
         },
-      },
+      };
+    }
+  }
+
+  /**
+   * Make the tier inherit the spawning session's model. The inherit sentinel
+   * is saved even without an org tier default, so one an admin sets later
+   * does not take over the user's choice.
+   */
+  public inheritSubagentModelForComplexity(complexity: ComplexityTier): void {
+    this.updateUserSubagentModelSettings({
+      [subagentModelKey(complexity)]: SUBAGENT_INHERIT_MODEL,
+      [subagentReasoningKey(complexity)]: undefined,
     });
   }
 
+  /**
+   * The org's model for a tier, even when a user value overrides it; none when
+   * the org locks its tiers, or when the policy blocks it (or every model its
+   * alias names), since the tier could not run it.
+   */
+  public getOrgSubagentModelForComplexity(
+    complexity: ComplexityTier
+  ): string | undefined {
+    const hierarchy = this.getRecognizedModelHierarchy();
+    // A locked tier offers no "Org default" choice.
+    if (!allowsSubagentModelOverrides(hierarchy)) return undefined;
+    const orgGeneral = hierarchy.find(
+      (level) => level.level === SettingsLevel.Org
+    )?.settings.general;
+    const orgModel =
+      orgGeneral &&
+      getPolicyAllowedSubagentSetting(
+        orgGeneral,
+        subagentModelKey(complexity),
+        this.getPolicyResolvedGeneral()
+      );
+    if (orgModel === undefined || orgModel === SUBAGENT_INHERIT_MODEL) {
+      return undefined;
+    }
+    // Named by the model the tier runs: an alias as getSubagentModelForComplexity
+    // pins it, and a legacy model as the hierarchy's upgrade layer replaces it.
+    const pinnedModel = isLatestModelAlias(orgModel)
+      ? this.pinLatestModelAlias(orgModel)
+      : orgModel;
+    if (pinnedModel === undefined || !this.isOrgPolicyAuthoritative()) {
+      return pinnedModel;
+    }
+    return (
+      resolveLegacyModelUpgrade({
+        modelId: pinnedModel,
+        reasoningEffort: undefined,
+        legacyModelOverrides: this.getLegacyModelOverrides(),
+        catalog: this.getLegacyModelUpgradeCatalog(),
+      })?.toModelId ?? pinnedModel
+    );
+  }
   // ---------------------------------------------------------------------------
   // Mission orchestrator model setting
   // ---------------------------------------------------------------------------
@@ -2316,7 +2947,7 @@ export class SettingsService implements SettingsLike {
 
     const currentEffort = this.getMissionOrchestratorReasoningEffort();
     const clampedEffort = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(model),
+      this.getTuiModelCapabilityConfig(model),
       currentEffort
     );
 
@@ -2343,7 +2974,7 @@ export class SettingsService implements SettingsLike {
   public setMissionOrchestratorReasoningEffort(effort: ReasoningEffort): void {
     const orchestratorModel = this.getMissionOrchestratorModel();
     const clamped = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(orchestratorModel),
+      this.getTuiModelCapabilityConfig(orchestratorModel),
       effort
     );
     this.updateSettings({
@@ -2397,12 +3028,12 @@ export class SettingsService implements SettingsLike {
     return {
       workerModel,
       workerReasoningEffort: clampReasoningEffortForConfig(
-        this.getTuiModelConfig(workerModel),
+        this.getTuiModelCapabilityConfig(workerModel),
         this.getMissionWorkerReasoningEffort()
       ),
       validationWorkerModel,
       validationWorkerReasoningEffort: clampReasoningEffortForConfig(
-        this.getTuiModelConfig(validationWorkerModel),
+        this.getTuiModelCapabilityConfig(validationWorkerModel),
         this.getMissionValidationWorkerReasoningEffort()
       ),
       skipScrutiny: this.getMissionSkipScrutiny(),
@@ -2605,7 +3236,7 @@ export class SettingsService implements SettingsLike {
   public setMissionWorkerReasoningEffort(effort: ReasoningEffort): void {
     const workerModel = this.getMissionWorkerModel();
     const clamped = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(workerModel),
+      this.getTuiModelCapabilityConfig(workerModel),
       effort
     );
     this.updateSettings({
@@ -2636,7 +3267,7 @@ export class SettingsService implements SettingsLike {
   ): void {
     const validationModel = this.getMissionValidationWorkerModel();
     const clamped = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(validationModel),
+      this.getTuiModelCapabilityConfig(validationModel),
       effort
     );
     this.updateSettings({
@@ -2718,28 +3349,26 @@ export class SettingsService implements SettingsLike {
     // and the allModelsBlockedAirgap hint.
     if (getRuntimeAuthConfig().airgapEnabled) {
       const configured = this.settings.general?.sessionDefaultSettings?.model;
-      if (
-        !configured ||
-        (!isCustomModelID(configured) && !isRouterModel(configured))
-      ) {
-        const customDefault = this.customModels.find(
-          (m) => this.validateModelAccess(m.id).allowed
+      const customDefault = resolveAirgapStartingModel({
+        configuredModelId: configured,
+        customModels: this.customModels,
+        isAllowed: (modelId) => this.validateModelAccess(modelId).allowed,
+      });
+      if (customDefault) {
+        record?.(
+          change('model', configured, customDefault, Reason.Unavailable)
         );
-        if (customDefault) {
-          record?.(
-            change('model', configured, customDefault.id, Reason.Unavailable)
-          );
-          return customDefault.id;
-        }
+        return customDefault;
       }
     }
 
-    const defaultModelId = getDefaultModelIdOrFallback();
+    const availableModels = getAvailableModels();
+    const defaultModelId = getDefaultModelIdOrFallback(availableModels);
 
     // Explicitly type as string to accommodate custom model IDs (which are strings)
     let currentModel: string =
       this.settings.general?.sessionDefaultSettings?.model ??
-      (fallbackModel && getAvailableModels().includes(fallbackModel)
+      (fallbackModel && availableModels.includes(fallbackModel)
         ? fallbackModel
         : (this.getChatGptPlanDefaultModel() ?? defaultModelId));
 
@@ -2778,12 +3407,11 @@ export class SettingsService implements SettingsLike {
       record?.(change('model', currentModel, latestModel, Reason.Alias));
     currentModel = latestModel;
 
-    const canonicalModelId = resolveModelId(currentModel);
-    if (
-      canonicalModelId &&
-      canonicalModelId !== currentModel &&
-      isAvailableInCLI(canonicalModelId)
-    ) {
+    const canonicalModelId = resolveCanonicalModelIdForRead(
+      currentModel,
+      this.customModels
+    );
+    if (canonicalModelId !== currentModel) {
       logWarn('[Settings] Migrating default model alias to canonical ModelID', {
         previousModelId: currentModel,
         modelId: canonicalModelId,
@@ -2921,10 +3549,11 @@ export class SettingsService implements SettingsLike {
       });
     }
     const effortKey = MODEL_SLOT_EFFORT_KEYS[slot];
-    const config = this.getTuiModelConfig(model);
+    const config = this.getTuiModelCapabilityConfig(model);
     const currentEffort =
       this.settings.general?.sessionDefaultSettings?.[effortKey];
     const updates: Partial<SessionDefaultSettings> = { [slot]: model };
+    if (slot === 'model') updates.fusion = undefined;
     if (reasoningEffort !== undefined)
       updates[effortKey] = clampReasoningEffortForConfig(
         config,
@@ -2947,6 +3576,27 @@ export class SettingsService implements SettingsLike {
     this.setDefaultModel('model', model, options);
   }
 
+  /** Whether new sessions start in Fusion, which holds only while its lead is the default model. */
+  public getDefaultFusion(): boolean {
+    return (
+      getFlag(FactoryFeatureFlags.SubagentOpus55Fusion) &&
+      this.settings.general?.sessionDefaultSettings?.fusion === true &&
+      this.getModel() === FUSION_PRESET.lead.modelId
+    );
+  }
+
+  /** Saves Fusion, with its lead model and effort, as the default for new sessions. */
+  public setFusionAsDefault({
+    origin,
+    reasoningEffort = FUSION_PRESET.lead.reasoningEffort,
+  }: {
+    origin: SettingsModelChangeOrigin;
+    reasoningEffort?: ReasoningEffort;
+  }): void {
+    this.setModel(FUSION_PRESET.lead.modelId, { reasoningEffort, origin });
+    this.updateModelDefaults({ fusion: true }, origin);
+  }
+
   public getReasoningEffort(
     record?: (fact: SettingsProvenanceFact) => void
   ): ReasoningEffort {
@@ -2963,7 +3613,7 @@ export class SettingsService implements SettingsLike {
   ): void {
     const currentModel = this.getModel();
     const clamped = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(currentModel),
+      this.getTuiModelCapabilityConfig(currentModel),
       reasoningEffort
     );
     this.updateModelDefaults({ reasoningEffort: clamped }, origin, {
@@ -3026,25 +3676,6 @@ export class SettingsService implements SettingsLike {
   }
 
   /**
-   * Cycle through available models (for Ctrl+N shortcut).
-   * Returns the new model ID.
-   * Resets reasoning effort to the model's default (first supported option).
-   * Skips models that are disabled by admin policy.
-   * @param availableModels - List of available model IDs to cycle through
-   */
-  public cycleModel(availableModels: string[], currentModel?: string): string {
-    const next = this.peekNextCycleModel(availableModels, currentModel);
-    if (!next) {
-      return currentModel ?? this.getModel();
-    }
-    this.setModel(next.modelId, {
-      reasoningEffort: next.effort,
-      origin: SettingsModelChangeOrigin.ModelCycle,
-    });
-    return next.modelId;
-  }
-
-  /**
    * Determine the next spec mode model in the cycle without applying it.
    * Used by Ctrl+N to compute the target before triggering compaction.
    * Skips models that are disabled by admin policy.
@@ -3083,47 +3714,6 @@ export class SettingsService implements SettingsLike {
   }
 
   /**
-   * Cycle through available models for Spec Mode (for Ctrl+N shortcut while in Spec mode).
-   * Returns the new spec mode model ID.
-   * Resets spec reasoning effort to the model's default (first supported option).
-   * Skips models that are disabled by admin policy.
-   * @param availableModels - List of available model IDs to cycle through
-   */
-  public cycleSpecModeModel(availableModels: string[]): string {
-    if (availableModels.length === 0) {
-      return this.getSpecModeModel();
-    }
-
-    const currentSpecModel = this.getSpecModeModel();
-    const currentIndex = availableModels.indexOf(currentSpecModel);
-    const startIndex = currentIndex === -1 ? 0 : currentIndex;
-
-    for (let i = 1; i <= availableModels.length; i++) {
-      const nextIndex = (startIndex + i) % availableModels.length;
-      const nextModel = availableModels[nextIndex];
-
-      const validation = this.validateModelAccess(nextModel);
-      if (!validation.allowed) {
-        continue;
-      }
-
-      try {
-        const defaultEffort =
-          this.getTuiModelConfig(nextModel).defaultReasoningEffort;
-        this.setSpecModeModel(nextModel, {
-          reasoningEffort: defaultEffort,
-          origin: SettingsModelChangeOrigin.ModelCycle,
-        });
-        return nextModel;
-      } catch {
-        continue;
-      }
-    }
-
-    return currentSpecModel;
-  }
-
-  /**
    * Subscribe to replacement of the effective (fully merged) settings, from a
    * local write, a watched settings file edit, or an org reload. Fires when
    * the merged settings object changes identity: every local write builds a
@@ -3147,11 +3737,26 @@ export class SettingsService implements SettingsLike {
   }
 
   public setCloudSessionSync(cloudSessionSync: boolean): void {
+    if (this.isCurrent()) {
+      this.cloudSessionSyncConsent.enabled = cloudSessionSync;
+    }
     this.updateSettings({ general: { cloudSessionSync } });
   }
 
   public setRoutedModelVisibilityEnabled(showRoutedModel: boolean): void {
     this.updateSettings({ general: { showRoutedModel } });
+    logInfo('[SettingsService] Show Auto Model pick changed', {
+      isEnabled: showRoutedModel,
+    });
+  }
+
+  /** Logs whether the member has the pick on, when the org lets them choose. */
+  public logRoutedModelVisibilityState(): void {
+    const { enabled, usersChoose } = this.getRoutedModelVisibility();
+    if (!usersChoose) return;
+    logInfo('[SettingsService] Show Auto Model pick at startup', {
+      isEnabled: Boolean(enabled),
+    });
   }
 
   /**
@@ -3498,6 +4103,9 @@ export class SettingsService implements SettingsLike {
   // Test helper - only exposed for testing
   public resetForTesting(): void {
     this.disposed = false;
+    this.ended = Promise.withResolvers<void>();
+    this.initializationOptions = {};
+    this.toolOutputDisplayStateRecorded = false;
     this.unsubscribeSettingsChanges?.();
     this.unsubscribeSettingsChanges = undefined;
     this.userPreferencesSync?.stop();
@@ -3513,10 +4121,12 @@ export class SettingsService implements SettingsLike {
     };
     this.customModels = [];
     this.orgSettings = {};
+    this.orgSettingsSource = null;
     this.settingsHierarchy = [];
     this.permissionRuleSources = { ordered: [], diagnostics: [] };
     this.settingsRevision = -1;
     this.resolvedOrgAuthorityVersion = null;
+    this.appliedOrgAuthorityVersion = null;
     this.settingsChangedDuringInit = false;
     this.orgSettingsApplied = null;
     this.refreshInFlight = null;
@@ -3526,15 +4136,20 @@ export class SettingsService implements SettingsLike {
     this.lastOrgPolicyRefreshAttemptAt = 0;
     this.lastOrgPolicyRefreshSucceeded = false;
     this.orgPolicyRefreshInflight = null;
+    this.orgPolicyForcedFollowUp = null;
+    this.policyRejectionRefresh = null;
     this.preferenceSyncDisabled = false;
     this.settingsManager.disableWatching();
-    if (!this.scopedSettingsManager) {
+    if (!this.scope) {
       SettingsManager.resetInstance();
     }
   }
 
   public dispose(): void {
     this.disposed = true;
+    this.ended.resolve();
+    this.unfollowRootCloudSessionDefaults?.();
+    this.unfollowRootCloudSessionDefaults = undefined;
     this.cloudSessionDefaultsPullGeneration =
       nextCloudSessionDefaultsPullGeneration();
     this.userPreferencesSync?.stop();
@@ -3630,10 +4245,10 @@ export class SettingsService implements SettingsLike {
   /**
    * User-level opt-in for gating agent turns on MCP readiness. Deliberately
    * not surfaced in the /settings UI; set via settings.json only. Per-session
-   * initialize_session `blockOnMcpLoad` takes precedence.
+   * initialize_session `blockOnStartupLoad` takes precedence.
    */
-  public getBlockOnMcpLoad(): boolean {
-    return this.settings.general?.blockOnMcpLoad ?? false;
+  public getBlockOnStartupLoad(): boolean {
+    return this.settings.general?.blockOnStartupLoad ?? false;
   }
 
   public getIncludeCoAuthoredByDroid(): boolean {
@@ -3646,15 +4261,6 @@ export class SettingsService implements SettingsLike {
 
   public getKeepSystemAwakeDuringMissions(): boolean {
     return this.settings.general?.keepSystemAwakeDuringMissions ?? true;
-  }
-
-  /** Preferred cloud computer name for remote subagent execution (Task machine_name). */
-  public getPreferredComputer(): string | undefined {
-    return this.settings.general?.preferredComputer;
-  }
-
-  public setPreferredComputer(preferredComputer: string): void {
-    this.updateSettings({ general: { preferredComputer } });
   }
 
   // ---------------------------------------------------------------------------
@@ -3765,7 +4371,7 @@ export class SettingsService implements SettingsLike {
   ): void {
     const specModel = this.getSpecModeModel();
     const clamped = clampReasoningEffortForConfig(
-      this.getTuiModelConfig(specModel),
+      this.getTuiModelCapabilityConfig(specModel),
       effort
     );
     this.updateModelDefaults({ specModeReasoningEffort: clamped }, origin, {
@@ -3859,7 +4465,7 @@ export class SettingsService implements SettingsLike {
   // Droid Shield
   // ---------------------------------------------------------------------------
   public getEnableDroidShield(): boolean {
-    return this.settings.general?.enableDroidShield ?? true;
+    return this.settings.general?.enableDroidShield ?? false;
   }
 
   public setEnableDroidShield(enableDroidShield: boolean): void {
@@ -3935,85 +4541,23 @@ export class SettingsService implements SettingsLike {
   // ---------------------------------------------------------------------------
   // Hooks Management
   // ---------------------------------------------------------------------------
-  public getHooksDisabled(): boolean {
-    return this.settings.hooks?.hooksDisabled ?? false;
+  /**
+   * The settings levels whose hooks run, in precedence order. The resolved
+   * hooks are their entries, concatenated per event.
+   */
+  public getHookLevels(): SettingsAttributionLevel[] {
+    return this.settingsHierarchy.filter(
+      createHookScopeFilter(this.settingsHierarchy)
+    );
   }
 
-  public setHooksDisabled(hooksDisabled: boolean): void {
-    this.updateSettings({ hooks: { hooksDisabled } });
-  }
-
-  public addHook(
-    hookType: keyof HooksSettings,
-    matcher: string,
-    command: string,
-    timeout?: number,
-    commandRegex?: string,
-    replaceWhere?: (existingCommand: string) => boolean
-  ): void {
-    const currentHooks = this.settings.hooks ?? {};
-    const hookConfigs = [...(currentHooks[hookType] || [])];
-    const newHook = {
-      type: 'command' as const,
-      command,
-      ...(timeout && { timeout }),
+  /** Whether each side's hooks run now: the one answer of the hook policy. */
+  public getRunningHookSides(): Record<HookSide, boolean> {
+    const runs = createHookScopeFilter(this.settingsHierarchy);
+    return {
+      org: runs({ level: SettingsLevel.Org, settings: {} }),
+      member: runs({ level: SettingsLevel.User, settings: {} }),
     };
-
-    // Find existing config with this matcher AND commandRegex
-    // Both matcher and commandRegex must match to be considered the same config
-    const existingConfigIndex = hookConfigs.findIndex(
-      (config: HookConfig) =>
-        config.matcher === matcher && config.commandRegex === commandRegex
-    );
-
-    if (existingConfigIndex >= 0) {
-      const existingHooks = hookConfigs[existingConfigIndex].hooks;
-      const filteredHooks = replaceWhere
-        ? existingHooks.filter((h) => !replaceWhere(h.command))
-        : existingHooks;
-      hookConfigs[existingConfigIndex] = {
-        ...hookConfigs[existingConfigIndex],
-        hooks: [...filteredHooks, newHook],
-      };
-    } else {
-      hookConfigs.push({
-        matcher,
-        ...(commandRegex && { commandRegex }),
-        hooks: [newHook],
-      });
-    }
-
-    this.updateSettings({ hooks: { [hookType]: hookConfigs } });
-  }
-
-  public removeHook(
-    hookType: keyof HooksSettings,
-    matcher: string,
-    commandIndex: number
-  ): void {
-    const currentHooks = this.settings.hooks ?? {};
-    const hookConfigs = [...(currentHooks[hookType] || [])];
-
-    const configIndex = hookConfigs.findIndex(
-      (config: HookConfig) => config.matcher === matcher
-    );
-
-    if (configIndex >= 0) {
-      const updatedHooks = [...hookConfigs[configIndex].hooks];
-      updatedHooks.splice(commandIndex, 1);
-
-      // Remove the config if no hooks left
-      if (updatedHooks.length === 0) {
-        hookConfigs.splice(configIndex, 1);
-      } else {
-        hookConfigs[configIndex] = {
-          ...hookConfigs[configIndex],
-          hooks: updatedHooks,
-        };
-      }
-
-      this.updateSettings({ hooks: { [hookType]: hookConfigs } });
-    }
   }
 
   public getHooksForType(hookType: keyof HooksSettings): HookConfig[] {
@@ -4027,10 +4571,6 @@ export class SettingsService implements SettingsLike {
     return this.settings.hooks?.showHookOutput ?? true;
   }
 
-  public setShowHookOutput(showHookOutput: boolean): void {
-    this.updateSettings({ hooks: { showHookOutput } });
-  }
-
   // ---------------------------------------------------------------------------
   // Todo Display Mode
   // ---------------------------------------------------------------------------
@@ -4041,17 +4581,112 @@ export class SettingsService implements SettingsLike {
   public setTodoDisplayMode(_todoDisplayMode: TodoDisplayMode): void {}
 
   // ---------------------------------------------------------------------------
-  // Tool Result Display
+  // Tool Output Display
   // ---------------------------------------------------------------------------
-  public getToolResultDisplay(): ToolResultDisplay {
-    return (
-      (this.settings.general?.toolResultDisplay as ToolResultDisplay) ??
-      ToolResultDisplay.Expanded
+  /**
+   * With the release gate on, the highest local level that sets either
+   * display key decides and Compact reads as Concise; the stored value is
+   * left alone. With it off, only the merged legacy key counts, as in older
+   * CLIs.
+   */
+  public getToolOutputDisplay(): ToolOutputDisplay {
+    return this.resolveToolOutputDisplay(
+      getFlag(FactoryFeatureFlags.TuiConciseToolOutput)
     );
   }
 
-  public setToolResultDisplay(toolResultDisplay: ToolResultDisplay): void {
-    this.updateSettings({ general: { toolResultDisplay } });
+  private resolveToolOutputDisplay(conciseEnabled: boolean): ToolOutputDisplay {
+    if (!conciseEnabled) {
+      return this.settings.general?.toolResultDisplay ===
+        ToolResultDisplay.Compact
+        ? ToolOutputDisplay.Compact
+        : ToolOutputDisplay.Expanded;
+    }
+    const general = this.getToolOutputDisplayWinningEntry()?.settings.general;
+    return readCompactAsConcise(
+      (general && toolOutputDisplayAtLevel(general)) ??
+        DEFAULT_TOOL_OUTPUT_DISPLAY
+    );
+  }
+
+  public getToolOutputDisplayManagementInfo(): SettingManagementInfo {
+    if (!getFlag(FactoryFeatureFlags.TuiConciseToolOutput)) {
+      return { disabled: false, reason: null };
+    }
+    return this.toSoftDefaultManagementInfo(
+      this.getToolOutputDisplayWinningEntry()
+    );
+  }
+
+  /**
+   * Older CLIs parse `toolResultDisplay` strictly, so it only ever gets the
+   * nearest value they know. With the release gate off only that key is
+   * written, as older CLIs do; a stale `toolOutputDisplay` beside it then
+   * disagrees with it or maps to the same Compact rendering.
+   */
+  public setToolOutputDisplay(requested: ToolOutputDisplay): void {
+    if (!getFlag(FactoryFeatureFlags.TuiConciseToolOutput)) {
+      this.updateUserGeneralSettings({
+        toolResultDisplay: legacyToolResultDisplay(requested),
+      });
+      return;
+    }
+    const previousValue = this.resolveToolOutputDisplay(true);
+    const mode = readCompactAsConcise(requested);
+    this.updateUserGeneralSettings({
+      toolOutputDisplay: mode,
+      toolResultDisplay: legacyToolResultDisplay(mode),
+    });
+    if (previousValue === mode) return;
+    const defaultValue = DEFAULT_TOOL_OUTPUT_DISPLAY;
+    Metrics.addToCounter(Metric.SETTINGS_PREFERENCE_CHANGE_COUNT, 1, {
+      action: 'set',
+      identifier: TOOL_OUTPUT_DISPLAY_METRIC_IDENTIFIER,
+      settingsScope: SettingsLevel.User,
+      data: {
+        previousValue,
+        newValue: mode,
+        defaultValue,
+        changedFromDefault: mode !== defaultValue,
+      },
+    });
+  }
+
+  /** Records the mode in use and the level that set it, once per service. */
+  public recordToolOutputDisplayState(): void {
+    if (
+      this.toolOutputDisplayStateRecorded ||
+      !getFlag(FactoryFeatureFlags.TuiConciseToolOutput)
+    ) {
+      return;
+    }
+    this.toolOutputDisplayStateRecorded = true;
+    const currentValue = this.resolveToolOutputDisplay(true);
+    const defaultValue = DEFAULT_TOOL_OUTPUT_DISPLAY;
+    Metrics.addToCounter(Metric.SETTINGS_PREFERENCE_STATE_COUNT, 1, {
+      action: 'set',
+      identifier: TOOL_OUTPUT_DISPLAY_METRIC_IDENTIFIER,
+      source: this.getToolOutputDisplayWinningEntry()?.level ?? 'none',
+      data: {
+        currentValue,
+        defaultValue,
+        changedFromDefault: currentValue !== defaultValue,
+      },
+    });
+  }
+
+  private getToolOutputDisplayWinningEntry(): SettingsAttributionLevel | null {
+    const hierarchy = this.getRecognizedModelHierarchy();
+    for (const level of TOOL_OUTPUT_DISPLAY_LEVELS) {
+      const entry = hierarchy.find(
+        ({ level: entryLevel, settings }) =>
+          entryLevel === level &&
+          settings.general !== undefined &&
+          toolOutputDisplayAtLevel(settings.general) !== undefined
+      );
+      if (entry) return entry;
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -4137,20 +4772,59 @@ export class SettingsService implements SettingsLike {
   // Show Thinking in Main View
   // ---------------------------------------------------------------------------
   public getShowThinkingInMainView(): boolean {
-    return this.settings.general?.showThinkingInMainView ?? false;
+    const value = this.settings.general?.showThinkingInMainView;
+    // Only undefined is unset: a stored null reads Off.
+    return (
+      (value === undefined
+        ? DEFAULT_GENERAL_SETTINGS.showThinkingInMainView
+        : value) ?? false
+    );
   }
 
   public setShowThinkingInMainView(showThinking: boolean): void {
     this.updateSettings({ general: { showThinkingInMainView: showThinking } });
   }
 
+  public getInlineImages(): boolean {
+    return this.settings.general?.inlineImages !== false;
+  }
+
+  public setInlineImages(inlineImages: boolean): void {
+    this.updateSettings({ general: { inlineImages } });
+  }
+
+  /**
+   * The user's display, never taken from org, project, or folder settings.
+   * The fullscreen gate and `--tui` apply on top.
+   */
+  public getTuiDisplay(): TuiDisplay {
+    return this.getUserTuiDisplay() ?? TuiDisplay.Scrollback;
+  }
+
+  public hasUserTuiDisplay(): boolean {
+    return this.getUserTuiDisplay() !== undefined;
+  }
+
+  /** A display written by a newer release reads as unset. */
+  private getUserTuiDisplay(): TuiDisplay | undefined {
+    const configured = this.getUserGeneralSettings()?.tuiDisplay;
+    return Object.values(TuiDisplay).find((display) => display === configured);
+  }
+
+  public setTuiDisplay(tuiDisplay: TuiDisplay): void {
+    this.updateUserGeneralSettings({ tuiDisplay });
+  }
+
   // ---------------------------------------------------------------------------
   // Stream assistant responses (progressive text/thinking rendering)
   // ---------------------------------------------------------------------------
   public getStreamAssistantResponses(): boolean {
+    const value = this.settings.general?.streamAssistantResponses;
+    // Only undefined is unset: a stored null reads Off.
     return (
-      (this.settings.general?.streamAssistantResponses ??
-        DEFAULT_GENERAL_SETTINGS.streamAssistantResponses) === true
+      (value === undefined
+        ? DEFAULT_GENERAL_SETTINGS.streamAssistantResponses
+        : value) === true
     );
   }
 
@@ -4159,15 +4833,19 @@ export class SettingsService implements SettingsLike {
   }
 
   // ---------------------------------------------------------------------------
-  // One-hour Anthropic caching
+  // Anthropic conversation cache mode
   // ---------------------------------------------------------------------------
-  public getEnableOneHourAnthropicCaching(): boolean {
-    return this.settings.general?.enableOneHourAnthropicCaching ?? false;
+  public getAnthropicConversationCacheMode(): AnthropicConversationCacheMode {
+    return resolveAnthropicConversationCacheMode(
+      this.settings.general?.anthropicConversationCacheMode
+    );
   }
 
-  public setEnableOneHourAnthropicCaching(enabled: boolean): void {
+  public setAnthropicConversationCacheMode(
+    mode: AnthropicConversationCacheMode
+  ): void {
     this.updateSettings({
-      general: { enableOneHourAnthropicCaching: enabled },
+      general: { anthropicConversationCacheMode: mode },
     });
   }
 
@@ -4232,9 +4910,14 @@ export class SettingsService implements SettingsLike {
    *
    * Sourced from this.orgSettings, not the merged this.settings: a
    * user/project/folder config that set `telemetry` could otherwise redirect
-   * the organization's telemetry stream to an endpoint of its choosing.
+   * the organization's telemetry stream to an endpoint of its choosing. The
+   * block comes with the source of the org settings, both from the one
+   * snapshot this service last applied.
    */
-  public getOrgTelemetrySettings(): TelemetrySettings | undefined {
+  public getOrgTelemetrySettings(): {
+    settings: TelemetrySettings | undefined;
+    source: OrgSettingsSourceRef | null;
+  } {
     // Checked against the hierarchy, not the merged view: org wins the merge,
     // so a lower level shadowing the same keys would be invisible there.
     const hasNonOrgTelemetry = this.settingsHierarchy.some((entry) => {
@@ -4254,22 +4937,8 @@ export class SettingsService implements SettingsLike {
         '[SettingsService] telemetry settings below the org level are ignored, except a user-level telemetry.enabled; only org-managed values configure the telemetry sink.'
       );
     }
-    return this.orgSettings.general?.telemetry;
-  }
-
-  /**
-   * A clean cold org load commits without a settings-changed event, so
-   * telemetry consent held for a missing org snapshot settles here.
-   */
-  private settleTelemetryConsentAfterOrgLoad(manager: SettingsManager): void {
-    manager.waitForOrgSettingsHydration().then(
-      () => {
-        if (this.isCurrent()) this.refreshTelemetryConsent();
-      },
-      (error: unknown) => {
-        logException(error, 'Failed to settle telemetry consent');
-      }
-    );
+    const settings = this.orgSettings.general?.telemetry;
+    return { settings, source: this.orgSettingsSource };
   }
 
   /**
@@ -4773,22 +5442,21 @@ export class SettingsService implements SettingsLike {
   public getSubagentModelSettingManagementInfo(
     settingKey: SubagentSettingKey
   ): SettingManagementInfo {
-    for (const entry of this.getRecognizedModelHierarchy()) {
+    const hierarchy = this.getRecognizedModelHierarchy();
+    if (allowsSubagentModelOverrides(hierarchy)) {
+      return this.toSoftDefaultManagementInfo(
+        this.getSubagentSettingWinningEntry(settingKey)
+      );
+    }
+    for (const entry of hierarchy) {
       if (
         entry.level === SettingsLevel.Dynamic ||
-        entry.level === SettingsLevel.BuiltIn
+        entry.level === SettingsLevel.BuiltIn ||
+        entry.settings.general?.subagentModelSettings?.[settingKey] ===
+          undefined
       ) {
         continue;
       }
-
-      const subagentModelSettings =
-        entry.settings.general?.subagentModelSettings;
-      if (!subagentModelSettings) continue;
-      const value = (subagentModelSettings as Record<string, unknown>)[
-        settingKey
-      ];
-      if (value === undefined) continue;
-
       switch (entry.level) {
         case SettingsLevel.Org:
           return { disabled: true, reason: 'org' };
@@ -4806,8 +5474,26 @@ export class SettingsService implements SettingsLike {
           return { disabled: false, reason: null };
       }
     }
-
     return { disabled: false, reason: null };
+  }
+
+  /** Policy-blocked tier models are skipped, matching the settings resolver. */
+  private getSubagentSettingWinningEntry(
+    settingKey: SubagentSettingKey
+  ): SettingsAttributionLevel | null {
+    const resolvedGeneral = this.getPolicyResolvedGeneral();
+    return this.getSoftDefaultWinningEntry((general) =>
+      getPolicyAllowedSubagentSetting(general, settingKey, resolvedGeneral)
+    );
+  }
+
+  /** Merged general settings with this service's current policy and custom models. */
+  private getPolicyResolvedGeneral(): GeneralSettings {
+    return {
+      ...this.settings.general,
+      modelPolicy: this.getModelPolicy(),
+      customModels: this.customModels,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -4819,6 +5505,14 @@ export class SettingsService implements SettingsLike {
 
   public setHasSeenMissionOnboarding(seen: boolean): void {
     this.updateSettings({ general: { hasSeenMissionOnboarding: seen } });
+  }
+
+  public getHasUsedPromptStash(): boolean {
+    return this.settings.general?.hasUsedPromptStash ?? false;
+  }
+
+  public setHasUsedPromptStash(used: boolean): void {
+    this.updateSettings({ general: { hasUsedPromptStash: used } });
   }
 
   public getReauthBannerShownTui(): boolean {
@@ -5061,6 +5755,19 @@ export class SettingsService implements SettingsLike {
     return CURRENT_COMPACTION_MODEL;
   }
 
+  /**
+   * The model that writes compaction summaries for a session on
+   * `sessionModelId`: the compaction model as resolved for use, or the
+   * session's model when the setting follows the session or cannot be used.
+   * It only reads; `getCompactionModel` also saves a resolved id.
+   */
+  public resolveSummaryModelId(sessionModelId: string): string {
+    const { model } = this.resolveCompactionModelForUse(
+      this.settings.general?.compactionModel ?? CURRENT_COMPACTION_MODEL
+    );
+    return model === CURRENT_COMPACTION_MODEL ? sessionModelId : model;
+  }
+
   public setCompactionModel(model: string): void {
     const resolved = this.resolveCompactionModelForUse(model);
     if (!resolved.valid) {
@@ -5106,8 +5813,9 @@ export class SettingsService implements SettingsLike {
   ): DroidModel | undefined {
     if (!model || model === 'inherit') return model;
     if (isAllowed(model)) return model;
+    // An empty entry names no model, so it is no fallback.
     const fallback = this.getModelFallbacks()[model] as DroidModel | undefined;
-    return fallback ?? model;
+    return fallback || model;
   }
 
   /**
@@ -5326,18 +6034,145 @@ export const settingsService = new SettingsService();
 const settingsServiceDescriptor = createAgentServiceDescriptor({
   name: 'SettingsService',
   lifecycle: 'cwd',
-  create: () => new SettingsService(getAgentSettingsManager()),
+  create: () =>
+    new SettingsService({
+      settingsManager: getAgentSettingsManager(),
+      root: settingsService,
+    }),
   dispose: (service: SettingsService) => {
     service.dispose();
   },
 });
+
 export function getSettingsService(): SettingsService {
   return getAgentScopedService(settingsServiceDescriptor) ?? settingsService;
 }
 
-export function isOneHourAnthropicCachingEnabled(): boolean {
-  return (
-    getFlag(FactoryFeatureFlags.OneHourAnthropicCaching) &&
-    getSettingsService().getEnableOneHourAnthropicCaching()
-  );
+/**
+ * Effective settings and the hierarchy they came from, from one revision, so
+ * alias trust is judged against the levels that produced the custom models.
+ */
+async function readModelResolutionSettings(manager: SettingsManager): Promise<{
+  snapshot: Settings;
+  hierarchy: readonly SettingsAttributionLevel[];
+}> {
+  const { snapshot, hierarchy } =
+    await manager.getResolvedSettingsSnapshotWithHierarchy();
+  return { snapshot: snapshot.settings, hierarchy };
+}
+
+/**
+ * Runs `fn` against a read-only model-resolution view for `cwd` without
+ * mutating process cwd, live settings, sandbox, or MCP. When `cwd` matches
+ * the active working directory (or is omitted), reuses the live service.
+ */
+export async function withModelResolutionSettingsView<T>(
+  cwd: string | undefined,
+  fn: (view: ModelResolutionSettingsView) => Promise<T>
+): Promise<T> {
+  if (!cwd || cwd === getAgentWorkingDirectory()) {
+    return fn(getSettingsService());
+  }
+  const scope = getAgentRuntimeScope();
+  const manager = scope
+    ? new SettingsManager({
+        workingDirectory: cwd,
+        runtimeSettingsPath: scope.runtimeSettingsPath,
+        runtimeSettingsOverlay: {
+          runtimeSettingsAuthority: scope.runtimeSettingsAuthority,
+        },
+        environment: {
+          getAll: () =>
+            scope.applyEnvironmentOverrides(getProcessEnvironment()),
+          set: () => {},
+        },
+      })
+    : SettingsManager.createForWorkingDirectory(cwd);
+  try {
+    let { snapshot, hierarchy } = await readModelResolutionSettings(manager);
+    const readCustomModels = (): readonly CustomModel[] =>
+      snapshot.general?.customModels ?? [];
+    const readOrgSettings = (): Settings =>
+      manager.getOrgAuthoritySnapshot().orgSettings ?? {};
+    const validateAccess = (modelId: string): ModelValidationResult =>
+      validateModelAccess(
+        modelId,
+        getModelPolicyFromSettings(snapshot),
+        findCustomModel(modelId, readCustomModels()),
+        getAgentProcessHost().env()
+      );
+    const view: ModelResolutionSettingsView = {
+      getCustomModels: readCustomModels,
+      getOrgSettings: readOrgSettings,
+      getFirstAllowedModel: (filter) =>
+        selectFirstAllowedModel({
+          customModels: readCustomModels(),
+          orgDefaultModelId:
+            readOrgSettings().general?.sessionDefaultSettings?.model,
+          validateAccess,
+          filter,
+        }),
+      validateModelAccess: validateAccess,
+      pinLatestModelAlias: (model, available = getAvailableModels()) =>
+        pinAvailableLatestModelAlias({
+          model,
+          available,
+          customModels: readCustomModels(),
+          settingsHierarchy: hierarchy,
+          settingsManager: manager,
+          validateAccess,
+        }),
+      refreshOrgSettings: async () => {
+        try {
+          if (!(await manager.refetchOrgSettings())) return false;
+          ({ snapshot, hierarchy } =
+            await readModelResolutionSettings(manager));
+          return true;
+        } catch (error) {
+          logWarn(
+            '[SettingsService] Failed to refresh org model policy in read-only view',
+            {
+              cause: error,
+            }
+          );
+          return false;
+        }
+      },
+    };
+    return await fn(view);
+  } finally {
+    manager.dispose();
+  }
+}
+
+/**
+ * Stable-identity {@link SettingsService.subscribeToEffectiveSettings} for
+ * `useSyncExternalStore` and other subscribe slots; keep selectors at the
+ * call site.
+ */
+export function subscribeToEffectiveSettings(listener: () => void): () => void {
+  return getSettingsService().subscribeToEffectiveSettings(listener);
+}
+
+/**
+ * {@link subscribeToEffectiveSettings} for reads that also depend on a feature
+ * flag, such as the tool output mode or routed-model visibility. A flag commit
+ * (hydration after first paint, a background refresh, an org switch) can flip
+ * such a read without any settings diff.
+ */
+export function subscribeToSettingsAndFlags(listener: () => void): () => void {
+  const unsubscribeSettings = subscribeToEffectiveSettings(listener);
+  const unsubscribeFlags = subscribeFeatureFlagChanges(listener);
+  return () => {
+    unsubscribeSettings();
+    unsubscribeFlags();
+  };
+}
+
+/** The stored cache mode, or five minutes while its flag is off. */
+export function getEffectiveAnthropicConversationCacheMode(): AnthropicConversationCacheMode {
+  if (!getFlag(FactoryFeatureFlags.OneHourAnthropicCaching)) {
+    return AnthropicConversationCacheMode.FiveMinutes;
+  }
+  return getSettingsService().getAnthropicConversationCacheMode();
 }

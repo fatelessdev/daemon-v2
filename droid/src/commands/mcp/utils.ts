@@ -2,7 +2,6 @@ import {
   McpServerStatus,
   type McpServerStatusInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException, logWarn } from '@factory/logging';
 import { McpSettingsManager } from '@factory/runtime/settings';
 import { getMcpServerUiState, normalizeServerName } from '@factory/utils/mcp';
@@ -13,11 +12,12 @@ import type {
   McpAuthSkipSource,
   McpCommandResult,
 } from '@/commands/mcp/types';
-import { getSessionController } from '@/controllers/SessionController';
 import { buildMcpStatusNotification } from '@/exec/mcpStatusHandler';
 import { getI18n } from '@/i18n';
 import type { McpToolListRejection } from '@/mcp/enums';
 import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
+import { MCP_VAULT_GUIDANCE_MESSAGES } from '@/services/mcp/credentials/constants';
+import { McpVaultCacheState } from '@/services/mcp/credentials/enums';
 import { McpServiceEventType } from '@/services/mcp/enums';
 import { getMcpService, McpService } from '@/services/mcp/McpService';
 import type { McpAuthRequiredInfo } from '@/services/mcp/types';
@@ -32,11 +32,6 @@ import {
 import type { McpPolicy, McpServerConfig } from '@factory/common/settings';
 
 const MAX_DISPLAYED_SERVER_NAME_LENGTH = 64;
-
-type ToggleAction = 'enable' | 'disable';
-
-const quoteServers = (names: string[]): string =>
-  names.map((s) => `"${s}"`).join(', ');
 
 const MCP_LIST_START_TIMEOUT_MS = 5_000;
 const MCP_LIST_CLEANUP_TIMEOUT_MS = 5_000;
@@ -93,10 +88,15 @@ function formatServerState(params: {
 
   const uiState = getMcpServerUiState(info);
   if (uiState.needsAuth) {
+    // The Reconnect guidance also offers a reconnect on the web, which a
+    // local sign-in does not replace for other machines.
+    const reconnect = MCP_VAULT_GUIDANCE_MESSAGES[McpVaultCacheState.Reconnect];
     return {
       state: t('commands:mcp.list.needsAuth'),
       needsAuth: true,
-      issue: t('commands:listTable.authHint'),
+      issue: info.error?.includes(reconnect)
+        ? t('commands:mcp.list.vaultReconnect')
+        : t('commands:listTable.authHint'),
     };
   }
   if (info.status === McpServerStatus.Connected) {
@@ -114,6 +114,7 @@ function formatServerState(params: {
         ? t('commands:mcp.list.connectedAuthenticated')
         : t('commands:mcp.list.connected'),
       needsAuth: false,
+      ...(info.error ? { issue: info.error } : {}),
     };
   }
   if (info.status === McpServerStatus.Failed) {
@@ -127,12 +128,25 @@ function formatServerState(params: {
 }
 
 /**
+ * A one-shot command reads its servers once, so it waits for the
+ * organization layer. Before that layer arrives, organization servers and
+ * policy are missing: a member entry that an organization server overrides,
+ * or that policy blocks, would be read and started in their place.
+ */
+export async function waitForOrgSettings(): Promise<void> {
+  const settingsService = getSettingsService();
+  await settingsService.initialize({ startPreferenceSync: false });
+  await settingsService.waitForOrgSettingsApplied();
+}
+
+/**
  * Connects to configured MCP servers and reports connection and
  * authentication status for the standalone `droid mcp list` command.
  */
 export async function handleListCommand(): Promise<McpCommandResult> {
   try {
     const t = getI18n().t;
+    await waitForOrgSettings();
     const settingsManager = getAgentMcpSettingsManager();
     const [servers, attribution, policy] = await Promise.all([
       settingsManager.getMcpServers(),
@@ -331,6 +345,7 @@ export async function handleAuthAllCommand(
   skipSource?: McpAuthSkipSource
 ): Promise<McpAuthAllResult> {
   try {
+    await waitForOrgSettings();
     const settingsManager = getAgentMcpSettingsManager();
     const [servers, policy] = await Promise.all([
       settingsManager.getMcpServers(),
@@ -469,125 +484,4 @@ export async function handleAuthAllCommand(
       }),
     };
   }
-}
-
-export async function handleToggleServersCommand(
-  action: ToggleAction,
-  names: string[]
-): Promise<McpCommandResult> {
-  try {
-    const t = getI18n().t;
-    const enabled = action === 'enable';
-    const controller = getSessionController();
-    const settingsManager = getAgentMcpSettingsManager();
-    const attribution = await settingsManager.getMcpServerAttribution();
-
-    const succeeded: string[] = [];
-    const notFound: string[] = [];
-    const orgReadOnly: string[] = [];
-
-    for (const name of names) {
-      const normalizedName = normalizeServerName(name);
-
-      const source = attribution[normalizedName]?.source;
-      if (!source) {
-        notFound.push(name);
-        continue;
-      }
-      if (source === SettingsLevel.Org) {
-        orgReadOnly.push(name);
-        continue;
-      }
-
-      // Managed servers are enabled/disabled via user overrides.
-      const settingsLevel = SettingsLevel.User;
-      const result = await controller.toggleMcpServer(
-        normalizedName,
-        enabled,
-        settingsLevel
-      );
-      if (result.success) {
-        succeeded.push(name);
-      } else {
-        notFound.push(name);
-      }
-    }
-
-    if (notFound.length === 0 && orgReadOnly.length === 0) {
-      return { success: true };
-    }
-
-    if (succeeded.length === 0) {
-      if (orgReadOnly.length > 0 && notFound.length === 0) {
-        return {
-          success: false,
-          error: t('commands:mcp.toggle.orgReadOnly', {
-            servers: quoteServers(orgReadOnly),
-            count: orgReadOnly.length,
-          }),
-        };
-      }
-
-      if (notFound.length > 0 && orgReadOnly.length === 0) {
-        return {
-          success: false,
-          error: t('commands:mcp.toggle.notFound', {
-            servers: quoteServers(notFound),
-            count: notFound.length,
-          }),
-        };
-      }
-
-      return {
-        success: false,
-        error: t('commands:mcp.toggle.unableToToggle', {
-          action,
-          notFound: quoteServers(notFound),
-          orgManaged: quoteServers(orgReadOnly),
-        }),
-      };
-    }
-
-    return { success: true };
-  } catch (error) {
-    const errorKey =
-      action === 'enable'
-        ? 'commands:mcp.toggle.enableError'
-        : 'commands:mcp.toggle.disableError';
-    logException(
-      error,
-      action === 'enable'
-        ? 'Error enabling MCP server(s)'
-        : 'Error disabling MCP server(s)'
-    );
-    return {
-      success: false,
-      error: getI18n().t(errorKey, {
-        message: error instanceof Error ? error.message : 'Unknown error',
-      }),
-    };
-  }
-}
-
-export async function getServerInfoFromAttribution(name: string): Promise<
-  | {
-      ok: true;
-      normalizedName: string;
-      source: SettingsLevel;
-      isManaged: boolean;
-    }
-  | { ok: false }
-> {
-  const settingsManager = getAgentMcpSettingsManager();
-  const attribution = await settingsManager.getMcpServerAttribution();
-  const normalizedName = normalizeServerName(name);
-  const info = attribution[normalizedName];
-  if (!info) return { ok: false };
-
-  return {
-    ok: true,
-    normalizedName,
-    source: info.source,
-    isManaged: info.isManaged,
-  };
 }

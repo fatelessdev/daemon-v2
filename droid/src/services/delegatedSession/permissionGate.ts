@@ -8,6 +8,8 @@ import type {
 import { getI18n } from '@/i18n';
 import { DELEGATED_AUTONOMY_CAPABILITY } from '@/services/delegatedSession/constants';
 
+import type { ToolUseBlock } from '@factory/droid-sdk-core/protocol/sessionV2';
+
 /**
  * Shape returned by the delegated-session permission gate when it
  * short-circuits a tool permission request: the success return of
@@ -63,23 +65,35 @@ export function maybeAutoRejectDelegatedPermission(
   };
 }
 
+type DeniedToolUse = Pick<ToolUseBlock, 'name' | 'input'>;
+
+/** Model-facing label for a denied tool call: the command for Execute. */
+function deniedToolLabel(toolUse: DeniedToolUse): string {
+  return toolUse.name === 'Execute' && typeof toolUse.input.command === 'string'
+    ? getI18n().t('errors:agent.delegatedCommandLabel', {
+        command: toolUse.input.command,
+        defaultValue: 'command "{{command}}"',
+      })
+    : toolUse.name;
+}
+
+/** The tool error for a call a /btw side chat may not make. */
+export function buildSideChatDenialMessage(toolUse: DeniedToolUse): string {
+  return getI18n().t('errors:agent.sideChatToolDenied', {
+    label: deniedToolLabel(toolUse),
+    defaultValue:
+      'Tool blocked in side chat: {{label}} is not allowed because side chats are read-only and cannot ask for approval. Do not retry the same tool call. Answer with read-only tools, or tell the user to run this step in the main session.',
+  });
+}
+
 /** Build the per-tool error for auto-denied delegated tools. */
 export function buildDelegatedDenialMessage(args: {
   autonomyLevel: AutonomyLevel;
-  toolUse: {
-    name: string;
-    input: Record<string, unknown>;
-  };
+  toolUse: DeniedToolUse;
 }): string {
   const { toolUse } = args;
   const t = getI18n().t;
-  const label =
-    toolUse.name === 'Execute' && typeof toolUse.input.command === 'string'
-      ? t('errors:agent.delegatedCommandLabel', {
-          command: toolUse.input.command,
-          defaultValue: 'command "{{command}}"',
-        })
-      : toolUse.name;
+  const label = deniedToolLabel(toolUse);
   const deniedMessage = t('errors:agent.delegatedToolDenied', {
     label,
     defaultValue:

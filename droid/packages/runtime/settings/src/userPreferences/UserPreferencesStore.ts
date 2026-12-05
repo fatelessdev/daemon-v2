@@ -12,7 +12,15 @@ import { getFactoryDirName } from '@factory/utils/environment';
 import { getErrorCode } from '@factory/utils/errors';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { getFactoryHome } from '../../../cli/src';
+import { getFactoryHomeOperationalPath } from '../../../cli/src/home';
+import { withFileLock } from '../../../file-lock/src';
+import {
+  loadJsonFileWithBackup,
+  saveJsonFileAtomic,
+} from '../../../json-store/src';
 import { LEGACY_SESSION_FIELDS } from '../constants';
+import { isObjectRecord, normalizeGeneralSettings } from '../SettingsParsing';
 import {
   UserPreferencesAcknowledgementKind,
   UserPreferencesPullDecision,
@@ -21,14 +29,6 @@ import {
   CloudUserPreferencesPullMarkerStoreSchema,
   CompatibleCloudUserPreferencesPullMarkerStoreSchema,
 } from './schemas';
-import { withFileLock } from '../../../auth/src/storage/common/fileLock';
-import { getFactoryHome } from '../../../cli/src';
-import { getFactoryHomeOperationalPath } from '../../../cli/src/home';
-import {
-  loadJsonFileWithBackup,
-  saveJsonFileAtomic,
-} from '../../../json-store/src';
-import { isObjectRecord, normalizeGeneralSettings } from '../SettingsParsing';
 
 import type {
   LocalUserPreferencesConflict,
@@ -257,7 +257,7 @@ function readUserPreferencesStore(): MarkerStore {
           `${legacyPath}.backup`,
           isCompatiblePullMarkerStore,
           () => ({ principals: {} }),
-          { throwOnError: true, restoreFromBackup: false }
+          { throwOnError: true, readOnly: true }
         );
       }
       return { principals: {} };
@@ -291,6 +291,8 @@ export function decidePreferencePull(params: {
   cloud: UserPreferences | null;
   acknowledged: UserPreferences | null | undefined;
   firstComputerSync?: boolean;
+  /** This device has no history at all for the principal. */
+  firstPrincipalSync?: boolean;
 }): UserPreferencesPullDecision {
   const { local, cloud, acknowledged } = params;
   if (equalUserPreferences(local, cloud))
@@ -298,8 +300,19 @@ export function decidePreferencePull(params: {
   if (params.firstComputerSync && cloud !== null)
     return UserPreferencesPullDecision.Replace;
   if (acknowledged === undefined) {
-    return cloud === null
-      ? UserPreferencesPullDecision.Acknowledge
+    if (cloud === null) return UserPreferencesPullDecision.Acknowledge;
+    // On a principal's first sync, only a value this device actually set can
+    // lose to cloud, so unset sections adopt it. A returning principal's
+    // history (such as a pending Keep Local clear) is not a fresh device.
+    if (!params.firstPrincipalSync) return UserPreferencesPullDecision.Conflict;
+    const normalizedLocal = normalizePreferenceContainers(local);
+    const normalizedCloud = normalizePreferenceContainers(cloud);
+    return PREFERENCE_KEYS.every(
+      (key) =>
+        normalizedLocal[key] === undefined ||
+        isDeepStrictEqual(normalizedLocal[key], normalizedCloud[key])
+    )
+      ? UserPreferencesPullDecision.Replace
       : UserPreferencesPullDecision.Conflict;
   }
   if (equalUserPreferences(cloud, acknowledged))
@@ -379,6 +392,7 @@ function bindHistory(scope: UserPreferencesHistoryScope, store: MarkerStore) {
             ? entry()?.acknowledgedSettings
             : undefined,
         firstComputerSync: firstComputerSync(),
+        firstPrincipalSync: entry() === undefined,
       });
     },
     isObsolete,

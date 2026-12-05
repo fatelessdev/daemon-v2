@@ -4,6 +4,7 @@ import {
   ResponseError,
 } from '@factory/logging/errors';
 import { AuthFailureReason } from '@factory/runtime/auth';
+import { assertNever } from '@factory/utils/errors';
 
 import { ApiKeyValidationFailureReason } from '@/commands/enums';
 import type {
@@ -42,17 +43,25 @@ export function getApiKeyValidationLogMetadata(
  * so entrypoints never re-implement the message logic. The copy itself lives in
  * the shared auth-message module so it stays in sync across surfaces.
  */
-function authFailureMessage(reason: AuthFailureReason): string {
-  if (reason === AuthFailureReason.InvalidApiKey) {
-    // FACTORY_API_KEY takes precedence over any stored WorkOS session
-    // (CLI-135), so surface that the key itself is invalid rather than the
-    // generic "log in or set a key" message, which misleads when a key exists.
-    return invalidApiKeyMessage();
+export function authFailureMessage(
+  reason: AuthFailureReason,
+  loginRequired?: string
+): string {
+  switch (reason) {
+    case AuthFailureReason.InvalidApiKey:
+      return loginRequired ?? invalidApiKeyMessage();
+    case AuthFailureReason.ValidationFailed:
+      return factoryApiValidationFailedMessage();
+    case AuthFailureReason.FactoryUnavailable:
+      return factoryApiUnavailableMessage();
+    case AuthFailureReason.Unauthenticated:
+      if (loginRequired) return loginRequired;
+      return getRuntimeAuthConfig().deployment?.kind === 'customer-prem'
+        ? customerLoginRequiredMessage()
+        : getI18n().t('commands:authError');
+    default:
+      return assertNever(reason);
   }
-  if (getRuntimeAuthConfig().deployment?.kind === 'customer-prem') {
-    return customerLoginRequiredMessage();
-  }
-  return getI18n().t('commands:authError');
 }
 
 export function getAuthErrorMessage(): string {

@@ -1,10 +1,96 @@
 import z from 'zod';
 
+import { HostIdSchema } from '../../host';
+import { ReasoningEffort } from '../../llm';
+import {
+  ModelMetadataSchema,
+  ListModelsOptionsSchema,
+  ListModelsResultSchema,
+} from '../../models';
+import { SessionArtifactsSchema } from '../../session/artifacts/schema';
+import {
+  SystemPromptConfigSchema,
+  TokenUsageSchema,
+} from '../../session/settings/schema';
+import { SessionLocation, SessionOrigin } from '../../session/sources/enums';
+import { SessionSourceSchema } from '../../session/sources/schema';
+import {
+  MissionMachinesEditRequestSchema,
+  SessionTagPatchSchema,
+  SessionTagSchema,
+} from '../../session/tags/schema';
+import { MessageRole, MessageVisibility } from '../../sessionV2/messages/enums';
+import {
+  Base64ImageSourceSchema,
+  DocCommentThreadRefSchema,
+  DocumentSourceSchema,
+  FactoryDroidMessageSchema,
+  ImageBlockSchema,
+  MessageAuthorSchema,
+  MessageMentionListSchema,
+  MessageReplyToListSchema,
+  MessageReactionEmojiSchema,
+  MessageSenderSchema,
+  ReadDocCommentThreadRefSchema,
+  RuntimeContentBlockSchema,
+  TextBlockSchema,
+  ScriptOracleStateSchema,
+  SessionRenameSchema,
+} from '../../sessionV2/messages/schemas';
+import {
+  DroidLocation,
+  SettingsLevel,
+  SkillFrontmatterIssueCode,
+  SkillLocation,
+} from '../../settings/enums';
+import {
+  McpOAuthConfigSchema,
+  MissionModelSettingsSchema,
+} from '../../settings/schema';
+import {
+  AutonomyLevel,
+  AutonomyMode,
+  BugReportSourceSchema,
+  DroidInteractionModeSchema,
+  JsonRpcBaseResponseFailureSchema,
+  JsonRpcBaseRequestSchema,
+  JsonRpcBaseResponseSuccessSchema,
+  ToolExecutionModeSchema,
+  wireRole,
+} from '../../shared';
+import {
+  filterInvalidArrayEntries,
+  normalizeStartupLoadOptions,
+  readableListSchema,
+  tolerantPinnedOptional,
+} from '../../shared/schemas';
+import { ChatSettingsCatalogSchema } from '../../tools/schemas';
+import {
+  AgentTurnCompletionReason,
+  ContextCategoryColorKey,
+  ContextMapBlockKind,
+  ContextMapItemCompaction,
+  ContextStatsAccuracy,
+  DecompSessionType,
+  DroidServerMethod,
+  DroidWorkingState,
+  InterruptReason,
+  MissionState,
+  QueuePlacement,
+  ResolveQueuedUserMessageAction,
+  TaskInvocationStatus,
+  WorktreeBranchMode,
+  WorktreeLifecycle,
+} from '../enums';
 import {
   AskUserRequestParamsSchema,
+  MessageReactionsSnapshotSchema,
   PickOptionsRequestParamsSchema,
+  QueuedMessagesSnapshotSchema,
+  AttentionRequestsSnapshotSchema,
   RequestPermissionRequestParamsSchema,
   SandboxStatusSchema,
+  WorkingStateActivitySchema,
   SessionBackgroundProcessesSnapshotSchema,
 } from './cli';
 import { LoopStateSchema } from './loop';
@@ -22,66 +108,6 @@ import {
   ProgressLogEntrySchema,
   MissionFeatureSchema,
 } from './mission-decomposition';
-import { HostIdSchema } from '../../host';
-import { ReasoningEffort } from '../../llm';
-import {
-  ModelMetadataSchema,
-  ListModelsOptionsSchema,
-  ListModelsResultSchema,
-} from '../../models';
-import { SessionArtifactsSchema } from '../../session/artifacts/schema';
-import {
-  SystemPromptConfigSchema,
-  TokenUsageSchema,
-} from '../../session/settings/schema';
-import { SessionLocation, SessionOrigin } from '../../session/sources/enums';
-import { SessionSourceSchema } from '../../session/sources/schema';
-import { SessionTagSchema } from '../../session/tags/schema';
-import { MessageRole, MessageVisibility } from '../../sessionV2/messages/enums';
-import {
-  Base64ImageSourceSchema,
-  DocumentSourceSchema,
-  FactoryDroidMessageSchema,
-  ImageBlockSchema,
-  MessageAuthorSchema,
-  MessageSenderSchema,
-  TextBlockSchema,
-} from '../../sessionV2/messages/schemas';
-import {
-  DroidLocation,
-  SettingsLevel,
-  SkillLocation,
-} from '../../settings/enums';
-import {
-  McpOAuthConfigSchema,
-  MissionModelSettingsSchema,
-} from '../../settings/schema';
-import {
-  AutonomyLevel,
-  AutonomyMode,
-  BugReportSourceSchema,
-  DroidInteractionModeSchema,
-  JsonRpcBaseResponseFailureSchema,
-  JsonRpcBaseRequestSchema,
-  JsonRpcBaseResponseSuccessSchema,
-  ToolExecutionModeSchema,
-} from '../../shared';
-import { ChatSettingsCatalogSchema } from '../../tools/schemas';
-import {
-  AgentTurnCompletionReason,
-  ContextCategoryColorKey,
-  ContextStatsAccuracy,
-  DecompSessionType,
-  DroidServerMethod,
-  DroidWorkingState,
-  MissionState,
-  QueuePlacement,
-  ResolveQueuedUserMessageAction,
-  TaskInvocationStatus,
-  WorktreeBranchMode,
-  WorktreeLifecycle,
-} from '../enums';
-import { filterInvalidArrayEntries } from '../../shared/schemas';
 
 const AgentTurnCompletionReasons = new Set<string>(
   Object.values(AgentTurnCompletionReason)
@@ -125,19 +151,15 @@ export const AgentTurnOutcomeSchema = z.discriminatedUnion('resultKind', [
   }),
 ]);
 
-/**
- * Schema for available model configuration returned in session init/load responses.
- * This represents both built-in models (feature-flag filtered) and custom BYOK models.
- *
- * @deprecated Use `ModelMetadataSchema` from `protocol/models`.
- */
-export const AvailableModelConfigSchema = ModelMetadataSchema;
-
 export const ContextStatsSchema = z.object({
   used: z.number(),
   remaining: z.number(),
   limit: z.number(),
-  accuracy: z.nativeEnum(ContextStatsAccuracy),
+  // An accuracy a newer droid adds reads as `estimated`: the counts are
+  // still usable, and no reader may present them as exact.
+  accuracy: z
+    .nativeEnum(ContextStatsAccuracy)
+    .catch(ContextStatsAccuracy.Estimated),
   updatedAt: z.string(),
 });
 
@@ -216,6 +238,29 @@ const WorktreeGitRefSchema = z
   .min(1)
   .max(255)
   .regex(/^(?!-)(?!.*\.\.)[^\s~^:?*[\\\p{Cc}]+$/u);
+
+/**
+ * Why a session's creation starts it, as the first run of its SessionStart
+ * hooks reports it: `clear` names the session the new one replaced.
+ */
+export const SessionStartCauseSchema = z.discriminatedUnion('source', [
+  z.object({ source: z.literal('startup') }),
+  z.object({ source: z.literal('clear'), previousSessionId: z.string() }),
+]);
+
+/**
+ * What the client that sends an initialize or load request can do. Absence
+ * of a member says nothing; there is no `false`.
+ */
+export const ClientCapabilitiesSchema = z.object({
+  /**
+   * The client keeps a non-blocking (async) AskUser set open after its turn
+   * ends and can answer it later. A session offers non-blocking AskUser only
+   * while every client that created or loaded it in its worker declared this.
+   */
+  nonBlockingAskUser: z.literal(true).optional(),
+});
+
 export const InitializeSessionRequestParamsSchema = z
   .object({
     machineId: z.string(),
@@ -287,8 +332,10 @@ export const InitializeSessionRequestParamsSchema = z
      * waits (bounded) for MCP servers to reach a settled status before the
      * LLM request starts. Callers whose first turn auto-submits (automation
      * runs, delegation autorun) set this. When omitted, the runner falls back
-     * to the user's settings.json `general.blockOnMcpLoad`.
+     * to the user's settings.json `general.blockOnStartupLoad`.
      */
+    blockOnStartupLoad: z.boolean().optional(),
+    /** @deprecated Use blockOnStartupLoad; older clients still send this wire key. */
     blockOnMcpLoad: z.boolean().optional(),
     /**
      * When true, the daemon should create or reuse a git worktree rooted
@@ -313,6 +360,14 @@ export const InitializeSessionRequestParamsSchema = z
     toolExecutionMode: ToolExecutionModeSchema.optional(),
     /** Initial Task-in-Script policy, captured for the new session. */
     allowSubagentsInScripts: z.boolean().optional(),
+    /**
+     * When true, start the session in Fusion with the preset lead model, at
+     * the requested effort or the preset's. The daemon rejects the request
+     * with INVALID_PARAMS when the session is not eligible or an explicit
+     * model differs from the lead. Older daemons ignore the field; clients
+     * confirm activation from `settings.fusion` in the result.
+     */
+    fusion: z.boolean().optional(),
     /**
      * Lifecycle mode for the worktree session. When omitted, a checkout the
      * daemon creates defaults to `ephemeral`, which enrols it in the
@@ -366,8 +421,24 @@ export const InitializeSessionRequestParamsSchema = z
         callingToolUseId: z.string().min(1),
       })
       .optional(),
+    /**
+     * Transcript events the new session starts with, as the JSONL lines that
+     * follow its own session_start. Only the daemon sets this, from a history
+     * another daemon sent with `daemon.import_session`; the daemon's own
+     * initialize request does not accept it.
+     */
+    importedHistory: z
+      .object({ sourceSessionId: z.string().min(1), events: z.string() })
+      .optional(),
+    /**
+     * Why the session is created; absent means `startup`. An initialization
+     * that loads an existing transcript instead ignores it.
+     */
+    startCause: SessionStartCauseSchema.optional(),
+    clientCapabilities: ClientCapabilitiesSchema.optional(),
   })
-  .merge(ToolOverrideParamsSchema);
+  .merge(ToolOverrideParamsSchema)
+  .transform(normalizeStartupLoadOptions);
 
 export const LoadSessionRequestParamsSchema = z
   .object({
@@ -381,6 +452,10 @@ export const LoadSessionRequestParamsSchema = z
     // stay within a deliverable payload size. Omitted falls back to the worker
     // default (MAX_CLIENT_SESSION_MESSAGES).
     messageLimit: z.number().int().positive().optional(),
+    /** Return display-projected messages with large payloads elided. */
+    display: z.boolean().optional(),
+    /** Serialized message-window byte budget; always includes at least one message. */
+    maxBytes: z.number().int().positive().optional(),
     // OAuth callback URI for MCP auth relay (set by frontend based on web vs desktop client)
     mcpOAuthCallbackUri: z.string().optional(),
     // Client surface this load originates from (TUI, desktop, web, ...). Lets the
@@ -401,6 +476,7 @@ export const LoadSessionRequestParamsSchema = z
      * session. Omission preserves the daemon's current value.
      */
     structuredOutputFormat: OutputFormatSchema.nullable().optional(),
+    clientCapabilities: ClientCapabilitiesSchema.optional(),
   })
   .merge(ToolOverrideParamsSchema.omit({ restrictToolIds: true }));
 
@@ -423,20 +499,45 @@ export const AddUserMessageRequestParamsSchema = z.object({
   /** The peer mission session sending this message; absent for the human. */
   sender: MessageSenderSchema.optional(),
   /**
-   * The shared-session member who wrote this message. Only the daemon sets
-   * it, from the member connection's verified operator; the daemon drops any
-   * value a client sends.
+   * The person this message is attributed to. The daemon sets it from the
+   * delivering connection's verified identity, and drops any value a client
+   * sends, except from an agent launching a Task child, which relays the
+   * author of the parent turn over its session's own connection or the
+   * same-process connection of the process hosting the daemon.
    */
   author: MessageAuthorSchema.optional(),
+  /** The messages this message replies to; absent for a top-level message. */
+  replyTo: MessageReplyToListSchema,
   /**
-   * Display-safe desktop settings operations available for this exact turn.
-   * Secret values and current private values must never be included.
+   * People the text mentions as `@name`, as the client picked them. The
+   * worker stores them with the message after `sanitizeMessageMentions`,
+   * which checks names against the text; see {@link MessageMentionSchema}
+   * for what the ids are not checked against.
+   */
+  mentions: MessageMentionListSchema,
+  /**
+   * The doc comment thread this message sends; the daemon keeps it on the
+   * stored message so clients can link the message to the thread.
+   */
+  docCommentThread: DocCommentThreadRefSchema.optional(),
+  /**
+   * Display-safe settings operations the user's desktop or web client offers.
+   * Omitted keeps the last catalog, `[]` withdraws it, a message with
+   * `sender` never sets it, and loading or initializing a session starts
+   * with none. Never include secret or current private values.
    */
   chatSettingsCatalog: ChatSettingsCatalogSchema.optional(),
+  /**
+   * File the user has visible in the client when sending. The agent is told
+   * about it on the user turn, once per change.
+   */
+  activeFile: z.object({ path: z.string() }).optional(),
 });
 
 const UserOnlyDroidMessageSchema = FactoryDroidMessageSchema.extend({
   visibility: z.literal(MessageVisibility.UserOnly),
+  // Stored messages drop a malformed rename; a sender writing one is rejected.
+  sessionRename: SessionRenameSchema.optional(),
 });
 
 /**
@@ -449,22 +550,43 @@ export const AppendMessagesRequestParamsSchema = z.object({
 
 const QueuePlacementSchema = z.nativeEnum(QueuePlacement);
 
+const UpdateQueuedUserMessageParamsSchema = z.object({
+  requestId: z.string(),
+  action: z.literal(ResolveQueuedUserMessageAction.UpdateQueue),
+  queuePlacement: QueuePlacementSchema,
+});
+
+const DeleteQueuedUserMessageParamsSchema = z.object({
+  requestId: z.string(),
+  action: z.literal(ResolveQueuedUserMessageAction.Delete),
+});
+
+/** What a client sends the daemon to change one of its queued prompts. */
+export const ClientResolveQueuedUserMessageParamsSchema = z.discriminatedUnion(
+  'action',
+  [UpdateQueuedUserMessageParamsSchema, DeleteQueuedUserMessageParamsSchema]
+);
+
+/**
+ * The person asking to change a queued prompt. The daemon sets it from the
+ * connection's verified identity; the session refuses the change when the
+ * prompt has a different author. Absent for the session's own account, which
+ * may change any prompt.
+ */
+const QueueResolverSchema = { author: MessageAuthorSchema.optional() };
+
 export const ResolveQueuedUserMessageRequestParamsSchema = z.discriminatedUnion(
   'action',
   [
-    z.object({
-      requestId: z.string(),
-      action: z.literal(ResolveQueuedUserMessageAction.UpdateQueue),
-      queuePlacement: QueuePlacementSchema,
-    }),
-    z.object({
-      requestId: z.string(),
-      action: z.literal(ResolveQueuedUserMessageAction.Delete),
-    }),
+    UpdateQueuedUserMessageParamsSchema.extend(QueueResolverSchema),
+    DeleteQueuedUserMessageParamsSchema.extend(QueueResolverSchema),
   ]
 );
 
-export const InterruptSessionRequestParamsSchema = z.object({});
+export const InterruptSessionRequestParamsSchema = z.object({
+  /** Absent means a user stop, the only interrupt older peers send. */
+  reason: z.nativeEnum(InterruptReason).optional(),
+});
 
 const CloseSessionRequestParamsSchema = z.object({
   reason: z.enum(['clear', 'logout', 'prompt_input_exit', 'other']).optional(),
@@ -478,7 +600,8 @@ export const KillWorkerSessionRequestParamsSchema = z.object({
 
 export const KillWorkerSessionResultSchema = z.object({});
 
-export const UpdateSessionSettingsRequestParamsSchema = z
+/** The settings an update can change together, everything but a workstream machine edit. */
+export const UpdateSessionSettingsFieldsSchema = z
   .object({
     modelId: z.string().optional(),
     reasoningEffort: z.nativeEnum(ReasoningEffort).optional(),
@@ -494,11 +617,76 @@ export const UpdateSessionSettingsRequestParamsSchema = z
       .nullable()
       .optional(),
     missionSettings: MissionModelSettingsSchema.optional(),
-    tags: z.array(SessionTagSchema).optional(),
+    tags: z
+      .array(SessionTagSchema)
+      .optional()
+      .describe(
+        'Replaces the whole tag list. To change only the tags it names, send tagPatch instead; a request carrying both is rejected.'
+      ),
+    tagPatch: SessionTagPatchSchema.optional(),
+    /** Sent only on its own; see {@link UpdateMissionMachinesSettingsSchema}. */
+    missionMachines: z.never().optional(),
     compactionTokenLimit: z.number().optional(),
     compactionThresholdCheckEnabled: z.boolean().optional(),
+    /**
+     * The person making the change, for the transcript notice a model change
+     * leaves. The daemon sets it from the connection's verified identity and
+     * drops any value a client sends.
+     */
+    author: MessageAuthorSchema.optional().catch(undefined),
+    /**
+     * `true` enters Fusion and applies the preset lead model and effort
+     * (INVALID_PARAMS when not eligible); `false` leaves Fusion and keeps the
+     * current model. While Fusion is active, a `modelId` that differs from
+     * the current model also leaves it; a `reasoningEffort` change applies to
+     * the lead and keeps Fusion.
+     */
+    fusion: z.boolean().optional(),
   })
   .merge(ToolOverrideParamsSchema);
+
+/** Every other setting, declared absent so a machine edit goes alone. */
+const otherSettingsAbsent = {
+  modelId: z.never().optional(),
+  reasoningEffort: z.never().optional(),
+  autonomyMode: z.never().optional(),
+  interactionMode: z.never().optional(),
+  autonomyLevel: z.never().optional(),
+  specModeModelId: z.never().optional(),
+  specModeReasoningEffort: z.never().optional(),
+  missionSettings: z.never().optional(),
+  tags: z.never().optional(),
+  tagPatch: z.never().optional(),
+  compactionTokenLimit: z.never().optional(),
+  compactionThresholdCheckEnabled: z.never().optional(),
+  additionalToolIds: z.never().optional(),
+  enabledToolIds: z.never().optional(),
+  disabledToolIds: z.never().optional(),
+  restrictToolIds: z.never().optional(),
+  fusion: z.never().optional(),
+} satisfies Record<
+  Exclude<
+    keyof typeof UpdateSessionSettingsFieldsSchema.shape,
+    'missionMachines' | 'author'
+  >,
+  z.ZodOptional<z.ZodNever>
+>;
+
+/**
+ * A workstream machine edit, applied to the orchestrator's current tags. It
+ * goes alone, so no other setting can be half-applied beside a refused edit.
+ */
+export const UpdateMissionMachinesSettingsSchema = z.object({
+  missionMachines: MissionMachinesEditRequestSchema,
+  // Not a setting: the daemon attaches it to every update it forwards.
+  author: UpdateSessionSettingsFieldsSchema.shape.author,
+  ...otherSettingsAbsent,
+});
+
+export const UpdateSessionSettingsRequestParamsSchema = z.union([
+  UpdateSessionSettingsFieldsSchema,
+  UpdateMissionMachinesSettingsSchema,
+]);
 
 export const SessionSettingsSchema = z
   .object({
@@ -539,6 +727,12 @@ export const SessionSettingsSchema = z
     toolExecutionMode: ToolExecutionModeSchema.optional(),
     allowSubagentsInScripts: z.boolean().optional(),
     systemPrompt: SystemPromptConfigSchema.optional(),
+    /**
+     * Present only when the session may use Fusion: `true` while active,
+     * `false` while available but off. Absent (ineligible session or older
+     * daemon) means clients hide Fusion.
+     */
+    fusion: z.boolean().optional(),
     /** Read-only workflow state derived from the session's migration activation record. */
     migrationActive: z.boolean().optional(),
     /**
@@ -546,6 +740,20 @@ export const SessionSettingsSchema = z
      * absent while inactive and on older CLIs.
      */
     migrationDirectory: z.string().optional(),
+    /**
+     * The workstream's shared folder on the session's machine. The daemon sets
+     * it on an orchestrator's load result when the folder is a local
+     * directory; absent otherwise and from older daemons.
+     */
+    sharedFolderPath: z.string().optional(),
+    /**
+     * Whether the daemon's session cloud sync carries the session's contents
+     * off its machine, as the daemon resolves it from the session's tags and
+     * the user, organization, project and session settings. The daemon sets
+     * it on initialize and load results; absent from older daemons, which
+     * clients treat as not synced.
+     */
+    contentsCloudSync: z.boolean().optional().catch(undefined),
     /** True while a Droid Core overage switch waits to restore Standard models; absent on older CLIs. */
     hasPendingStandardRestore: z.boolean().optional().catch(undefined),
     /** Artifacts the session created through integrations (PRs, issues, pages). */
@@ -576,13 +784,18 @@ export const InitializeSessionResultSchema = z.object({
   sessionId: z.string(),
   hostId: HostIdSchema.optional(),
   session: SessionSchema,
+  /** Whether `session.messages` is a trailing window of a longer history. */
+  hasOlderMessages: z.boolean().optional(),
   mcpServers: McpServersSchema.optional(),
   settings: SessionSettingsSchema,
   gitRepo: GitRepoInfoSchema.optional(),
-  availableModels: filterInvalidArrayEntries(
-    AvailableModelConfigSchema
-  ).optional(),
+  availableModels: filterInvalidArrayEntries(ModelMetadataSchema).optional(),
   worktree: SessionWorktreeInfoSchema.optional().catch(undefined),
+  /**
+   * The runner refuses a resolve_queued_user_message whose author did not
+   * queue the message. Omitted by older runners, which ignore the author.
+   */
+  enforcesQueueOwnership: z.boolean().optional(),
 });
 
 export const WorkerStateInfoSchema = z.object({
@@ -618,7 +831,17 @@ export const SubagentInvocationSummarySchema = z.object({
 });
 
 export const LoadSessionResultSchema = z.object({
-  session: SessionSchema,
+  // A live session serves its messages from memory, with the in-flight reply's
+  // open blocks still flagged as streaming.
+  session: SessionSchema.extend({
+    messages: filterInvalidArrayEntries(
+      FactoryDroidMessageSchema.extend({
+        content: z.array(RuntimeContentBlockSchema),
+      })
+    ),
+  }),
+  /** The oracle's rows for every Script of the session still streaming or running, by Script tool use id. */
+  scriptOracles: z.record(ScriptOracleStateSchema).optional(),
   /** Exact durable outcome requested by agentTurnOutcomeTurnId, if requested. */
   agentTurnOutcome: AgentTurnOutcomeSchema.nullable()
     .optional()
@@ -665,14 +888,27 @@ export const LoadSessionResultSchema = z.object({
   // older runners, which also do not handle kill_background_process.
   backgroundProcesses:
     SessionBackgroundProcessesSnapshotSchema.optional().catch(undefined),
-  activity: z
-    .literal(DroidWorkingState.Authenticating)
-    .optional()
-    .catch(undefined),
+  activity: WorkingStateActivitySchema,
+  // The session's queue at load time, as queued_messages_changed reports it.
+  // Omitted by older runners, which never send that notification.
+  queuedMessagesSnapshot:
+    QueuedMessagesSnapshotSchema.optional().catch(undefined),
+  // As on the initialize_session result.
+  enforcesQueueOwnership: z.boolean().optional(),
+  // Every reaction on the session's messages at load time; message_reactions_changed
+  // reports later changes. Omitted by older runners and when there are none.
+  messageReactions: MessageReactionsSnapshotSchema.optional().catch(undefined),
+  // The session's doc requests at load time, as attention_requests_changed
+  // reports them. Omitted by older runners.
+  pendingAttentionRequests:
+    AttentionRequestsSnapshotSchema.optional().catch(undefined),
   queuedMessages: z
     .array(
       AddUserMessageRequestParamsSchema.extend({
         requestId: z.string(),
+        docCommentThread: tolerantPinnedOptional(
+          ReadDocCommentThreadRefSchema.optional()
+        ),
       })
     )
     .optional()
@@ -688,9 +924,7 @@ export const LoadSessionResultSchema = z.object({
     .optional(),
   callingSessionId: z.string().optional(),
   callingToolUseId: z.string().optional(),
-  availableModels: filterInvalidArrayEntries(
-    AvailableModelConfigSchema
-  ).optional(),
+  availableModels: filterInvalidArrayEntries(ModelMetadataSchema).optional(),
   // Token usage for the session (input, output, cache tokens)
   tokenUsage: TokenUsageSchema.optional(),
   // `tokenUsage` rolled up with every subagent session this session spawned.
@@ -710,6 +944,10 @@ export const LoadSessionResultSchema = z.object({
       outputTokens: TokenUsageSchema.shape.outputTokens.optional(),
     })
     .optional(),
+  // Share of the context window the latest call filled (0-1). Present
+  // whenever lastCallTokenUsage is known; meters fall back to it when the
+  // viewer may not see that call's token counts and they arrive as zeros.
+  contextUsageRatio: z.number().min(0).optional().catch(undefined),
   // Mission state (only for orchestrator sessions with active missions)
   mission: MissionStateSchema.optional().catch(undefined),
   // Session type for mission decomposition (orchestrator or worker)
@@ -717,6 +955,15 @@ export const LoadSessionResultSchema = z.object({
   // Persisted summaries for subagents this session spawned (Task tool).
   subagentInvocations: z
     .array(SubagentInvocationSummarySchema)
+    .optional()
+    .catch(undefined),
+  // The newest Task invocation running this session, when it is itself a Task
+  // child, so a client that attaches after the child's turn ended still
+  // settles its status. A status added later reads as absent rather than as
+  // some known status, and the reader then leaves the child's summary alone.
+  taskInvocation: SubagentInvocationSummarySchema.extend({
+    status: z.nativeEnum(TaskInvocationStatus).optional().catch(undefined),
+  })
     .optional()
     .catch(undefined),
 });
@@ -769,9 +1016,72 @@ export const LoadSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
   params: LoadSessionRequestParamsSchema,
 });
 
+/**
+ * Asks a worker to close its session so its host can unload it. A worker
+ * with nothing in flight closes the session as close_session does, refusing
+ * every other request it reads until it has answered.
+ *
+ * - The empty result: the worker agreed and is stopping. Its session is
+ *   closed, or its close failed and the worker stops without it; to its
+ *   caller it is gone either way.
+ * - CONFLICT: nothing changed, and the worker can be asked again. A worker
+ *   that a failed close_session left closing declines every unload; it is
+ *   sent close_session again, or closed.
+ * - METHOD_NOT_FOUND: the worker predates this request; nothing changed.
+ *
+ * Two things the worker holds are not work in flight, and are dropped with
+ * it: context a finished SessionStart hook left for the session's next
+ * prompt (the session's next load runs its SessionStart hooks again, with
+ * source `resume`), and an organization-settings refresh.
+ */
+export const UnloadSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.UNLOAD_SESSION),
+  params: z.object({}),
+});
+
 export const AddUserMessageRequestSchema = JsonRpcBaseRequestSchema.extend({
   method: z.literal(DroidServerMethod.ADD_USER_MESSAGE),
   params: AddUserMessageRequestParamsSchema,
+});
+
+/**
+ * Hands the worker one event an automation's sender composed, under the id
+ * its sender keeps across every resend. Only the daemon that hosts the
+ * worker sends it. The worker takes the text as an Automation prompt nobody
+ * typed into the session: it waits on the worker's queue apart from the
+ * person's queued messages, joins a running turn at its next steering point
+ * or opens its own, and no command, skill or `@path` in it is read.
+ *
+ * The empty result is the worker's acknowledgement that it holds the event,
+ * or already held or finished a turn under the id. It is not a receipt: the
+ * event's row in the transcript is. An error says the worker took nothing:
+ * the session is another or closing, the id is reserved, or the session
+ * already holds as many waiting events as it takes.
+ */
+export const AdmitSessionEventRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.ADMIT_SESSION_EVENT),
+  params: z.object({
+    sessionId: z.string().min(1),
+    messageId: z.string().min(1),
+    text: z.string().min(1),
+  }),
+});
+
+/**
+ * Takes back an event an `admit_session_event` handed over, while it still
+ * waits on the worker's queue. Only the daemon that hosts the worker sends
+ * it. `withdrawn` is true when this request removed the event, with nothing
+ * recorded under its id, and false when no event under the id waits: a turn
+ * already took it, or none was handed over.
+ */
+export const WithdrawSessionEventRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DroidServerMethod.WITHDRAW_SESSION_EVENT),
+    params: z.object({ messageId: z.string().min(1) }),
+  });
+
+export const WithdrawSessionEventResultSchema = z.object({
+  withdrawn: z.boolean(),
 });
 
 export const AppendMessagesRequestSchema = JsonRpcBaseRequestSchema.extend({
@@ -890,11 +1200,23 @@ export const ClearMcpAuthRequestSchema = JsonRpcBaseRequestSchema.extend({
   params: ClearMcpAuthRequestParamsSchema,
 });
 
+/** The RFC 9207 `iss` parameter as read from an authorization redirect. */
+export const AuthorizationResponseIssuerParameterSchema = z.object({
+  iss: z.string().optional(),
+});
+
 // Submit MCP auth code (for remote sessions)
 export const SubmitMcpAuthCodeRequestParamsSchema = z.object({
   serverName: McpServerNameSchema,
   code: z.string(),
   state: z.string(),
+  /**
+   * The RFC 9207 `iss` parameter of the authorization redirect. Present with
+   * no `iss` when the redirect had none; omitted when the sender did not read
+   * the redirect's parameters, so the receiver cannot tell whether `iss` was
+   * sent.
+   */
+  issuerParameter: AuthorizationResponseIssuerParameterSchema.optional(),
 });
 
 const SubmitMcpAuthCodeResultSchema = z.object({
@@ -918,6 +1240,12 @@ export const SubmitMcpAuthErrorRequestParamsSchema = z.object({
   error: z.string(),
   errorDescription: z.string().optional(),
   state: z.string(),
+  /**
+   * The RFC 9207 `iss` parameter of the error redirect, with the same
+   * meaning as on {@link SubmitMcpAuthCodeRequestParamsSchema}, so a
+   * mixed-up provider's error is never reported as this sign-in's result.
+   */
+  issuerParameter: AuthorizationResponseIssuerParameterSchema.optional(),
 });
 
 export const SubmitMcpAuthErrorRequestSchema = JsonRpcBaseRequestSchema.extend({
@@ -1032,7 +1360,7 @@ export const ExecToolInfoSchema = z.object({
 });
 
 export const ListToolsRequestParamsSchema =
-  UpdateSessionSettingsRequestParamsSchema.pick({
+  UpdateSessionSettingsFieldsSchema.pick({
     modelId: true,
     autonomyMode: true,
     interactionMode: true,
@@ -1052,6 +1380,17 @@ export const ListToolsRequestParamsSchema =
 export const ListToolsResultSchema = z.object({
   tools: filterInvalidArrayEntries(ExecToolInfoSchema),
 });
+
+export const ExecToolInfoWithSchemasSchema = ExecToolInfoSchema.extend({
+  schemas: ToolSchemasSchema,
+});
+
+export const ListToolsResultWithSchemasSchema = wireRole(
+  ListToolsResultSchema.extend({
+    tools: filterInvalidArrayEntries(ExecToolInfoWithSchemasSchema),
+  }),
+  'read'
+);
 
 export const ListToolsRequestSchema = JsonRpcBaseRequestSchema.extend({
   method: z.literal(DroidServerMethod.LIST_TOOLS),
@@ -1107,6 +1446,12 @@ const ListSkillsRequestParamsSchema = z.object({
    * callers that only list names and descriptions. Omitted means included.
    */
   includeContent: z.boolean().optional(),
+  /**
+   * Lists only the effective skill with this name, so a caller can load one
+   * skill's `content` and `resources` without the whole catalog. Older
+   * droids ignore it and list every skill.
+   */
+  skillName: z.string().optional(),
 });
 
 // Resource file in a skill folder (anything except SKILL.md)
@@ -1131,6 +1476,19 @@ const SkillDisabledBySchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+const SkillFrontmatterIssueSchema = z.object({
+  /**
+   * The rejected field and any list index, or `<root>` for the frontmatter
+   * as a whole.
+   */
+  path: z.string(),
+  // A code a newer droid adds still reads as a generic rejection.
+  code: z
+    .nativeEnum(SkillFrontmatterIssueCode)
+    .catch(SkillFrontmatterIssueCode.Invalid),
+  expected: z.string().optional(),
+});
+
 export const SkillInfoSchema = z.object({
   name: z.string(),
   description: z.string().optional(),
@@ -1146,6 +1504,13 @@ export const SkillInfoSchema = z.object({
     .optional()
     .catch(undefined),
   disabledBy: SkillDisabledBySchema.optional().catch(undefined),
+  /**
+   * Why the SKILL.md frontmatter was rejected, which keeps the skill from
+   * loading: field paths and codes only, never values. Older droids omit it.
+   */
+  frontmatterIssues: readableListSchema(SkillFrontmatterIssueSchema)
+    .optional()
+    .catch(undefined),
   /** `name@marketplace` of the plugin that shipped this skill, if any. */
   pluginId: z.string().optional(),
   /** Settings level whose plugin enablement loaded this skill. */
@@ -1235,6 +1600,57 @@ const ContextBreakdownDroidEntrySchema = z.object({
   tokens: z.number(),
 });
 
+const ContextMapItemSchema = z.object({
+  label: z.string(),
+  tokens: z.number(),
+  /** 1-based user turn the item arrived in; absent for session-wide parts. */
+  turn: z.number().optional(),
+  compaction: z
+    .nativeEnum(ContextMapItemCompaction)
+    .optional()
+    .catch(undefined),
+});
+
+/** One tile of the `/context` map; its tokens are the sum of its items. */
+export const ContextMapBlockSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.nativeEnum(ContextMapBlockKind),
+  items: z.array(ContextMapItemSchema),
+});
+
+/**
+ * Every part of the context window as blocks of items, stable parts first:
+ * the window the next request sends. What arrived with or after the latest
+ * compaction is tagged `Added`.
+ */
+const ContextMapSchema = z.object({
+  blocks: filterInvalidArrayEntries(ContextMapBlockSchema),
+  /** The latest compaction; absent when the session has not compacted. */
+  compaction: z
+    .object({
+      /** When the latest compaction ran, in epoch milliseconds. */
+      createdAt: z.number(),
+      /** History messages it folded away, not tokens or map items. */
+      removedCount: z.number(),
+      /**
+       * The window as the compaction found it, read from the transcript:
+       * the conversation the replaced request carried, with what the
+       * compaction folded tagged `Summarized`. The transcript records no
+       * system prompt or tool schema, so it holds none.
+       */
+      before: filterInvalidArrayEntries(ContextMapBlockSchema),
+      /**
+       * The conversation the request the compaction produced carried, in
+       * tokens: the before blocks' untagged items plus what the compaction
+       * put in. With the before blocks it bounds what the compaction did,
+       * whatever arrived since.
+       */
+      producedTokens: z.number(),
+    })
+    .optional(),
+});
+
 const GetContextBreakdownRequestParamsSchema = z.object({});
 
 export const GetContextBreakdownResultSchema = z.object({
@@ -1242,12 +1658,16 @@ export const GetContextBreakdownResultSchema = z.object({
   modelDisplayName: z.string(),
   contextBudget: z.number(),
   lastCallCompactionTokens: z.number().optional(),
+  // Share of contextBudget the latest call filled (0-1); stands in for
+  // lastCallCompactionTokens when the viewer may not see that call's counts.
+  contextUsageRatio: z.number().min(0).optional().catch(undefined),
   usedTokens: z.number(),
   freeTokens: z.number(),
   categories: filterInvalidArrayEntries(ContextBreakdownCategorySchema),
   skills: filterInvalidArrayEntries(ContextBreakdownSkillEntrySchema),
   mcpServers: filterInvalidArrayEntries(ContextBreakdownMcpServerEntrySchema),
   droids: filterInvalidArrayEntries(ContextBreakdownDroidEntrySchema),
+  map: ContextMapSchema.optional(),
 });
 
 export const GetContextBreakdownRequestSchema = JsonRpcBaseRequestSchema.extend(
@@ -1274,6 +1694,64 @@ export const KillBackgroundProcessRequestSchema =
     method: z.literal(DroidServerMethod.KILL_BACKGROUND_PROCESS),
     params: KillBackgroundProcessRequestParamsSchema,
   });
+
+const ClearAttentionRequestRequestParamsSchema = z.object({
+  requestId: z.string().min(1),
+});
+
+/** Empty: a request the session no longer holds is already cleared. */
+export const ClearAttentionRequestResultSchema = z.object({});
+
+export const ClearAttentionRequestRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DroidServerMethod.CLEAR_ATTENTION_REQUEST),
+    params: ClearAttentionRequestRequestParamsSchema,
+  });
+
+/** What a client sends the daemon to add or take back one of its reactions. */
+export const ClientMessageReactionParamsSchema = z.object({
+  messageId: z.string().min(1),
+  emoji: MessageReactionEmojiSchema,
+});
+
+/**
+ * The daemon sets `author` from the connection's verified identity; the
+ * session records the reaction as that person's.
+ */
+const MessageReactionRequestParamsSchema =
+  ClientMessageReactionParamsSchema.extend({ author: MessageAuthorSchema });
+
+/**
+ * Adding a reaction the person already has, or taking back one they do not,
+ * succeeds and changes nothing.
+ */
+export const MessageReactionResultSchema = z.object({});
+
+export const AddMessageReactionRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.ADD_MESSAGE_REACTION),
+  params: MessageReactionRequestParamsSchema,
+});
+
+export const RemoveMessageReactionRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DroidServerMethod.REMOVE_MESSAGE_REACTION),
+    params: MessageReactionRequestParamsSchema,
+  });
+
+const GetBackgroundWorkRequestParamsSchema = z.object({
+  sessionId: z.string(),
+});
+
+const GetBackgroundWorkResultSchema = z.object({
+  // What a load result's `backgroundWork` reports, counted when asked.
+  // Absent when the runner could not count.
+  backgroundWork: z.number().int().nonnegative().optional(),
+});
+
+export const GetBackgroundWorkRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.GET_BACKGROUND_WORK),
+  params: GetBackgroundWorkRequestParamsSchema,
+});
 
 // Submit bug report request (creates and uploads bug report with session data)
 const SubmitBugReportRequestParamsSchema = z.object({
@@ -1372,6 +1850,60 @@ export const CompactSessionResponseSchema = z.union([
   JsonRpcBaseResponseFailureSchema,
 ]);
 
+// Shared-copy summary schemas
+
+/**
+ * Summarizes the session the way `/handoff` does, without writing anything.
+ * Refused with `CONFLICT` while a turn is running.
+ */
+const GetHandoffSummaryRequestParamsSchema = z.object({});
+
+export const GetHandoffSummaryResultSchema = z.object({
+  /**
+   * The `compaction_state` event `/handoff` would have written, without the
+   * fields that describe this machine.
+   */
+  compactionState: z
+    .object({ type: z.literal('compaction_state'), summaryText: z.string() })
+    .passthrough(),
+});
+
+export const GetHandoffSummaryRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.GET_HANDOFF_SUMMARY),
+  params: GetHandoffSummaryRequestParamsSchema,
+});
+
+export const GetHandoffSummaryResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: GetHandoffSummaryResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+/** Writes the short summary people joining a shared copy read first. */
+const SummarizeForMembersRequestParamsSchema = z.object({
+  /** The handoff summary, the only thing the people summary is written from. */
+  handoffSummary: z.string().min(1),
+});
+
+export const SummarizeForMembersResultSchema = z.object({
+  text: z.string().min(1),
+});
+
+export const SummarizeForMembersRequestSchema = JsonRpcBaseRequestSchema.extend(
+  {
+    method: z.literal(DroidServerMethod.SUMMARIZE_FOR_MEMBERS),
+    params: SummarizeForMembersRequestParamsSchema,
+  }
+);
+
+export const SummarizeForMembersResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: SummarizeForMembersResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
 export const ForkSessionResultSchema = z.object({
   newSessionId: z.string(),
 });
@@ -1466,10 +1998,19 @@ export const ClientRequestSchema = z.discriminatedUnion('method', [
   GetRewindInfoRequestSchema,
   ExecuteRewindRequestSchema,
   CompactSessionRequestSchema,
+  GetHandoffSummaryRequestSchema,
+  SummarizeForMembersRequestSchema,
   ForkSessionRequestSchema,
   RenameSessionRequestSchema,
   WarmupCacheRequestSchema,
   KillBackgroundProcessRequestSchema,
+  GetBackgroundWorkRequestSchema,
+  UnloadSessionRequestSchema,
+  AdmitSessionEventRequestSchema,
+  WithdrawSessionEventRequestSchema,
+  AddMessageReactionRequestSchema,
+  RemoveMessageReactionRequestSchema,
+  ClearAttentionRequestRequestSchema,
 ]);
 
 export const InitializeSessionResponseSchema = z.union([
@@ -1482,6 +2023,27 @@ export const InitializeSessionResponseSchema = z.union([
 export const LoadSessionResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
     result: LoadSessionResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const UnloadSessionResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: z.object({}),
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const AdmitSessionEventResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: z.object({}),
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const WithdrawSessionEventResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: WithdrawSessionEventResultSchema,
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);
@@ -1675,6 +2237,27 @@ export const KillBackgroundProcessResponseSchema = z.union([
   JsonRpcBaseResponseFailureSchema,
 ]);
 
+export const ClearAttentionRequestResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: ClearAttentionRequestResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const MessageReactionResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: MessageReactionResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const GetBackgroundWorkResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: GetBackgroundWorkResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
 export const SubmitBugReportResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
     result: SubmitBugReportResultSchema,
@@ -1717,4 +2300,6 @@ export {
   GetRewindInfoRequestParamsSchema,
   ExecuteRewindRequestParamsSchema,
   CompactSessionRequestParamsSchema,
+  GetHandoffSummaryRequestParamsSchema,
+  SummarizeForMembersRequestParamsSchema,
 };

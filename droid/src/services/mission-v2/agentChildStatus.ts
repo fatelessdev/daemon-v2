@@ -4,13 +4,13 @@ import {
   DaemonWorkingStateAction,
   MissionAgentChildStatusAction,
 } from '@/services/mission-v2/enums';
-import type { BackgroundChildActivity } from '@/services/task-invocations/types';
+import type { ChildLifecycle } from '@/services/task-invocations/types';
 
 import type { MissionAgentAttention } from '@factory/common/session';
 
 interface ChildActivityTransition {
   sessionId: string;
-  activity: BackgroundChildActivity;
+  activity: ChildLifecycle;
   now: number;
 }
 

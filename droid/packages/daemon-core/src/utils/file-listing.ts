@@ -52,7 +52,17 @@ interface FileListingOptions {
   maxBytes?: number;
 }
 
-const inFlightListings = new Map<string, Promise<FileListingResult>>();
+interface InFlightListing {
+  cwd: string;
+  /** Epoch ms when the scan started: what it lists is at least that current. */
+  scanStartedAt: number;
+  result: Promise<FileListingResult>;
+  detached: boolean;
+  /** A later caller needed a newer scan and replaced this one in the registry. */
+  displaced: boolean;
+}
+
+const inFlightListings = new Map<string, InFlightListing>();
 
 function getListingCacheKey(cwd: string, options: FileListingOptions): string {
   return JSON.stringify([
@@ -219,23 +229,85 @@ async function listFilesUncoalesced(
 /**
  * Lists files with truncation metadata. Identical concurrent scans share one
  * ripgrep process, which avoids duplicate CPU and I/O when multiple renderer
- * observers request the same workspace at once.
+ * observers request the same workspace at once. `detached` reports that
+ * {@link detachInFlightListings} dropped the scan while it ran, so its result
+ * may predate a file change.
+ *
+ * A listing is current as of a moment when its scan started strictly after
+ * that moment: a scan started in the same millisecond may have passed a
+ * directory before a change in that millisecond landed there. A caller
+ * that needs the tree as of `scannedSince` (epoch ms) therefore joins only
+ * a scan started after it, starting one otherwise. The scan it replaces
+ * still answers the callers already waiting on it, whose own bound it met,
+ * but is flagged `displaced` so that no cache keeps it over the newer scan.
+ * Every cache of these listings reads `scanStartedAt` against the same
+ * bound.
  */
+export async function listFilesWithChangeTracking(
+  cwd: string,
+  options: FileListingOptions & { scannedSince?: number }
+): Promise<{
+  result: FileListingResult;
+  detached: boolean;
+  displaced: boolean;
+  scanStartedAt: number;
+}> {
+  const { scannedSince, ...listingOptions } = options;
+  const cacheKey = getListingCacheKey(cwd, listingOptions);
+  let entry = inFlightListings.get(cacheKey);
+  if (
+    !entry ||
+    (scannedSince !== undefined && entry.scanStartedAt <= scannedSince)
+  ) {
+    if (entry) entry.displaced = true;
+    const created: InFlightListing = {
+      cwd,
+      scanStartedAt: Date.now(),
+      result: listFilesUncoalesced(cwd, listingOptions),
+      detached: false,
+      displaced: false,
+    };
+    // A detached entry may already have been replaced by a fresh scan.
+    const release = () => {
+      if (inFlightListings.get(cacheKey) === created) {
+        inFlightListings.delete(cacheKey);
+      }
+    };
+    void created.result.then(release, release);
+    inFlightListings.set(cacheKey, created);
+    entry = created;
+  }
+  const result = await entry.result;
+  return {
+    result,
+    detached: entry.detached,
+    displaced: entry.displaced,
+    scanStartedAt: entry.scanStartedAt,
+  };
+}
+
+/**
+ * Detach in-flight scans whose cwd a file change may have made stale: later
+ * calls start a fresh scan instead of joining one, while callers already
+ * waiting still get the old result, flagged `detached`.
+ */
+export function detachInFlightListings(
+  isAffected: (cwd: string) => boolean
+): void {
+  for (const [key, entry] of inFlightListings) {
+    if (isAffected(entry.cwd)) {
+      entry.detached = true;
+      inFlightListings.delete(key);
+    }
+  }
+}
+
+/** Lists files with truncation metadata, sharing identical concurrent scans. */
 export async function listFilesWithMetadata(
   cwd: string,
   options: FileListingOptions
 ): Promise<FileListingResult> {
-  const cacheKey = getListingCacheKey(cwd, options);
-  const existing = inFlightListings.get(cacheKey);
-  if (existing) return existing;
-
-  const listing = listFilesUncoalesced(cwd, options);
-  inFlightListings.set(cacheKey, listing);
-  try {
-    return await listing;
-  } finally {
-    inFlightListings.delete(cacheKey);
-  }
+  return (await listFilesWithChangeTracking(cwd, options)).result;
 }
 
 /**

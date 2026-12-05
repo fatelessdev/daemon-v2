@@ -1,30 +1,40 @@
 import { Box, Text } from 'ink';
-import { useMemo } from 'react';
+import { createContext, useContext, useMemo } from 'react';
 
-import { MissionV2SessionKind } from '@factory/common/session';
+import { isFailedHookResult } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { DroidInteractionMode } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  parseAskUserAnswerMessageId,
+  parseQueuedAskUserRecords,
+  QueuedAskUserResolution,
+} from '@factory/droid-sdk-core/protocol/tools';
 import { Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
-import { hasJsonRenderTags } from '@factory/utils/jsonRender';
 
-import {
-  BashResultDisplay,
-  isBashResult,
-} from '@/components/BashResultDisplay';
+import { QueuedAskUserRecordMessage } from '@/components/askUser/QueuedAskUserRecordMessage';
+import { BashResultDisplay } from '@/components/BashResultDisplay';
 import {
   getAbortNoticeDisplayText,
-  isAbortNoticeText,
+  isAbortNoticeMessage,
 } from '@/components/chat/abortNotice';
-import { SkillTokenText } from '@/components/chat/skillTokenHighlight';
+import { AssistantMessageBody } from '@/components/chat/AssistantMessageBody';
+import {
+  ASSISTANT_MESSAGE_MARKER,
+  USER_BUBBLE_INSET,
+} from '@/components/chat/constants';
+import { PromptTokenText } from '@/components/chat/promptTokenHighlight';
 import { COLORS } from '@/components/chat/themedColors';
+import { HorizontalLine } from '@/components/common/HorizontalLine';
 import { HookDisplay } from '@/components/HookDisplay';
 import {
+  drawsHookMessage,
   getVisibleHookIndicesForChatView,
   shouldHideHookMessageFromChatView,
   shouldHideHookMessageFromUserViews,
 } from '@/components/hookDisplayUtils';
-import { JsonRenderContent } from '@/components/JsonRenderContent';
+import { InlineImages } from '@/components/InlineImages';
 import { MarkdownText } from '@/components/MarkdownText';
+import { OverflowHintText } from '@/components/OverflowHintText';
 import { ParallelHooksDisplay } from '@/components/ParallelHooksDisplay';
 import { measureMarkdownRows } from '@/components/renderMarkdown';
 import {
@@ -32,8 +42,9 @@ import {
   TerminalSetupNudgeRow,
 } from '@/components/TerminalSetupNudgeRow';
 import { ThinkingDisplay } from '@/components/ThinkingDisplay';
+import { withoutAgentProfileConnectLinks } from '@/components/tools/implementations/ConnectAppTool';
 import { getDetailedViewWindow } from '@/components/tools/implementations/DefaultTool';
-import { sanitizeMissionLabel } from '@/components/tools/implementations/MissionAgentTools';
+import { getMissionMessageHeading } from '@/components/tools/implementations/MissionAgentTools';
 import {
   HookEventName,
   HookExecutionStatus,
@@ -46,9 +57,26 @@ import { getI18n } from '@/i18n';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { getThemeEngine } from '@/theme/ThemeEngine';
-import { SPEC_APPROVAL_NOTIFICATION_ID_SUFFIX } from '@/utils/constants';
+import { isBashResult } from '@/utils/bash-formatting';
+import {
+  SPEC_APPROVAL_NOTIFICATION_ID_SUFFIX,
+  TOOL_RESULT_INDENT,
+} from '@/utils/constants';
+import { isScriptOutputImagesMessage } from '@/utils/deriveCliMessages';
+import { displayWidth } from '@/utils/displayWidth';
 import { parseMarkdown } from '@/utils/markdown/parser';
-import { getThemedMarkdownConfig } from '@/utils/markdown/themedConfig';
+import {
+  getCurrentDocsRoot,
+  getThemedMarkdownConfig,
+} from '@/utils/markdown/themedConfig';
+import { assistantMarkdownText } from '@/utils/mentionedImages';
+import {
+  getCompactionNoticeLabel,
+  getHistoryCompactionNotice,
+  getHistoryMessageSourceId,
+  getUserMessageImagesMarker,
+} from '@/utils/messageUtils';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
 interface MessageItemProps {
   message: HistoryMessage;
@@ -56,6 +84,12 @@ interface MessageItemProps {
   showThinking?: boolean; // Default false
   isDetailedView?: boolean;
 }
+
+/**
+ * Whether rendered replies count toward the current session's onboarding
+ * observation. A surface drawing another session's chat provides false.
+ */
+export const ObserveOnboardingContext = createContext(true);
 
 function OnboardingResponseRendered({ messageId }: { messageId: string }) {
   useMountEffect(() => {
@@ -98,16 +132,17 @@ function MissionMessageBubble({
   isDetailedView,
 }: MissionMessageBubbleProps) {
   const activeThemeName = getThemeEngine().getActiveThemeName();
+  const docsRoot = getCurrentDocsRoot();
   // A peer's message has no length limit, and the preview clips rows only
   // after they are laid out, so both views keep to the Ctrl+O budget.
   const body = useMemo(() => getDetailedViewWindow(content), [content]);
   const bodyRows = useMemo(
     () =>
-      measureMarkdownRows(parseMarkdown(body.displayText).root.children, {
+      measureMarkdownRows(parseMarkdown(body.displayText), {
         ...getThemedMarkdownConfig(),
         maxWidth: contentWidth,
       }),
-    [activeThemeName, body, contentWidth]
+    [activeThemeName, docsRoot, body, contentWidth]
   );
   const hiddenRows = isDetailedView
     ? 0
@@ -144,14 +179,16 @@ function MissionMessageBubble({
             </MarkdownText>
           </Box>
         </Box>
-        {isDetailedView && body.truncationNotice !== undefined ? (
+        {/* With rows hidden, the hint below already says there is more. */}
+        {hiddenRows === 0 && body.truncationNotice !== undefined ? (
           <Text color={COLORS.text.muted}>{body.truncationNotice}</Text>
         ) : null}
         {hiddenRows > 0 ? (
           <Text color={COLORS.text.muted}>
-            {getI18n().t('common:toolDisplay.moreLines', {
-              count: hiddenRows,
-            })}
+            <OverflowHintText
+              hintKey="common:toolDisplay.moreLines"
+              count={hiddenRows}
+            />
           </Text>
         ) : null}
       </Box>
@@ -164,11 +201,31 @@ function getHookStatusForResult(
   fallbackStatus: HookExecutionStatus
 ): HookExecutionStatus {
   if (result) {
-    return result.exitCode === 0
-      ? HookExecutionStatus.Completed
-      : HookExecutionStatus.Error;
+    return isFailedHookResult(result)
+      ? HookExecutionStatus.Error
+      : HookExecutionStatus.Completed;
   }
   return fallbackStatus;
+}
+
+/** The rule a compaction notice draws, labeled as in the desktop transcript. */
+function CompactionNoticeRule({
+  compactedTokens,
+  contentWidth,
+}: {
+  compactedTokens: number | undefined;
+  contentWidth: number;
+}) {
+  const label = getCompactionNoticeLabel(compactedTokens);
+  const ruleWidth = Math.max(0, contentWidth - displayWidth(label) - 2);
+  const leftWidth = Math.floor(ruleWidth / 2);
+  return (
+    <Box flexDirection="row" width={contentWidth}>
+      <HorizontalLine width={leftWidth} />
+      <Text color={COLORS.text.muted}> {label} </Text>
+      <HorizontalLine width={ruleWidth - leftWidth} />
+    </Box>
+  );
 }
 
 export function MessageItem({
@@ -177,17 +234,11 @@ export function MessageItem({
   showThinking = false,
   isDetailedView = false,
 }: MessageItemProps) {
+  const observeOnboarding = useContext(ObserveOnboardingContext);
+
   // Handle hook execution messages
   if (message.messageType === MessageType.HookExecution) {
-    if (
-      !message.hookEventName ||
-      !message.hookCommands ||
-      !message.hookStatus
-    ) {
-      return null;
-    }
-
-    if (!getSettingsService().getShowHookOutput()) {
+    if (!drawsHookMessage(message, getSettingsService().getShowHookOutput())) {
       return null;
     }
 
@@ -275,18 +326,54 @@ export function MessageItem({
     );
   }
 
+  if (isScriptOutputImagesMessage(message)) {
+    // Indented like a tool result, under the rows of the Script's calls.
+    return (
+      <Box marginLeft={TOOL_RESULT_INDENT}>
+        <InlineImages
+          images={message.images}
+          maxCols={contentWidth - TOOL_RESULT_INDENT}
+        />
+      </Box>
+    );
+  }
+
+  const queuedAskUserCallId = parseAskUserAnswerMessageId(
+    getHistoryMessageSourceId(message)
+  );
+  if (
+    typeof message.content === 'string' &&
+    queuedAskUserCallId !== undefined
+  ) {
+    // Any other record in the message is an empty one that settles another
+    // call of the same set (withQueuedAskUserCallsSettled).
+    const record = parseQueuedAskUserRecords(message.content).find(
+      ({ toolCallId }) => toolCallId === queuedAskUserCallId
+    );
+    // A superseded set is recorded only by its receipt, which renders nothing.
+    return record &&
+      record.resolution !== QueuedAskUserResolution.Superseded ? (
+      <QueuedAskUserRecordMessage record={record} contentWidth={contentWidth} />
+    ) : null;
+  }
+
+  const compactionNotice = getHistoryCompactionNotice(message);
+  if (compactionNotice) {
+    return (
+      <CompactionNoticeRule
+        compactedTokens={compactionNotice.compactedTokens}
+        contentWidth={contentWidth}
+      />
+    );
+  }
+
   const isSystemError =
     message.role === MessageRole.System &&
     typeof message.content === 'string' &&
     (message.content.startsWith('Error:') ||
       message.content.startsWith('API Validation Error:'));
 
-  // A mission peer's message is never the CLI's own abort notice, even when
-  // its text is the same.
-  const isAbortNotice =
-    !message.sender &&
-    typeof message.content === 'string' &&
-    isAbortNoticeText(message.content);
+  const isAbortNotice = isAbortNoticeMessage(message);
 
   const isSystemWarning =
     message.role === MessageRole.System &&
@@ -300,31 +387,51 @@ export function MessageItem({
       ? COLORS.error
       : COLORS.text.primary;
 
+  // The planner claims image paths from this same text.
+  const markdownText = assistantMarkdownText(message);
   // Trim leading whitespace for assistant messages
   // Trim trailing whitespace for user messages (prevents double newlines in UI)
   const baseContent =
     message.role === MessageRole.Assistant &&
     typeof message.content === 'string'
-      ? message.content.trimStart()
+      ? isDetailedView
+        ? message.content.trimStart()
+        : withoutAgentProfileConnectLinks(message.content.trimStart())
       : message.role === MessageRole.User && typeof message.content === 'string'
         ? message.content.trimEnd()
         : message.content;
 
   // Image count indicator for user messages (compact format, prepended to content)
-  const imageCount = message.images?.length || 0;
   const imagePrefix =
-    message.role === MessageRole.User && imageCount > 0
-      ? `[${imageCount} ${imageCount === 1 ? 'image' : 'images'}] `
+    message.role === MessageRole.User
+      ? getUserMessageImagesMarker(message.images?.length ?? 0)
       : '';
   const displayContent =
     typeof baseContent === 'string'
       ? imagePrefix +
-        (message.sender ? baseContent : getAbortNoticeDisplayText(baseContent))
+        (isAbortNotice ? getAbortNoticeDisplayText(baseContent) : baseContent)
       : imagePrefix + baseContent;
   const isBashResultMessage =
     typeof displayContent === 'string' && isBashResult(displayContent);
 
   const isUser = message.role === MessageRole.User && !isAbortNotice;
+
+  if (message.messageType === MessageType.SessionRename) {
+    return (
+      <Box flexDirection="row" width="100%">
+        <Box marginRight={1.5}>
+          <Text color={COLORS.missionV2} bold>
+            ✎
+          </Text>
+        </Box>
+        <Box width={contentWidth}>
+          <Text wrap="wrap" color={COLORS.missionV2}>
+            {sanitizeTerminalDisplayText(message.content, { stripSgr: true })}
+          </Text>
+        </Box>
+      </Box>
+    );
+  }
 
   if (
     message.role === MessageRole.System &&
@@ -343,15 +450,9 @@ export function MessageItem({
   // Messages another mission session sent: the mission color and who sent it,
   // so they never read as something the user typed.
   if (isUser && message.sender && typeof displayContent === 'string') {
-    const heading =
-      message.sender.kind === MissionV2SessionKind.Agent
-        ? getI18n().t('common:missionTools.receivedFrom', {
-            name: sanitizeMissionLabel(message.sender.title),
-          })
-        : getI18n().t('common:missionTools.fromOrchestrator');
     return (
       <MissionMessageBubble
-        heading={heading}
+        heading={getMissionMessageHeading(message.sender)}
         content={displayContent}
         contentWidth={contentWidth}
         isDetailedView={isDetailedView}
@@ -376,6 +477,7 @@ export function MessageItem({
             <Text backgroundColor={accentColor}> </Text>
           </Box>
           <Box
+            flexDirection="column"
             paddingLeft={2}
             backgroundColor={COLORS.text.userBg}
             flexGrow={1}
@@ -386,11 +488,17 @@ export function MessageItem({
               backgroundColor={COLORS.text.userBg}
             >
               {typeof displayContent === 'string' ? (
-                <SkillTokenText text={displayContent} />
+                <PromptTokenText text={displayContent} />
               ) : (
                 displayContent
               )}{' '}
             </Text>
+            {message.images && (
+              <InlineImages
+                images={message.images}
+                maxCols={contentWidth - USER_BUBBLE_INSET}
+              />
+            )}
           </Box>
         </Box>
       </Box>
@@ -429,13 +537,14 @@ export function MessageItem({
 
   return (
     <Box flexDirection="column" width="100%">
-      {message.role === MessageRole.Assistant &&
+      {observeOnboarding &&
+      message.role === MessageRole.Assistant &&
       message.messageType === MessageType.Markdown &&
       typeof displayContent === 'string' &&
       displayContent.trim() ? (
         <OnboardingResponseRendered
           key={message.id}
-          messageId={message.sourceMessageId ?? message.id}
+          messageId={getHistoryMessageSourceId(message)}
         />
       ) : null}
       {/* Main message content */}
@@ -466,7 +575,7 @@ export function MessageItem({
                 : message.role === MessageRole.User
                   ? '>'
                   : message.role === MessageRole.Assistant
-                    ? '⛬'
+                    ? ASSISTANT_MESSAGE_MARKER
                     : message.role === MessageRole.Tool
                       ? '●'
                       : '●'}
@@ -481,27 +590,23 @@ export function MessageItem({
               isDetailedView={isDetailedView}
             />
           ) : message.messageType === MessageType.Markdown &&
-            message.role === MessageRole.Assistant &&
-            // A partially streamed <json-render> spec is not parseable yet;
-            // render as markdown until the block completes.
-            message.isStreaming !== true &&
-            typeof displayContent === 'string' &&
-            hasJsonRenderTags(displayContent) ? (
-            <JsonRenderContent
-              color={COLORS.markdown.heading}
-              maxWidth={contentWidth}
+            message.role === MessageRole.Assistant ? (
+            <AssistantMessageBody
+              // The only assistant Markdown rows with no Markdown text are
+              // completed <json-render> specs.
+              jsonRender={markdownText === undefined}
+              width={contentWidth}
+              claims={message.mentionClaims}
             >
               {displayContent}
-            </JsonRenderContent>
+            </AssistantMessageBody>
           ) : message.messageType === MessageType.Markdown ? (
             <MarkdownText
               maxWidth={contentWidth}
               color={
-                message.role === MessageRole.Assistant
-                  ? COLORS.markdown.heading
-                  : message.role === MessageRole.Tool
-                    ? COLORS.toolName
-                    : bodyCopyColor
+                message.role === MessageRole.Tool
+                  ? COLORS.toolName
+                  : bodyCopyColor
               }
             >
               {displayContent}
@@ -512,12 +617,19 @@ export function MessageItem({
                 <>
                   <Text color={COLORS.warning}>{systemWarningPrefix}</Text>
                   {highlightSlashCommands(
-                    displayContent.slice(systemWarningPrefix.length)
+                    sanitizeTerminalDisplayText(
+                      displayContent.slice(systemWarningPrefix.length),
+                      { stripSgr: true }
+                    )
                   )}
                 </>
               ) : message.role === MessageRole.System &&
                 typeof displayContent === 'string' ? (
-                highlightSlashCommands(displayContent)
+                highlightSlashCommands(
+                  sanitizeTerminalDisplayText(displayContent, {
+                    stripSgr: true,
+                  })
+                )
               ) : (
                 displayContent
               )}

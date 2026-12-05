@@ -1,4 +1,7 @@
-import { RequestError, type McpServer } from '@agentclientprotocol/sdk';
+import {
+  RequestError,
+  type McpServer,
+} from '@agentclientprotocol/sdk/unstable';
 
 import type { InitializeSessionParams } from '@factory/droid-sdk-core/protocol/droid';
 

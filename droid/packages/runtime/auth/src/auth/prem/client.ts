@@ -18,7 +18,9 @@ import {
   ResponseError403Forbidden,
   ResponseError502BadGateway,
 } from '@factory/logging/errors';
+import { assertCustomerRelayUrl } from '@factory/utils/computers';
 
+import { parseJsonResponse } from '../common/parse-response';
 import {
   assertPremNetworkEnabled,
   canonicalizePremOrigin,
@@ -31,8 +33,8 @@ import {
 } from './constants';
 import { PremAuthSnapshotSchema } from './schemas';
 import { PremCredentialStore } from './storage';
-import { parseJsonResponse } from '../common/parse-response';
 
+import type { CustomerPremUser } from '../common/types';
 import type { PremAuthSnapshot, PremCredentials } from './schemas';
 import type {
   PremAuthTargetConfig,
@@ -41,7 +43,6 @@ import type {
   PremRuntimeConfig,
   PremCredentialReadOptions,
 } from './types';
-import type { CustomerPremUser } from '../common/types';
 import type {
   PremAuthExchangeResponse,
   PremAuthRefreshResponse,
@@ -176,6 +177,17 @@ export async function fetchPremAuthConfig(
   validatePremIdpUrl(discovery.deviceAuthorizationEndpoint, captured);
   validatePremIdpUrl(discovery.tokenEndpoint, captured);
   return discovery;
+}
+
+/** Validate customer Relay destinations before reading credentials or opening a connection. */
+export async function assertCustomerPremRelayUrl(
+  relayUrl: string,
+  config: PremRuntimeConfig
+): Promise<void> {
+  const origin = getCustomerPremOrigin(config);
+  if (!origin) return;
+  assertPremNetworkEnabled({ origin, airgapEnabled: config.airgapEnabled });
+  assertCustomerRelayUrl(relayUrl, origin);
 }
 
 function sameIdentity(
@@ -368,6 +380,7 @@ export function getPremUser(
   return {
     authority: 'customer-prem',
     origin,
+    idpIssuer: identity.idpIssuer,
     userId: identity.userId,
     orgId: activeOrganizationId,
     organizationGrants: identity.organizationGrants,
@@ -443,10 +456,14 @@ export async function setPremActiveOrganization(
 /**
  * Clear locally, revoking remotely only with a current access token.
  * Retain a tombstone, keys, and deployment selection.
+ *
+ * `onCleared` runs once the awaited write of the cleared record has
+ * returned, while the session lock is still held.
  */
 export async function logoutPremCredentials(
   store: PremCredentialStore,
-  config: PremAuthTargetConfig
+  config: PremAuthTargetConfig,
+  onCleared?: () => undefined
 ): Promise<void> {
   const captured = captureConfig(store, config);
   return await store.withSessionLock(async (transaction) => {
@@ -466,5 +483,6 @@ export async function logoutPremCredentials(
     }
     // Even an empty store must invalidate candidates captured before logout.
     await transaction.save(null);
+    onCleared?.();
   });
 }

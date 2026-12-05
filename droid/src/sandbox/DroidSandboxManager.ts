@@ -10,15 +10,38 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'fs';
 import { mkdir } from 'fs/promises';
 import { isIP } from 'net';
-import { dirname, basename, join, resolve } from 'path';
+import {
+  dirname,
+  basename,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'path';
 
+import {
+  containsGlobChars,
+  DANGEROUS_FILES,
+  generateProxyEnvVars,
+  getDangerousDirectories,
+  getDefaultWritePaths,
+  normalizePathForSandbox,
+  removeTrailingGlobSuffix,
+} from '@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js';
+import { whichSync } from '@anthropic-ai/sandbox-runtime/dist/utils/which.js';
+
+import { FACTORY_PREM_BASE_URLS } from '@factory/common/shared/constants';
 import {
   SandboxOperationType,
   SandboxViolationReason,
   SandboxViolationType,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { SandboxMode } from '@factory/droid-sdk-core/protocol/settings';
+import { logWarn } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 import {
+  API_KEY_IDENTITY_SEED_DIRNAME,
   AUTH_DEPLOYMENT_SELECTION_FILENAME,
   getCustomerPremOrigin,
 } from '@factory/runtime/auth';
@@ -34,10 +57,12 @@ import {
 import { COMPUTER_IDENTITY_DIRNAME } from '@factory/runtime/host/constants';
 import {
   ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
-  SETTINGS_LOCAL_FILE_NAME,
   USER_SETTINGS_FILE_NAMES,
 } from '@factory/runtime/settings/constants';
+import { findGitRoot } from '@factory/runtime/shell';
+import { isPathEqualOrDescendant } from '@factory/runtime/shell/path-comparison';
 import { getFactoryDirName } from '@factory/utils/environment';
+import { formatShellCommand } from '@factory/utils/git';
 import { domainMatchesPattern } from '@factory/utils/settings';
 
 import { getRuntimeAuthConfig } from '@/environment';
@@ -47,20 +72,50 @@ import {
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
 import { SANDBOX_RUNTIME_FACTORY_DIR_NAME } from '@/sandbox/constants';
+import {
+  buildGitSafeDirectoryEnv,
+  buildMxcFilesystemPolicy,
+  buildMxcNetwork,
+  buildMxcProcessEnv,
+  buildMxcRequest,
+  collectMandatoryWriteProtections,
+  getMxcRequestDirectory,
+  getWxcExecPath,
+  listDriveRoots,
+  parseEnvAssignments,
+  probeMxc,
+  removeMxcRequestFile,
+  removeStaleMxcRequestFiles,
+  startMxcProxyMux,
+  writeMxcRequestFile,
+} from '@/sandbox/mxcSandbox';
 import type {
+  DenyWriteFloorEntry,
+  MxcProxyMux,
+  MxcRequest,
+  SandboxLaunch,
+  SandboxLaunchRequest,
   SandboxConfig,
   SandboxViolation,
   PlatformSupportResult,
   DependencyCheckResult,
 } from '@/sandbox/types';
 import { EXIT_SPOOL_DIR_NAME } from '@/services/exitCourier/constants';
+import {
+  ensureSessionEnvRoots,
+  getSessionEnvStageSide,
+  sourcesSessionEnv,
+} from '@/services/sessionEnv';
+import type { SessionEnvRoots } from '@/services/types';
 import { ensureApplySeccompBinary } from '@/utils/applySeccompEmbedded';
 import { getRipgrepPath } from '@/utils/grep-utils';
+import { quoteWindowsArg, quoteWindowsCommandLine } from '@/utils/windowsShell';
 
 import type {
   SandboxManager as SandboxManagerType,
   SandboxRuntimeConfig,
 } from '@anthropic-ai/sandbox-runtime';
+import type * as SrtSandboxUtils from '@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js';
 import type { SandboxSettings } from '@factory/common/settings';
 
 // =============================================================================
@@ -89,6 +144,7 @@ const DEFAULT_FACTORY_DOMAINS = [
   'downloads.factory.ai',
   'test.api.factory.ai',
   'test.factory.ai',
+  ...FACTORY_PREM_BASE_URLS.map((url) => new URL(url).hostname),
   // WorkOS auth provider: required for account-based login and token refresh
   // when FACTORY_API_KEY is not set. Without these, a sandboxed CLI relying on
   // a WorkOS session cannot authenticate.
@@ -96,19 +152,38 @@ const DEFAULT_FACTORY_DOMAINS = [
   'auth.workos.com',
 ];
 const MAX_VIOLATIONS = 500;
+/**
+ * The socat listeners SRT's Linux wrapper starts inside the command's network
+ * namespace, bridged to the host proxies over the bound sockets. The wrapper
+ * calls its env producer with these, not with the host ports.
+ */
+const LINUX_BRIDGE_HTTP_PORT = 3128;
+const LINUX_BRIDGE_SOCKS_PORT = 1080;
+
+/**
+ * Resolve a path to the spelling the volume stores. The JavaScript
+ * `realpathSync` follows links but keeps every other component as typed, so
+ * on case-insensitive macOS volumes and on NTFS, where 8.3 short names and
+ * `\\?\` prefixes also name the same file, one file has several spellings
+ * and a check against the configured one misses the others. Linux volumes are
+ * case-sensitive and have no short names. Read per call so the platform
+ * decides at the time of the check.
+ */
+function realpathOnDisk(path: string): string {
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? realpathSync.native(path)
+    : realpathSync(path);
+}
 
 /**
  * Check if a path is under (a child of, or equal to) a given directory.
  */
 function isPathUnder(filePath: string, dirPath: string): boolean {
-  // Normalize: ensure dirPath ends without trailing slash for comparison
-  const normalizedDir = dirPath.endsWith('/') ? dirPath.slice(0, -1) : dirPath;
-
-  // Exact match
-  if (filePath === normalizedDir) return true;
-
-  // Child path: filePath starts with dirPath + /
-  return filePath.startsWith(`${normalizedDir}/`);
+  const child = relative(dirPath, filePath);
+  return (
+    child === '' ||
+    (!isAbsolute(child) && child !== '..' && !child.startsWith(`..${sep}`))
+  );
 }
 
 /** Selects the SEA-bundled helper, never executable code from the workspace. */
@@ -118,6 +193,23 @@ export function getSecureSeccompConfig(): { applyPath: string } | undefined {
   }
 
   return { applyPath: ensureApplySeccompBinary() };
+}
+
+/**
+ * SRT checks bwrap and socat against this process's PATH but, unless given
+ * paths, runs them by bare name inside the wrapped command, where a child
+ * env without PATH (the Script worker's) falls back to bash's default PATH.
+ * Pinning SRT's own resolution makes the check and every spawn agree.
+ */
+function getLinuxSandboxBinaries(): Pick<
+  SandboxRuntimeConfig,
+  'bwrapPath' | 'socatPath'
+> {
+  if (process.platform !== 'linux') return {};
+  return {
+    bwrapPath: whichSync('bwrap') ?? undefined,
+    socatPath: whichSync('socat') ?? undefined,
+  };
 }
 
 // =============================================================================
@@ -234,6 +326,8 @@ const CREDENTIAL_FACTORY_FILES = [
   'auth.v2.file',
   'auth.v2.key',
   'auth.v2.keyring',
+  // Encrypted credential update the credential file could not take.
+  'auth.v2.pending',
   'auth.encrypted',
   // Long-term Noise NK responder key. The whole directory is denied so the
   // atomic-write staging file is covered along with the final file.
@@ -252,14 +346,19 @@ const CREDENTIAL_FACTORY_FILES = [
  * written by a sandboxed process. These files are not secrets (reads are
  * allowed), but tampering with them yields code execution, persistence, or TLS
  * interception. The settings files the CLI itself writes are committed for a
- * sealed whole-process child by its supervisor, which holds settings.json to
- * the sandbox policy the next seal reads. The exit spool is here too: its
- * courier attaches credentials and signals processes on a spool's word.
+ * sealed whole-process child by its supervisor, which holds the settings
+ * files to the sandbox policy the next seal reads. The exit spool is here
+ * too: its courier attaches credentials and signals processes on a spool's
+ * word.
  */
 const TRUSTED_CONFIG_FACTORY_FILES = [
   AUTH_DEPLOYMENT_SELECTION_FILENAME,
+  // Routes a restarted daemon's first turn before its whoami lands; a key
+  // hash plus whoami facts, so readable, but authoring it steers routing.
+  // The whole directory is denied so the atomic-write staging file is
+  // covered along with the final file.
+  API_KEY_IDENTITY_SEED_DIRNAME,
   ...USER_SETTINGS_FILE_NAMES,
-  SETTINGS_LOCAL_FILE_NAME,
   'org-managed-settings.json',
   'host.json',
   'computer.json',
@@ -271,6 +370,37 @@ const TRUSTED_CONFIG_FACTORY_FILES = [
   EXIT_SPOOL_DIR_NAME,
 ] as const;
 
+/**
+ * Names SRT keeps read-only in writable folders, since what is written there
+ * runs outside the sandbox later: shell startup and git files, and editor and
+ * agent config folders. `.git/hooks` and `.git/config` are protected too.
+ */
+const MANDATORY_WRITE_PROTECTED_NAMES = [
+  ...DANGEROUS_FILES,
+  ...getDangerousDirectories(),
+];
+const MANDATORY_WRITE_PROTECTED_RUNS = [
+  ...getDangerousDirectories(),
+  '.git/hooks',
+].map((name) => name.split('/'));
+const MANDATORY_WRITE_PROTECTED_FILES = new Set<string>(DANGEROUS_FILES);
+
+/**
+ * Whether `resolvedPath` is one of SRT's protected paths at any depth, as
+ * SRT matches them on macOS. Compared in lowercase, as SRT does.
+ */
+function isMandatoryWriteProtected(resolvedPath: string): boolean {
+  const segments = resolvedPath.toLowerCase().split(/[\\/]+/);
+  const last = segments.length - 1;
+  if (MANDATORY_WRITE_PROTECTED_FILES.has(segments[last]!)) return true;
+  if (segments[last - 1] === '.git' && segments[last] === 'config') return true;
+  return MANDATORY_WRITE_PROTECTED_RUNS.some((run) =>
+    segments.some((_, start) =>
+      run.every((name, offset) => segments[start + offset] === name)
+    )
+  );
+}
+
 const ORG_MANAGED_SETTINGS_LOCAL_PATH_ENV =
   'FACTORY_ORG_MANAGED_SETTINGS_LOCAL_PATH';
 
@@ -279,6 +409,33 @@ const ORG_MANAGED_SETTINGS_LOCAL_PATH_ENV =
  * There is no equivalent SRT config field.
  */
 const SRT_TMPDIR_ENV = 'CLAUDE_CODE_TMPDIR';
+
+interface MxcBackend {
+  wxcExecPath: string;
+  /** The one proxy port MXC commands can reach; absent without an SRT HTTP proxy. */
+  proxyMux?: MxcProxyMux;
+  /** SRT's Windows config; its group name is only used by srt-win. */
+  srtWindowsConfig: NonNullable<SandboxRuntimeConfig['windows']>;
+  /** SRT's proxy variables, shared with macOS and Linux. */
+  srtUtils: typeof SrtSandboxUtils;
+}
+
+/** The OS layer that confines launched processes. */
+interface SandboxBackend {
+  srt: typeof SandboxManagerType;
+  /** Windows only: SRT runs just the network proxies; MXC runs each command. */
+  mxc?: MxcBackend;
+}
+
+/** The filesystem rules every OS backend enforces, before its own encoding. */
+interface OsFilesystemPolicy {
+  allowWrite: string[];
+  denyWrite: string[];
+  /** Non-overridable: allowRead never re-opens these. */
+  credentialDenyRead: string[];
+  /** allowRead is an application-level exception only, never sent to the OS. */
+  denyRead: string[];
+}
 
 /** Bound on manual symlink-target resolution to avoid symlink loops. */
 const MAX_SYMLINK_RESOLUTION_DEPTH = 40;
@@ -293,18 +450,38 @@ export function getOperationalFactoryPaths(): string[] {
   );
 }
 
+function getFactoryDirEntries(
+  segmentLists: readonly (readonly string[])[]
+): DenyWriteFloorEntry[] {
+  const factoryDir = join(getFactoryHome(), getFactoryDirName());
+  return segmentLists.map((segments) => ({
+    label: segments.join('/'),
+    path: join(factoryDir, ...segments),
+  }));
+}
+
+function getCredentialFactoryEntries(): DenyWriteFloorEntry[] {
+  return [
+    ...getFactoryDirEntries(CREDENTIAL_FACTORY_FILES.map((name) => [name])),
+    // Windows sandbox requests, which hold other launches' environments.
+    // Only the Windows backend writes them.
+    ...(process.platform === 'win32'
+      ? [{ label: 'windows-sandbox-requests', path: getMxcRequestDirectory() }]
+      : []),
+  ];
+}
+
 /**
  * Absolute credential paths within the Factory home that are always deny-read
  * (and non-writable) for a sandboxed process.
  */
 export function getCredentialFactoryPaths(): string[] {
-  const factoryDir = join(getFactoryHome(), getFactoryDirName());
-  return CREDENTIAL_FACTORY_FILES.map((name) => join(factoryDir, name));
+  return getCredentialFactoryEntries().map((entry) => entry.path);
 }
 
 /**
- * Absolute trusted/executable config paths within the Factory home that are
- * always deny-write for a sandboxed process (the non-overridable write floor).
+ * Trusted/executable config paths within the Factory home that are always
+ * deny-write for a sandboxed process (the non-overridable write floor).
  * Includes the org managed-settings snapshot: the whole-process seal reads it
  * pre-auth as the org sandbox policy, so a confined command that could
  * rewrite it would choose the next launch's policy. Sealed children persist
@@ -312,14 +489,11 @@ export function getCredentialFactoryPaths(): string[] {
  * operational (always-writable) root: there the OS layer can only pin the
  * file's inode, and a host-side rewrite detaches the pin.
  */
-export function getTrustedConfigFactoryPaths(): string[] {
-  const factoryDir = join(getFactoryHome(), getFactoryDirName());
-  return [
-    ...TRUSTED_CONFIG_FACTORY_FILES.map((name) => join(factoryDir, name)),
-    ...ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS.map((segments) =>
-      join(factoryDir, ...segments)
-    ),
-  ];
+function getTrustedConfigFactoryEntries(): DenyWriteFloorEntry[] {
+  return getFactoryDirEntries([
+    ...TRUSTED_CONFIG_FACTORY_FILES.map((name) => [name]),
+    ...ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
+  ]);
 }
 
 /**
@@ -329,21 +503,32 @@ export function getTrustedConfigFactoryPaths(): string[] {
  * sandboxed process (non-overridable).
  */
 function getExternalManagedSettingsPath(): string | null {
-  return process.env[ORG_MANAGED_SETTINGS_LOCAL_PATH_ENV]?.trim() || null;
+  return process.env[ORG_MANAGED_SETTINGS_LOCAL_PATH_ENV] || null;
 }
 
 /**
  * The complete non-overridable deny-write floor: what the manager denies at
  * both layers regardless of settings, and what a sealed whole-process child
- * write-probes at launch to confirm the OS layer enforces it.
+ * write-probes at launch to confirm the OS layer enforces it. An entry that
+ * does not exist is probed by creating it, and only a refused create proves
+ * it denied. A create under a missing parent fails with ENOENT, which proves
+ * nothing, so the launch goes ahead only when the entry is a place the kernel
+ * vouches for, plus plain names, under no directory a sealed process can
+ * write.
  */
-export function getFactoryDenyWriteFloorPaths(): string[] {
+export function getFactoryDenyWriteFloorEntries(): DenyWriteFloorEntry[] {
   const externalManaged = getExternalManagedSettingsPath();
   return [
-    ...getCredentialFactoryPaths(),
-    ...getTrustedConfigFactoryPaths(),
-    ...(externalManaged ? [externalManaged] : []),
+    ...getCredentialFactoryEntries(),
+    ...getTrustedConfigFactoryEntries(),
+    ...(externalManaged
+      ? [{ label: 'external-org-managed-settings', path: externalManaged }]
+      : []),
   ];
+}
+
+export function getFactoryDenyWriteFloorPaths(): string[] {
+  return getFactoryDenyWriteFloorEntries().map((entry) => entry.path);
 }
 
 export class DroidSandboxManager {
@@ -364,15 +549,34 @@ export class DroidSandboxManager {
 
   /**
    * Non-overridable deny-write floor: credential files, trusted/executable
-   * config, and the external org-managed settings file.
+   * config, the external org-managed settings file, and under a per-command
+   * policy the session environment roots.
    */
   private resolvedFactoryDenyWrite: string[] = [];
 
   /** Non-overridable deny-read floor: credential files. */
   private resolvedFactoryDenyRead: string[] = [];
 
-  /** Reference to the SRT SandboxManager singleton for querying dynamic proxy ports */
-  private srtManager: typeof SandboxManagerType | null = null;
+  /** The verified session environment roots of the policy in force. */
+  private sessionEnvRoots: SessionEnvRoots | null = null;
+
+  /** Set while this process owns a running SRT runtime. */
+  private backend: SandboxBackend | null = null;
+
+  /** Windows only: request files of launches not yet released. */
+  private readonly mxcRequestFiles = new Set<string>();
+
+  /**
+   * Removes the request files this process still holds. Runs on process exit
+   * too, since a launch may outlive its owner's release, and only
+   * `droid exec`'s JSON-RPC runner shuts the sandbox down before exiting.
+   */
+  private readonly removeMxcRequestFiles = (): void => {
+    for (const file of this.mxcRequestFiles) removeMxcRequestFile(file);
+    this.mxcRequestFiles.clear();
+  };
+
+  private shutdownInFlight: Promise<void> | null = null;
 
   // ==========================================================================
   // Initialization
@@ -417,19 +621,60 @@ export class DroidSandboxManager {
       getFactoryHomeOperationalPath('temp')
     );
 
-    // Build SRT config from the stored (factory-home-filtered) config.
-    const srtConfig = this.translateToSrtConfig(this.config!);
-
     // Import SRT dynamically to avoid issues when it's not available
-    const { SandboxManager } = await import('@anthropic-ai/sandbox-runtime');
+    const srt = await import('@anthropic-ai/sandbox-runtime');
+    const { SandboxManager } = srt;
+
+    const srtWindowsConfig =
+      process.platform === 'win32'
+        ? { groupName: srt.DEFAULT_WINDOWS_GROUP_NAME, backend: 'mxc' as const }
+        : undefined;
+
+    // Build SRT config from the stored (factory-home-filtered) config.
+    const srtConfig = this.translateToSrtConfig(this.config!, srtWindowsConfig);
+
     await SandboxManager.initialize(srtConfig, async (params) => {
       const reason = this.getNetworkViolationReason(params.host);
       if (reason === undefined) return true;
       if (reason === SandboxViolationReason.DenyList) return false;
       return (await sandboxAskCallback?.(params)) ?? false;
     });
-    this.srtManager = SandboxManager;
+    let mxc: MxcBackend | undefined;
+    if (srtWindowsConfig) {
+      const { allowUnixSockets, allowAllUnixSockets } = this.config!.network;
+      if (allowUnixSockets?.length || allowAllUnixSockets) {
+        logWarn(
+          '[Sandbox] The Windows sandbox does not apply unix socket settings'
+        );
+      }
+      // Probed after SRT starts so the request names the real proxy port.
+      try {
+        mxc = {
+          wxcExecPath: this.getTrustedWxcExecPath(),
+          srtWindowsConfig,
+          srtUtils:
+            await import('@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js'),
+        };
+        const httpProxyPort = SandboxManager.getProxyPort();
+        if (httpProxyPort != null) {
+          mxc.proxyMux = await startMxcProxyMux({
+            httpProxyPort,
+            socksProxyPort: SandboxManager.getSocksProxyPort() ?? undefined,
+          });
+        }
+        await this.probeWindowsSandbox(SandboxManager, mxc);
+      } catch (error) {
+        await mxc?.proxyMux?.close();
+        await SandboxManager.reset();
+        throw error;
+      }
+    }
+    this.backend = { srt: SandboxManager, ...(mxc ? { mxc } : {}) };
     this.active = true;
+    if (mxc) {
+      process.removeListener('exit', this.removeMxcRequestFiles);
+      process.on('exit', this.removeMxcRequestFiles);
+    }
   }
 
   /**
@@ -455,7 +700,34 @@ export class DroidSandboxManager {
   initializePolicyOnly(config: SandboxConfig, cwd?: string): void {
     this.setConfig(config, cwd);
     this.active = false;
-    this.srtManager = null;
+    this.backend = null;
+  }
+
+  /**
+   * Where a process sealed under `config` can write: the sandbox runtime's
+   * own default write paths and the roots this manager hands it, each
+   * resolved as the runtime resolves it. A root holding a pattern stands for
+   * the directory above its first pattern character. This restates how the
+   * runtime assembles its write allowances, because the runtime's own list
+   * reads state a sealed child never sets up: re-read `getFsWriteConfig` in
+   * `sandbox-manager.js` and `generateWriteRules` in
+   * `macos-sandbox-utils.js` whenever `@anthropic-ai/sandbox-runtime` moves.
+   */
+  static getOsWriteRoots(config: SandboxConfig): string[] {
+    const manager = new DroidSandboxManager();
+    manager.resolvePolicy(config);
+    return [
+      ...getDefaultWritePaths(),
+      ...manager.resolveOsFilesystemPolicy(manager.config!).allowWrite,
+    ].map((root) => {
+      const resolved = normalizePathForSandbox(removeTrailingGlobSuffix(root));
+      const pattern = resolved
+        .split('')
+        .findIndex((char) => containsGlobChars(char));
+      return pattern === -1
+        ? resolved
+        : dirname(resolved.slice(0, pattern + 1));
+    });
   }
 
   // ==========================================================================
@@ -599,9 +871,12 @@ export class DroidSandboxManager {
   /**
    * Check write access in precedence order:
    *   1. Non-overridable deny-write floor: credential files, trusted/executable
-   *      config, and the external org-managed settings file.
+   *      config, the external org-managed settings file, and under a
+   *      per-command policy the session environment roots.
    *   2. User/project denyWrite (promptable; the user may remove it).
-   *   3. Operational home subpaths, the cwd, and configured allowWrite paths are
+   *   3. SRT's protected startup, git, and editor paths (promptable), which a
+   *      sandboxed command cannot write either.
+   *   4. Operational home subpaths, the cwd, and configured allowWrite paths are
    *      writable; everything else is denied (promptable).
    *
    * All deny rules are checked before any allow rule, matching the OS layer
@@ -629,7 +904,16 @@ export class DroidSandboxManager {
       );
     }
 
-    // 3. Operational home subpaths, the cwd, and allowWrite paths are writable.
+    // 3. SRT's protected paths (promptable).
+    if (isMandatoryWriteProtected(resolvedPath)) {
+      return this.recordWriteDeny(
+        resolvedPath,
+        SandboxViolationReason.DenyList,
+        true
+      );
+    }
+
+    // 4. Operational home subpaths, the cwd, and allowWrite paths are writable.
     if (isPathUnderAny(resolvedPath, this.resolvedFactoryAllowWrite)) {
       return null;
     }
@@ -751,15 +1035,256 @@ export class DroidSandboxManager {
   // ==========================================================================
 
   /**
-   * Wrap a command with OS-level sandbox restrictions via SRT.
-   * Returns unchanged when no SRT manager is active.
+   * Wrap the whole-process supervisor's re-exec of Droid with SRT. Every
+   * other process starts through {@link prepareLaunch}.
    */
   async wrapCommand(command: string): Promise<string> {
-    if (!this.config?.enabled || !this.active || !this.srtManager) {
+    if (!this.config?.enabled || !this.active || !this.backend) {
       return command;
     }
+    return this.backend.srt.wrapWithSandbox(command);
+  }
 
-    return this.srtManager!.wrapWithSandbox(command);
+  /**
+   * What to spawn for `request` under the active OS backend, which picks the
+   * encoding: a shell command for SRT, an MXC request for Windows. Returns
+   * the request unchanged when this process runs no sandbox runtime.
+   */
+  async prepareLaunch(request: SandboxLaunchRequest): Promise<SandboxLaunch> {
+    const backend = this.config?.enabled && this.active ? this.backend : null;
+    if (!backend) {
+      return {
+        file: request.file,
+        args: [...request.args],
+        cwd: request.cwd,
+        env: request.env,
+        windowsVerbatimArguments: request.windowsVerbatimArguments ?? false,
+      };
+    }
+    this.confirmSessionEnvRoots();
+    if (backend.mxc) {
+      const requestFile = writeMxcRequestFile(
+        this.compileMxcRequest(backend.srt, backend.mxc, request)
+      );
+      this.mxcRequestFiles.add(requestFile);
+      return {
+        file: backend.mxc.wxcExecPath,
+        args: ['--config', requestFile],
+        cwd: request.cwd,
+        // Only wxc-exec sees this; the container gets the request's env.
+        env: request.env,
+        // Only the command inside MXC uses verbatim cmd.exe syntax.
+        windowsVerbatimArguments: false,
+        release: () => {
+          if (this.mxcRequestFiles.delete(requestFile)) {
+            removeMxcRequestFile(requestFile);
+          }
+        },
+      };
+    }
+
+    // A shell script runs in SRT's own shell, so no shell is added. SRT looks
+    // the shell up on Droid's PATH, so only an absolute shell is handed over.
+    const [command, binShell] =
+      request.isShellScript &&
+      isAbsolute(request.file) &&
+      request.args.length === 2 &&
+      request.args[0] === '-c'
+        ? [request.args[1]!, request.file]
+        : [formatShellCommand([request.file, ...request.args]), undefined];
+    let customConfig: Partial<SandboxRuntimeConfig> | undefined;
+    if (
+      request.writablePaths?.length ||
+      request.sessionEnvStage !== undefined
+    ) {
+      const { filesystem } = this.translateToSrtConfig(this.config!);
+      customConfig = {
+        filesystem: {
+          ...filesystem,
+          allowWrite: [
+            ...filesystem.allowWrite,
+            ...(request.writablePaths ?? []),
+          ],
+          denyWrite: this.resolveLaunchDenyWrite(request.sessionEnvStage),
+        },
+      };
+    }
+    const wrapped = await backend.srt.wrapWithSandbox(
+      command,
+      binShell,
+      customConfig
+    );
+    // The outer shell runs on the host, outside the sandbox. sh, unlike
+    // bash, does not source $BASH_ENV first.
+    return {
+      file: '/bin/sh',
+      args: ['-c', wrapped],
+      cwd: request.cwd,
+      env: request.env,
+      windowsVerbatimArguments: false,
+    };
+  }
+
+  /**
+   * The runtime that launches every Windows command, refused when a
+   * sandboxed command could replace it.
+   */
+  private getTrustedWxcExecPath(): string {
+    const wxcExecPath = getWxcExecPath();
+    const resolved = this.resolvePath(wxcExecPath);
+    const policy = this.resolveOsFilesystemPolicy(this.config!);
+    if (
+      isPathUnderAny(resolved, policy.allowWrite) &&
+      !isPathUnderAny(resolved, policy.denyWrite)
+    ) {
+      throw new MetaError(
+        'The Windows sandbox runtime is in a folder sandboxed commands can write',
+        { path: resolved }
+      );
+    }
+    return wxcExecPath;
+  }
+
+  /**
+   * Probe MXC with a request shaped like a real command, so the result covers
+   * the denied paths and network rules Droid sends.
+   */
+  private async probeWindowsSandbox(
+    srt: typeof SandboxManagerType,
+    mxc: MxcBackend
+  ): Promise<void> {
+    removeStaleMxcRequestFiles();
+    const request = this.compileMxcRequest(srt, mxc, {
+      file: 'cmd.exe',
+      args: ['/d', '/c', 'exit 0'],
+      cwd: this.resolvedCwd ?? this.cwd,
+      env: process.env,
+    });
+    const probe = await probeMxc(mxc.wxcExecPath, request);
+    for (const warning of probe.warnings) {
+      logWarn('[Sandbox] Windows sandbox probe warning', { cause: warning });
+    }
+    if (!probe.available) {
+      throw new MetaError(probe.reason);
+    }
+  }
+
+  /**
+   * SRT's proxy variables for a command whose only way out is the proxy mux.
+   * Windows names are case-insensitive, so lowercase twins are dropped.
+   */
+  private static getMxcProxyEnv(
+    srt: typeof SandboxManagerType,
+    mxc: MxcBackend
+  ): Record<string, string> {
+    const port = mxc.proxyMux?.port;
+    const env = parseEnvAssignments(
+      mxc.srtUtils.generateProxyEnvVars(
+        port,
+        srt.getSocksProxyPort() != null ? port : undefined
+      )
+    );
+    return Object.fromEntries(
+      Object.entries(env).filter(
+        ([key]) => key === key.toUpperCase() || !(key.toUpperCase() in env)
+      )
+    );
+  }
+
+  /**
+   * Puts the roots back in place, before a launch, as the directories the
+   * policy denies: a SessionStart command may write its side's stage root,
+   * and the sandbox leaves an empty file where a denied path is missing. A
+   * root that moved or now aliases another could turn one side's stage grant
+   * into one over the other side's stages or the saved parts.
+   */
+  private confirmSessionEnvRoots(): void {
+    const roots = this.sessionEnvRoots;
+    if (!roots) return;
+    const current = ensureSessionEnvRoots();
+    if (
+      current.savedRoot !== roots.savedRoot ||
+      current.stageRoots.org !== roots.stageRoots.org ||
+      current.stageRoots.member !== roots.stageRoots.member
+    ) {
+      throw new MetaError('Session environment roots changed');
+    }
+  }
+
+  /**
+   * The deny-write list one launch runs under. A SessionStart command's env
+   * output runs in its session's later commands anyway, so its launch gets
+   * the list without the floor's entry for its own side's stage root and may
+   * write that root, the same side's other in-flight stages included. The
+   * other side's stage root stays denied, so a member's command cannot write
+   * what is saved as an org command's part; so do the saved parts, and a
+   * stage root the user denies.
+   */
+  private resolveLaunchDenyWrite(
+    sessionEnvStage: string | undefined
+  ): string[] {
+    if (sessionEnvStage === undefined) {
+      return this.resolveOsFilesystemPolicy(this.config!).denyWrite;
+    }
+    const roots = this.sessionEnvRoots;
+    if (!roots) {
+      throw new MetaError('Session environment roots were not verified');
+    }
+    return this.resolveOsFilesystemPolicy(
+      this.config!,
+      roots.stageRoots[getSessionEnvStageSide(sessionEnvStage)]
+    ).denyWrite;
+  }
+
+  private compileMxcRequest(
+    srt: typeof SandboxManagerType,
+    mxc: MxcBackend,
+    launch: SandboxLaunchRequest
+  ): MxcRequest {
+    const policy = this.resolveOsFilesystemPolicy(this.config!);
+    const protectionRoots = new Set<string>();
+    for (const writable of [
+      this.resolvedCwd ?? this.cwd,
+      ...this.config!.filesystem.allowWrite,
+    ]) {
+      const root = this.resolvePath(writable.replace(/[\\/]\*\*$/, ''));
+      // Missing roots are not granted by buildMxcFilesystemPolicy either.
+      if (!existsSync(root)) continue;
+      protectionRoots.add(lstatSync(root).isDirectory() ? root : dirname(root));
+    }
+    const protections = [...protectionRoots].flatMap((root) =>
+      collectMandatoryWriteProtections(root, MANDATORY_WRITE_PROTECTED_NAMES)
+    );
+    const temp = getFactoryHomeOperationalPath('temp');
+    const commandLine = launch.windowsVerbatimArguments
+      ? [quoteWindowsArg(launch.file), ...launch.args].join(' ')
+      : quoteWindowsCommandLine([launch.file, ...launch.args]);
+    return buildMxcRequest({
+      commandLine,
+      cwd: launch.cwd,
+      env: buildMxcProcessEnv(launch.env, {
+        ...buildGitSafeDirectoryEnv(
+          launch.env,
+          findGitRoot(this.resolvePath(launch.cwd))
+        ),
+        ...DroidSandboxManager.getMxcProxyEnv(srt, mxc),
+        // The host temp dir is not writable inside the sandbox.
+        TEMP: temp,
+        TMP: temp,
+        TMPDIR: temp,
+      }),
+      network: buildMxcNetwork({
+        proxyPort: mxc.proxyMux?.port,
+        allowLocalBinding: this.config!.network.allowLocalBinding ?? false,
+      }),
+      filesystem: buildMxcFilesystemPolicy({
+        writableRoots: [...policy.allowWrite, ...(launch.writablePaths ?? [])],
+        readableRoots: listDriveRoots(),
+        denyRead: policy.denyRead,
+        credentialDenyRead: policy.credentialDenyRead,
+        denyWrite: [...policy.denyWrite, ...protections],
+      }),
+    });
   }
 
   // ==========================================================================
@@ -790,7 +1315,8 @@ export class DroidSandboxManager {
     // process environment while the supervisor owns the SRT manager instance.
     // Surface those values for child spawns without trying to query a local
     // SandboxManager singleton that does not exist in the child.
-    if (!this.srtManager) {
+    const backend = this.backend;
+    if (!backend) {
       for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'] as const) {
         const value = process.env[key];
         if (value) {
@@ -800,8 +1326,18 @@ export class DroidSandboxManager {
       return env;
     }
 
+    if (backend.mxc?.proxyMux) {
+      const { HTTP_PROXY, HTTPS_PROXY, ALL_PROXY } =
+        DroidSandboxManager.getMxcProxyEnv(backend.srt, backend.mxc);
+      return {
+        ...(HTTP_PROXY ? { HTTP_PROXY } : {}),
+        ...(HTTPS_PROXY ? { HTTPS_PROXY } : {}),
+        ...(ALL_PROXY ? { ALL_PROXY } : {}),
+      };
+    }
+
     // Use SRT's dynamically assigned HTTP proxy port
-    const httpPort = this.srtManager?.getProxyPort();
+    const httpPort = backend.srt.getProxyPort();
     if (httpPort != null) {
       const proxyUrl = `http://127.0.0.1:${httpPort}`;
       env.HTTP_PROXY = proxyUrl;
@@ -809,12 +1345,56 @@ export class DroidSandboxManager {
     }
 
     // Use SRT's dynamically assigned SOCKS proxy port if available
-    const socksPort = this.srtManager?.getSocksProxyPort();
+    const socksPort = backend.srt.getSocksProxyPort();
     if (socksPort != null) {
       env.ALL_PROXY = `socks5://127.0.0.1:${socksPort}`;
     }
 
     return env;
+  }
+
+  /**
+   * The names of the variables the sandbox sets for a command started
+   * through {@link prepareLaunch}, for the session's parts not to reassign;
+   * none on Windows, where no command sources a part. SRT's wrapper sets its
+   * variables in the command's shell, so they are taken from the wrapper's
+   * own producer called with the wrapper's own inputs. On Linux the wrapper
+   * binds SRT's two bridge sockets into the network namespace and points the
+   * producer at the bridges' fixed listener ports, then adds the host-port
+   * diagnostics; it sets nothing without both sockets. On macOS the producer
+   * gets the host ports. Names only: the Linux values point at the bridges,
+   * not at the ports this process sees. Empty when a launch comes back
+   * unchanged.
+   */
+  getWrappedCommandEnvNames(): string[] {
+    const backend = this.config?.enabled && this.active ? this.backend : null;
+    if (!backend || backend.mxc) return [];
+    const linux = process.platform === 'linux';
+    if (
+      linux &&
+      !(
+        backend.srt.getLinuxHttpSocketPath() &&
+        backend.srt.getLinuxSocksSocketPath()
+      )
+    ) {
+      return [];
+    }
+    const httpPort = backend.srt.getProxyPort();
+    const socksPort = backend.srt.getSocksProxyPort();
+    const names = generateProxyEnvVars(
+      linux ? LINUX_BRIDGE_HTTP_PORT : httpPort,
+      linux ? LINUX_BRIDGE_SOCKS_PORT : socksPort,
+      backend.srt.getMitmCA()?.certPath
+    ).map((entry) => entry.slice(0, entry.indexOf('=')));
+    if (linux) {
+      if (httpPort !== undefined) {
+        names.push('CLAUDE_CODE_HOST_HTTP_PROXY_PORT');
+      }
+      if (socksPort !== undefined) {
+        names.push('CLAUDE_CODE_HOST_SOCKS_PROXY_PORT');
+      }
+    }
+    return names;
   }
 
   /**
@@ -872,34 +1452,37 @@ export class DroidSandboxManager {
       }
     }
 
-    const prefix = resolvedRoot.endsWith('/')
-      ? resolvedRoot
-      : `${resolvedRoot}/`;
+    const subtreeGlob = (filePath: string): string | undefined => {
+      if (!isPathUnder(filePath, resolvedRoot)) return undefined;
+      const subtree = relative(resolvedRoot, filePath);
+      return subtree
+        ? escapeGlobMetacharacters(subtree.split(sep).join('/'))
+        : undefined;
+    };
 
     const deny: string[] = [];
     for (const denyPath of denyRead) {
-      if (denyPath.startsWith(prefix)) {
+      const glob = subtreeGlob(denyPath);
+      if (glob !== undefined) {
         if (isPathUnderAny(denyPath, allowRead)) continue;
-        deny.push(escapeGlobMetacharacters(denyPath.slice(prefix.length)));
+        deny.push(glob);
       }
     }
 
     const denyFloor: string[] = [];
     for (const floorPath of this.resolvedFactoryDenyRead) {
-      if (floorPath.startsWith(prefix)) {
-        denyFloor.push(
-          escapeGlobMetacharacters(floorPath.slice(prefix.length))
-        );
-      }
+      const glob = subtreeGlob(floorPath);
+      if (glob !== undefined) denyFloor.push(glob);
     }
 
     const allow: string[] = [];
     for (const allowPath of allowRead) {
-      if (allowPath.startsWith(prefix)) {
+      const glob = subtreeGlob(allowPath);
+      if (glob !== undefined) {
         // The credential floor is non-overridable: never let an allowRead
         // carve-out re-include a credential file.
         if (isPathUnderAny(allowPath, this.resolvedFactoryDenyRead)) continue;
-        allow.push(escapeGlobMetacharacters(allowPath.slice(prefix.length)));
+        allow.push(glob);
       }
     }
 
@@ -915,7 +1498,14 @@ export class DroidSandboxManager {
     // manager. Runtime mutations must be applied by the supervisor-owned SRT
     // instance; mutating only local state would make app-level checks diverge
     // from OS-level enforcement.
-    return !this.active || Boolean(this.srtManager);
+    return !this.active || Boolean(this.backend);
+  }
+
+  /** Push the mutated config to the running SRT runtime, if any. */
+  private applyRuntimeConfig(): void {
+    if (this.active && this.backend && this.config) {
+      this.backend.srt.updateConfig(this.translateToSrtConfig(this.config));
+    }
   }
 
   /**
@@ -936,11 +1526,7 @@ export class DroidSandboxManager {
       this.config.network.allowedDomains.push(domain);
     }
 
-    // Update SRT config if active
-    if (this.active && this.srtManager) {
-      const srtConfig = this.translateToSrtConfig(this.config);
-      this.srtManager.updateConfig(srtConfig);
-    }
+    this.applyRuntimeConfig();
   }
 
   /**
@@ -952,16 +1538,12 @@ export class DroidSandboxManager {
     if (!this.config) return;
     if (!this.canUpdateRuntimeConfig()) return;
 
-    // Add to config
-    if (!this.config.filesystem.allowWrite.includes(dirPath)) {
-      this.config.filesystem.allowWrite.push(dirPath);
+    const resolved = this.resolvePath(dirPath);
+    if (!this.config.filesystem.allowWrite.includes(resolved)) {
+      this.config.filesystem.allowWrite.push(resolved);
     }
 
-    // Update SRT config if active
-    if (this.active && this.srtManager) {
-      const srtConfig = this.translateToSrtConfig(this.config);
-      this.srtManager.updateConfig(srtConfig);
-    }
+    this.applyRuntimeConfig();
   }
 
   /**
@@ -973,14 +1555,12 @@ export class DroidSandboxManager {
     if (!this.config) return;
     if (!this.canUpdateRuntimeConfig()) return;
 
+    const resolved = this.resolvePath(filePath);
     this.config.filesystem.denyWrite = this.config.filesystem.denyWrite.filter(
-      (entry) => entry !== filePath && !filePath.startsWith(`${entry}/`)
+      (entry) => !isPathEqualOrDescendant(resolved, entry)
     );
 
-    if (this.active && this.srtManager) {
-      const srtConfig = this.translateToSrtConfig(this.config);
-      this.srtManager.updateConfig(srtConfig);
-    }
+    this.applyRuntimeConfig();
   }
 
   /**
@@ -992,14 +1572,12 @@ export class DroidSandboxManager {
     if (!this.config) return;
     if (!this.canUpdateRuntimeConfig()) return;
 
-    if (!this.config.filesystem.allowRead.includes(dirPath)) {
-      this.config.filesystem.allowRead.push(dirPath);
+    const resolved = this.resolvePath(dirPath);
+    if (!this.config.filesystem.allowRead.includes(resolved)) {
+      this.config.filesystem.allowRead.push(resolved);
     }
 
-    if (this.active && this.srtManager) {
-      const srtConfig = this.translateToSrtConfig(this.config);
-      this.srtManager.updateConfig(srtConfig);
-    }
+    this.applyRuntimeConfig();
   }
 
   // ==========================================================================
@@ -1016,11 +1594,29 @@ export class DroidSandboxManager {
   /**
    * Shut down the sandbox manager and clean up SRT resources.
    */
-  async shutdown(): Promise<void> {
-    if (this.active && this.srtManager) {
-      await this.srtManager.reset();
-      this.active = false;
-      this.srtManager = null;
+  shutdown(): Promise<void> {
+    this.shutdownInFlight ??= this.shutdownBackend().finally(() => {
+      this.shutdownInFlight = null;
+    });
+    return this.shutdownInFlight;
+  }
+
+  private async shutdownBackend(): Promise<void> {
+    // The backend stays set until SRT has reset: an active manager without
+    // one is a whole-process child, whose launches run unwrapped.
+    const backend = this.backend;
+    await backend?.mxc?.proxyMux?.close();
+    this.removeMxcRequestFiles();
+    if (backend) {
+      await backend.srt.reset();
+      if (this.backend === backend) {
+        this.backend = null;
+        this.active = false;
+        // Launches prepared while SRT reset still hold their files.
+        if (this.mxcRequestFiles.size === 0) {
+          process.removeListener('exit', this.removeMxcRequestFiles);
+        }
+      }
     }
   }
 
@@ -1036,7 +1632,7 @@ export class DroidSandboxManager {
     this.resolvedFactoryAllowWrite = [];
     this.resolvedFactoryDenyWrite = [];
     this.resolvedFactoryDenyRead = [];
-    this.srtManager = null;
+    this.sessionEnvRoots = null;
   }
 
   // ==========================================================================
@@ -1176,7 +1772,7 @@ export class DroidSandboxManager {
   private resolvePath(filePath: string, symlinkDepth = 0): string {
     const absolute = resolve(this.cwd, filePath);
     try {
-      return realpathSync(absolute);
+      return realpathOnDisk(absolute);
     } catch {
       // `realpathSync` fails when the leaf does not exist yet. If the leaf is
       // itself a symlink to a not-yet-existing target, resolve the link target
@@ -1207,7 +1803,7 @@ export class DroidSandboxManager {
           return absolute;
         }
         try {
-          const resolvedAncestor = realpathSync(parent);
+          const resolvedAncestor = realpathOnDisk(parent);
           return resolve(resolvedAncestor, ...tailSegments);
         } catch {
           current = parent;
@@ -1216,27 +1812,36 @@ export class DroidSandboxManager {
     }
   }
 
-  /**
-   * Return a shell-false spawn descriptor for a command, preserving extra
-   * inherited stdio descriptors through SRT's platform-specific wrapper.
-   * Returns the unwrapped descriptor when no SRT manager is active
-   * (mirrors wrapCommand).
-   */
-  async wrapCommandArgv(
-    command: string,
-    directArgv: readonly string[]
-  ): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }> {
-    if (!this.config?.enabled || !this.active || !this.srtManager) {
-      return {
-        argv: [...directArgv],
-        env: process.env,
-      };
-    }
+  private setConfig(config: SandboxConfig, cwd?: string): void {
+    // What every Execute command sources, and where each side stages it
+    // before it is saved: a command that could write any of them would run
+    // code in later, possibly unsandboxed, commands. Verified as the policy
+    // is applied, so the floor denies exactly the directories that were
+    // checked, each as a whole, so files droid adds later stay read-only
+    // too. A whole-process sandbox denies them to droid as well, which
+    // stages and saves nothing while it runs inside one. Windows has no
+    // such roots.
+    this.sessionEnvRoots =
+      config.enabled && sourcesSessionEnv() ? ensureSessionEnvRoots() : null;
+    this.resolvePolicy(config, cwd);
 
-    return this.srtManager!.wrapWithSandboxArgv(command);
+    // Effective allowed domains: explicit Factory control-plane defaults plus
+    // user-configured domains (no Factory wildcard, so mediated tools such as
+    // WebSearch still get sandbox review).
+    const origin = getCustomerPremOrigin(getRuntimeAuthConfig());
+    const defaults = origin
+      ? [new URL(origin).hostname]
+      : DEFAULT_FACTORY_DOMAINS;
+    this.effectiveAllowedDomains = [
+      ...defaults,
+      ...config.network.allowedDomains.filter((d) => !defaults.includes(d)),
+    ];
   }
 
-  private setConfig(config: SandboxConfig, cwd?: string): void {
+  // Only reads the disk: the sealed child's launch check runs it through
+  // getOsWriteRoots, so anything that creates or changes files belongs in
+  // setConfig.
+  private resolvePolicy(config: SandboxConfig, cwd?: string): void {
     this.cwd = cwd ?? getAgentWorkingDirectory();
     this.resolvedCwd = this.resolvePath(this.cwd);
     this.resolvedFactoryAllowWrite = getOperationalFactoryPaths().map((p) =>
@@ -1248,9 +1853,15 @@ export class DroidSandboxManager {
     this.resolvedFactoryDenyRead = getCredentialFactoryPaths().map((p) =>
       this.resolvePath(p)
     );
-    this.resolvedFactoryDenyWrite = getFactoryDenyWriteFloorPaths().map((p) =>
-      this.resolvePath(p)
-    );
+    this.resolvedFactoryDenyWrite = [
+      ...getFactoryDenyWriteFloorPaths().map((p) => this.resolvePath(p)),
+      ...(this.sessionEnvRoots
+        ? [
+            this.sessionEnvRoots.savedRoot,
+            ...Object.values(this.sessionEnvRoots.stageRoots),
+          ]
+        : []),
+    ];
 
     // Clone so runtime permission grants (allowWrite/allowRead mutations) don't
     // leak back into the caller's settings object.
@@ -1265,25 +1876,18 @@ export class DroidSandboxManager {
           ),
         ],
       },
+      // Resolved with the resolver every check uses, so a configured path and
+      // a requested path for the same file compare equal.
       filesystem: {
-        allowWrite: [...config.filesystem.allowWrite],
-        allowRead: [...config.filesystem.allowRead],
-        denyWrite: [...config.filesystem.denyWrite],
-        denyRead: [...config.filesystem.denyRead],
+        ...config.filesystem,
+        allowWrite: config.filesystem.allowWrite.map((p) =>
+          this.resolvePath(p)
+        ),
+        allowRead: config.filesystem.allowRead.map((p) => this.resolvePath(p)),
+        denyWrite: config.filesystem.denyWrite.map((p) => this.resolvePath(p)),
+        denyRead: config.filesystem.denyRead.map((p) => this.resolvePath(p)),
       },
     };
-
-    // Effective allowed domains: explicit Factory control-plane defaults plus
-    // user-configured domains (no Factory wildcard, so mediated tools such as
-    // WebSearch still get sandbox review).
-    const origin = getCustomerPremOrigin(getRuntimeAuthConfig());
-    const defaults = origin
-      ? [new URL(origin).hostname]
-      : DEFAULT_FACTORY_DOMAINS;
-    this.effectiveAllowedDomains = [
-      ...defaults,
-      ...config.network.allowedDomains.filter((d) => !defaults.includes(d)),
-    ];
   }
 
   /**
@@ -1304,19 +1908,62 @@ export class DroidSandboxManager {
   }
 
   /**
+   * The filesystem rules both OS backends enforce: always-writable roots (the
+   * cwd and the operational Factory home subpaths) plus allowWrite, and the
+   * non-overridable floors ahead of the user's denies.
+   */
+  private resolveOsFilesystemPolicy(
+    config: SandboxConfig,
+    liftedFloorDenyWrite?: string
+  ): OsFilesystemPolicy {
+    return {
+      allowWrite: [
+        ...new Set([
+          ...this.getAlwaysWritableRoots(),
+          ...config.filesystem.allowWrite,
+          // Seatbelt's rule for a directory covers the directory itself, so
+          // there the entries are named by pattern. Under bubblewrap the
+          // directory is a mount point, which its process cannot remove, and one
+          // that is missing is not mounted, so cannot be made. The runtime reads
+          // `*`, `?`, `[` and `]` anywhere in a path as a pattern and has no way
+          // to write one literally, so a directory whose path holds one is not
+          // granted: its pattern would name other paths. A sealed launch in a
+          // checkout under such a path then cannot write its claim, and fails
+          // at startup where a launch that takes no claim starts.
+          ...(config.filesystem.allowWriteEntries ?? [])
+            .filter((directory) => !containsGlobChars(directory))
+            .map((directory) =>
+              process.platform === 'darwin' ? `${directory}/*` : directory
+            ),
+        ]),
+      ],
+      denyWrite: [
+        ...new Set([
+          ...getFactoryDenyWriteFloorPaths(),
+          ...this.resolvedFactoryDenyWrite.filter(
+            (p) => p !== liftedFloorDenyWrite
+          ),
+          ...config.filesystem.denyWrite,
+        ]),
+      ],
+      credentialDenyRead: [
+        ...new Set([
+          ...getCredentialFactoryPaths(),
+          ...this.resolvedFactoryDenyRead,
+        ]),
+      ],
+      denyRead: config.filesystem.denyRead,
+    };
+  }
+
+  /**
    * Translate Droid SandboxConfig to SRT's SandboxRuntimeConfig.
    */
-  private translateToSrtConfig(config: SandboxConfig): SandboxRuntimeConfig {
-    // Always-writable roots (cwd + the operational Factory home subpaths) are
-    // writable for SRT; the rest of the writable set comes from the configured
-    // allowWrite list.
-    const allAllowWrite = [
-      ...this.getAlwaysWritableRoots(),
-      ...config.filesystem.allowWrite,
-    ];
-    // Deduplicate
-    const uniqueAllowWrite = [...new Set(allAllowWrite)];
-
+  private translateToSrtConfig(
+    config: SandboxConfig,
+    windows = this.backend?.mxc?.srtWindowsConfig
+  ): SandboxRuntimeConfig {
+    const policy = this.resolveOsFilesystemPolicy(config);
     return {
       network: {
         // SRT cannot match a bare '*'; hosts outside these lists reach the
@@ -1332,36 +1979,25 @@ export class DroidSandboxManager {
         socksProxyPort: config.network.socksProxyPort,
       },
       filesystem: {
-        allowWrite: uniqueAllowWrite,
-        // Non-overridable deny-write floor (credentials, trusted config,
-        // external org-managed settings), prepended. Seatbelt emits deny rules
-        // after allow rules (last-match-wins), so the floor wins over allowWrite
-        // including the cwd root.
-        denyWrite: [
-          ...new Set([
-            ...getFactoryDenyWriteFloorPaths(),
-            ...this.resolvedFactoryDenyWrite,
-            ...config.filesystem.denyWrite,
-          ]),
-        ],
-        // Non-overridable deny-read floor (credentials), matching checkReadAccess.
+        allowWrite: policy.allowWrite,
+        // Seatbelt emits deny rules after allow rules (last-match-wins), so
+        // the deny-write floor wins over allowWrite, including the cwd root.
+        denyWrite: policy.denyWrite,
         denyRead: [
-          ...new Set([
-            ...getCredentialFactoryPaths(),
-            ...this.resolvedFactoryDenyRead,
-            ...config.filesystem.denyRead,
-          ]),
+          ...new Set([...policy.credentialDenyRead, ...policy.denyRead]),
         ],
       },
       ripgrep: {
         command: getRipgrepPath() ?? 'rg',
       },
       seccomp: getSecureSeccompConfig(),
+      ...getLinuxSandboxBinaries(),
       // Whole-process mode wraps the interactive Ink TUI. The macOS seatbelt
       // profile only permits the /dev/ptmx and /dev/ttysN ioctls behind
       // allowPty; without it isatty()/tcgetattr() are denied, stdout.isTTY
       // reads false, and Ink renders a single static frame that never repaints.
       allowPty: config.mode === SandboxMode.WholeProcess,
+      ...(windows ? { windows } : {}),
     };
   }
 }

@@ -4,6 +4,7 @@ import {
   ContextFileUploadSchema,
   ContextDocumentMetadataSchema,
   ContextDocumentSchema,
+  ContextPathSchema,
   ContextSessionSchema,
   ContextSpaceSchema,
   ListContextDocumentsResponseSchema,
@@ -12,8 +13,8 @@ import {
   ReadContextSessionRecordsResponseSchema,
 } from '@factory/droid-sdk-core/protocol/context';
 
-import { factoryFetch, factoryFetchBytes, parseResponse } from './api.js';
 import { ContextApiError } from './errors.js';
+import { factoryFetch, factoryFetchBytes, parseResponse } from './rest.js';
 
 import type {
   AppendContextSessionOptions,
@@ -37,7 +38,7 @@ import type {
   RegisterContextSessionOptions,
   UpdateContextDocumentOptions,
   UploadContextFilePartOptions,
-} from './api-types.js';
+} from './rest-types.js';
 import type {
   AppendContextSessionResponse,
   ContextFileUpload,
@@ -153,16 +154,73 @@ export async function getContextSpace(
   return parseResponse(body, ContextSpaceSchema);
 }
 
+/** A document listing page, and which of its entries this SDK left out. */
+export type ListContextDocumentsResult = ListContextDocumentsResponse & {
+  /**
+   * Entries left out of `items` because they hold values this SDK version
+   * doesn't know, as from a newer server. Absent when none were.
+   */
+  omittedItems?: number;
+  /**
+   * The paths of those entries, for each one whose path is readable. Fewer
+   * paths than `omittedItems` means some left-out entry could be any path.
+   */
+  omittedPaths?: string[];
+};
+
+/** A session listing page, and how many of its entries this SDK left out. */
+export type ListContextSessionsResult = ListContextSessionsResponse & {
+  /**
+   * Entries left out of `items` because they hold values this SDK version
+   * doesn't know, as from a newer server. Absent when none were.
+   */
+  omittedItems?: number;
+};
+
+/** The raw listing entries that `itemSchema` rejects, which the parsed `items` left out. */
+function omittedEntries(
+  body: unknown,
+  itemSchema: { safeParse(entry: unknown): { success: boolean } }
+): unknown[] {
+  if (
+    typeof body !== 'object' ||
+    body === null ||
+    !('items' in body) ||
+    !Array.isArray(body.items)
+  ) {
+    return [];
+  }
+  return body.items.filter((entry) => !itemSchema.safeParse(entry).success);
+}
+
+function readablePath(entry: unknown): string | undefined {
+  if (typeof entry !== 'object' || entry === null || !('path' in entry)) {
+    return undefined;
+  }
+  const parsed = ContextPathSchema.safeParse(entry.path);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export async function listContextDocuments(
   options: ListContextDocumentsOptions
-): Promise<ListContextDocumentsResponse> {
+): Promise<ListContextDocumentsResult> {
   const path = withQuery(`${spacePath(options)}/documents`, {
     limit: options.limit,
     cursor: options.cursor,
     kinds: options.kinds?.join(','),
+    pathPrefix: options.pathPrefix,
+    include: options.include,
+    state: options.state,
   });
   const body = await contextFetch(options, path);
-  return parseResponse(body, ListContextDocumentsResponseSchema);
+  const page = parseResponse(body, ListContextDocumentsResponseSchema);
+  const omitted = omittedEntries(body, ContextDocumentMetadataSchema);
+  if (omitted.length === 0) return page;
+  return {
+    ...page,
+    omittedItems: omitted.length,
+    omittedPaths: omitted.flatMap((entry) => readablePath(entry) ?? []),
+  };
 }
 
 export async function createContextDocument(
@@ -237,7 +295,7 @@ export async function updateContextDocument(
 }
 
 /**
- * Starts an image or PDF upload. Upload every part with
+ * Starts an image, PDF or ZIP upload. Upload every part with
  * `uploadContextFilePart`, then commit the file by creating or replacing a
  * document with `fileId` before `expiresAt`.
  */
@@ -307,14 +365,16 @@ export async function registerContextSession(
 
 export async function listContextSessions(
   options: ListContextSessionsOptions
-): Promise<ListContextSessionsResponse> {
+): Promise<ListContextSessionsResult> {
   const path = withQuery(`${spacePath(options)}/sessions`, {
     limit: options.limit,
     cursor: options.cursor,
     parentSessionId: options.parentSessionId,
   });
   const body = await contextFetch(options, path);
-  return parseResponse(body, ListContextSessionsResponseSchema);
+  const page = parseResponse(body, ListContextSessionsResponseSchema);
+  const omittedItems = omittedEntries(body, ContextSessionSchema).length;
+  return omittedItems > 0 ? { ...page, omittedItems } : page;
 }
 
 export async function getContextSession(

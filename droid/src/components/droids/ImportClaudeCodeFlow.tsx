@@ -7,6 +7,7 @@ import { logException } from '@factory/logging';
 import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { plainChar } from '@/keyboard/keyEventMatcher';
+import { useMeasuredPaneContent } from '@/panes/PaneContentReportContext';
 import {
   detectClaudeCodeSubagents,
   importClaudeCodeSubagents,
@@ -191,10 +192,14 @@ export function ImportClaudeCodeFlow({
     },
   });
 
+  const contentRef = useMeasuredPaneContent();
+
   // Render detecting state
   if (state === 'detecting') {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -213,6 +218,8 @@ export function ImportClaudeCodeFlow({
   if (state === 'importing') {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -238,6 +245,8 @@ export function ImportClaudeCodeFlow({
 
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -290,6 +299,8 @@ export function ImportClaudeCodeFlow({
   // Render selecting state
   return (
     <Box
+      ref={contentRef}
+      flexShrink={0}
       borderStyle="round"
       borderColor={COLORS.border}
       paddingX={2}

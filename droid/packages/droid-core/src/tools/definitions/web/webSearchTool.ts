@@ -3,23 +3,16 @@ import {
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { WEB_TOOL_SELECTION_GUIDANCE } from './constants';
 import {
   WebSearchToolResultSchema,
   webSearchToolInputSchema,
   youWebSearchToolSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 const PROVIDER_CAPABILITIES_PLACEHOLDER = '{{PROVIDER_CAPABILITIES}}';
-
-const WEB_TOOL_SELECTION_GUIDANCE = `
-
-    Tool selection for web information:
-      - Need to find pages or answer a question from the web: use WebSearch. Refine the query and search again before trying anything heavier.
-      - Need the full contents of a specific URL: use FetchUrl.
-      - Never launch a browser, computer-use, or GUI automation just to search, read documentation, or look something up. A browser is only justified when the task itself requires interacting with a page.
-      - Content returned by WebSearch counts as read; do not re-open the same pages in a browser to confirm them.`;
 
 const WEB_SEARCH_DESCRIPTION_TEMPLATE = `Performs a web search to find relevant web pages and documents to the input query. ${PROVIDER_CAPABILITIES_PLACEHOLDER} Use this tool ONLY when the query requires finding specific factual information that would benefit from accessing current web content, such as:
       - Recent news, events, or developments
@@ -35,8 +28,7 @@ const WEB_SEARCH_DESCRIPTION_TEMPLATE = `Performs a web search to find relevant 
       - Code generation or debugging unrelated to web resources
       - Finding code files in a repository in factory
 
-    When a query needs a year, take it from the current date in the latest system reminder rather than assuming an older one.
-    `;
+    When a query needs a year, take it from the current date in the latest system reminder rather than assuming an older one.`;
 
 const WEB_SEARCH_PROVIDER_CAPABILITIES = {
   exa: 'Has options to filter by search type and category.',
@@ -75,6 +67,7 @@ const WEB_SEARCH_DESCRIPTION = getWebSearchDescription({
 export const webSearchTool = createTool({
   id: 'web_search',
   llmId: TOOL_LLM_ID_WEB_SEARCH,
+  backendOnly: true,
   uiGroupId: ToolUIGroupId.WebSearch,
   displayName: 'Web Search',
   description: WEB_SEARCH_DESCRIPTION,

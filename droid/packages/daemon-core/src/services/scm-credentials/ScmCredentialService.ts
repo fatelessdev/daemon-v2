@@ -23,6 +23,7 @@ import {
   writeScmCredentialStatus,
 } from './nativeConfig';
 
+import type { FactoryApiClient } from '../ApiClient';
 import type {
   InstallScmCredentialsParams,
   InstallScmCredentialsResult,
@@ -32,7 +33,6 @@ import type {
   ScmCredentialServiceStatus,
   ScmCredentialStatusFile,
 } from './types';
-import type { FactoryApiClient } from '../ApiClient';
 import type { ComputerScmCredentialReport } from '@factory/common/api/v0/computers';
 import type { IntegrationType } from '@factory/common/integrations';
 import type { ZodType } from 'zod';
@@ -146,6 +146,8 @@ export class ScmCredentialService {
 
   private readonly random: () => number;
 
+  private readonly onCredentialsChanged: (() => void) | undefined;
+
   private readonly syncRequestPath: string;
 
   private readonly onSyncRequestChanged = () => this.requestSync();
@@ -191,6 +193,7 @@ export class ScmCredentialService {
     this.install = options.install ?? installScmCredentials;
     this.writeStatus = options.writeStatus ?? writeScmCredentialStatus;
     this.random = options.random ?? Math.random;
+    this.onCredentialsChanged = options.onCredentialsChanged;
     this.syncRequestPath = join(
       options.homeDir,
       SCM_CREDENTIAL_SYNC_REQUEST_HOME_PATH
@@ -297,6 +300,7 @@ export class ScmCredentialService {
   private async sync(): Promise<void> {
     let syncRequestId: string | undefined;
     let nextDelayMs: number;
+    const previous = this.status;
     try {
       // Capture before fetching, never at installation completion: an older
       // in-flight snapshot must not acknowledge a newly resumed computer.
@@ -360,12 +364,37 @@ export class ScmCredentialService {
     }
     if (!this.running) return;
     await this.recordStatus(syncRequestId);
+    if (!this.running) return;
+    this.notifyCredentialsChanged(previous);
     if (this.syncRequested) {
       this.syncRequested = false;
       nextDelayMs = Math.min(nextDelayMs, this.cooldownRemainingMs());
     }
-    if (this.running) {
-      this.schedule(nextDelayMs);
+    this.schedule(nextDelayMs);
+  }
+
+  /**
+   * Tells the host that Git access may have changed: after the first attempt,
+   * whatever its outcome, and after a later one that changed readiness or the
+   * installed hosts. A sync that just failed is not reported, since nothing
+   * new became reachable.
+   */
+  private notifyCredentialsChanged(previous: ScmCredentialServiceStatus): void {
+    const { readiness, installedHosts } = this.status;
+    const firstAttempt =
+      previous.readiness === ComputerScmCredentialReadiness.Pending;
+    const changed =
+      readiness !== ComputerScmCredentialReadiness.Failed &&
+      (readiness !== previous.readiness ||
+        installedHosts.join('\n') !== previous.installedHosts.join('\n'));
+    if (!firstAttempt && !changed) return;
+    try {
+      this.onCredentialsChanged?.();
+    } catch (error) {
+      logWarn('[Daemon] SCM credential change listener failed', {
+        cause: error,
+        failureReason: 'scm_credential_change_listener_failed',
+      });
     }
   }
 

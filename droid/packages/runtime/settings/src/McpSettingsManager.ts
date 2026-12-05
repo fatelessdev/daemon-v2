@@ -8,13 +8,22 @@ import {
   canonicalizeMcpServerNameMap,
   getMcpServerNameAliases,
   normalizeServerName,
+  isMcpServerAllowedByPolicy,
+  toOrgMcpServerNameKey,
 } from '@factory/utils/mcp';
-import { matchesWildcard } from '@factory/utils/text';
+import { expandPluginEnvVars } from '@factory/utils/settings';
 
+import { ensurePluginDataDir } from '../../plugins/src/PluginRegistry';
+import { OrgPolicyJoin, SettingsOrigin } from './enums';
 import { SettingsManager } from './SettingsManager';
 import { isPluginOrigin } from './SettingsParsing';
 
-import type { McpSettingsProvider, PluginMcpServerNamesByLayer } from './types';
+import type {
+  McpServerAttribution,
+  McpServerOwner,
+  McpSettingsProvider,
+  PluginMcpServerNamesByLayer,
+} from './types';
 
 function isPluginMcpLayer(
   level: SettingsLevel
@@ -26,13 +35,38 @@ function isPluginMcpLayer(
   );
 }
 
-function normalizeHostname(hostname: string): string {
-  return hostname.toLowerCase().replace(/\.$/, '');
-}
-
 function decodeHostname(hostname: string): string {
   // Copy JSONC-backed strings: Bun can otherwise leave punycode undecoded.
   return domainToUnicode(Buffer.from(hostname).toString('utf8'));
+}
+
+/**
+ * A loaded server as the user `mcp.json` entry that replaces it. A plugin
+ * server's paths are written into its `env` and `headers` and its `plugin`
+ * binding is dropped: clients that predate the binding resolve `${NAME}`
+ * there from their environment alone, so the entry must name the paths.
+ * Without the binding nothing creates the data directory before the copy's
+ * first spawn, so the copy creates the directory it names.
+ */
+async function toUserMcpServer({
+  plugin,
+  ...server
+}: McpServerConfig): Promise<McpServerConfig> {
+  if (!plugin) return server;
+  if (plugin.data) await ensurePluginDataDir(plugin.data);
+  const expand = (values: Readonly<Record<string, string>>) =>
+    Object.fromEntries(
+      Object.entries(values).map(([name, value]) => [
+        name,
+        expandPluginEnvVars(value, plugin),
+      ])
+    );
+  if (server.type === 'http' || server.type === 'sse') {
+    return server.headers
+      ? { ...server, headers: expand(server.headers) }
+      : server;
+  }
+  return server.env ? { ...server, env: expand(server.env) } : server;
 }
 
 export class McpSettingsManager {
@@ -163,74 +197,14 @@ export class McpSettingsManager {
     config: McpServerConfig,
     policy: McpPolicy | undefined
   ): boolean {
-    if (!policy?.enabled) return true;
-
-    const allowlist = policy.allowlist ?? [];
-    if (allowlist.length === 0) return false;
-
-    if (config.type === 'http' || config.type === 'sse') {
-      let url: URL;
-      try {
-        url = new URL(config.url);
-      } catch (err) {
-        logWarn('Failed to parse MCP server URL', { cause: err });
-        return false;
-      }
-
-      const hostname = normalizeHostname(url.hostname);
-      if (!hostname) return false;
-
-      return allowlist.some((entry) => {
-        let allowedHostname = normalizeHostname(entry.trim());
-        const entryUrl = URL.parse(entry);
-        if (entryUrl) {
-          if (
-            (entryUrl.protocol !== 'http:' && entryUrl.protocol !== 'https:') ||
-            !entryUrl.hostname
-          ) {
-            return false;
-          }
-          allowedHostname = normalizeHostname(entryUrl.hostname);
-        }
-        if (!allowedHostname) return false;
-
-        // Keep every legacy hostname match before adding wildcard support.
-        if (
-          hostname === allowedHostname ||
-          hostname.endsWith(`.${allowedHostname}`)
-        ) {
-          return true;
-        }
-        if (!allowedHostname.includes('*')) return false;
-
-        if (!entryUrl && /[:/?#@\\\s]/.test(allowedHostname)) return false;
-
-        const patternUrl = entryUrl ? entry : `http://${allowedHostname}`;
-        // Any "*" left after replacing raw stars came from URL normalization,
-        // such as "%2A" or a fullwidth star, and must remain literal.
-        const literalHostname = URL.parse(
-          patternUrl.replaceAll('*', 'x')
-        )?.hostname;
-        if (!literalHostname || literalHostname.includes('*')) return false;
-
-        const wildcardHostname =
-          entryUrl?.hostname ?? URL.parse(patternUrl)?.hostname ?? '';
-        // Match decoded labels so punycode cannot move an embedded wildcard.
-        return matchesWildcard(
-          decodeHostname(hostname),
-          normalizeHostname(decodeHostname(wildcardHostname))
-        );
-      });
+    if (
+      policy?.enabled &&
+      (config.type === 'http' || config.type === 'sse') &&
+      !URL.canParse(config.url)
+    ) {
+      logWarn('Failed to parse MCP server URL');
     }
-
-    const strip = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-    return allowlist.some((entry) => {
-      const pattern = strip(entry);
-      if (pattern.length === 0) return false;
-      const cmd = strip(config.command);
-      const args = (config.args ?? []).map((a) => strip(a));
-      return cmd.includes(pattern) || args.some((a) => a.includes(pattern));
-    });
+    return isMcpServerAllowedByPolicy(config, policy, decodeHostname);
   }
 
   async checkServerAgainstPolicy(config: McpServerConfig): Promise<boolean> {
@@ -244,28 +218,34 @@ export class McpSettingsManager {
     return resolved.general?.mcpPolicy;
   }
 
-  async getMcpServerAttribution(): Promise<
-    Record<
-      string,
-      { source: SettingsLevel; isManaged: boolean; folderPath?: string }
-    >
-  > {
+  /**
+   * The MCP rows of the levels the resolver merged, and the organization MCP
+   * servers among them by the key that ignores case.
+   */
+  private async readMcpServerRows(): Promise<{
+    rows: Record<string, McpServerAttribution>;
+    orgMcpServerNames: Map<string, string>;
+  }> {
     const { hierarchy } =
       await this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy();
 
-    const sources = Object.create(null) as Record<string, SettingsLevel>;
+    const sources = Object.create(null) as Record<
+      string,
+      { level: SettingsLevel; origin: SettingsOrigin }
+    >;
     const folderPaths = Object.create(null) as Record<string, string>;
     const hasOrg = new Set<string>();
     const hasFolderOrProject = new Set<string>();
+    const orgMcpServerNames = new Map<string, string>();
 
-    for (const { level, settings, folderPath } of hierarchy) {
+    for (const { level, origin, settings, folderPath } of hierarchy) {
       const servers = settings.mcp?.mcpServers ?? {};
 
       for (const name of Object.keys(servers)) {
         const normalizedName = normalizeServerName(name);
 
         if (!(normalizedName in sources)) {
-          sources[normalizedName] = level;
+          sources[normalizedName] = { level, origin };
           if (level === SettingsLevel.Folder && folderPath) {
             folderPaths[normalizedName] = folderPath;
           }
@@ -278,18 +258,25 @@ export class McpSettingsManager {
         if (level === SettingsLevel.Folder || level === SettingsLevel.Project) {
           hasFolderOrProject.add(normalizedName);
         }
+
+        if (origin === SettingsOrigin.OrgRemote) {
+          orgMcpServerNames.set(
+            toOrgMcpServerNameKey(normalizedName),
+            normalizedName
+          );
+        }
       }
     }
 
-    return Object.fromEntries(
-      Object.entries(sources).map(([name, source]) => {
-        const entry: {
-          source: SettingsLevel;
-          isManaged: boolean;
-          folderPath?: string;
-        } = {
+    const orgMcpServers = new Set(orgMcpServerNames.values());
+    const rows = Object.fromEntries(
+      Object.entries(sources).map(([name, { level: source, origin }]) => {
+        const entry: McpServerAttribution = {
           source,
+          origin,
           isManaged: !hasOrg.has(name) && hasFolderOrProject.has(name),
+          memberCanToggle:
+            source !== SettingsLevel.Org || orgMcpServers.has(name),
         };
 
         const folderPath = folderPaths[name];
@@ -300,6 +287,41 @@ export class McpSettingsManager {
         return [name, entry];
       })
     );
+    return { rows, orgMcpServerNames };
+  }
+
+  async getMcpServerAttribution(): Promise<
+    Record<string, McpServerAttribution>
+  > {
+    return (await this.readMcpServerRows()).rows;
+  }
+
+  /**
+   * The row that owns `name`: the row with that name, or else the
+   * organization MCP server whose name differs from it only in case. Such a
+   * server hides every lower entry under its name, so a write under a name
+   * an organization row owns would change nothing a member can see.
+   */
+  async getMcpServerOwner(name: string): Promise<McpServerOwner | undefined> {
+    const [owner] = await this.getMcpServerOwners([name]);
+    return owner;
+  }
+
+  /** `getMcpServerOwner` for each of `names`, from one read of the rows. */
+  async getMcpServerOwners(
+    names: readonly string[]
+  ): Promise<Array<McpServerOwner | undefined>> {
+    const { rows, orgMcpServerNames } = await this.readMcpServerRows();
+    return names.map((name) => {
+      const normalizedName = normalizeServerName(name);
+      const ownerName = Object.hasOwn(rows, normalizedName)
+        ? normalizedName
+        : orgMcpServerNames.get(toOrgMcpServerNameKey(normalizedName));
+      const row = ownerName === undefined ? undefined : rows[ownerName];
+      return row && ownerName !== undefined
+        ? { ...row, name: ownerName }
+        : undefined;
+    });
   }
 
   async getMcpConfigSources(): Promise<Record<string, SettingsLevel>> {
@@ -344,6 +366,16 @@ export class McpSettingsManager {
     if (normalizedName === '__proto__') {
       throw new MetaError('MCP server name "__proto__" is reserved');
     }
+    // Until the first load of this process ends, the rows come from the copy
+    // an earlier process saved, which has no server the administrator added
+    // since.
+    await this.settingsProvider.waitForOrgSettingsHydration(
+      OrgPolicyJoin.Content
+    );
+    const owner = await this.getMcpServerOwner(normalizedName);
+    if (owner?.source === SettingsLevel.Org) {
+      throw new MetaError('An organization MCP server already uses this name');
+    }
     const currentSettings = await this.settingsProvider.getLevelSettings(level);
     const currentServers = currentSettings.mcp?.mcpServers ?? {};
     const nextConfig = {
@@ -368,9 +400,21 @@ export class McpSettingsManager {
     }
 
     const normalizedName = normalizeServerName(name);
-    const currentSettings = await this.settingsProvider.getLevelSettings(level);
+    const [currentSettings, { orgMcpServerNames }] = await Promise.all([
+      this.settingsProvider.getLevelSettings(level),
+      this.readMcpServerRows(),
+    ]);
     const currentServers = currentSettings.mcp?.mcpServers ?? {};
-    const aliases = getMcpServerNameAliases(normalizedName, currentServers);
+    // An entry can sit under a name an organization server owns: the
+    // administrator took the name later, or the add answered before the
+    // organization servers arrived. The organization row stays, and every
+    // entry it hides goes: those whose name differs from its own only in case.
+    const key = toOrgMcpServerNameKey(normalizedName);
+    const aliases = orgMcpServerNames.has(key)
+      ? Object.keys(currentServers).filter(
+          (entry) => toOrgMcpServerNameKey(normalizeServerName(entry)) === key
+        )
+      : getMcpServerNameAliases(normalizedName, currentServers);
 
     if (aliases.length === 0) {
       return false;
@@ -378,9 +422,8 @@ export class McpSettingsManager {
 
     await this.settingsProvider.updateLevelSettings(level, {
       mcp: {
-        mcpServers: McpSettingsManager.buildCanonicalServerUpdate(
-          currentServers,
-          normalizedName
+        mcpServers: Object.fromEntries(
+          aliases.map((alias) => [alias, undefined])
         ),
       },
     });
@@ -407,21 +450,29 @@ export class McpSettingsManager {
     }
 
     const normalizedName = normalizeServerName(name);
-    const sources = await this.getMcpConfigSources();
+    const attribution = await this.getMcpServerAttribution();
 
-    if (!Object.hasOwn(sources, normalizedName)) {
+    const info = Object.hasOwn(attribution, normalizedName)
+      ? attribution[normalizedName]
+      : undefined;
+    if (!info) {
       logWarn('[McpSettingsManager] MCP server update target not found', {
         name: normalizedName,
         state: level,
         isEnabled: !disabled,
-        count: Object.keys(sources).length,
+        count: Object.keys(attribution).length,
         reason: 'missing_config_source',
       });
       return false;
     }
 
-    if (sources[normalizedName] === SettingsLevel.Org) {
+    const { source, memberCanToggle } = info;
+    if (!memberCanToggle) {
       throw new MetaError('Cannot modify MCP servers at org level');
+    }
+    if (source === SettingsLevel.Org) {
+      await this.setOrgMcpServerTurnedOff(normalizedName, disabled);
+      return true;
     }
 
     const resolvedServers = await this.getMcpServers();
@@ -431,7 +482,7 @@ export class McpSettingsManager {
         name: normalizedName,
         state: level,
         isEnabled: !disabled,
-        source: sources[normalizedName],
+        source,
         count: Object.keys(resolvedServers).length,
         reason: 'missing_resolved_config',
       });
@@ -445,7 +496,8 @@ export class McpSettingsManager {
     const canonicalUserServers =
       McpSettingsManager.canonicalizeServers(userServers);
     const currentConfig =
-      canonicalUserServers[normalizedName] ?? resolvedConfig;
+      canonicalUserServers[normalizedName] ??
+      (await toUserMcpServer(resolvedConfig));
     const aliases = getMcpServerNameAliases(normalizedName, userServers);
     const hasOnlyCanonicalAlias =
       aliases.length === 1 && aliases[0] === normalizedName;
@@ -464,6 +516,34 @@ export class McpSettingsManager {
       },
     });
     return true;
+  }
+
+  private async setOrgMcpServerTurnedOff(
+    normalizedName: string,
+    turnedOff: boolean
+  ): Promise<void> {
+    const key = toOrgMcpServerNameKey(normalizedName);
+    await this.settingsProvider.updateLevelSettings(
+      SettingsLevel.User,
+      (current) => {
+        const names = current.general?.disabledOrgMcpServers ?? [];
+        const others = names.filter(
+          (entry) => toOrgMcpServerNameKey(entry) !== key
+        );
+        const next = turnedOff ? [...others, normalizedName] : others;
+        if (
+          next.length === names.length &&
+          next.every((entry, index) => entry === names[index])
+        ) {
+          return current;
+        }
+        return {
+          general: {
+            disabledOrgMcpServers: next.length > 0 ? next : undefined,
+          },
+        };
+      }
+    );
   }
 
   async enableMcpTools(
@@ -649,6 +729,14 @@ export class McpSettingsManager {
   private async ensureMcpServerInUserLevel(
     normalizedServerName: string
   ): Promise<boolean> {
+    const owner = await this.getMcpServerOwner(normalizedServerName);
+    // A user-level copy of an organization row would be shadowed by it, so
+    // tool changes have nowhere to go. Throw, because callers such as
+    // McpService treat only a thrown error as a failed toggle.
+    if (owner?.source === SettingsLevel.Org) {
+      throw new MetaError('Organization MCP server tools cannot be changed');
+    }
+
     const userSettings = await this.settingsProvider.getLevelSettings(
       SettingsLevel.User
     );
@@ -660,8 +748,7 @@ export class McpSettingsManager {
       return true;
     }
 
-    const sources = await this.getMcpConfigSources();
-    const sourceLevel = sources[normalizedServerName];
+    const sourceLevel = owner?.source;
 
     if (!sourceLevel) {
       return false;
@@ -676,7 +763,7 @@ export class McpSettingsManager {
 
     await this.addMcpServer(
       normalizedServerName,
-      { ...serverConfig },
+      await toUserMcpServer(serverConfig),
       SettingsLevel.User
     );
 

@@ -3,8 +3,8 @@ import * as yaml from 'js-yaml';
 import { MAX_OUTPUT_STYLE_PROMPT_BYTES } from '@factory/common/settings';
 import { logWarnOnce } from '@factory/logging';
 
-import { parseYamlLikeFallback } from './parseYamlLikeFallback';
 import { hash32 } from '../session-search/hash32';
+import { parseYamlLikeFallback } from './parseYamlLikeFallback';
 
 import type {
   OutputStyleDefinition,

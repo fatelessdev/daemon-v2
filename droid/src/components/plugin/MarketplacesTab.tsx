@@ -1,22 +1,31 @@
 import { Box, Text } from 'ink';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { logException } from '@factory/logging';
 
 import { COLORS } from '@/components/chat/themedColors';
-import { getBudgetedVisibleRowCount } from '@/components/common/getWindowedListSlice';
+import {
+  getBudgetedVisibleRowCount,
+  getWindowedListSlice,
+} from '@/components/common/getWindowedListSlice';
+import { getMenuContentWidth } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { FailedMarketplaceActionsFlow } from '@/components/plugin/FailedMarketplaceActionsFlow';
 import { MissingMarketplaceActionsFlow } from '@/components/plugin/MissingMarketplaceActionsFlow';
 import { usePluginBackend } from '@/components/plugin/pluginBackend';
 import {
+  getPluginTabsChrome,
   sanitizedMarketplaceSource,
   sanitizePluginText,
   scopeShortLabel,
 } from '@/components/plugin/pluginDisplay';
+import { PluginTabMessage } from '@/components/plugin/PluginListRow';
 import { Spinner } from '@/components/Spinner';
 import type { MarketplaceInfo, MissingMarketplaceInfo } from '@/hooks/types';
+import { useEscapeHandler } from '@/hooks/useEscapeHandler';
+import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
+import { getWrappedRowCount } from '@/utils/displayWidth';
 
 import type { UnregisteredMarketplace } from '@factory/common/settings';
 import type { FailedMarketplaceInstall } from '@factory/runtime/plugins';
@@ -25,6 +34,8 @@ interface MarketplacesTabProps {
   onAddMarketplace: () => void;
   onDeleteMarketplace: (marketplace: MarketplaceInfo) => void;
   onClose: () => void;
+  /** Reports whether Esc backs out of a marketplace view rather than closing /plugins. */
+  onSubviewChange?: (escBacks: boolean) => void;
   /** Effective pane height budget from PaneHost; sizes the visible-row count. */
   paneHeight?: number;
 }
@@ -34,7 +45,10 @@ type MenuOption =
   | ({ type: 'missing' } & UnregisteredMarketplace)
   | ({ type: 'failed' } & FailedMarketplaceInstall)
   | { type: 'action'; action: 'add' }
-  | { type: 'header'; label: string };
+  | { type: 'header'; label: string }
+  // The blank row above a header, windowed like any row so the visible-row
+  // budget counts it only while it is on screen.
+  | { type: 'spacer'; label: string };
 
 type MarketplaceAction = 'update' | 'toggle-auto-update' | 'delete' | 'back';
 
@@ -49,7 +63,8 @@ function menuRowKey(option: MenuOption): string {
     case 'action':
       return `action:${option.action}`;
     case 'header':
-      return `header:${option.label}`;
+    case 'spacer':
+      return `${option.type}:${option.label}`;
     default:
       return `${option.type}:${option.name}`;
   }
@@ -60,27 +75,19 @@ type ActionState = 'idle' | 'updating' | 'success' | 'error';
 // Fallback visible-row count when rendered outside a pane (no height budget).
 const VISIBLE_COUNT = 10;
 const SCROLL_ANCHOR = 5;
-// Rows the frame consumes around the list (outer MenuContainer/tab-bar chrome,
-// with slack for the "add" action row and the section header rows woven into
-// the list), subtracted from the pane budget to size the visible-row count.
-const MARKETPLACES_TAB_CHROME_ROWS = 11;
 const MIN_MARKETPLACES_TAB_ROWS = 3;
 
 export function MarketplacesTab({
   onAddMarketplace,
   onDeleteMarketplace,
   onClose,
+  onSubviewChange,
   paneHeight,
 }: MarketplacesTabProps) {
   const { t } = useTranslation();
+  const { width: terminalWidth } = useTerminalDimensions();
   const backend = usePluginBackend();
   const { setMarketplaceAutoUpdate } = backend;
-  const visibleCount = getBudgetedVisibleRowCount({
-    paneHeight,
-    chromeRows: MARKETPLACES_TAB_CHROME_ROWS,
-    fallbackRows: VISIBLE_COUNT,
-    minRows: MIN_MARKETPLACES_TAB_ROWS,
-  });
   const [marketplaces, setMarketplaces] = useState<MarketplaceInfo[]>([]);
   const [missingMarketplaces, setMissingMarketplaces] = useState<
     UnregisteredMarketplace[]
@@ -98,7 +105,39 @@ export function MarketplacesTab({
     useState<FailedMarketplaceInstall | null>(null);
   const [actionState, setActionState] = useState<ActionState>('idle');
   const [actionMessage, setActionMessage] = useState<string | null>(null);
-  const [windowStart, setWindowStart] = useState(0);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Busy steps leave Esc to the app, which closes /plugins, so they report
+  // the view closed. A busy step can end after Tab unmounted this tab, and
+  // that late report must not reach PluginTabs.
+  const reportEscBacks = (escBacks: boolean) => {
+    if (mounted.current) onSubviewChange?.(escBacks);
+  };
+  const reportBusy = (busy: boolean) => reportEscBacks(!busy);
+  const showMarketplace = (marketplace: MarketplaceInfo | null) => {
+    setSelectedMarketplace(marketplace);
+    reportEscBacks(marketplace !== null);
+  };
+  const closeMarketplace = () => {
+    showMarketplace(null);
+    setActionState('idle');
+    setActionMessage(null);
+  };
+  const showMissingMarketplace = (missing: MissingMarketplaceInfo | null) => {
+    setSelectedMissingMarketplace(missing);
+    reportEscBacks(missing !== null);
+  };
+  const showFailedMarketplace = (failed: FailedMarketplaceInstall | null) => {
+    setSelectedFailedMarketplace(failed);
+    reportEscBacks(failed !== null);
+  };
 
   const loadMarketplaces = async () => {
     try {
@@ -131,34 +170,28 @@ export function MarketplacesTab({
 
   const menuOptions = useMemo(() => {
     const options: MenuOption[] = [];
+    const pushSectionHeader = (label: string) => {
+      options.push({ type: 'spacer', label }, { type: 'header', label });
+    };
 
     options.push({ type: 'action', action: 'add' });
 
     if (marketplaces.length > 0) {
-      options.push({
-        type: 'header',
-        label: t('common:marketplace.registeredHeader'),
-      });
+      pushSectionHeader(t('common:marketplace.registeredHeader'));
       marketplaces.forEach((marketplace) => {
         options.push({ type: 'marketplace', ...marketplace });
       });
     }
 
     if (missingMarketplaces.length > 0) {
-      options.push({
-        type: 'header',
-        label: t('common:marketplace.fromSettingsHeader'),
-      });
+      pushSectionHeader(t('common:marketplace.fromSettingsHeader'));
       missingMarketplaces.forEach(({ name, source, scope }) => {
         options.push({ type: 'missing', name, source, scope });
       });
     }
 
     if (failedMarketplaces.length > 0) {
-      options.push({
-        type: 'header',
-        label: t('common:marketplace.failedToAddHeader'),
-      });
+      pushSectionHeader(t('common:marketplace.failedToAddHeader'));
       failedMarketplaces.forEach((failed) => {
         options.push({ type: 'failed', ...failed });
       });
@@ -166,6 +199,13 @@ export function MarketplacesTab({
 
     return options;
   }, [marketplaces, missingMarketplaces, failedMarketplaces, t]);
+
+  const visibleCount = getBudgetedVisibleRowCount({
+    paneHeight,
+    chromeRows: getPluginTabsChrome(paneHeight).rows,
+    fallbackRows: VISIBLE_COUNT,
+    minRows: MIN_MARKETPLACES_TAB_ROWS,
+  });
 
   const marketplaceActionOptions: MarketplaceActionOption[] = useMemo(() => {
     const autoUpdateEnabled = selectedMarketplace?.autoUpdate;
@@ -200,6 +240,7 @@ export function MarketplacesTab({
       case 'update':
         setActionState('updating');
         setActionMessage(t('common:marketplace.updatingMarketplace'));
+        reportBusy(true);
         try {
           const result = await backend.updateMarketplace(
             selectedMarketplace.name
@@ -225,6 +266,7 @@ export function MarketplacesTab({
         setTimeout(() => {
           setActionState('idle');
           setActionMessage(null);
+          reportBusy(false);
         }, 2000);
         break;
 
@@ -250,15 +292,19 @@ export function MarketplacesTab({
         break;
 
       case 'back':
-        setSelectedMarketplace(null);
-        setActionState('idle');
-        setActionMessage(null);
+        closeMarketplace();
         break;
 
       default:
         break;
     }
   };
+
+  const marketplaceActionsActive =
+    !!selectedMarketplace && actionState === 'idle';
+  // Overlay, not Navigation: the app's Esc handler, which closes /plugins,
+  // is subscribed ahead of any view opened after the pane.
+  useEscapeHandler(closeMarketplace, { isActive: marketplaceActionsActive });
 
   const { selectedIndex: actionSelectedIndex } = useMenuListSelection({
     rows: marketplaceActionOptions,
@@ -270,21 +316,18 @@ export function MarketplacesTab({
     onSelect: (option) => {
       void handleMarketplaceAction(option.action);
     },
-    onCancel: () => {
-      setSelectedMarketplace(null);
-      setActionState('idle');
-      setActionMessage(null);
-    },
-    isActive: !!selectedMarketplace && actionState === 'idle',
+    onCancel: closeMarketplace,
+    isActive: marketplaceActionsActive,
   });
 
   const { selectedIndex: mainSelectedIndex } = useMenuListSelection({
     rows: menuOptions,
-    isSelectable: (option) => option.type !== 'header',
+    isSelectable: (option) =>
+      option.type !== 'header' && option.type !== 'spacer',
     rowKey: menuRowKey,
     onSelect: (selected) => {
       if (selected.type === 'marketplace') {
-        setSelectedMarketplace({
+        showMarketplace({
           name: selected.name,
           displayName: selected.displayName,
           sourceLabel: selected.sourceLabel,
@@ -296,13 +339,13 @@ export function MarketplacesTab({
       } else if (selected.type === 'action' && selected.action === 'add') {
         onAddMarketplace();
       } else if (selected.type === 'missing') {
-        setSelectedMissingMarketplace({
+        showMissingMarketplace({
           name: selected.name,
           source: selected.source,
           scope: selected.scope,
         });
       } else if (selected.type === 'failed') {
-        setSelectedFailedMarketplace(selected);
+        showFailedMarketplace(selected);
       }
     },
     onCancel: onClose,
@@ -310,31 +353,26 @@ export function MarketplacesTab({
       !selectedMarketplace &&
       !selectedMissingMarketplace &&
       !selectedFailedMarketplace,
-    onIndexChange: (newIndex) => {
-      const idealStart = newIndex - SCROLL_ANCHOR;
-      const maxStart = Math.max(0, menuOptions.length - visibleCount);
-      setWindowStart(Math.max(0, Math.min(idealStart, maxStart)));
-    },
   });
 
-  useEffect(() => {
-    const maxStart = Math.max(0, menuOptions.length - visibleCount);
-    setWindowStart((prev) => Math.min(prev, maxStart));
-  }, [menuOptions.length, visibleCount]);
+  const bodyRows = paneHeight === undefined ? undefined : visibleCount;
 
   if (loading) {
     return (
-      <Text color={COLORS.text.muted}>
-        {t('common:marketplace.loadingMarketplaces')}
-      </Text>
+      <PluginTabMessage
+        message={t('common:marketplace.loadingMarketplaces')}
+        rows={bodyRows}
+      />
     );
   }
 
   if (error) {
     return (
-      <Text color={COLORS.error}>
-        {t('common:plugins.errorPrefix', { error })}
-      </Text>
+      <PluginTabMessage
+        message={t('common:plugins.errorPrefix', { error })}
+        color={COLORS.error}
+        rows={bodyRows}
+      />
     );
   }
 
@@ -346,9 +384,11 @@ export function MarketplacesTab({
         onComplete={() => {
           // Reload to pick up any changes (success or failure persisted to PluginMarketplaceManager)
           void loadMarketplaces();
-          setSelectedMissingMarketplace(null);
+          showMissingMarketplace(null);
         }}
-        onCancel={() => setSelectedMissingMarketplace(null)}
+        onCancel={() => showMissingMarketplace(null)}
+        onBusyChange={reportBusy}
+        bodyRows={bodyRows}
       />
     );
   }
@@ -361,34 +401,53 @@ export function MarketplacesTab({
         onComplete={() => {
           // Reload to pick up any changes (retry success or dismiss persisted to PluginMarketplaceManager)
           void loadMarketplaces();
-          setSelectedFailedMarketplace(null);
+          showFailedMarketplace(null);
         }}
-        onCancel={() => setSelectedFailedMarketplace(null)}
+        onCancel={() => showFailedMarketplace(null)}
+        onBusyChange={reportBusy}
+        bodyRows={bodyRows}
       />
     );
   }
 
   if (!selectedMarketplace) {
-    const end = Math.min(windowStart + visibleCount, menuOptions.length);
-    const visibleOptions = menuOptions.slice(windowStart, end);
+    const { windowStart, visibleItems: visibleOptions } = getWindowedListSlice({
+      items: menuOptions,
+      selectedIndex: mainSelectedIndex,
+      visibleCount,
+      anchorRow: SCROLL_ANCHOR,
+    });
 
+    // The list, add action included, outranks the empty-state message.
+    const emptyMessageRows =
+      paneHeight === undefined
+        ? undefined
+        : visibleCount - visibleOptions.length;
     return (
       <>
         {marketplaces.length === 0 &&
           missingMarketplaces.length === 0 &&
-          failedMarketplaces.length === 0 && (
-            <Text color={COLORS.text.muted}>
-              {t('common:marketplace.noMarketplacesRegistered')}
-            </Text>
+          failedMarketplaces.length === 0 &&
+          (emptyMessageRows === undefined || emptyMessageRows > 0) && (
+            <PluginTabMessage
+              message={t('common:marketplace.noMarketplacesRegistered')}
+              rows={emptyMessageRows}
+            />
           )}
         {visibleOptions.map((option, index) => {
           const globalIndex = windowStart + index;
           const isSelected = globalIndex === mainSelectedIndex;
 
+          if (option.type === 'spacer') {
+            return <Text key={`spacer-${index}`}> </Text>;
+          }
+
           if (option.type === 'header') {
             return (
-              <Box key={`header-${index}`} marginTop={1}>
-                <Text color={COLORS.text.muted}>{option.label}</Text>
+              <Box key={`header-${index}`}>
+                <Text color={COLORS.text.muted} wrap="truncate-end">
+                  {sanitizePluginText(option.label)}
+                </Text>
               </Box>
             );
           }
@@ -457,72 +516,141 @@ export function MarketplacesTab({
     selectedMarketplace.displayName ?? selectedMarketplace.name
   );
 
+  // A short pane keeps one action or status row, then hands rows out in
+  // render priority; Yoga would otherwise squeeze the rows into each other
+  // and onto the bottom border.
+  let spareRows =
+    paneHeight === undefined ? Number.POSITIVE_INFINITY : visibleCount - 1;
+  const takeRows = (rows: number) => {
+    if (spareRows < rows) return false;
+    spareRows -= rows;
+    return true;
+  };
+  const showSelectedLabel = takeRows(1);
+  // Kept rows truncate to one row; whatever budget is left lets them wrap.
+  const contentWidth = getMenuContentWidth(terminalWidth);
+  const wraps = (shown: boolean, text: string) =>
+    shown && takeRows(getWrappedRowCount(text, contentWidth) - 1);
+  const selectedLabelPrefix = t('common:marketplace.selectedLabel');
+
   // Show loading/status state for marketplace actions
   if (actionState !== 'idle' && selectedMarketplace) {
+    const showStatusGap = takeRows(1);
+    // The updating row leads with a spinner glyph and a space.
+    const statusWrap = wraps(
+      true,
+      actionState === 'updating' ? `  ${actionMessage}` : (actionMessage ?? '')
+    );
+    const statusTextWrap = statusWrap ? 'wrap' : 'truncate-end';
+    const busyLabelWrap = wraps(
+      showSelectedLabel,
+      `${selectedLabelPrefix}${selectedLabel}`
+    );
     return (
       <Box flexDirection="column">
-        <Text>
-          <Text color={COLORS.text.muted}>
-            {t('common:marketplace.selectedLabel')}
+        {showSelectedLabel && (
+          <Text wrap={busyLabelWrap ? 'wrap' : 'truncate-end'}>
+            <Text color={COLORS.text.muted}>{selectedLabelPrefix}</Text>
+            {selectedLabel}
           </Text>
-          {selectedLabel}
-        </Text>
-        <Box marginTop={1}>
+        )}
+        <Box marginTop={showStatusGap ? 1 : 0}>
           {actionState === 'updating' && (
-            <Text color={COLORS.primary}>
+            <Text color={COLORS.primary} wrap={statusTextWrap}>
               <Spinner /> {actionMessage}
             </Text>
           )}
           {actionState === 'success' && (
-            <Text color={COLORS.success}>{actionMessage}</Text>
+            <Text color={COLORS.success} wrap={statusTextWrap}>
+              {actionMessage}
+            </Text>
           )}
           {actionState === 'error' && (
-            <Text color={COLORS.error}>{actionMessage}</Text>
+            <Text color={COLORS.error} wrap={statusTextWrap}>
+              {actionMessage}
+            </Text>
           )}
         </Box>
       </Box>
     );
   }
 
+  let actionRows = 1;
+  while (actionRows < marketplaceActionOptions.length && takeRows(1)) {
+    actionRows += 1;
+  }
+  const { windowStart: actionWindowStart, visibleItems: visibleActions } =
+    getWindowedListSlice({
+      items: marketplaceActionOptions,
+      selectedIndex: actionSelectedIndex,
+      visibleCount: actionRows,
+    });
+  // Each notice spends its top margin and one row.
+  const showRemoteNotice = !setMarketplaceAutoUpdate && takeRows(2);
+  const showProvisionedNotice =
+    Boolean(selectedMarketplace.provisionedBy) && takeRows(2);
+  const showSpacer = takeRows(1);
+  const autoUpdateSuffix = selectedMarketplace.autoUpdate
+    ? t('common:marketplace.autoUpdateLabel')
+    : '';
+  const remoteNoticeText = t('common:marketplace.autoUpdateRemoteUnavailable');
+  const provisionedNoticeText = selectedMarketplace.provisionedBy
+    ? t('common:marketplace.provisionedDeleteNotice', {
+        scope: scopeShortLabel(selectedMarketplace.provisionedBy, t),
+      })
+    : '';
+  const labelWrap = wraps(
+    showSelectedLabel,
+    `${selectedLabelPrefix}${selectedLabel}${autoUpdateSuffix}`
+  );
+  const remoteNoticeWrap = wraps(showRemoteNotice, remoteNoticeText);
+  const provisionedNoticeWrap = wraps(
+    showProvisionedNotice,
+    provisionedNoticeText
+  );
+
   return (
     <Box flexDirection="column">
-      <Text>
-        <Text color={COLORS.text.muted}>
-          {t('common:marketplace.selectedLabel')}
+      {showSelectedLabel && (
+        <Text wrap={labelWrap ? 'wrap' : 'truncate-end'}>
+          <Text color={COLORS.text.muted}>{selectedLabelPrefix}</Text>
+          {selectedLabel}
+          {autoUpdateSuffix && (
+            <Text color={COLORS.text.muted}>{autoUpdateSuffix}</Text>
+          )}
         </Text>
-        {selectedLabel}
-        {selectedMarketplace.autoUpdate && (
-          <Text color={COLORS.text.muted}>
-            {t('common:marketplace.autoUpdateLabel')}
-          </Text>
-        )}
-      </Text>
-      <Box marginTop={1} />
-      {marketplaceActionOptions.map((option, idx) => {
-        const isSelected = idx === actionSelectedIndex;
+      )}
+      {showSpacer && <Box marginTop={1} />}
+      {visibleActions.map((option, index) => {
+        const isSelected = actionWindowStart + index === actionSelectedIndex;
         return (
           <Text
             key={option.label}
             color={isSelected ? COLORS.primary : COLORS.text.primary}
+            wrap="truncate-end"
           >
             {isSelected ? '> ' : '  '}
             {option.label}
           </Text>
         );
       })}
-      {!setMarketplaceAutoUpdate && (
+      {showRemoteNotice && (
         <Box marginTop={1}>
-          <Text color={COLORS.text.muted}>
-            {t('common:marketplace.autoUpdateRemoteUnavailable')}
+          <Text
+            color={COLORS.text.muted}
+            wrap={remoteNoticeWrap ? 'wrap' : 'truncate-end'}
+          >
+            {remoteNoticeText}
           </Text>
         </Box>
       )}
-      {selectedMarketplace.provisionedBy && (
+      {showProvisionedNotice && (
         <Box marginTop={1}>
-          <Text color={COLORS.text.muted}>
-            {t('common:marketplace.provisionedDeleteNotice', {
-              scope: scopeShortLabel(selectedMarketplace.provisionedBy, t),
-            })}
+          <Text
+            color={COLORS.text.muted}
+            wrap={provisionedNoticeWrap ? 'wrap' : 'truncate-end'}
+          >
+            {provisionedNoticeText}
           </Text>
         </Box>
       )}

@@ -20,8 +20,9 @@ import {
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { isTimeoutError } from '@factory/utils/function';
+import { getRemoteHost } from '@factory/utils/git';
 import {
+  getGitHubRepoFromGitUrl,
   parseMarketplaceSource as parseMarketplaceSourceCanonical,
   redactGitUrl,
   redactGitUrlsInText,
@@ -30,14 +31,30 @@ import {
   toRedactedGitError,
 } from '@factory/utils/settings';
 
-import { GitProtocol } from './enums';
+import { directoryExists } from '../../frontmatter/src';
+import { expandTilde, resolveRealPath } from '../../shell/src';
+import {
+  isPathDescendant,
+  isPathEqualOrDescendant,
+} from '../../shell/src/path-comparison';
+import { isSupportedArchiveSource } from './archivePluginInstaller';
+import {
+  GITHUB_REPOSITORY_ACCESS_DENIED_PATTERN,
+  MARKETPLACE_NOT_APPROVED_ERROR,
+  MARKETPLACE_UPDATE_ERROR,
+} from './constants';
+import { GitProtocol, PluginFailureReason } from './enums';
 import { getGitUrlFromSource } from './getGitUrlFromSource';
 import { getMarketplaceNameFromSource } from './getMarketplaceNameFromSource';
 import {
   configureMarketplaceSparseCheckout,
   fetchGitRevision,
 } from './gitCloneOptions';
-import { boundGitOperation, findGitOnPath } from './gitEnv';
+import { boundGitOperation, findGitOnPath, isGitTimeoutError } from './gitEnv';
+import {
+  classifyPluginFailure,
+  isDurablePluginFailure,
+} from './pluginFailureReason';
 import { parsePluginId } from './pluginId';
 import {
   areMarketplaceNamesEquivalent,
@@ -47,14 +64,9 @@ import {
   GitCloneRefOptions,
   MarketplaceOperationResult,
   MarketplaceRegistration,
+  type ArchiveSourceTag,
   type PluginOperationOptions,
 } from './types';
-import { directoryExists } from '../../frontmatter/src';
-import { expandTilde, resolveRealPath } from '../../shell/src';
-import {
-  isPathDescendant,
-  isPathEqualOrDescendant,
-} from '../../shell/src/path-comparison';
 
 function getErrorName(error: unknown): string {
   return error instanceof Error ? error.name : 'Unknown error';
@@ -112,16 +124,125 @@ export function formatMarketplaceSourceForDisplay(
   return redactUrl(source.url);
 }
 
-function classifyGitErrorMessage(message: string): string {
-  if (
-    /authentication failed|permission denied|access denied|repository not found|could not read from remote repository|\b(?:401|403)\b/i.test(
-      message
-    )
-  ) {
-    return 'Repository not found, or authentication failed because you do not have permission to access it.';
-  }
+const GIT_ACCESS_FAILURE_MESSAGE =
+  "The repository does not exist, or you don't have access to it.";
 
-  return message;
+const GIT_DOWNLOAD_TIMEOUT_MESSAGE = 'The download timed out.';
+const GIT_DOWNLOAD_FAILURE_MESSAGE = 'The download failed.';
+
+/**
+ * Conditional because the same 403 reaches a personal token without the
+ * repository, and nothing here can tell which credential Git used.
+ */
+const GITHUB_APP_ACCESS_HINT =
+  " If Git on this computer uses Factory's GitHub connection, the Factory GitHub App installation must have access to this repository. Ask a GitHub organization owner to grant it, or reconnect GitHub in Factory if the grant is already in place.";
+
+const SSH_HOST_KEY_FAILURE_MESSAGE =
+  "The server's SSH host key doesn't match the one in known_hosts. Someone may be intercepting the connection. Confirm the new key with your Git host before you update known_hosts.";
+
+/**
+ * The credential hint, led by a space, for a source on a remote host;
+ * credentials cannot repair a local repository.
+ */
+function getGitAccessHint(source: MarketplaceSource): string {
+  const url = getGitUrlFromSource(source, GitProtocol.HTTPS);
+  return getRemoteHost(redactGitUrl(url))
+    ? ' Check the repository URL and your Git credentials.'
+    : '';
+}
+
+function getGitAccessGuidance(
+  sanitizedError: string,
+  source: MarketplaceSource
+): string {
+  const appHint = GITHUB_REPOSITORY_ACCESS_DENIED_PATTERN.test(sanitizedError)
+    ? GITHUB_APP_ACCESS_HINT
+    : '';
+  return `${getGitAccessHint(source)}${appHint}`;
+}
+
+type MarketplaceAcquisitionFailure = {
+  label: string;
+  safeUrl: string;
+  message: string;
+  reason: PluginFailureReason;
+  error: unknown;
+};
+
+const PRE_ACCESS_FAILURE_REASONS: ReadonlySet<PluginFailureReason> = new Set([
+  PluginFailureReason.AuthDenied,
+  PluginFailureReason.RepoNotFound,
+  PluginFailureReason.Network,
+  PluginFailureReason.Timeout,
+]);
+
+function failedBeforeRepositoryAccess(
+  failure: MarketplaceAcquisitionFailure
+): boolean {
+  return (
+    isGitTimeoutError(failure.error) ||
+    PRE_ACCESS_FAILURE_REASONS.has(failure.reason)
+  );
+}
+
+/**
+ * Whether a git failure gets the access message and credential guidance. A
+ * private repository reads as not found to an unauthenticated client, so both
+ * reasons count.
+ */
+function isGitAccessFailure(reason: PluginFailureReason): boolean {
+  return (
+    reason === PluginFailureReason.AuthDenied ||
+    reason === PluginFailureReason.RepoNotFound
+  );
+}
+
+/**
+ * The failure to report from a source's git attempts. A rejected SSH host key
+ * outranks everything, since it may mean interception. Otherwise an HTTPS
+ * access rejection is the actionable one when the SSH fallback never reached
+ * the repository either. A failure after SSH got in, such as a full disk
+ * during checkout, is reported as it is.
+ */
+export function getReportedGitFailure(
+  failures: readonly MarketplaceAcquisitionFailure[]
+): MarketplaceAcquisitionFailure | undefined {
+  const hostKeyFailure = failures.find(
+    (failure) => failure.reason === PluginFailureReason.HostKey
+  );
+  if (hostKeyFailure) return hostKeyFailure;
+  const lastFailure = failures.at(-1);
+  const accessFailure = failures.find((failure) =>
+    isGitAccessFailure(failure.reason)
+  );
+  return accessFailure &&
+    lastFailure &&
+    failedBeforeRepositoryAccess(lastFailure)
+    ? accessFailure
+    : lastFailure;
+}
+
+/**
+ * User-facing text for an actionable git download failure: a rejected SSH
+ * host key (a possible interception) or an access failure with the credential
+ * hint. Returns undefined otherwise, so callers keep their own wording.
+ */
+export function describeGitDownloadFailure(
+  error: unknown,
+  source: MarketplaceSource
+): { message: string; reason: PluginFailureReason } | undefined {
+  const sanitizedError = sanitizeGitError(error);
+  const reason = classifyPluginFailure(sanitizedError);
+  if (reason === PluginFailureReason.HostKey) {
+    return { message: SSH_HOST_KEY_FAILURE_MESSAGE, reason };
+  }
+  if (!isGitAccessFailure(reason)) {
+    return undefined;
+  }
+  return {
+    message: `${GIT_ACCESS_FAILURE_MESSAGE}${getGitAccessGuidance(sanitizedError, source)}`,
+    reason,
+  };
 }
 
 /** Read Git checkout options off a marketplace source (local has none). */
@@ -154,13 +275,6 @@ export function isMarketplaceAutoUpdateDue(entry: MarketplaceEntry): boolean {
   return !(age >= 0 && age < MARKETPLACE_AUTO_UPDATE_MIN_INTERVAL_MS);
 }
 
-type MarketplaceAcquisitionFailure = {
-  label: string;
-  safeUrl: string;
-  message: string;
-  error: unknown;
-};
-
 /**
  * Fetch the source's revision into `directory` and check out only the
  * directories its manifest needs; tree inference and checkout stay local.
@@ -190,16 +304,69 @@ async function acquireMarketplaceCheckout({
   await git.reset(['--hard', revision]);
 }
 
+async function attemptMarketplaceCheckout({
+  label,
+  url,
+  directory,
+  source,
+  checkout,
+  signal,
+}: {
+  label: string;
+  url: string;
+  directory: string;
+  source: MarketplaceSource;
+  checkout: (cloneUrl: string) => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<MarketplaceAcquisitionFailure | undefined> {
+  try {
+    await checkout(url);
+    logInfo('Git clone succeeded', { type: source.source, state: label });
+    return undefined;
+  } catch (error) {
+    await fs.promises.rm(directory, { recursive: true, force: true });
+    signal?.throwIfAborted();
+    const sanitizedError = sanitizeGitError(error);
+    const reason = isGitTimeoutError(error)
+      ? PluginFailureReason.Timeout
+      : classifyPluginFailure(sanitizedError);
+    const message =
+      reason === PluginFailureReason.Timeout
+        ? GIT_DOWNLOAD_TIMEOUT_MESSAGE
+        : reason === PluginFailureReason.HostKey
+          ? SSH_HOST_KEY_FAILURE_MESSAGE
+          : isGitAccessFailure(reason)
+            ? GIT_ACCESS_FAILURE_MESSAGE
+            : GIT_DOWNLOAD_FAILURE_MESSAGE;
+    logWarn('Git clone attempt failed', {
+      type: source.source,
+      state: label,
+      errorMessage: message,
+    });
+    return { label, safeUrl: redactUrl(url), message, reason, error };
+  }
+}
+
 /**
- * Acquire a registered source into an empty `directory`, from the URL the
- * source resolves to rather than any existing checkout's `origin`: the source
- * is what the registry, the provenance hash and the org allowlist attest to.
- * Only `github` sources have a real HTTPS<->SSH switch, so only they get a
- * second attempt. Returns every attempt's failure, or none on success.
+ * Failures a second transport cannot repair: the checkout's own prerequisites
+ * (a git executable, a writable directory) failed before the remote mattered,
+ * so another URL would redo the same local work.
  */
-async function acquireMarketplace(
+const LOCAL_CHECKOUT_FAILURE_REASONS: ReadonlySet<PluginFailureReason> =
+  new Set([PluginFailureReason.Filesystem, PluginFailureReason.GitMissing]);
+
+/**
+ * Run `checkout` into an empty `directory` from the source's own URL, not an
+ * existing checkout's `origin`, since the registry, provenance hash and org
+ * allowlist attest to the source. Only a GitHub repository named without a
+ * transport (a `github` source, or a `git-subdir` source whose `url` is the
+ * `owner/repo` shorthand) has a real HTTPS<->SSH switch, so only it gets a
+ * second attempt, and a local checkout failure ends the attempts early.
+ */
+export async function acquireGitSource(
   source: MarketplaceSource,
   directory: string,
+  checkout: (cloneUrl: string) => Promise<void>,
   signal?: AbortSignal
 ): Promise<MarketplaceAcquisitionFailure[]> {
   const httpsUrl = getGitUrlFromSource(source, GitProtocol.HTTPS);
@@ -208,52 +375,49 @@ async function acquireMarketplace(
   if (sshUrl !== httpsUrl) {
     attempts.push({ label: 'SSH', url: sshUrl });
   }
-
   logInfo('Starting git clone', {
     type: source.source,
     count: attempts.length,
   });
 
   const failures: MarketplaceAcquisitionFailure[] = [];
-  for (const attempt of attempts) {
-    try {
-      await boundGitOperation(
-        acquireMarketplaceCheckout({
-          url: attempt.url,
-          directory,
-          source,
-          signal,
-        })
-      );
-      logInfo('Git clone succeeded', {
-        type: source.source,
-        state: attempt.label,
-      });
-      return [];
-    } catch (error) {
-      await fs.promises.rm(directory, { recursive: true, force: true });
-      signal?.throwIfAborted();
-      const sanitizedMessage = sanitizeGitError(error);
-      const classifiedMessage = classifyGitErrorMessage(sanitizedMessage);
-      const message = isTimeoutError(error)
-        ? 'Git clone timed out.'
-        : classifiedMessage === sanitizedMessage
-          ? 'Git clone failed.'
-          : classifiedMessage;
-      failures.push({
-        label: attempt.label,
-        safeUrl: redactUrl(attempt.url),
-        message,
-        error,
-      });
-      logWarn('Git clone attempt failed', {
-        type: source.source,
-        state: attempt.label,
-        errorMessage: message,
-      });
-    }
+  for (const { label, url } of attempts) {
+    const failure = await attemptMarketplaceCheckout({
+      label,
+      url,
+      directory,
+      source,
+      checkout,
+      signal,
+    });
+    if (!failure) return [];
+    failures.push(failure);
+    if (LOCAL_CHECKOUT_FAILURE_REASONS.has(failure.reason)) break;
   }
   return failures;
+}
+
+function acquireMarketplace(
+  source: MarketplaceSource,
+  directory: string,
+  signal?: AbortSignal
+): ReturnType<typeof acquireGitSource> {
+  return acquireGitSource(
+    source,
+    directory,
+    (url) =>
+      boundGitOperation(
+        (attemptSignal) =>
+          acquireMarketplaceCheckout({
+            url,
+            directory,
+            source,
+            signal: attemptSignal,
+          }),
+        signal
+      ),
+    signal
+  );
 }
 
 function expandPath(inputPath: string): string {
@@ -340,6 +504,80 @@ export function areMarketplaceSourcesEqual(
     left.source === right.source &&
     serializeMarketplaceSourceIdentity(left) ===
       serializeMarketplaceSourceIdentity(right)
+  );
+}
+
+/** Repository a remote source names; a GitHub clone URL names its shorthand. */
+function getAllowlistRepositoryKey(
+  source: Exclude<MarketplaceSource, { source: 'local' }>
+): string {
+  if (source.source === 'github') {
+    return JSON.stringify(['github', source.repo.toLowerCase()]);
+  }
+  const repo = getGitHubRepoFromGitUrl(source.url);
+  return repo
+    ? JSON.stringify(['github', repo.toLowerCase()])
+    : JSON.stringify(['url', source.url]);
+}
+
+/** A full commit SHA given as a ref names that commit, so it is the `sha` pin. */
+export function pinCommitRef(
+  source: Exclude<MarketplaceSource, { source: 'local' }>
+): Exclude<MarketplaceSource, { source: 'local' }> {
+  const { ref, ...rest } = source;
+  if (
+    rest.sha !== undefined ||
+    ref === undefined ||
+    !/^[a-f0-9]{40}$/i.test(ref)
+  ) {
+    return source;
+  }
+  return { ...rest, sha: ref.toLowerCase() };
+}
+
+/**
+ * Whether an organization allowlist entry admits `source`. Every field the
+ * entry sets must match, and a GitHub clone URL matches its `owner/repo`
+ * shorthand. An entry naming only a ref refuses a `sha`: git checks out the
+ * SHA without proving the ref contains it.
+ */
+export function isMarketplaceSourceAllowedBy(
+  allowedEntry: MarketplaceSource,
+  candidate: MarketplaceSource | ArchiveSourceTag
+): boolean {
+  // Entries name repositories and folders, never download URLs, so a strict
+  // allowlist admits no archive.
+  if (candidate.source === 'archive') return false;
+  if (!MarketplaceSourceSchema.safeParse(candidate).success) return false;
+  if (allowedEntry.source === 'local' || candidate.source === 'local') {
+    return areMarketplaceSourcesEqual(allowedEntry, candidate);
+  }
+  const allowed = pinCommitRef(allowedEntry);
+  const source = pinCommitRef(candidate);
+  const allowedSubdir =
+    allowed.source === 'git-subdir' ? allowed.path : undefined;
+  const sourceSubdir = source.source === 'git-subdir' ? source.path : undefined;
+  return (
+    allowedSubdir === sourceSubdir &&
+    (allowed.ref === undefined || allowed.ref === source.ref) &&
+    (allowed.sha === undefined
+      ? allowed.ref === undefined || source.sha === undefined
+      : allowed.sha.toLowerCase() === source.sha?.toLowerCase()) &&
+    getAllowlistRepositoryKey(allowed) === getAllowlistRepositoryKey(source)
+  );
+}
+
+/**
+ * Whether an organization allowlist admits `source`: an absent allowlist
+ * admits everything and an empty one admits nothing.
+ */
+export function isMarketplaceSourceAllowed(
+  allowlist: readonly MarketplaceSource[] | undefined,
+  source: MarketplaceSource | ArchiveSourceTag
+): boolean {
+  return (
+    allowlist === undefined ||
+    allowlist.some((allowed) => isMarketplaceSourceAllowedBy(allowed, source))
   );
 }
 
@@ -441,7 +679,9 @@ async function readMarketplaceManifestFromPath(
 
   try {
     const content = await fs.promises.readFile(manifestPath, 'utf-8');
-    const parsed = JSON.parse(content);
+    // A UTF-8 BOM is legal in a text file and illegal in JSON, so a manifest
+    // saved by a BOM-writing editor would fail every clone of its repository.
+    const parsed = JSON.parse(content.replace(/^\uFEFF/, ''));
     const validated = MarketplaceManifestSchema.safeParse(parsed);
 
     if (!validated.success) {
@@ -455,7 +695,8 @@ async function readMarketplaceManifestFromPath(
       if (
         typeof plugin.source === 'object' &&
         !MarketplaceSourceSchema.safeParse(plugin.source).success &&
-        !NpmMarketplacePluginSourceSchema.safeParse(plugin.source).success
+        !NpmMarketplacePluginSourceSchema.safeParse(plugin.source).success &&
+        !isSupportedArchiveSource(plugin.source)
       ) {
         // The manifest controls both the plugin name and the source label, so
         // neither is safe to record.
@@ -577,27 +818,18 @@ async function resolveGitMarketplaceRoot(
 export class MarketplaceService {
   private registry: PluginRegistry;
 
-  private strictMarketplaces?: MarketplaceSource[];
+  private readonly strictMarketplaces: readonly MarketplaceSource[] | undefined;
 
   constructor(
     registry: PluginRegistry,
-    strictMarketplaces?: MarketplaceSource[]
+    strictMarketplaces: readonly MarketplaceSource[] | undefined
   ) {
     this.registry = registry;
     this.strictMarketplaces = strictMarketplaces;
   }
 
-  isMarketplaceAllowed(source: MarketplaceSource): boolean {
-    if (!this.strictMarketplaces) {
-      return true;
-    }
-    if (this.strictMarketplaces.length === 0) {
-      return false;
-    }
-
-    return this.strictMarketplaces.some((allowed) =>
-      areMarketplaceSourcesEqual(allowed, source)
-    );
+  isMarketplaceAllowed(source: MarketplaceSource | ArchiveSourceTag): boolean {
+    return isMarketplaceSourceAllowed(this.strictMarketplaces, source);
   }
 
   async addMarketplace(
@@ -609,7 +841,8 @@ export class MarketplaceService {
     if (!this.isMarketplaceAllowed(source)) {
       return {
         success: false,
-        error: 'This marketplace is not approved by your organization.',
+        error: MARKETPLACE_NOT_APPROVED_ERROR,
+        reason: PluginFailureReason.OrgPolicyDenied,
       };
     }
 
@@ -631,34 +864,38 @@ export class MarketplaceService {
       };
     }
 
-    return await this.registry.withMarketplaceMutationLock(name, async () => {
-      options.signal?.throwIfAborted();
-      const existing = await this.registry.getMarketplace(name);
-      if (existing) {
-        return {
-          success: false,
-          error: areMarketplaceSourcesEqual(existing.source, source)
-            ? `Marketplace "${name}" already exists`
-            : `Marketplace "${name}" is already registered from a different source (${formatMarketplaceSourceForDisplay(existing.source)}). To switch, run \`droid plugin marketplace remove ${name}\` and add it again.`,
-        };
-      }
-
-      // Handle local marketplace sources
-      if (source.source === 'local') {
-        await options.authorization?.prepare();
+    return await this.registry.withMarketplaceMutationLock(
+      name,
+      async () => {
         options.signal?.throwIfAborted();
-        return await this.addLocalMarketplace(
-          source.path,
-          name,
-          source,
-          options
-        );
-      }
+        const existing = await this.registry.getMarketplace(name);
+        if (existing) {
+          return {
+            success: false,
+            error: areMarketplaceSourcesEqual(existing.source, source)
+              ? `Marketplace "${name}" already exists`
+              : `Marketplace "${name}" is already registered from a different source (${formatMarketplaceSourceForDisplay(existing.source)}). To switch, run \`droid plugin marketplace remove ${name}\` and add it again.`,
+          };
+        }
 
-      // Handle git-based marketplace sources (github, url)
-      await this.recoverInterruptedPublication(name);
-      return await this.addGitMarketplace(name, source, options);
-    });
+        // Handle local marketplace sources
+        if (source.source === 'local') {
+          await options.authorization?.prepare();
+          options.signal?.throwIfAborted();
+          return await this.addLocalMarketplace(
+            source.path,
+            name,
+            source,
+            options
+          );
+        }
+
+        // Handle git-based marketplace sources (github, url)
+        await this.recoverInterruptedPublication(name);
+        return await this.addGitMarketplace(name, source, options);
+      },
+      options.signal
+    );
   }
 
   private async addLocalMarketplace(
@@ -720,7 +957,8 @@ export class MarketplaceService {
     if (!this.isMarketplaceAllowed(source)) {
       return {
         success: false,
-        error: 'This marketplace is not approved by your organization.',
+        error: MARKETPLACE_NOT_APPROVED_ERROR,
+        reason: PluginFailureReason.OrgPolicyDenied,
       };
     }
 
@@ -789,7 +1027,8 @@ export class MarketplaceService {
       return {
         success: false,
         name,
-        error: 'This marketplace is not approved by your organization.',
+        error: MARKETPLACE_NOT_APPROVED_ERROR,
+        reason: PluginFailureReason.OrgPolicyDenied,
       };
     }
 
@@ -910,6 +1149,7 @@ export class MarketplaceService {
         success: false,
         error:
           'Could not download marketplace: the "git" executable was not found on PATH.',
+        reason: PluginFailureReason.GitMissing,
       };
     }
 
@@ -930,31 +1170,82 @@ export class MarketplaceService {
         cloneLocation,
         options.signal
       );
-      const lastFailure = failures.at(-1);
+      const reportedFailure = getReportedGitFailure(failures);
       if (failures.length > 0) {
-        if (lastFailure === undefined) {
+        if (reportedFailure === undefined) {
           throw new MetaError('Marketplace acquisition failure is missing');
         }
         logException(
-          toRedactedGitError(lastFailure.error, lastFailure.message),
+          toRedactedGitError(reportedFailure.error, reportedFailure.message),
           'Failed to clone marketplace repository',
           {
             count: failures.length,
           }
         );
-        // Protocol labels are shown only when both protocols were tried.
-        const hasMultipleAttempts = failures.length > 1;
-        const detail = failures
-          .map((failure) => {
-            const prefix = hasMultipleAttempts
-              ? `${failure.label} (${failure.safeUrl})`
-              : failure.safeUrl;
-            return `${prefix}: ${failure.message.slice(0, 300)}`;
-          })
-          .join(' | ');
+        // An access failure on the primary transport omits the URL so
+        // user-facing toast filters keep the guidance visible. If the fallback
+        // failed transiently (such as a timeout or network error), surface it
+        // alongside the denial guidance and keep its transient reason so
+        // automatic sync keeps retrying. A denial from the fallback alone
+        // falls through to show both transports.
+        const accessFailure =
+          reportedFailure === failures[0] &&
+          isGitAccessFailure(reportedFailure.reason)
+            ? describeGitDownloadFailure(reportedFailure.error, source)
+            : undefined;
+        if (accessFailure) {
+          const fallbackFailure = failures.at(-1);
+          const transientFallback =
+            fallbackFailure &&
+            fallbackFailure !== reportedFailure &&
+            !isDurablePluginFailure(fallbackFailure.reason)
+              ? fallbackFailure
+              : undefined;
+          if (transientFallback) {
+            const guidance = getGitAccessGuidance(
+              sanitizeGitError(reportedFailure.error),
+              source
+            );
+            return {
+              success: false,
+              error: `Could not download marketplace. ${reportedFailure.label}: ${reportedFailure.message} ${transientFallback.label}: ${transientFallback.message}${guidance}`,
+              reason: transientFallback.reason,
+            };
+          }
+          return {
+            success: false,
+            error: `Could not download marketplace. ${accessFailure.message}`,
+            reason: accessFailure.reason,
+          };
+        }
+        // Protocol labels are shown only when the attempts failed differently.
+        const firstFailure = failures[0] ?? reportedFailure;
+        const detail = failures.every(
+          (failure) => failure.message === firstFailure.message
+        )
+          ? ` from ${firstFailure.safeUrl}. ${firstFailure.message.slice(0, 300)}`
+          : `. ${failures
+              .map(
+                (failure) =>
+                  `${failure.label} (${failure.safeUrl}): ${failure.message.slice(0, 300)}`
+              )
+              .join(' | ')}`;
+        // Credentials cannot fix a rejected host key, so its warning stands alone.
+        const guidance =
+          reportedFailure.reason === PluginFailureReason.HostKey
+            ? ''
+            : isGitAccessFailure(reportedFailure.reason)
+              ? getGitAccessHint(source)
+              : isGitTimeoutError(reportedFailure.error)
+                ? ' Check your network connection and try again.'
+                : ' Check the source and your network connection, then try again.';
+        const transientFailure = isDurablePluginFailure(reportedFailure.reason)
+          ? failures.find((failure) => !isDurablePluginFailure(failure.reason))
+          : undefined;
         return {
           success: false,
-          error: `Could not download marketplace. ${detail}`,
+          error: `Could not download marketplace${detail}${guidance}`,
+          reason: transientFailure?.reason ?? reportedFailure.reason,
         };
       }
 
@@ -969,6 +1260,7 @@ export class MarketplaceService {
         return {
           success: false,
           error: "This doesn't appear to be a valid marketplace.",
+          reason: PluginFailureReason.ManifestInvalid,
         };
       }
 
@@ -1239,7 +1531,8 @@ export class MarketplaceService {
       return {
         success: false,
         name: registeredName,
-        error: 'This marketplace is not approved by your organization.',
+        error: MARKETPLACE_NOT_APPROVED_ERROR,
+        reason: PluginFailureReason.OrgPolicyDenied,
       };
     }
 
@@ -1259,7 +1552,8 @@ export class MarketplaceService {
         return {
           success: false,
           name: registeredName,
-          error: 'This marketplace is not approved by your organization.',
+          error: MARKETPLACE_NOT_APPROVED_ERROR,
+          reason: PluginFailureReason.OrgPolicyDenied,
         };
       }
       const updatedEntry: MarketplaceEntry = {
@@ -1323,12 +1617,12 @@ export class MarketplaceService {
           entry.source,
           stagedRepositoryLocation
         );
-        const lastFailure = failures.at(-1);
+        const reportedFailure = getReportedGitFailure(failures);
         if (failures.length > 0) {
-          if (lastFailure === undefined) {
+          if (reportedFailure === undefined) {
             throw new MetaError('Marketplace acquisition failure is missing');
           }
-          throw lastFailure.error;
+          throw reportedFailure.error;
         }
       }
 
@@ -1360,7 +1654,8 @@ export class MarketplaceService {
         return {
           success: false,
           name: registeredName,
-          error: 'This marketplace is not approved by your organization.',
+          error: MARKETPLACE_NOT_APPROVED_ERROR,
+          reason: PluginFailureReason.OrgPolicyDenied,
         };
       }
 
@@ -1408,35 +1703,27 @@ export class MarketplaceService {
 
       return { success: true, name: registeredName };
     } catch (err) {
-      // A boundGitOperation timeout carries no git output to classify, so it
-      // is named explicitly, mirroring the clone path.
-      const timedOut = isTimeoutError(err);
-      const sanitizedMessage = sanitizeGitError(err);
-      const classifiedMessage = classifyGitErrorMessage(sanitizedMessage);
-      const wasClassified = classifiedMessage !== sanitizedMessage;
+      // A git timeout carries no git output to classify, so it is named
+      // explicitly, mirroring the clone path.
+      const failure = isGitTimeoutError(err)
+        ? {
+            message: `Could not update marketplace. ${GIT_DOWNLOAD_TIMEOUT_MESSAGE} Check your network connection and try again.`,
+            reason: PluginFailureReason.Timeout,
+          }
+        : describeGitDownloadFailure(err, entry.source);
       // Git's message and stack quote the paths inside the checkout, which URL
       // redaction does not cover, so neither telemetry nor the user gets them:
       // an unclassified failure is reported as itself and nothing more.
       logException(
-        toClassifiedError(
-          err,
-          timedOut
-            ? 'Git update timed out.'
-            : wasClassified
-              ? classifiedMessage
-              : 'Git update failed.'
-        ),
+        toClassifiedError(err, failure?.message ?? 'Git update failed.'),
         'Failed to update marketplace (marketplace service)',
         {}
       );
       return {
         success: false,
         name: registeredName,
-        error: timedOut
-          ? 'Git update timed out.'
-          : wasClassified
-            ? classifiedMessage
-            : 'Could not update marketplace.',
+        error: failure?.message ?? MARKETPLACE_UPDATE_ERROR,
+        reason: failure?.reason,
       };
     } finally {
       if (stagingRoot && !shouldPreserveStaging) {

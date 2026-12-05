@@ -1,7 +1,11 @@
 // Edge Runtime compatible -- no process.cwd(), process.platform, fs, path, etc.
 // Only process.env reads and pure string logic.
 
-import { SYSTEMD_INHERITED_ENV_VARS, TEST_DEFAULTS } from './constants';
+import {
+  EnvironmentVariable,
+  SYSTEMD_INHERITED_ENV_VARS,
+  TEST_DEFAULTS,
+} from './constants';
 
 import type { ResolveEnvOptions } from './types';
 
@@ -82,6 +86,23 @@ export function resolveEnvAsPositiveInt(
   const parsed = Number.parseInt(value, 10);
   if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
   return parsed;
+}
+
+/**
+ * What a daemon terminal pane's `FACTORY_DAEMON_TERMINAL` holds: the
+ * multiplexer session the pane started in, else `1`. A process still matches
+ * it only in that pane's terminal, because a tmux or screen session started
+ * or reattached there is a terminal of its own, which closing the pane does
+ * not hang up.
+ */
+export function daemonTerminalMarker(
+  env: Readonly<Record<string, string | undefined>>
+): string {
+  const sessions = [
+    env[EnvironmentVariable.TMUX],
+    env[EnvironmentVariable.STY],
+  ];
+  return sessions.filter(Boolean).join(' ') || '1';
 }
 
 let capturedSystemdEnv: Partial<Record<string, string>> | undefined;

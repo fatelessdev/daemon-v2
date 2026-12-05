@@ -1,5 +1,6 @@
+import os from 'node:os';
+
 import { BackendRoute } from '@factory/common/api/backend';
-import { SoftwareFactoryActivityKind } from '@factory/common/api/software-factory';
 import { ComputerScmCredentialMode } from '@factory/common/api/v0/computers';
 import {
   DaemonRelayEvent,
@@ -26,16 +27,10 @@ import {
   StartupPhase,
   getStartupTraceRecorder,
 } from '@factory/logging/tracing/startup';
-import { getAuthedUser } from '@factory/runtime/auth';
+import { DiskMonitor } from '@factory/runtime/host';
+import { getUserFactoryDir } from '@factory/runtime/spec-paths';
 import { retry } from '@factory/utils/function';
 
-import { createDaemonRequestCore } from './core/createDaemonRequestCore';
-import {
-  persistPendingElicitationRequests,
-  restorePendingElicitationRequests,
-} from './core/pendingElicitationPersistence';
-import { DaemonIpcConnectionServer } from './ipc/ipc-connection-server';
-import { DaemonWebSocketServer } from './web-socket-server';
 import { isRetryableStatus } from '../attention/utils';
 import {
   DueRunPoller,
@@ -48,9 +43,9 @@ import {
   createManagementCapability,
   createRelayCapability,
   createSettingsCapability,
-  createSoftwareFactoryCapability,
   createTerminalCapability,
 } from '../capabilities';
+import { getSessionHostLockDir } from '../droid/SessionHostLock';
 import { RELAY_STARTUP_BACKOFF } from '../relay/constants';
 import { RelayConnection } from '../relay/RelayConnection';
 import {
@@ -59,16 +54,31 @@ import {
   isApiTransportFailure,
 } from '../services/ApiClient';
 import { BackgroundTaskRunner } from '../services/BackgroundTaskRunner';
-import { HeartbeatService } from '../services/HeartbeatService';
-import { ScmCredentialService } from '../services/scm-credentials/ScmCredentialService';
-import { SfWorkerPool } from '../software-factory/SfWorkerPool';
 import {
-  createDaemonSfStoreHandle,
-  kickTemplateWorkstreamCoordinator,
-} from '../software-factory/store';
+  COMPUTER_DISK_CONSUMER_SCAN_BUDGET_MS,
+  DISK_CONSUMER_SCAN_BUDGET_MS,
+} from '../services/constants';
+import { DiskConsumerReporter } from '../services/DiskConsumerReporter';
+import {
+  DiskPressureService,
+  reclaimScriptArtifacts,
+} from '../services/DiskPressureService';
+import { HeartbeatService } from '../services/HeartbeatService';
+import { ListeningPortsService } from '../services/ListeningPortsService';
+import { ScmCredentialService } from '../services/scm-credentials/ScmCredentialService';
 import { debugLog } from '../utils/debug-log';
 import { MonotonicClock } from '../utils/monotonic-clock';
+import { createDaemonRequestCore } from './core/createDaemonRequestCore';
+import {
+  persistPendingElicitationRequests,
+  restorePendingElicitationRequests,
+} from './core/pendingElicitationPersistence';
+import { sweepOrphanedBtwForkSessions } from './handlers/session-index-cache';
+import { WorktreeLifecycleManager } from './handlers/worktree/lifecycle-manager';
+import { DaemonIpcConnectionServer } from './ipc/ipc-connection-server';
+import { DaemonWebSocketServer } from './web-socket-server';
 
+import type { FactoryApiClient } from '../services/ApiClient';
 import type {
   ChildIpcAttacher,
   DaemonCapability,
@@ -77,7 +87,6 @@ import type {
 import type { DaemonConnectionHandler } from './daemon-connection-handler';
 import type { RelayControl } from './handlers/types';
 import type { DaemonConfig, RelayConfig } from './types';
-import type { FactoryApiClient } from '../services/ApiClient';
 import type { RelayCloseCode } from '@factory/common/shared';
 import type { ComputerIdentityKeyPair } from '@factory/crypto/secure-channel';
 
@@ -90,10 +99,16 @@ function isTransientPublicationFailure(error: unknown): boolean {
     : isRetryableStatus(status);
 }
 
+/**
+ * Each phase acquires resources, so an aborted start begins none and unwinds
+ * through the startup rollback instead.
+ */
 async function recordDaemonStartPhase<T>(
   phase: StartupPhase,
+  signal: AbortSignal,
   operation: () => T | Promise<T>
 ): Promise<T> {
+  signal.throwIfAborted();
   return getStartupTraceRecorder().runOperation(
     { name: SpanName.CLI_STARTUP_PHASE, phase },
     operation
@@ -111,13 +126,19 @@ export class DaemonServer {
 
   private heartbeatService: HeartbeatService | null = null;
 
+  private diskMonitor: DiskMonitor | undefined;
+
+  private diskPressure: DiskPressureService | undefined;
+
+  private diskConsumers: DiskConsumerReporter | undefined;
+
+  private readonly listeningPorts = new ListeningPortsService();
+
   private readonly backgroundTasks: BackgroundTaskRunner;
 
   private scmCredentialService: ScmCredentialService | null = null;
 
   private dueRunPoller: DueRunPoller | null = null;
-
-  private sfWorkerPool: SfWorkerPool | null = null;
 
   private relayConnection: RelayConnection | null = null;
 
@@ -128,6 +149,9 @@ export class DaemonServer {
   private config: DaemonConfig;
 
   private isRunning: boolean = false;
+
+  /** The start in flight, which {@link stop} waits for before stopping. */
+  private startup: Promise<void> | undefined;
 
   private ipcActivityClock = new MonotonicClock();
 
@@ -156,14 +180,27 @@ export class DaemonServer {
     return this.connectionHandler;
   }
 
-  async start(): Promise<void> {
-    if (this.isRunning) {
+  /**
+   * @param signal ends startup: no later phase begins, the startup rollback
+   * releases what earlier phases acquired, and this resolves with the server
+   * stopped. Any other failure rolls back the same way and rejects.
+   */
+  async start(signal: AbortSignal): Promise<void> {
+    if (this.isRunning || this.startup) {
       throw new MetaError('Daemon server is already running');
     }
+    this.startup = this.runStartup(signal);
+    try {
+      await this.startup;
+    } finally {
+      this.startup = undefined;
+    }
+  }
 
+  private async runStartup(signal: AbortSignal): Promise<void> {
     // failure path observable.
     const startMs = Date.now();
-    let outcome: 'ok' | 'error' = 'error';
+    let outcome: 'ok' | 'error' | 'aborted' = 'error';
     const startupCleanups: CleanupStep[] = [];
     const registerStartupCleanup = (cleanup: CleanupStep): void => {
       startupCleanups.push(cleanup);
@@ -184,7 +221,8 @@ export class DaemonServer {
             stop: () => this.stopRelay({ broadcast: true }),
             getStatus: this.getRelayStatus.bind(this),
             getComputerRegistration: async () =>
-              (await this.resolveHostIdentity())?.computerRegistration ?? null,
+              (await this.resolveRelayHostIdentity())?.computerRegistration ??
+              null,
             getApiBaseUrl: () => this.config.apiBaseUrl,
           }
         : null;
@@ -200,18 +238,36 @@ export class DaemonServer {
       const capabilities: DaemonCapability[] = [
         createDroidCapability({
           attachChildIpc,
+          // Desktop's own daemon listens on parent IPC, and its check-ins
+          // reopen unloaded workstreams too.
+          openCronSession: (sessionId) =>
+            this.requireConnectionHandler().openCronSession(sessionId),
+          checkInDelayMsOverride: config.checkInDelayMsOverride,
           prepareDroidChildLaunch: config.prepareDroidChildLaunch,
           agentHostFactory: config.agentHostFactory,
+          connectSharedSessionPeer: config.connectSharedSessionPeer,
         }),
         createSettingsCapability({
+          startConfigPull: config.startConfigPull,
           discoverConfigInstructions: config.discoverConfigInstructions,
           areSettingsWritesProhibited: config.areSettingsWritesProhibited,
+          testCustomModel: config.testCustomModel,
         }),
-        createSoftwareFactoryCapability(),
         createManagementCapability({
           onUpdate: idleUpdateHandler
             ? () => idleUpdateHandler(() => true)
             : undefined,
+          getDiskPressure: () => ({
+            report: this.diskMonitor?.current,
+            topConsumers: this.diskConsumers?.topConsumers,
+          }),
+          reclaimDisk: () => {
+            if (!this.diskPressure) {
+              throw new MetaError('Disk pressure service is not running');
+            }
+            return this.diskPressure.reclaimNow();
+          },
+          listListeningPorts: () => this.listeningPorts.list(),
         }),
         createTerminalCapability(),
         createDesktopCapability(),
@@ -220,6 +276,7 @@ export class DaemonServer {
 
       const { core, connectionHandler } = await recordDaemonStartPhase(
         StartupPhase.DaemonRequestCore,
+        signal,
         () =>
           createDaemonRequestCore({
             machineId: config.machineId,
@@ -231,14 +288,20 @@ export class DaemonServer {
             runtimeAuthConfig: config.runtimeAuthConfig,
             apiClient,
             homeDir: config.homeDir,
+            sessionHostLockDir:
+              config.machineType === MachineType.Computer
+                ? getSessionHostLockDir(config.homeDir)
+                : undefined,
             shell: config.shell,
             loginShellEnv: config.loginShellEnv,
             getChildEnvironment: (inherited) =>
               this.scmCredentialService?.getChildEnvironment(inherited) ?? {},
             resolveRipgrepPath: config.resolveRipgrepPath,
             getRelayComputerId: () => this.relayComputerId,
+            maxSessions: config.maxSessions,
             sessionTimeoutMsOverride: config.sessionTimeoutMsOverride,
             shouldRetainSessionForCleanup: config.shouldRetainSessionForCleanup,
+            canReclaimSession: config.canReclaimSession,
             cliVersion: config.version,
             releaseVersion: config.releaseVersion,
             connectionLabel: config.ipcOnly ? 'IPC' : 'Daemon',
@@ -247,6 +310,7 @@ export class DaemonServer {
             onAuthenticatedConnection: ({ restoresDispatch }) => {
               if (restoresDispatch) {
                 this.dueRunPoller?.requestImmediateCheck();
+                config.onAuthenticatedConnection?.();
               }
               // A newly connected integration is first needed when a client
               // attaches, so pick it up now rather than at the next refresh.
@@ -293,16 +357,79 @@ export class DaemonServer {
             homeDir: config.homeDir,
             premOrigin: config.scmCredentialPremOrigin,
             environment: config.loginShellEnv,
+            onCredentialsChanged: config.onScmCredentialsChanged,
           })
         : null;
       this.scmCredentialService = scmCredentialService;
+
+      // `~/.factory` and the default managed repos root live under the home
+      // directory, so its filesystem is the one daemon writers fill. Reclaim
+      // expires Script logs and removes an idle worktree only on the device
+      // this monitor samples, since bytes freed elsewhere do not relieve its
+      // band.
+      // Not gated on MachineType.Computer: a registered (BYOM) Local daemon
+      // heartbeats as a computer and reports this disk too.
+      const diskMonitor = new DiskMonitor({ path: config.homeDir });
+      this.diskMonitor = diskMonitor;
+      // A Computer's disk is the owner's to fill, so its inventory lists their
+      // home and temp directory too and takes the time `du` needs to total a
+      // home. Any other daemon lists Factory's folders and its live sessions'.
+      const inventory =
+        config.machineType === MachineType.Computer
+          ? {
+              ownerRoots: [config.homeDir, os.tmpdir()],
+              budgetMs: COMPUTER_DISK_CONSUMER_SCAN_BUDGET_MS,
+            }
+          : { ownerRoots: [], budgetMs: DISK_CONSUMER_SCAN_BUDGET_MS };
+      const diskConsumers = new DiskConsumerReporter({
+        monitor: diskMonitor,
+        budgetMs: inventory.budgetMs,
+        getRoots: async () => [
+          await WorktreeLifecycleManager.resolveWorktreesRoot(),
+          getUserFactoryDir(),
+          ...core.registry.getLiveSessionCwds(),
+          ...inventory.ownerRoots,
+        ],
+      });
+      this.diskConsumers = diskConsumers;
+      const diskPressure = new DiskPressureService({
+        monitor: diskMonitor,
+        reclaim: async (device, requested, isPressured) => {
+          const bytesFreed = await reclaimScriptArtifacts({
+            device,
+            registry: core.registry,
+          });
+          // One worktree a pass, and only on the service's own passes: the
+          // band of each retry says whether another must go, and a requested
+          // pass answers with the bytes it freed, which a removal that deletes
+          // in the background cannot give. This waits for the daemon's
+          // identity and not for the removal, which reads checkouts and so
+          // can wait on a mount: the next pass, and a requested one, start
+          // on time whatever it is waiting on.
+          if (!requested) {
+            await connectionHandler.reclaimIdleWorktree(device, isPressured);
+          }
+          // Re-rank after every pass, requested passes and retries included,
+          // so a full disk's list drops what this pass or the user removed.
+          // Below full this starts nothing. Nothing waits on the scan.
+          diskConsumers.refresh();
+          return bytesFreed;
+        },
+      });
+      this.diskPressure = diskPressure;
+      diskMonitor.onBandChange((band) => {
+        diskPressure.onBandChange(band);
+        diskConsumers.onBandChange(band);
+      });
 
       const heartbeatService = new HeartbeatService({
         droidRegistry: core.registry,
         apiClient,
         machineId: config.machineId,
         machineType: config.machineType,
+        getWakeInMs: () => connectionHandler.getCronWakeInMs(),
         debug: config.debug,
+        intervalMs: config.heartbeatIntervalMsOverride,
         getLastServerActivityAt: () =>
           Math.max(
             this.relayConnection?.getLastActivityAt() ?? 0,
@@ -319,12 +446,12 @@ export class DaemonServer {
               getScmCredentialReport: () => scmCredentialService.getReport(),
             }
           : {}),
+        getDiskReport: () => diskMonitor.current,
       });
       this.heartbeatService = heartbeatService;
 
       const dueRunPoller = new DueRunPoller({
         basePath: config.homeDir,
-        pollIntervalMs: 60_000,
         getActiveAutomationRuns: () =>
           this.core?.getActiveAutomationRuns() ?? [],
         isDispatchWithheldByBackend: (automationId) =>
@@ -363,82 +490,26 @@ export class DaemonServer {
       });
       this.dueRunPoller = dueRunPoller;
 
-      const createSfStoreHandle = () =>
-        createDaemonSfStoreHandle({
-          apiBaseUrl: config.apiBaseUrl,
-          runtimeAuthConfig: config.runtimeAuthConfig,
-        });
-      const sfWorkerPool = new SfWorkerPool({
-        workstreamId: config.softwareFactoryWorkstream,
-        homeDir: config.homeDir,
-        appBaseUrl: config.appBaseUrl,
-        getUserId: async () =>
-          (await getAuthedUser(config.runtimeAuthConfig))?.userId,
-        // Checked before claiming: getAuthedUser above can still resolve a
-        // user from a token that can no longer be refreshed, so the cycle
-        // gate alone does not prove a dispatch could start.
-        hasUsableDispatchIdentity: async () =>
-          this.requireConnectionHandler().hasUsableDispatchIdentity(),
-        dispatchFn: async ({ workstream, activity, workstreamDir, prompt }) =>
-          this.requireConnectionHandler().dispatchSoftwareFactoryWorkerRun({
-            kind: 'change',
-            canAuthorPullRequestManifest:
-              workstream.repos.length > 0 &&
-              (activity.kind === SoftwareFactoryActivityKind.Implementation ||
-                activity.kind === SoftwareFactoryActivityKind.Steward),
-            workstreamId: workstream.id,
-            workstreamSlug: workstream.slug,
-            workstreamTitle: workstream.title,
-            changeId: activity.changeId,
-            changeTitle: activity.changeTitle,
-            cwd: workstreamDir,
-            prompt,
-          }),
-        dispatchSkillsRegenerationFn: async ({
-          workstream,
-          workstreamDir,
-          prompt,
-        }) =>
-          this.requireConnectionHandler().dispatchSoftwareFactoryWorkerRun({
-            kind: 'skills-regeneration',
-            workstreamId: workstream.id,
-            workstreamSlug: workstream.slug,
-            workstreamTitle: workstream.title,
-            cwd: workstreamDir,
-            prompt,
-          }),
-        isSessionAlive: (sessionId) => core.registry.hasDroidClient(sessionId),
-        getResumeSettleRemainingMs: () => core.getResumeSettleRemainingMs(),
-        probeForDarkWake: () => core.probeForDarkWake(),
-        createStoreHandle: createSfStoreHandle,
-        kickTemplateWorkstream: (workstreamId) =>
-          kickTemplateWorkstreamCoordinator(
-            {
-              apiBaseUrl: config.apiBaseUrl,
-              runtimeAuthConfig: config.runtimeAuthConfig,
-            },
-            workstreamId
-          ),
-        reconcileLocalAutomationSchedules:
-          config.machineType === MachineType.Local,
-      });
-      this.sfWorkerPool = sfWorkerPool;
+      await recordDaemonStartPhase(
+        StartupPhase.DaemonTransport,
+        signal,
+        async () => {
+          if (this.ipcConnectionServer) {
+            registerStartupCleanup(() => this.ipcConnectionServer?.stop());
+            this.ipcConnectionServer.start();
+          }
 
-      await recordDaemonStartPhase(StartupPhase.DaemonTransport, async () => {
-        if (this.ipcConnectionServer) {
-          registerStartupCleanup(() => this.ipcConnectionServer?.stop());
-          this.ipcConnectionServer.start();
+          if (this.webSocketServer) {
+            registerStartupCleanup(() => this.webSocketServer?.close());
+            await this.webSocketServer.start();
+          }
         }
-
-        if (this.webSocketServer) {
-          registerStartupCleanup(() => this.webSocketServer?.close());
-          await this.webSocketServer.start();
-        }
-      });
+      );
 
       // Recover any interrupted automation runs from previous session
       await recordDaemonStartPhase(
         StartupPhase.DaemonInterruptedRunRecovery,
+        signal,
         async () => {
           try {
             const recovered = await recoverInterruptedRuns(config.homeDir);
@@ -459,13 +530,21 @@ export class DaemonServer {
 
       const relayConfig = config.relay;
       if (relayConfig) {
-        await recordDaemonStartPhase(StartupPhase.DaemonRelay, async () => {
-          registerStartupCleanup(() => this.stopRelay());
-          await this.startRelay(relayConfig);
-        });
+        await recordDaemonStartPhase(
+          StartupPhase.DaemonRelay,
+          signal,
+          async () => {
+            registerStartupCleanup(() => this.stopRelay());
+            await this.startRelay({ ...relayConfig, signal });
+          }
+        );
       }
 
-      await recordDaemonStartPhase(StartupPhase.DaemonServices, () => {
+      await recordDaemonStartPhase(StartupPhase.DaemonServices, signal, () => {
+        registerStartupCleanup(() => diskPressure.dispose());
+        registerStartupCleanup(() => diskMonitor.stop());
+        diskMonitor.start();
+
         registerStartupCleanup(() => heartbeatService.stop());
         heartbeatService.start();
 
@@ -477,18 +556,23 @@ export class DaemonServer {
           scmCredentialService.start();
         }
 
+        connectionHandler.startCheckInTimers();
+
         if (runsLocalAutomationSchedules(config.machineType)) {
           registerStartupCleanup(() => dueRunPoller.stop());
           dueRunPoller.start();
         } else {
           logInfo('[Daemon] Skipping automation poller on non-local daemon');
         }
-        // Software Factory services run on every machine type, restricted by
-        // authenticated ownership and any explicit workstream selection.
-        registerStartupCleanup(() => sfWorkerPool.stop());
-        sfWorkerPool.start();
+        void sweepOrphanedBtwForkSessions({
+          isSessionLoaded: (sessionId) =>
+            core.isSessionLoadedOrLoading(sessionId),
+          onTranscriptRemoved: (sessionId) =>
+            core.registry.endSessionLifetime(sessionId),
+        });
       });
 
+      signal.throwIfAborted();
       this.isRunning = true;
       outcome = 'ok';
 
@@ -496,8 +580,12 @@ export class DaemonServer {
         debugLog('Daemon server started successfully');
       }
     } catch (error) {
+      // A failure that lands after the abort is still a failure.
+      const aborted = signal.aborted && error === signal.reason;
+      outcome = aborted ? 'aborted' : 'error';
       await this.rollbackFailedStart(startupCleanups);
       this.isRunning = false;
+      if (aborted) return;
       throw error;
     } finally {
       const startDurationMs = Date.now() - startMs;
@@ -542,15 +630,21 @@ export class DaemonServer {
     this.webSocketServer = null;
     this.ipcConnectionServer = null;
     this.heartbeatService = null;
+    this.diskMonitor = undefined;
+    this.diskPressure = undefined;
+    this.diskConsumers = undefined;
     this.scmCredentialService = null;
     this.dueRunPoller = null;
-    this.sfWorkerPool = null;
     this.relayConnection = null;
     this.relayComputerId = undefined;
   }
 
   /** @param closeCode reported to relay clients; see {@link RelayCloseCode}. */
   async stop(closeCode?: RelayCloseCode): Promise<void> {
+    // A start in flight finishes or, once its signal aborts, unwinds through
+    // its own rollback; stopping only after it settles leaves nothing it
+    // opens running past this call.
+    await Promise.allSettled([this.startup]);
     if (!this.isRunning) {
       return;
     }
@@ -580,11 +674,11 @@ export class DaemonServer {
 
       await stopStep('due-run poller', () => this.dueRunPoller?.stop());
 
-      await stopStep('software factory worker pool', () =>
-        this.sfWorkerPool?.stop()
-      );
-
       await stopStep('heartbeat service', () => this.heartbeatService?.stop());
+      await stopStep('disk monitor', () => this.diskMonitor?.stop());
+      await stopStep('disk pressure response', () =>
+        this.diskPressure?.dispose()
+      );
       await stopStep('SCM credential service', () =>
         this.scmCredentialService?.stop()
       );
@@ -678,8 +772,13 @@ export class DaemonServer {
           '[Daemon] Failed to cleanup failed relay startup'
         );
       }
-      this.relayConnection = null;
-      this.relayComputerId = undefined;
+      // An overlapping start may have replaced this connection while it was
+      // starting; clearing the fields then would orphan the live replacement,
+      // which keeps holding the computer while status reports disconnected.
+      if (this.relayConnection === relayConnection) {
+        this.relayConnection = null;
+        this.relayComputerId = undefined;
+      }
       throw error;
     }
   }
@@ -705,9 +804,9 @@ export class DaemonServer {
         algorithm: 'X25519',
       },
     };
-    let lastFailure: unknown;
     // Publishing the same key again is harmless, so a backend brownout is
-    // waited out under the relay handshake's backoff and the caller's deadline.
+    // waited out under the relay handshake's backoff until the caller's
+    // signal ends it.
     try {
       await retry(
         () =>
@@ -721,7 +820,6 @@ export class DaemonServer {
           isRetryableError: (error) =>
             !signal?.aborted && isTransientPublicationFailure(error),
           onRetry: (error, attempt) => {
-            lastFailure = error;
             logWarn('[Daemon] Computer identity publication failed, retrying', {
               computerId,
               attempt,
@@ -733,11 +831,7 @@ export class DaemonServer {
         }
       )();
     } catch (error) {
-      if (!signal?.aborted) throw error;
-      throw new MetaError(
-        'Computer identity publication did not finish before the deadline',
-        { computerId, cause: lastFailure }
-      );
+      throw signal?.aborted ? signal.reason : error;
     }
     return computerIdentity;
   }
@@ -797,6 +891,22 @@ export class DaemonServer {
 
   private async resolveHostIdentity() {
     return (await this.config.getHostIdentity?.()) ?? null;
+  }
+
+  /**
+   * A relay start binds the computer it reads here. The lazy loader's first
+   * answer can be the registration read at startup, which predates a computer
+   * registered or deleted since, so a Local daemon reads it fresh, as its
+   * heartbeat does.
+   */
+  private async resolveRelayHostIdentity() {
+    const readFreshHostIdentity =
+      (this.config.machineType ?? MachineType.Local) === MachineType.Local
+        ? this.config.getFreshHostIdentity
+        : undefined;
+    return readFreshHostIdentity
+      ? ((await readFreshHostIdentity()) ?? null)
+      : await this.resolveHostIdentity();
   }
 
   getConfig(): DaemonConfig {

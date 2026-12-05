@@ -33,25 +33,35 @@ import { fetchAuthenticatedBackend } from '@/api/fetchBackend';
 import {
   beginPullRequestLayerManifest,
   getPullRequestLayers,
-  releasePullRequestLayerManifest,
   submitPullRequestLayerManifest,
 } from '@/api/pullRequests';
 import {
+  COMMIT_ID_PATTERN,
+  MANIFEST_REJECTED_CODE,
+  MAX_READ_CITED_FILE_BYTES,
+} from '@/entrypoints/pull-request/constants';
+import {
+  citeArchitectureMembers,
   collectPullRequestCodeRefFiles,
+  describeArchitectureLabelProblems,
   getPriorLayerRangePaths,
   mapPullRequestWalkthroughRefs,
   movePriorLayerRanges,
   validatePullRequestWalkthroughInsights,
 } from '@/entrypoints/pull-request/grounding';
 import { ManifestReadOptionsSchema } from '@/entrypoints/pull-request/schemas';
+import type {
+  CheckedManifest,
+  ManifestBeginResult,
+  ManifestCheckResult,
+  ManifestSubmitResult,
+} from '@/entrypoints/pull-request/types';
 import { readGitBlobs, readGitBlobSizes } from '@/services/git-operations';
 import { exitWithCode } from '@/utils/exitWithCode';
 
 import type {
   PullRequestCodeRef,
-  PullRequestDiffCoverage,
   PullRequestLayerManifest,
-  PullRequestLayerManifestLeaseRequest,
   PullRequestLayerManifestPutRequest,
   PullRequestLayerManifestPutResponse,
   PullRequestLayersReadResponse,
@@ -72,14 +82,6 @@ interface ManifestSubmitOptions {
   leaseId: string;
 }
 
-interface ManifestReleaseOptions {
-  url: string;
-  sessionId: string;
-  leaseId: string;
-  baseSha?: string;
-  headSha?: string;
-}
-
 interface ManifestReadOptions {
   url: string;
   layer?: string;
@@ -87,17 +89,16 @@ interface ManifestReadOptions {
 
 const execFileAsync = promisify(execFile);
 const MAX_MANIFEST_INPUT_BYTES = 2 * 1024 * 1024;
-const COMMIT_ID_PATTERN = /^(?:[\da-f]{40}|[\da-f]{64})$/i;
 const SUBMISSION_FAILURES = {
   invalid: {
-    code: 'manifest_rejected',
+    code: MANIFEST_REJECTED_CODE,
     message:
       'The server rejected the manifest after local validation. Inspect its validation details before retrying.',
   },
   stale: {
     code: 'stale_revision',
     message:
-      'The pull request moved. Acquire a new lease for the live revisions before regenerating.',
+      'The pull request moved. Run manifest-begin again for the live revisions before regenerating.',
   },
   unavailable: {
     code: 'provider_unavailable',
@@ -134,16 +135,16 @@ class ManifestInputError extends Error {
   }
 }
 
-function writeJson(value: unknown): void {
+export function writeJson(value: unknown): void {
   process.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
-function writeStderr(output: string): unknown {
+export function writeStderr(output: string): unknown {
   return process.stderr.write(output);
 }
 
 /** Agents repair from this JSON, so it names the cause instead of a stack. */
-async function writeFailure(
+export async function writeFailure(
   writeError: WriteError,
   failure: Record<string, unknown>
 ): Promise<void> {
@@ -181,7 +182,7 @@ function describeIssues(error: ZodError, fromOptions: boolean): InputIssue[] {
   });
 }
 
-function parseOptions<T>(
+export function parseOptions<T>(
   schema: ZodType<T, ZodTypeDef, unknown>,
   value: unknown
 ): T {
@@ -204,7 +205,7 @@ function parseOptions<T>(
  * Reports rejected input as one JSON line in the same shape as validation and
  * submission failures, instead of letting the error escape as a stack trace.
  */
-async function reportInputErrors(
+export async function reportInputErrors(
   writeError: WriteError,
   action: () => Promise<void>
 ): Promise<void> {
@@ -227,7 +228,7 @@ async function reportInputErrors(
  * step that runs a walkthrough session reads these outcomes to tell whether
  * the session actually submitted one.
  */
-async function recordRunOutcome(
+export async function recordRunOutcome(
   outcome: PullRequestLayerManifestRunOutcome
 ): Promise<void> {
   const resultFile =
@@ -236,17 +237,30 @@ async function recordRunOutcome(
 }
 
 /**
- * Only the session knows its lease ID, so a CI job whose session was
- * cancelled or failed reads this release request back to free the lease. A
- * session that takes a new lease replaces its earlier one on the server, so
- * the file keeps only the latest.
+ * The JSON file at `path` parsed by `schema`, or the input error naming
+ * what the file given to `option` got wrong.
  */
-async function recordAcquiredLease(
-  lease: PullRequestLayerManifestLeaseRequest
-): Promise<void> {
-  const leaseFile =
-    process.env[EnvironmentVariable.FACTORY_PULL_REQUEST_MANIFEST_LEASE_FILE];
-  if (leaseFile) await writeFile(leaseFile, `${JSON.stringify(lease)}\n`);
+export async function readManifestFile<T>(
+  path: string,
+  schema: ZodType<T, ZodTypeDef, unknown>,
+  option: string
+): Promise<T> {
+  let value: unknown;
+  try {
+    value = JSON.parse(await readFile(path, 'utf8'));
+  } catch {
+    throw new ManifestInputError(
+      'invalid_json',
+      `${option} is not a readable JSON file`
+    );
+  }
+  const parsed = schema.safeParse(value);
+  if (parsed.success) return parsed.data;
+  throw new ManifestInputError(
+    'invalid_manifest',
+    `${option} does not match the layer manifest schema. Fix the listed fields.`,
+    describeIssues(parsed.error, false)
+  );
 }
 
 async function readJsonFromStdin(
@@ -278,9 +292,9 @@ async function readJsonFromStdin(
 }
 
 /**
- * Where `manifest-begin` keeps the lease's previous manifest for
- * `manifest-submit`. Lease IDs are never reused, so the file is left for the
- * CLI's temp cleanup.
+ * Where `manifest-begin` keeps the previous manifest for `manifest-submit`,
+ * keyed by the generation ID it returns. Generation IDs are never reused, so
+ * the file is left for the CLI's temp cleanup.
  */
 function previousManifestPath(leaseId: string): string | undefined {
   return PullRequestLayerManifestLeaseIdentitySchema.shape.leaseId.safeParse(
@@ -311,43 +325,66 @@ async function savePreviousManifest(
   }
 }
 
+/**
+ * Begins a generation on the server: what `manifest-begin` prints, or the
+ * failure it reports. Invalid options throw a {@link ManifestInputError}, and
+ * the request rejects when `signal` aborts.
+ */
+export async function beginManifestGeneration(
+  options: ManifestBeginOptions & { signal?: AbortSignal }
+): Promise<ManifestBeginResult> {
+  // Pinning the revision makes the backend reject (409) a pull request that
+  // moved after the caller prepared its checkout, instead of returning a
+  // head the checkout does not hold.
+  const request = parseOptions(PullRequestLayerManifestLeaseRequestSchema, {
+    url: options.url,
+    sessionId: options.sessionId,
+    leaseId: crypto.randomUUID(),
+    baseSha: options.baseSha,
+    headSha: options.headSha,
+  });
+  const response = await beginPullRequestLayerManifest({
+    fetch: fetchAuthenticatedBackend,
+    request,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  // Only a backend that still locks generation can refuse.
+  if (!response.acquired) {
+    return {
+      status: 'failed',
+      failure: {
+        stage: 'begin',
+        code: 'generation_in_progress',
+        message:
+          'Another generation holds this pull request on the server. Stop without submitting.',
+      },
+    };
+  }
+  const { baseSha, headSha, previousManifest } = response;
+  if (previousManifest) {
+    await savePreviousManifest(request.leaseId, previousManifest);
+  }
+  return {
+    status: 'begun',
+    generation: {
+      baseSha,
+      headSha,
+      leaseId: request.leaseId,
+      ...(previousManifest ? { previousManifest } : {}),
+    },
+  };
+}
+
 export async function runManifestBegin(
   options: ManifestBeginOptions
 ): Promise<void> {
   await reportInputErrors(writeStderr, async () => {
-    // Pinning the revision makes the backend reject (409) a pull request that
-    // moved after the caller prepared its checkout, instead of leasing a head
-    // the checkout does not hold.
-    const request = parseOptions(PullRequestLayerManifestLeaseRequestSchema, {
-      url: options.url,
-      sessionId: options.sessionId,
-      leaseId: crypto.randomUUID(),
-      baseSha: options.baseSha,
-      headSha: options.headSha,
-    });
-    const response = await beginPullRequestLayerManifest({
-      fetch: fetchAuthenticatedBackend,
-      request,
-    });
-    if (response.acquired) {
-      await recordAcquiredLease({
-        url: request.url,
-        sessionId: request.sessionId,
-        leaseId: request.leaseId,
-        baseSha: response.baseSha,
-        headSha: response.headSha,
-      });
-      if (response.previousManifest) {
-        await savePreviousManifest(request.leaseId, response.previousManifest);
-      }
-    } else {
-      await recordRunOutcome(
-        PullRequestLayerManifestRunOutcome.LeaseUnavailable
-      );
+    const result = await beginManifestGeneration(options);
+    if (result.status === 'failed') {
+      await writeFailure(writeStderr, result.failure);
+      return;
     }
-    writeJson(
-      response.acquired ? { ...response, leaseId: request.leaseId } : response
-    );
+    writeJson(result.generation);
   });
 }
 
@@ -361,13 +398,13 @@ const MAX_DIFF_PATHSPEC_CHARS =
  * differently than the provider diff the review page shows. `paths` limits
  * the diff to those files, unless they would not fit on one command line.
  */
-async function readLocalDiff(
+export async function readLocalDiff(
   baseSha: string,
   headSha: string,
   {
     contextLines = 1,
     paths,
-  }: { contextLines?: 0 | 1; paths?: readonly string[] } = {}
+  }: { contextLines?: number; paths?: readonly string[] } = {}
 ): Promise<string> {
   // Plain pathspecs are globs relative to the working directory, while diff
   // paths are exact and relative to the repository root.
@@ -454,21 +491,16 @@ async function readSubmoduleSpecs(
 }
 
 /**
- * Most bytes of cited files read to check their lines.
- * Smaller files are read first, so only the largest go unread.
- */
-const MAX_READ_CITED_FILE_BYTES = 32 * 1024 * 1024;
-
-/**
  * Files at commits, in input order. A file missing at its commit, a path that
  * names a directory there, a path that starts with `./` or `../`, or one
  * outside the repository reads as undefined. An existing file holds its
- * content only when `read` asks for it and it fits the read budget, so a file
+ * content only when `read` asks for it and it fits `budgetBytes`, so a file
  * cited whole is never loaded. A submodule reads as empty: its commit is in
  * another repository, so only a whole-file ref can cite it.
  */
-async function readRevisionFiles(
-  files: readonly { sha: string; path: string; read: boolean }[]
+export async function readRevisionFiles(
+  files: readonly { sha: string; path: string; read: boolean }[],
+  budgetBytes = MAX_READ_CITED_FILE_BYTES
 ): Promise<Array<{ content: string | undefined } | undefined>> {
   const specs = files.map(({ sha, path }) => `${sha}:${path}`);
   // Git resolves `./` and `../` against the working directory, and a path
@@ -488,7 +520,7 @@ async function readRevisionFiles(
     })
     .sort((a, b) => a.size - b.size);
   const toRead: string[] = [];
-  let budget = MAX_READ_CITED_FILE_BYTES;
+  let budget = budgetBytes;
   for (const { spec, size } of wanted) {
     if (size > budget) break;
     budget -= size;
@@ -509,7 +541,7 @@ async function readRevisionFiles(
 }
 
 /** A file's lines, without the empty one after a final newline. */
-function splitLines(content: string): string[] {
+export function splitLines(content: string): string[] {
   if (content.length === 0) return [];
   const lines = content.split('\n');
   if (content.endsWith('\n')) lines.pop();
@@ -528,19 +560,15 @@ function normalizeCodeRefPath(ref: PullRequestCodeRef): PullRequestCodeRef {
     : { ...ref, path };
 }
 
-/** Checks every insight ref against the files at the manifest's revisions. */
-async function validateManifestInsights({
-  manifest,
-  coverage,
-}: {
-  manifest: PullRequestLayerManifestPutRequest['manifest'];
-  coverage: PullRequestDiffCoverage;
-}) {
+/** The lines of the files the insights cite, at the manifest's revisions. */
+async function readCodeRefFileLines(
+  manifest: PullRequestLayerManifestPutRequest['manifest']
+) {
   const files = collectPullRequestCodeRefFiles(manifest);
   const read = await readRevisionFiles(
-    files.map(({ path, side, citesLines }) => ({
+    files.map(({ path, side, read: wanted }) => ({
       path,
-      read: citesLines,
+      read: wanted,
       sha:
         side === PullRequestDiffSide.Old ? manifest.baseSha : manifest.headSha,
     }))
@@ -557,11 +585,7 @@ async function validateManifestInsights({
       file.content === undefined ? undefined : splitLines(file.content)
     );
   }
-  return validatePullRequestWalkthroughInsights({
-    manifest,
-    coverage,
-    fileLines,
-  });
+  return fileLines;
 }
 
 /**
@@ -585,7 +609,7 @@ async function moveCopiedLayerRanges({
   if (!path) return undefined;
   try {
     const saved = await readFile(path, 'utf8').catch((error: unknown) => {
-      // Only leases with a previous manifest save one.
+      // Only generations with a previous manifest save one.
       if (getErrorCode(error) === 'ENOENT') return undefined;
       throw error;
     });
@@ -639,17 +663,33 @@ async function moveCopiedLayerRanges({
   }
 }
 
-async function validateManifestInput(
-  stdin: AsyncIterable<Buffer | string>,
-  readDiff: typeof readLocalDiff,
-  writeError: WriteError,
-  leaseId?: string
-) {
-  const parsed = PullRequestLayerManifestSubmissionSchema.safeParse(
-    await readJsonFromStdin(stdin)
-  );
+function inputFailure(
+  code: string,
+  message: string,
+  issues: InputIssue[]
+): ManifestCheckResult {
+  return {
+    status: 'invalid',
+    failure: { status: 'invalid', stage: 'input', code, message, issues },
+  };
+}
+
+/**
+ * Checks a manifest value as `manifest-validate` does: the schema, full
+ * commit IDs, exact coverage of the local Git diff, and grounded insights.
+ * With `leaseId`, ranges copied from the generation's previous manifest
+ * move first. An invalid manifest returns the failure the command reports.
+ */
+export async function checkManifest(
+  value: unknown,
+  {
+    readDiff = readLocalDiff,
+    leaseId,
+  }: { readDiff?: typeof readLocalDiff; leaseId?: string } = {}
+): Promise<ManifestCheckResult> {
+  const parsed = PullRequestLayerManifestSubmissionSchema.safeParse(value);
   if (!parsed.success) {
-    throw new ManifestInputError(
+    return inputFailure(
       'invalid_manifest',
       'Layer manifest does not match the manifest schema. Fix the listed fields.',
       describeIssues(parsed.error, false)
@@ -659,7 +699,7 @@ async function validateManifestInput(
     (field) => !COMMIT_ID_PATTERN.test(parsed.data[field])
   );
   if (invalidRevisions.length > 0) {
-    throw new ManifestInputError(
+    return inputFailure(
       'invalid_revision',
       'Layer manifest revisions must be full Git commit IDs',
       invalidRevisions.map((path) => ({ path, code: 'invalid_revision' }))
@@ -676,16 +716,18 @@ async function validateManifestInput(
     logWarn('Failed to read the local pull request diff', {
       errorName: getErrorKind(error),
     });
-    await writeFailure(writeError, {
+    return {
       status: 'invalid',
-      stage: 'local_validation',
-      code: 'local_diff_unavailable',
-      message:
-        "Git could not diff the manifest's baseSha and headSha in the current directory. Run this command from the pull request checkout, where both commits exist.",
-      baseSha: submitted.baseSha,
-      headSha: submitted.headSha,
-    });
-    return undefined;
+      failure: {
+        status: 'invalid',
+        stage: 'local_validation',
+        code: 'local_diff_unavailable',
+        message:
+          "Git could not diff the manifest's baseSha and headSha in the current directory. Run this command from the pull request checkout, where both commits exist.",
+        baseSha: submitted.baseSha,
+        headSha: submitted.headSha,
+      },
+    };
   }
   const files = parsePullRequestDiff(diff);
   const coverage = PullRequestDiffCoverageSchema.parse(
@@ -700,8 +742,19 @@ async function validateManifestInput(
           leaseId,
           readDiff,
         });
-  const manifest = moved?.manifest ?? submitted;
-  const insightIssues = await validateManifestInsights({ manifest, coverage });
+  const fileLines = await readCodeRefFileLines(moved?.manifest ?? submitted);
+  const manifest = citeArchitectureMembers({
+    manifest: moved?.manifest ?? submitted,
+    fileLines,
+  });
+  const insightIssues = validatePullRequestWalkthroughInsights({
+    manifest,
+    coverage,
+    fileLines,
+  });
+  const labelWarnings = describeArchitectureLabelProblems(
+    manifest.architecture
+  );
   const validation = validatePullRequestLayerManifest({
     manifest,
     files,
@@ -722,26 +775,46 @@ async function validateManifestInput(
           }
         : undefined;
   if (failure) {
-    await writeFailure(writeError, {
+    return {
       status: 'invalid',
-      stage: 'local_validation',
-      ...failure,
-      baseSha: manifest.baseSha,
-      headSha: manifest.headSha,
-      validation,
-      ...(insightIssues.length > 0 ? { insightIssues } : {}),
-    });
-    return undefined;
+      failure: {
+        status: 'invalid',
+        stage: 'local_validation',
+        ...failure,
+        baseSha: manifest.baseSha,
+        headSha: manifest.headSha,
+        validation,
+        ...(insightIssues.length > 0 ? { insightIssues } : {}),
+        ...(labelWarnings.length > 0 ? { labelWarnings } : {}),
+      },
+    };
   }
   return {
+    status: 'valid',
     manifest,
     coverage,
     validation,
     movedRanges: moved?.movedRanges ?? 0,
+    labelWarnings,
   };
 }
 
-/** Checks exact Git coverage without acquiring a lease or calling the backend. */
+async function validateManifestInput(
+  stdin: AsyncIterable<Buffer | string>,
+  readDiff: typeof readLocalDiff,
+  writeError: WriteError,
+  leaseId?: string
+) {
+  const result = await checkManifest(await readJsonFromStdin(stdin), {
+    readDiff,
+    leaseId,
+  });
+  if (result.status === 'valid') return result;
+  await writeFailure(writeError, result.failure);
+  return undefined;
+}
+
+/** Checks exact Git coverage without calling the backend. */
 export async function runManifestValidate(
   stdin: AsyncIterable<Buffer | string> = process.stdin,
   readDiff: typeof readLocalDiff = readLocalDiff,
@@ -756,8 +829,64 @@ export async function runManifestValidate(
       baseSha: result.manifest.baseSha,
       headSha: result.manifest.headSha,
       validation: result.validation,
+      ...(result.labelWarnings.length > 0
+        ? { labelWarnings: result.labelWarnings }
+        : {}),
     });
   });
+}
+
+/**
+ * Submits a manifest `checkManifest` passed, recording the run outcome on
+ * success: what `manifest-submit` prints, or the failure it reports. The
+ * request rejects when `signal` aborts.
+ */
+export async function submitCheckedManifest({
+  sessionId,
+  leaseId,
+  checked: { coverage, manifest, movedRanges },
+  signal,
+}: {
+  sessionId: string;
+  leaseId: string;
+  checked: CheckedManifest;
+  signal?: AbortSignal;
+}): Promise<ManifestSubmitResult> {
+  const response = await submitPullRequestLayerManifest({
+    fetch: fetchAuthenticatedBackend,
+    request: { coverage, manifest, sessionId, leaseId },
+    ...(signal ? { signal } : {}),
+  });
+  if (response.status === 'ok') {
+    await recordRunOutcome(PullRequestLayerManifestRunOutcome.Submitted);
+    return {
+      status: 'submitted',
+      output: {
+        ...response,
+        stage: 'submission',
+        ...(movedRanges > 0 ? { movedLayerRanges: movedRanges } : {}),
+      },
+    };
+  }
+  const failure =
+    response.status === 'invalid' && response.validation.coverageIssues?.length
+      ? {
+          code: 'provider_coverage_mismatch',
+          message:
+            'Local Git coverage passed, but the server rejected its inventory. Check backend compatibility; changing layer claims cannot repair this mismatch.',
+        }
+      : SUBMISSION_FAILURES[response.status];
+  return {
+    status: 'failed',
+    code: failure.code,
+    failure: {
+      ...response,
+      ...failure,
+      stage: 'submission',
+      baseSha: manifest.baseSha,
+      headSha: manifest.headSha,
+    },
+  };
 }
 
 export async function runManifestSubmit(
@@ -778,56 +907,13 @@ export async function runManifestSubmit(
       leaseId
     );
     if (!result) return;
-    const { coverage, manifest, movedRanges } = result;
-    const response = await submitPullRequestLayerManifest({
-      fetch: fetchAuthenticatedBackend,
-      request: { coverage, manifest, sessionId, leaseId },
+    const submitted = await submitCheckedManifest({
+      sessionId,
+      leaseId,
+      checked: result,
     });
-    if (response.status === 'ok') {
-      await recordRunOutcome(PullRequestLayerManifestRunOutcome.Submitted);
-      writeJson({
-        ...response,
-        stage: 'submission',
-        ...(movedRanges > 0 ? { movedLayerRanges: movedRanges } : {}),
-      });
-      return;
-    }
-    const failure =
-      response.status === 'invalid' &&
-      response.validation.coverageIssues?.length
-        ? {
-            code: 'provider_coverage_mismatch',
-            message:
-              'Local Git coverage passed, but the server rejected its inventory. Check backend compatibility; changing layer claims cannot repair this mismatch.',
-          }
-        : SUBMISSION_FAILURES[response.status];
-    await writeFailure(writeError, {
-      ...response,
-      ...failure,
-      stage: 'submission',
-      baseSha: manifest.baseSha,
-      headSha: manifest.headSha,
-    });
-  });
-}
-
-export async function runManifestRelease(
-  options: ManifestReleaseOptions
-): Promise<void> {
-  await reportInputErrors(writeStderr, async () => {
-    const request = parseOptions(PullRequestLayerManifestLeaseRequestSchema, {
-      url: options.url,
-      sessionId: options.sessionId,
-      leaseId: options.leaseId,
-      baseSha: options.baseSha,
-      headSha: options.headSha,
-    });
-    writeJson(
-      await releasePullRequestLayerManifest({
-        fetch: fetchAuthenticatedBackend,
-        request,
-      })
-    );
+    if (submitted.status === 'submitted') writeJson(submitted.output);
+    else await writeFailure(writeError, submitted.failure);
   });
 }
 

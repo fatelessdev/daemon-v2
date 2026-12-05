@@ -3,7 +3,6 @@ import {
   SESSION_TAG_EXEC,
   SESSION_TAG_MISSION_ORCHESTRATOR,
   SESSION_TAG_MISSION_WORKER,
-  SESSION_TAG_SOFTWARE_FACTORY_WORKER,
   SESSION_TAG_SUBAGENT,
 } from '@factory/common/session';
 import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
@@ -134,26 +133,27 @@ function isMissionV1WorkerContext(tags: SessionTag[] | undefined): boolean {
 }
 
 /**
- * Whether the host takes this session's turn end as final, so nothing owed
- * may open a later turn on it: a Software Factory worker, whose coordinator
- * reads the settled turn as the activity attempt's end. Narrower than
- * `isSingleTurnHostSession`: a Task-child or mission-worker session resumed
- * through renderless `droid exec -s` still drains owed completions as
- * further turns, even though its usual delegated host exits after the one
- * turn.
+ * Whether another agent, not a person, reads this session's replies: a Task
+ * child or a missions v1 worker. A Missions 2.0 agent is not one: a person
+ * opens and reads it like any other session, so it keeps the user's output
+ * style, which callers withhold only from agent-driven sessions.
  */
-export function isTurnEndFinalSession(tags: SessionTag[] | undefined): boolean {
+export function isAgentDrivenSession(tags: SessionTag[] | undefined): boolean {
   return (
-    tags?.some((tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_WORKER) ??
-    false
+    isMissionV1WorkerContext(tags) ||
+    (tags?.some(
+      (tag) =>
+        tag.name === SESSION_TAG_SUBAGENT ||
+        tag.name === SESSION_TAG_TASK_SUBAGENT_PROCESS
+    ) ??
+      false)
   );
 }
 
 /**
  * Whether this session's host reads only its one turn, so work owed to the
  * session must land inside that turn: a Task child or delegated worker, whose
- * caller takes the turn's result, or a turn-end-final session, whose end
- * nothing owed may follow. A `droid exec` root closes after its turn but
+ * caller takes the turn's result. A `droid exec` root closes after its turn but
  * first drains owed background completions as further turns, so work owed to
  * the session can still arrive there after the turn ends. Task children and
  * missions v1 workers are launched through `droid exec` too, but their hosts
@@ -163,18 +163,10 @@ export function isTurnEndFinalSession(tags: SessionTag[] | undefined): boolean {
 export function isSingleTurnHostSession(
   tags: SessionTag[] | undefined
 ): boolean {
-  if (isTurnEndFinalSession(tags)) return true;
   if (!isSessionClosedAfterTurn(tags)) return false;
   const isExecRoot =
     (tags?.some((tag) => tag.name === SESSION_TAG_EXEC) ?? false) &&
-    !isMissionV1WorkerContext(tags) &&
-    !(
-      tags?.some(
-        (tag) =>
-          tag.name === SESSION_TAG_SUBAGENT ||
-          tag.name === SESSION_TAG_TASK_SUBAGENT_PROCESS
-      ) ?? false
-    );
+    !isAgentDrivenSession(tags);
   return !isExecRoot;
 }
 
@@ -193,12 +185,12 @@ export function isMissionV1Session(tags: SessionTag[] | undefined): boolean {
 }
 
 /**
- * Factory-seeded droids that exist only to run mission validation steps (see
- * `BUILT_IN_DROIDS` in `@/services/droids/builtInDroids`, whose seeded files
- * are kept in sync with this list by a test there). They are gated by name
- * rather than by a frontmatter flag: droid frontmatter is a superset of the
- * Claude Code agent format that users own and copy between tools, so mission
- * plumbing stays out of it.
+ * Built-in droids that exist only to run mission validation steps (the
+ * in-memory configs in `@/services/droids/BuiltInDroidConfigs`, kept in sync
+ * with this list by a test there). They are gated by name rather than by a
+ * frontmatter flag: droid frontmatter is a superset of the Claude Code agent
+ * format that users own and copy between tools, so mission plumbing stays out
+ * of it.
  */
 export const MISSION_WORKER_ONLY_DROID_NAMES: ReadonlySet<string> = new Set([
   'scrutiny-feature-reviewer',

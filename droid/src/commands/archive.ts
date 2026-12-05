@@ -1,5 +1,6 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { defineCommand } from '@/commands/defineCommand';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
@@ -21,8 +22,8 @@ export const archiveCommand: SlashCommand = defineCommand({
         visibility: MessageVisibility.UserOnly,
       });
 
-    const sessionService = getSessionService();
-    const currentSessionId = sessionService.getCurrentSessionId();
+    const session = getCommandSession(context);
+    const currentSessionId = session.sessionId;
 
     // Fresh sessions are a no-op, mirroring /sessions (which lists only
     // non-empty sessions): archiving an empty session would just clutter the
@@ -32,13 +33,15 @@ export const archiveCommand: SlashCommand = defineCommand({
     if (
       !currentSessionId ||
       (!context.remoteDroid &&
-        !sessionService.sessionHasMessages(currentSessionId))
+        !getSessionService().sessionHasMessages(currentSessionId))
     ) {
       notify('commands:slashMessages.archiveNothingToArchive');
       return { handled: true };
     }
 
-    if (sessionService.getCurrentSessionArchivedAt()) {
+    // Only the main chat's session keeps its archive state here; a host's
+    // other session lists only live sessions.
+    if (session.getArchivedAt()) {
       notify('commands:slashMessages.archiveAlreadyArchived');
       return { handled: true };
     }

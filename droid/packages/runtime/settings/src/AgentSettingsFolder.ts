@@ -1,8 +1,5 @@
 import { EventEmitter } from 'events';
-import * as fs from 'fs';
 import * as path from 'path';
-
-import chokidar, { FSWatcher } from 'chokidar';
 
 import {
   CommandSource,
@@ -16,34 +13,31 @@ import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
-import { AGENT_DIR_NAME, AGENTS_DIR_NAME } from './constants';
 import { getFactoryHome } from '../../cli/src';
 import {
-  collectSkillFilesSync,
+  collectTreeCoverage,
   directoryExists,
   findCommandFiles,
   findSkillDirectories,
+  isSkillTreeChange,
   loadCommandFile,
   loadSkillFile,
 } from '../../frontmatter/src';
 import { isPathEqualOrDescendant } from '../../shell/src/path-comparison';
+import { AGENT_DIR_NAME, AGENTS_DIR_NAME } from './constants';
+import { watchTree } from './fileWatchers';
+
+import type { TreeWatch } from './types';
+import type * as fs from 'fs';
 
 const SKILLS_DIR_NAME = 'skills';
 const COMMANDS_DIR_NAME = 'commands';
 const SKILL_PROMPT_FILE = 'SKILL.md';
 
-const DEBOUNCE_MS = 300;
-
 export class AgentSettingsFolder extends EventEmitter {
   private readonly folderPath: string;
 
-  private watcher: FSWatcher | null = null;
-
-  private debounceTimer: NodeJS.Timeout | null = null;
-
-  private rebuildDebounceTimer: NodeJS.Timeout | null = null;
-
-  private isWatching = false;
+  private tree: TreeWatch | null = null;
 
   constructor(folderPath: string, watch = false) {
     super();
@@ -73,6 +67,14 @@ export class AgentSettingsFolder extends EventEmitter {
     throw new MetaError('settings.json is not supported for .agent settings');
   };
 
+  readSettingsJson = async (): Promise<never> => {
+    throw new MetaError('settings.json is not supported for .agent settings');
+  };
+
+  readHooksFile = async (): Promise<never> => {
+    throw new MetaError('hooks.json is not supported for .agent settings');
+  };
+
   // Non-persisting folder: no guard parameter, the write contract's
   // commitCheck belongs only to sources that can actually commit.
   patchSettingsJsonRaw = async (
@@ -81,156 +83,37 @@ export class AgentSettingsFolder extends EventEmitter {
     throw new MetaError('settings.json is not supported for .agent settings');
   };
 
-  /**
-   * Start watching for changes to skill and command files.
-   *
-   * Always watches the base folder so that creation of skills/ or commands/
-   * triggers a rebuild. Recursively seeds individual SKILL.md and command
-   * files so edits at any depth are detected.
-   */
+  /** Start watching for changes to skill and command files. */
   startWatching(): void {
-    if (this.isWatching) return;
-    this.isWatching = true;
-
-    if (!fs.existsSync(this.folderPath)) return;
-
-    this.createWatcher();
-  }
-
-  private scheduleRebuild(): void {
-    if (this.rebuildDebounceTimer) {
-      clearTimeout(this.rebuildDebounceTimer);
-    }
-    this.rebuildDebounceTimer = setTimeout(() => {
-      this.rebuildDebounceTimer = null;
-      this.rebuildWatcher();
-    }, DEBOUNCE_MS);
-  }
-
-  private rebuildWatcher(): void {
-    if (this.watcher) {
-      this.watcher.close().catch((error) => {
-        logWarn('Error closing agent settings watcher during rebuild', {
-          error,
-        });
-      });
-      this.watcher = null;
-    }
-
-    this.createWatcher();
-    this.scheduleChange();
-  }
-
-  /**
-   * Build watch targets and create a chokidar watcher.
-   *
-   * Always includes the base folder so new skills/ or commands/ directories
-   * trigger a rebuild. Recursively collects command files to match the
-   * depth of findCommandFiles().
-   */
-  private createWatcher(): void {
-    // Always watch base folder so skills/ or commands/ creation is detected
-    const watchTargets: string[] = [this.folderPath];
-
-    const skillsDir = path.join(this.folderPath, SKILLS_DIR_NAME);
-    if (fs.existsSync(skillsDir)) {
-      watchTargets.push(skillsDir);
-      collectSkillFilesSync(skillsDir, watchTargets);
-    }
-
-    const commandsDir = path.join(this.folderPath, COMMANDS_DIR_NAME);
-    if (fs.existsSync(commandsDir)) {
-      AgentSettingsFolder.collectCommandFilesSync(commandsDir, watchTargets);
-    }
-
-    const knownTargets = new Set(watchTargets);
-
-    this.watcher = chokidar.watch(watchTargets, {
-      ignoreInitial: true,
-      depth: 0,
-      atomic: true,
+    // A missing root is awaited at its nearest existing ancestor.
+    if (this.tree) return;
+    this.tree = watchTree({
+      root: this.folderPath,
+      collect: () =>
+        collectTreeCoverage({
+          skills: path.join(this.folderPath, SKILLS_DIR_NAME),
+          commands: path.join(this.folderPath, COMMANDS_DIR_NAME),
+        }),
+      isRelevant: (eventType, relativePath) =>
+        this.isRelevantChange(eventType, relativePath),
+      onChange: () => this.emit('change', { folderPath: this.folderPath }),
     });
-
-    this.watcher.on('all', (event, filePath) => {
-      if (event === 'addDir' || event === 'add') {
-        if (!knownTargets.has(filePath)) {
-          this.scheduleRebuild();
-        }
-        return;
-      }
-      this.scheduleChange();
-    });
-
-    this.watcher.on('error', (error) => {
-      logWarn('Agent settings watcher error', { error });
-    });
-  }
-
-  /**
-   * Recursively collect all files and directories under a commands/ tree
-   * so the watcher can observe changes at any depth.
-   */
-  private static collectCommandFilesSync(dir: string, targets: string[]): void {
-    targets.push(dir);
-    try {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
-      for (const entry of entries) {
-        const fullPath = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          AgentSettingsFolder.collectCommandFilesSync(fullPath, targets);
-        } else {
-          targets.push(fullPath);
-        }
-      }
-    } catch (err) {
-      logWarn('Failed to read commands directory entries', { cause: err });
-    }
   }
 
   stopWatching(): void {
-    if (!this.isWatching) return;
-    this.isWatching = false;
-
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-
-    if (this.rebuildDebounceTimer) {
-      clearTimeout(this.rebuildDebounceTimer);
-      this.rebuildDebounceTimer = null;
-    }
-
-    if (this.watcher) {
-      this.watcher.close().catch((error) => {
-        logWarn('Error closing agent settings watcher', { error });
-      });
-      this.watcher = null;
-    }
+    this.tree?.close();
+    this.tree = null;
   }
 
-  static isRelevantChange(relativePath: string): boolean {
-    const normalized = relativePath.split(path.sep).join('/');
-    if (
-      normalized.startsWith(`${SKILLS_DIR_NAME}/`) &&
-      normalized.endsWith(`/${SKILL_PROMPT_FILE}`)
-    ) {
-      return true;
-    }
-    if (normalized.startsWith(`${COMMANDS_DIR_NAME}/`)) {
-      return true;
-    }
-    return false;
-  }
-
-  private scheduleChange(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-    }
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      this.emit('change', { folderPath: this.folderPath });
-    }, DEBOUNCE_MS);
+  /** Whether a watcher event can change the loaded skills or commands. */
+  isRelevantChange(
+    eventType: fs.WatchEventType,
+    relativePath: string
+  ): boolean {
+    return (
+      relativePath.split('/')[0]?.toLowerCase() === COMMANDS_DIR_NAME ||
+      isSkillTreeChange(eventType, this.folderPath, relativePath)
+    );
   }
 
   private async loadSkills(): Promise<SkillSettings | undefined> {

@@ -16,6 +16,16 @@
  * Note: `$schema`, `$id`, `$comment` are NOT stripped here because they are
  * harmless for OpenAI/Fireworks and stripping them would change request bodies
  * for all built-in tools. They are already stripped by the Gemini-specific converter.
+ *
+ * With `restricted: true` it also rewrites what endpoints that validate a
+ * restricted subset (Moonshot/Kimi) reject:
+ * - A non-empty `enum` without `type` gets one from its values.
+ * - A tuple (`prefixItems`, or draft-07 array `items`) becomes one `items`
+ *   union of its positions and tail, `items: {}` when the tail is open, and
+ *   `maxItems` when it is closed by `false` or by a `maxItems` within the
+ *   positions (pydantic's `tuple[int, int]`).
+ * - `oneOf` becomes `anyOf`, since widened alternatives may overlap.
+ * These rewrites only widen what a schema accepts.
  */
 
 const UNSUPPORTED_KEYWORDS = new Set([
@@ -39,6 +49,77 @@ const UNSUPPORTED_KEYWORDS = new Set([
 
 function isSchemaObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function jsonValueType(value: unknown): string {
+  if (value === null) return 'null';
+  return Array.isArray(value) ? 'array' : typeof value;
+}
+
+/**
+ * Type an untyped `enum`: one type, a nullable `[type, "null"]` pair,
+ * or, when the values mix other types, one typed enum per type under
+ * `anyOf` (or under `allOf` when the node is already a union).
+ */
+function typeEnum(result: Record<string, unknown>, values: unknown[]) {
+  const valuesByType = Map.groupBy(values, jsonValueType);
+  const types = [...valuesByType.keys()];
+  const nonNullTypes = types.filter((type) => type !== 'null');
+  if (types.length === 1) {
+    result.type = types[0];
+  } else if (types.length === 2 && nonNullTypes.length === 1) {
+    result.type = [nonNullTypes[0], 'null'];
+  } else {
+    const typedEnums = [...valuesByType].map(([type, typeValues]) => ({
+      type,
+      enum: typeValues,
+      ...(type === 'array' ? { items: {} } : {}),
+    }));
+    delete result.enum;
+    if (result.anyOf === undefined) {
+      result.anyOf = typedEnums;
+    } else {
+      const allOf = Array.isArray(result.allOf) ? result.allOf : [];
+      result.allOf = [...allOf, { anyOf: typedEnums }];
+    }
+  }
+}
+
+/**
+ * Rewrite a tuple into the restricted subset. Dialects before 2020-12 ignore
+ * `prefixItems`, so there it is dropped rather than lowered.
+ */
+function lowerTuple(
+  schema: Record<string, unknown>,
+  legacyTuples: boolean
+): Record<string, unknown> {
+  if (legacyTuples && 'prefixItems' in schema) {
+    const { prefixItems: _ignored, ...rest } = schema;
+    return lowerTuple(rest, legacyTuples);
+  }
+  const isPrefixTuple = Array.isArray(schema.prefixItems);
+  const tuple = isPrefixTuple ? schema.prefixItems : schema.items;
+  if (!Array.isArray(tuple)) return schema;
+
+  const tail = isPrefixTuple ? schema.items : schema.additionalItems;
+  const {
+    prefixItems: _prefixItems,
+    additionalItems: _additionalItems,
+    ...rest
+  } = schema;
+  const maxItems =
+    typeof schema.maxItems === 'number' ? schema.maxItems : Infinity;
+  if (tail === false || maxItems <= tuple.length) {
+    return {
+      ...rest,
+      items: tuple,
+      maxItems: Math.min(maxItems, tuple.length),
+    };
+  }
+  if (isSchemaObject(tail) && Object.keys(tail).length > 0) {
+    return { ...rest, items: [...tuple, tail] };
+  }
+  return { ...rest, items: {} };
 }
 
 function isNeverUnionBranch(schema: unknown): boolean {
@@ -83,7 +164,12 @@ function mergeSingleUnionBranch({
   return true;
 }
 
-export function sanitizeJsonSchemaForLLM(schema: unknown): unknown {
+const PRE_2020_12_DIALECT = /\/(?:draft-0[3-7]|draft\/2019-09)\//;
+
+export function sanitizeJsonSchemaForLLM(
+  schema: unknown,
+  options: { restricted?: boolean; legacyTuples?: boolean } = {}
+): unknown {
   if (schema === null || schema === undefined || typeof schema === 'boolean') {
     return schema;
   }
@@ -93,10 +179,20 @@ export function sanitizeJsonSchemaForLLM(schema: unknown): unknown {
   }
 
   if (Array.isArray(schema)) {
-    return schema.map(sanitizeJsonSchemaForLLM);
+    return schema.map((value) => sanitizeJsonSchemaForLLM(value, options));
   }
 
-  const schemaObj = schema as Record<string, unknown>;
+  const source = schema as Record<string, unknown>;
+  // A `$schema` sets the dialect for the resource it starts.
+  const nodeOptions =
+    typeof source.$schema === 'string'
+      ? { ...options, legacyTuples: PRE_2020_12_DIALECT.test(source.$schema) }
+      : options;
+  const sanitize = (value: unknown) =>
+    sanitizeJsonSchemaForLLM(value, nodeOptions);
+  const schemaObj = options.restricted
+    ? lowerTuple(source, nodeOptions.legacyTuples === true)
+    : source;
   const result: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(schemaObj)) {
@@ -114,7 +210,7 @@ export function sanitizeJsonSchemaForLLM(schema: unknown): unknown {
       for (const [propKey, propValue] of Object.entries(
         value as Record<string, unknown>
       )) {
-        props[propKey] = sanitizeJsonSchemaForLLM(propValue);
+        props[propKey] = sanitize(propValue);
       }
       result[key] = props;
     } else if (key === 'items') {
@@ -122,7 +218,7 @@ export function sanitizeJsonSchemaForLLM(schema: unknown): unknown {
       // union schema. OpenAI rejects tuple items outright with
       // "[...] is not of type 'object', 'boolean'".
       if (Array.isArray(value)) {
-        const sanitizedTuple = value.map(sanitizeJsonSchemaForLLM);
+        const sanitizedTuple = value.map(sanitize);
         if (sanitizedTuple.length === 1) {
           result[key] = sanitizedTuple[0];
         } else if (sanitizedTuple.length > 1) {
@@ -132,13 +228,13 @@ export function sanitizeJsonSchemaForLLM(schema: unknown): unknown {
           result[key] = {};
         }
       } else {
-        result[key] = sanitizeJsonSchemaForLLM(value);
+        result[key] = sanitize(value);
       }
     } else if ((key === 'anyOf' || key === 'oneOf') && Array.isArray(value)) {
       const possibleBranches = value.filter(
         (branch) => !isNeverUnionBranch(branch)
       );
-      const branches = possibleBranches.map(sanitizeJsonSchemaForLLM);
+      const branches = possibleBranches.map(sanitize);
       const removedNeverBranch = possibleBranches.length !== value.length;
 
       if (
@@ -151,24 +247,38 @@ export function sanitizeJsonSchemaForLLM(schema: unknown): unknown {
           branch: branches[0],
         })
       ) {
-        result[key] = branches;
+        // Lowering widens branches until they may overlap, which `oneOf`
+        // would then reject; `anyOf` keeps every value the source accepted.
+        const unionKey =
+          options.restricted && key === 'oneOf' && !('anyOf' in schemaObj)
+            ? 'anyOf'
+            : key;
+        result[unionKey] = branches;
       }
     } else if (key === 'allOf' && Array.isArray(value)) {
-      result[key] = value.map(sanitizeJsonSchemaForLLM);
+      result[key] = value.map(sanitize);
     } else if (
       key === 'additionalProperties' &&
       typeof value === 'object' &&
       value !== null
     ) {
-      result[key] = sanitizeJsonSchemaForLLM(value);
+      result[key] = sanitize(value);
     } else {
       result[key] = value;
     }
   }
 
-  // Infer type when missing but can be determined from structure
+  // Infer type when missing but can be determined from structure. In the
+  // restricted subset the enum decides: `items` or `properties` beside it
+  // constrain only values of their own type.
   if (!('type' in result)) {
-    if (result.properties) {
+    if (
+      options.restricted &&
+      Array.isArray(result.enum) &&
+      result.enum.length > 0
+    ) {
+      typeEnum(result, result.enum);
+    } else if (result.properties) {
       result.type = 'object';
     } else if (result.items) {
       result.type = 'array';

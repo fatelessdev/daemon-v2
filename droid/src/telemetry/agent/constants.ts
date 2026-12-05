@@ -55,6 +55,26 @@ export const MAX_ATTRIBUTE_LENGTH = 32_000;
 export const ATTRIBUTE_TRUNCATION_SUFFIX = '...[truncated]';
 
 /**
+ * What a refused save's `errorType` on the turn metric may name: the error
+ * classes and errno codes refused saves are seen with. Any other kind is
+ * recorded as `uncategorized`, so an unfamiliar error code or class name never
+ * becomes a metric label value. `SessionNotAvailableForOrganizationError` is
+ * the name kept for refusing a session another organization owns.
+ */
+export const REFUSED_SAVE_ERROR_TYPES: ReadonlySet<string> = new Set([
+  'SessionMessageConflictError',
+  'SessionNotAvailableForOrganizationError',
+  'DiskAdmissionRefusedError',
+  'FileLockTimeoutError',
+  'EACCES',
+  'EBUSY',
+  'EIO',
+  'ENFILE',
+  'ENOENT',
+  'ENOSPC',
+]);
+
+/**
  * Grace period between the agent going idle and the turn span closing.
  *
  * Interactive TUI sessions never emit AgentTurnCompleted, so the idle

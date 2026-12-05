@@ -16,6 +16,7 @@ import {
 import { handleAuthAllCommand, handleListCommand } from '@/commands/mcp/utils';
 import { getI18n } from '@/i18n';
 import { exitWithCode } from '@/utils/exitWithCode';
+import { makeHyperlink } from '@/utils/hyperlinks';
 import { promptLine } from '@/utils/prompt';
 import { sanitizeInlineText } from '@/utils/sanitizeInlineText';
 import { createSpinner, type TerminalSpinner } from '@/utils/terminalSpinner';
@@ -265,7 +266,9 @@ export async function runAuth(): Promise<void> {
         onAuthUrl: ({ name, url }) => {
           clearActivity();
           print(`  ${chalk.dim(t('commands:mcp.authAll.openUrl'))}`);
-          print(`  ${chalk.cyan.underline(sanitizeInlineText(url))}`);
+          print(
+            `  ${chalk.cyan.underline(makeHyperlink(sanitizeInlineText(url), url))}`
+          );
           showActivity(
             `${activeStep} ${t(
               canSkip

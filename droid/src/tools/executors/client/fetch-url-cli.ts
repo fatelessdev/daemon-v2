@@ -3,9 +3,12 @@ import { fetch } from '@factory/droid-core/api/fetch';
 import {
   FACTORY_DOCS_ORIGINS,
   FACTORY_DOCS_PAGES,
+  FETCH_URL_AUTH_REQUIRED_USER_ERROR,
   FetchUrlToolResult,
   FetchUrlToolInput,
+  GetUrlContentsRequestSchema,
   GetUrlContentsResponseSchema,
+  type GetUrlContentsRequest,
 } from '@factory/droid-core/tools/definitions';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import {
@@ -14,11 +17,16 @@ import {
 } from '@factory/droid-core/tools/types';
 import { ToolAbortError } from '@factory/logging/errors';
 import { getCustomerPremOrigin } from '@factory/runtime/auth';
+import { CredentialAvailability } from '@factory/utils/api';
 
 import { getFactoryApiConfig } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
 import { enforceSandboxNetworkAccess } from '@/sandbox/sandboxGuard';
 import { withToolApprovedProxyHost } from '@/sandbox/SandboxPermissionPrompt';
+import {
+  buildSignInRequiredError,
+  isSignInWall,
+} from '@/tools/executors/client/fetch-url-sign-in';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -222,6 +230,7 @@ async function fetchFactoryDocsLocally(
       toolCallId: dependencies.toolCallId,
       toolName: 'FetchUrl',
       toolInput: parameters,
+      abortSignal: dependencies.abortSignal,
       requestPermissionFn: dependencies.requestPermissionFn,
     });
     if (denial) {
@@ -296,6 +305,24 @@ async function fetchFactoryDocsLocally(
   );
 }
 
+async function makeSignInRequiredError(
+  dependencies: CliClientToolDependencies,
+  url: string,
+  reason: string
+): Promise<DraftToolFeedback<FetchUrlToolResult>> {
+  const { llmError, userError } = await buildSignInRequiredError({
+    url,
+    reason,
+    modelId: dependencies.topLevelModel.id,
+    abortSignal: dependencies.abortSignal,
+  });
+  return makeToolError(
+    ToolExecutionErrorType.EnvironmentStateError,
+    llmError,
+    userError
+  );
+}
+
 export class FetchUrlExecutor implements ClientToolExecutor<
   CliClientSpecificToolDependencies,
   FetchUrlToolResult,
@@ -341,6 +368,26 @@ export class FetchUrlExecutor implements ClientToolExecutor<
       return;
     }
 
+    const apiConfig = getFactoryApiConfig();
+    if (
+      (await apiConfig.getCredentialAvailability?.()) ===
+      CredentialAvailability.Absent
+    ) {
+      yield makeToolError(
+        ToolExecutionErrorType.EnvironmentStateError,
+        `FetchUrl fetches pages through the Factory API, which needs a Factory login or FACTORY_API_KEY, and this session has neither.${curlMitigationHint()}`,
+        'URL fetch needs a Factory login'
+      );
+      return;
+    }
+
+    // The backend finds the Slack session behind the request by this id, and
+    // that session decides whose channels a Slack link is judged by. A local
+    // session id that is not a UUID names no session there.
+    const sessionId = GetUrlContentsRequestSchema.shape.sessionId
+      .unwrap()
+      .safeParse(dependencies.sessionId);
+
     let parsedResponse: ReturnType<
       typeof GetUrlContentsResponseSchema.safeParse
     >;
@@ -352,10 +399,13 @@ export class FetchUrlExecutor implements ClientToolExecutor<
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ url }),
+          body: JSON.stringify({
+            url,
+            ...(sessionId.success && { sessionId: sessionId.data }),
+          } satisfies GetUrlContentsRequest),
           signal: dependencies.abortSignal,
         },
-        getFactoryApiConfig()
+        apiConfig
       );
       // Validate the backend response shape. A malformed payload (for example,
       // one missing the canonical effective URL) fails closed rather than
@@ -388,6 +438,16 @@ export class FetchUrlExecutor implements ClientToolExecutor<
     // Backend returned a structured error — surface it, plus a hint that the
     // agent can fetch the URL manually now that the curl/wget fallback is gone.
     if (!result.data) {
+      // A page that answers 401/403 needs credentials curl does not have
+      // either, so point at connectors instead of the curl fallback.
+      if (result.error?.userError === FETCH_URL_AUTH_REQUIRED_USER_ERROR) {
+        yield await makeSignInRequiredError(
+          dependencies,
+          url,
+          'requires authentication'
+        );
+        return;
+      }
       yield makeToolError(
         result.error?.type ?? ToolExecutionErrorType.ExternalAPIError,
         `${result.error?.llmError ?? 'Failed to fetch URL content'}${curlMitigationHint()}`,
@@ -411,6 +471,7 @@ export class FetchUrlExecutor implements ClientToolExecutor<
       toolCallId: dependencies.toolCallId,
       toolName: 'FetchUrl',
       toolInput: parameters,
+      abortSignal: dependencies.abortSignal,
       requestPermissionFn: dependencies.requestPermissionFn,
     });
     if (denial) {
@@ -418,6 +479,15 @@ export class FetchUrlExecutor implements ClientToolExecutor<
         ToolExecutionErrorType.ToolInternalError,
         denial,
         denial
+      );
+      return;
+    }
+
+    if (isSignInWall(url, apiResult)) {
+      yield await makeSignInRequiredError(
+        dependencies,
+        url,
+        'redirected to a sign-in page'
       );
       return;
     }

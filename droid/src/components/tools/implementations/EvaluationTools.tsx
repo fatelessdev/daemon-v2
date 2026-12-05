@@ -1,16 +1,12 @@
 import { Box, Text } from 'ink';
 
-import { readEvalRunSchema } from '@factory/droid-core/tools/definitions/cli';
 import {
-  createEvalRunResultSchema,
-  listDatasetsResultSchema,
-  listEvalPresetsResultSchema,
-  listEvalRunsResultSchema,
-  readDatasetResultSchema,
-  readEvalRunResultSchema,
-  saveEvalPresetResultSchema,
-} from '@factory/droid-core/tools/definitions/cli/schema';
+  EvaluationListResponseSchema,
+  EvaluationTrialOutcome,
+} from '@factory/common/api/v0/evaluations';
+import { droidCommandLlmId } from '@factory/droid-sdk-core/protocol/tools';
 import { toolResultText } from '@factory/utils/messages';
+import { getTruncatedItemsCount } from '@factory/utils/text';
 
 import { COLORS } from '@/components/chat/themedColors';
 import {
@@ -21,17 +17,33 @@ import {
   ToolComponent,
   ToolComponentProps,
 } from '@/components/tools/registry/types';
+import type { DroidCommand } from '@/droid-commands/types';
 import type { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
-import { getTruncatedItemsCount } from '@/utils/diffLinePayload';
+import { createEvalRunCommand } from '@/tools/executors/client/evaluations/create-eval-run';
+import { listDatasetsCommand } from '@/tools/executors/client/evaluations/list-datasets';
+import { listEvalPresetsCommand } from '@/tools/executors/client/evaluations/list-eval-presets';
+import { listEvalRunsCommand } from '@/tools/executors/client/evaluations/list-eval-runs';
+import { readDatasetCommand } from '@/tools/executors/client/evaluations/read-dataset';
+import { readEvalRunCommand } from '@/tools/executors/client/evaluations/read-eval-run';
+import { saveEvalPresetCommand } from '@/tools/executors/client/evaluations/save-eval-preset';
+import {
+  createEvalRunResultSchema,
+  listDatasetsResultSchema,
+  listEvalPresetsResultSchema,
+  readDatasetResultSchema,
+  readEvalRunResultSchema,
+  readEvalRunSchema,
+  saveEvalPresetResultSchema,
+} from '@/tools/executors/client/evaluations/schemas';
+import type {
+  ReadEvalRunResult,
+  SaveEvalPresetResult,
+} from '@/tools/executors/client/evaluations/types';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import { formatCompactNumber } from '@/utils/tokenFormatting';
 
 import type { EvaluationStatusResponse } from '@factory/common/api/v0/evaluations';
-import type {
-  ReadEvalRunResult,
-  SaveEvalPresetResult,
-} from '@factory/droid-core/tools/definitions/cli';
 import type { z } from 'zod';
 
 const MAX_ROWS = 5;
@@ -41,6 +53,7 @@ const SHORT_ID_LENGTH = 8;
 const MAX_LINE_CHARS = 500;
 
 type Trial = NonNullable<ReadEvalRunResult['nonPassingTrials']>[number];
+type Outcomes = NonNullable<ReadEvalRunResult['outcomes']>;
 type Artifact = NonNullable<ReadEvalRunResult['artifacts']>[number];
 
 /** Full length of the array at a JSON path, counting items a preview dropped. */
@@ -75,13 +88,17 @@ function scoreLabel({
 
 function presetRow({
   name,
-  dataset,
-  taskCount,
-}: Pick<SaveEvalPresetResult, 'name' | 'dataset' | 'taskCount'>): string {
+  datasets,
+}: Pick<SaveEvalPresetResult, 'name' | 'datasets'>): string {
   return joinParts([
     name,
-    dataset,
-    taskCount === undefined ? t('allTasks') : t('tasks', { count: taskCount }),
+    ...datasets.flatMap(({ dataset, taskCount, taskNames }) => {
+      const count = taskCount ?? taskNames?.length;
+      return [
+        dataset,
+        count === undefined ? t('allTasks') : t('tasks', { count }),
+      ];
+    }),
   ]);
 }
 
@@ -93,11 +110,25 @@ function trialRow(trial: Trial): string {
     : trial.failureMode;
   return joinParts([
     trial.taskName ?? trial.trialName,
-    trial.outcome,
+    trial.outcome ?? null,
     problem,
     trial.testsTotal !== null &&
       t('tests', { passed: trial.testsPassed ?? 0, total: trial.testsTotal }),
   ]);
+}
+
+/** Selected tasks without a reported trial: running, queued, and the rest. */
+function progressParts({
+  pending,
+  running,
+  queued,
+}: Outcomes): Array<string | false> {
+  const notReported = (pending ?? 0) - (running ?? 0) - (queued ?? 0);
+  return [
+    !!running && t('running', { n: running }),
+    !!queued && t('queued', { n: queued }),
+    notReported > 0 && t('notReported', { n: notReported }),
+  ];
 }
 
 function artifactLines(text: string): string[] {
@@ -154,20 +185,15 @@ function summarizeReadEvalRun(
   }
   if (!run || !outcomes || !usage) return undefined;
 
-  const counts = (
-    ['passed', 'failed', 'errored', 'unscored', 'pending'] as const
-  )
-    .filter((key) => key === 'passed' || outcomes[key] > 0)
+  const counts = Object.values(EvaluationTrialOutcome)
+    .filter((key) => key === EvaluationTrialOutcome.Passed || outcomes[key] > 0)
     .map((key) => t(key, { n: outcomes[key] }))
     .join(', ');
-  const unreported =
-    (outcomes.selectedTasks ?? outcomes.reportedTrials) -
-    outcomes.reportedTrials;
   const credits = usage.factoryCredits.total;
   const summary = joinParts([
     run.status,
     counts,
-    unreported > 0 && t('notReported', { n: unreported }),
+    ...progressParts(outcomes),
     scoreLabel(run),
     credits !== null && t('credits', { credits: formatCompactNumber(credits) }),
   ]);
@@ -337,132 +363,157 @@ function createEvaluationTool<TSchema extends z.ZodTypeAny>({
   };
 }
 
-export function createEvaluationTools(): Record<string, ToolComponent> {
-  return {
-    ListEvalRuns: createEvaluationTool({
-      schema: listEvalRunsResultSchema,
-      summarize: ({ evaluations, pagination }, lengthOf) => [
-        joinParts([
-          t('runs', { count: lengthOf('evaluations') }),
-          pagination.hasMore && t('moreAvailable'),
-        ]),
-        ...capRows(
-          evaluations.map((run) =>
-            joinParts([
-              shortId(run.evalRunId),
-              run.status,
-              [run.dataset, run.datasetVersion].filter(Boolean).join('@'),
-              run.model,
-              scoreLabel(run),
-            ])
+/**
+ * Renderers for the `droid evals` command tools, by tool name: each under its
+ * command's tool name and every retired name the command replaces, since a
+ * resumed session may hold calls an older CLI made under those names.
+ */
+export function createEvaluationTools(): Array<[string, ToolComponent]> {
+  const renderers: Array<[DroidCommand, ToolComponent]> = [
+    [
+      listEvalRunsCommand,
+      createEvaluationTool({
+        schema: EvaluationListResponseSchema,
+        summarize: ({ evaluations, pagination }, lengthOf) => [
+          joinParts([
+            t('runs', { count: lengthOf('evaluations') }),
+            pagination.hasMore && t('moreAvailable'),
+          ]),
+          ...capRows(
+            evaluations.map((run) =>
+              joinParts([
+                shortId(run.evalRunId),
+                run.status,
+                run.dataset,
+                run.model,
+                scoreLabel(run),
+              ])
+            ),
+            lengthOf('evaluations')
           ),
-          lengthOf('evaluations')
-        ),
-      ],
-    }),
-
-    ListDatasets: createEvaluationTool({
-      schema: listDatasetsResultSchema,
-      summarize: ({ datasets, catalogs, pagination }, lengthOf) => [
-        joinParts([
-          t('datasets', { count: lengthOf('datasets') }),
-          pagination.hasMore && t('moreAvailable'),
-          ...Object.entries(catalogs)
-            .filter(([, status]) => status && status !== 'available')
-            .map(([scope, status]) => t('catalog', { scope, status })),
-        ]),
-        ...capRows(
-          datasets.map(({ name, versions }) => {
-            const latest = versions.at(0);
-            return joinParts([
-              latest?.reference ?? name,
-              latest?.taskCount != null &&
-                t('tasks', { count: latest.taskCount }),
-            ]);
-          }),
-          lengthOf('datasets')
-        ),
-      ],
-    }),
-
-    ReadDataset: createEvaluationTool({
-      schema: readDatasetResultSchema,
-      summarize: (
-        { name, version, taskCount, tasks = [], taskDetails, pagination },
-        lengthOf
-      ) =>
-        taskDetails
-          ? [
-              joinParts([
-                `${name}@${version}`,
-                t('tasks', { count: lengthOf('taskDetails') }),
-              ]),
-              ...capRows(
-                taskDetails.map((task, index) =>
-                  joinParts([
-                    task.name,
-                    t('files', {
-                      count: lengthOf(`taskDetails.${index}.files`),
-                    }),
-                    !!task.missingFiles?.length &&
-                      t('notFound', { names: task.missingFiles.join(', ') }),
-                  ])
-                ),
-                lengthOf('taskDetails')
+        ],
+      }),
+    ],
+    [
+      listDatasetsCommand,
+      createEvaluationTool({
+        schema: listDatasetsResultSchema,
+        summarize: ({ datasets, links, pagination }, lengthOf) => [
+          joinParts([
+            t('datasets', {
+              count: lengthOf('datasets') + lengthOf('links'),
+            }),
+            pagination.hasMore && t('moreAvailable'),
+          ]),
+          ...capRows(
+            [
+              ...datasets.map(({ name, taskCount }) =>
+                joinParts([name, t('tasks', { count: taskCount })])
               ),
-            ]
-          : [
-              joinParts([
-                `${name}@${version}`,
-                t('tasks', { count: taskCount }),
-                pagination?.hasMore === true && t('moreAvailable'),
-              ]),
-              ...capRows(
-                tasks.map((entry) => entry.name),
-                lengthOf('tasks')
-              ),
+              ...links.map(({ name, url }) => joinParts([name, url])),
             ],
-    }),
-
-    ReadEvalRun: createEvaluationTool({
-      schema: readEvalRunResultSchema,
-      summarize: summarizeReadEvalRun,
-      getDetail: ({ artifacts }) =>
-        artifacts?.length === 1
-          ? artifacts[0].text
-          : artifacts
-              ?.map(({ artifactId, text }) => `${artifactId}\n${text}`)
-              .join('\n\n'),
-      getHeaderLabel(input) {
-        const parsed = readEvalRunSchema.safeParse(input);
-        if (!parsed.success) return DefaultTool.getHeaderLabel(input);
-        const { evalRunId, trials, artifactIds, offset } = parsed.data;
-        return joinParts([
-          shortId(evalRunId),
-          trials !== undefined && trials.join(', '),
-          artifactIds !== undefined &&
-            t('artifact', { id: artifactIds.map(shortId).join(', ') }),
-          offset !== undefined && offset > 0 && t('fromOffset', { offset }),
-        ]);
-      },
-    }),
-
-    CreateEvalRun: createEvaluationTool({
-      schema: createEvalRunResultSchema,
-      summarize: ({ evalRunId }) => [t('submitted', { evalRunId })],
-    }),
-
-    ListEvalPresets: createEvaluationTool({
-      schema: listEvalPresetsResultSchema,
-      summarize: ({ presets }, lengthOf) => [
-        t('presets', { count: lengthOf('presets') }),
-        ...capRows(presets.map(presetRow), lengthOf('presets')),
-      ],
-    }),
-
-    SaveEvalPreset: createEvaluationTool({
-      schema: saveEvalPresetResultSchema,
-      summarize: (preset) => [t('savedPreset', { preset: presetRow(preset) })],
-    }),
-  };
+            lengthOf('datasets') + lengthOf('links')
+          ),
+        ],
+      }),
+    ],
+    [
+      readDatasetCommand,
+      createEvaluationTool({
+        schema: readDatasetResultSchema,
+        summarize: (
+          { name, taskCount, tasks = [], taskDetails, pagination },
+          lengthOf
+        ) =>
+          taskDetails
+            ? [
+                joinParts([
+                  name,
+                  t('tasks', { count: lengthOf('taskDetails') }),
+                ]),
+                ...capRows(
+                  taskDetails.map((task, index) =>
+                    joinParts([
+                      task.name,
+                      t('files', {
+                        count: lengthOf(`taskDetails.${index}.files`),
+                      }),
+                      !!task.missingFiles?.length &&
+                        t('notFound', { names: task.missingFiles.join(', ') }),
+                    ])
+                  ),
+                  lengthOf('taskDetails')
+                ),
+              ]
+            : [
+                joinParts([
+                  name,
+                  t('tasks', { count: taskCount }),
+                  pagination?.hasMore === true && t('moreAvailable'),
+                ]),
+                ...capRows(
+                  tasks.map((entry) => entry.name),
+                  lengthOf('tasks')
+                ),
+              ],
+      }),
+    ],
+    [
+      readEvalRunCommand,
+      createEvaluationTool({
+        schema: readEvalRunResultSchema,
+        summarize: summarizeReadEvalRun,
+        getDetail: ({ artifacts }) =>
+          artifacts?.length === 1
+            ? artifacts[0].text
+            : artifacts
+                ?.map(({ artifactId, text }) => `${artifactId}\n${text}`)
+                .join('\n\n'),
+        getHeaderLabel(input) {
+          const parsed = readEvalRunSchema.safeParse(input);
+          if (!parsed.success) return DefaultTool.getHeaderLabel(input);
+          const { evalRunId, trials, artifactIds, offset } = parsed.data;
+          return joinParts([
+            shortId(evalRunId),
+            trials !== undefined && trials.join(', '),
+            artifactIds !== undefined &&
+              t('artifact', { id: artifactIds.map(shortId).join(', ') }),
+            offset !== undefined && offset > 0 && t('fromOffset', { offset }),
+          ]);
+        },
+      }),
+    ],
+    [
+      createEvalRunCommand,
+      createEvaluationTool({
+        schema: createEvalRunResultSchema,
+        summarize: ({ runs }) =>
+          capRows(runs.map(({ evalRunId }) => t('submitted', { evalRunId }))),
+      }),
+    ],
+    [
+      listEvalPresetsCommand,
+      createEvaluationTool({
+        schema: listEvalPresetsResultSchema,
+        summarize: ({ presets }, lengthOf) => [
+          t('presets', { count: lengthOf('presets') }),
+          ...capRows(presets.map(presetRow), lengthOf('presets')),
+        ],
+      }),
+    ],
+    [
+      saveEvalPresetCommand,
+      createEvaluationTool({
+        schema: saveEvalPresetResultSchema,
+        summarize: (preset) => [
+          t('savedPreset', { preset: presetRow(preset) }),
+        ],
+      }),
+    ],
+  ];
+  return renderers.flatMap(([command, renderer]) =>
+    [droidCommandLlmId(command.name), ...(command.replaces ?? [])].map(
+      (name): [string, ToolComponent] => [name, renderer]
+    )
+  );
 }

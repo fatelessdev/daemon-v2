@@ -43,49 +43,6 @@ export class DroidParser {
   }
 
   /**
-   * Stringify a droid to markdown with YAML frontmatter
-   */
-  static stringify(systemPrompt: string, metadata: DroidMetadata): string {
-    // Prepare metadata for YAML serialization
-    const yamlMetadata: Record<string, unknown> = {};
-
-    // Only include defined fields
-    if (metadata.name) yamlMetadata.name = metadata.name;
-    if (metadata.description) yamlMetadata.description = metadata.description;
-    if (metadata.model) yamlMetadata.model = metadata.model;
-    if (metadata.reasoningEffort) {
-      yamlMetadata.reasoningEffort = metadata.reasoningEffort;
-    }
-
-    // Convert tools to comma-separated string format for consistency with Claude Code format
-    if (metadata.tools) {
-      if (Array.isArray(metadata.tools)) {
-        // Convert array to comma-separated string
-        yamlMetadata.tools = metadata.tools.join(', ');
-      } else if (typeof metadata.tools === 'string') {
-        // Keep string as-is (could be a category or already comma-separated)
-        yamlMetadata.tools = metadata.tools;
-      }
-    }
-
-    if (metadata.mcpServers !== undefined) {
-      yamlMetadata.mcpServers = metadata.mcpServers;
-    }
-
-    if (metadata.version) yamlMetadata.version = metadata.version;
-
-    // Generate YAML frontmatter
-    const yamlContent = yaml.dump(yamlMetadata, {
-      lineWidth: -1, // Don't wrap lines
-      quotingType: '"', // Use double quotes
-      forceQuotes: false, // Only quote when necessary
-    });
-
-    // Combine frontmatter and content
-    return `---\n${yamlContent}---\n\n${systemPrompt}`;
-  }
-
-  /**
    * Map Claude Code model names to ModelID values
    * Preserves custom models (those starting with 'custom:')
    */

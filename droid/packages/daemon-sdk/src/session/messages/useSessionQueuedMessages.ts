@@ -1,7 +1,7 @@
 import { useMemo, useRef, useSyncExternalStore } from 'react';
 
-import { createSessionStoreSubscribe } from './createSessionStoreSubscribe';
 import { SessionStateEvent } from '../state/enums';
+import { createSessionStoreSubscribe } from './createSessionStoreSubscribe';
 
 import type { MultiSessionStateManager } from '../state/MultiSessionStateManager';
 import type { QueuedUserMessageState } from '../state/types';

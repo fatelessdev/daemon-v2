@@ -31,7 +31,10 @@ import {
   MISSION_SCOPE_GROWTH_MIN_ADDED_FEATURES,
   MISSION_SCOPE_GROWTH_MULTIPLIER,
 } from '@/services/mission/constants';
-import { collectAndMarkNewWorkerHandoffs } from '@/services/mission/handoffs';
+import {
+  collectNewWorkerHandoffs,
+  markWorkerHandoffsReviewed,
+} from '@/services/mission/handoffs';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
 import { getMissionImplementationFeatureCount } from '@/services/mission/missionProgressCounts';
 import {
@@ -144,6 +147,7 @@ export class StartMissionRunExecutor implements ClientToolExecutor<
       toolName: 'StartMissionRun',
       toolInput: {},
       requestPermissionFn: dependencies.requestPermissionFn,
+      abortSignal: dependencies.abortSignal,
     });
   }
 
@@ -1079,10 +1083,16 @@ ${getMissionScopeGrowthReviewPrompt({
         if (shouldIncludeHandoffs) {
           // Initialize to empty array - will be populated if there are new completions
           workerHandoffs = [];
-          const collectedHandoffs = await collectAndMarkNewWorkerHandoffs({
+          const collectedHandoffs = await collectNewWorkerHandoffs({
             missionFileService,
             includeLatestWorkerHandoff: true,
           });
+          if (collectedHandoffs.reviewedHandoffCount !== undefined) {
+            await markWorkerHandoffsReviewed(
+              missionFileService,
+              collectedHandoffs.reviewedHandoffCount
+            );
+          }
           workerHandoffs = collectedHandoffs.workerHandoffs;
           latestWorkerHandoff = collectedHandoffs.latestWorkerHandoff;
         }

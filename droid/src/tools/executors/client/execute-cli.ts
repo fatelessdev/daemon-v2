@@ -1,17 +1,16 @@
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { ToolExecutionErrorType } from '@factory/common/session';
 import {
-  MissionV2SessionKind,
-  ToolExecutionErrorType,
-} from '@factory/common/session';
+  EXECUTE_TIMEOUT_LONGER_JOBS,
+  EXECUTE_TIMEOUT_MAX_SECONDS,
+} from '@factory/droid-core/tools/definitions/cli/constants';
+import { REPL_RESULT_MAX_BYTES } from '@factory/droid-core/tools/definitions/cli/script';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import {
   ClientToolExecutor,
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
-import {
-  MODEL_RESULT_BUDGET_BYTES,
-  TOOL_ERROR_PREFIX,
-} from '@factory/droid-core/tools/utils/constants';
+import { MODEL_RESULT_BUDGET_BYTES } from '@factory/droid-core/tools/utils/constants';
 import { boundFile } from '@factory/droid-core/tools/utils/large-output';
 import {
   SessionOrigin,
@@ -21,17 +20,23 @@ import { SandboxMode } from '@factory/droid-sdk-core/protocol/settings';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { toolResultErrorMessage } from '@factory/utils/messages';
 import {
   extractExecutableInvocations,
+  getSimpleDroidCliWords,
   normalizeCommandExecutables,
   resolveShellSearchDisplayOverride,
 } from '@factory/utils/shell';
-import { isSoftwareFactoryWorkstreamCommand } from '@factory/utils/software-factory';
 
+import { isInSideChat } from '@/agent/turnContext';
+import { getClientRequestAttribution } from '@/api/config';
+import {
+  findDroidCommand,
+  inProcessCommandFailure,
+} from '@/droid-commands/runner';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { areMissionsHidden } from '@/feature-flags/service';
-import { getI18n } from '@/i18n';
-import { REPL_INNER_RESULT_MAX_BYTES } from '@/repl/protocol/constants';
+import { isFusionHelperSession } from '@/models/fusionSidekick';
 import {
   getAgentRuntimeScope,
   getAgentWorkingDirectory,
@@ -48,16 +53,20 @@ import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { ProcessExitReason } from '@/services/enums';
 import { getExecuteShellSearchDialect } from '@/services/ExecRuntimeConfigService';
 import { isSingleTurnHostSession } from '@/services/mission/sessionTags';
-import { announceCreatedMissionSfWorkstream } from '@/services/mission-v2/messages';
-import { getSandboxService } from '@/services/SandboxService';
+import {
+  getSandboxService,
+  type SandboxService,
+} from '@/services/SandboxService';
 import { sessionConfigService } from '@/services/SessionConfigService';
+import { sourceSessionEnv } from '@/services/sessionEnv';
 import { getSessionService } from '@/services/SessionService';
 import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import { getTerminalService } from '@/services/TerminalService';
+import type { TerminalExitStatus } from '@/services/TerminalService/types';
 import type { BackgroundExitStatus } from '@/services/types';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
-import { readMissionIdentity } from '@/tools/executors/client/mission-v2/run-mission-tool';
+import { buildSessionCommandEnv } from '@/tools/executors/client/sessionCommandEnv';
 import { runPreExecutionHooks } from '@/tools/executors/client/shell/command-hooks';
 import {
   detectInteractiveWaitFromOutput,
@@ -67,9 +76,11 @@ import {
 } from '@/tools/executors/client/shell/non-interactive-command-guard';
 import { ShellExecutor } from '@/tools/executors/client/shell/shell-executor';
 import { trackGitOperations } from '@/tools/executors/client/trackGitOperations';
+import { getToolSessionTags } from '@/tools/executors/client/utils/protectedWritePath';
 import {
   CliClientToolDependencies,
   CliClientSpecificToolDependencies,
+  CommandEnvEntry,
 } from '@/tools/types';
 import { findAutomationDirCheckout } from '@/utils/automationFileProtection';
 import {
@@ -87,17 +98,11 @@ import { getLastNLines } from '@/utils/text-utils';
 import { throttle } from '@/utils/throttle';
 import { resolveWindowsPowerShellExecutable } from '@/utils/windowsShell';
 
-import type { WaitForTerminalExitResponse } from '@agentclientprotocol/sdk';
 import type {
   ExecuteCliResult,
   ExecuteCliWithBackgroundParams,
 } from '@factory/droid-core/tools/definitions/cli/schema';
 import type { ToolStreamingUpdate } from '@factory/droid-sdk-core/protocol/droid';
-
-const MIB = 1024 * 1024;
-// A workstream creation response is a few KiB; a log far past that is not
-// one, so it is not read whole for the announcer.
-const ANNOUNCED_OUTPUT_MAX_BYTES = MIB;
 
 // Foreground agent-browser commands can wedge indefinitely (e.g. a page never
 // loads or the browser session never becomes ready), silently stalling the
@@ -105,7 +110,62 @@ const ANNOUNCED_OUTPUT_MAX_BYTES = MIB;
 // timeout error instead of hanging. Background (fireAndForget) invocations are
 // intentionally exempt.
 const AGENT_BROWSER_FOREGROUND_TIMEOUT_SECONDS = 10 * 60;
+// Longer timeouts from a subagent are almost always milliseconds passed as
+// seconds; refused in a Fusion helper session.
+const SUBAGENT_MAX_EXECUTE_TIMEOUT_SECONDS = 60 * 60;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * The names of every variable the command is given, each once: the entries
+ * Execute spawns it with, and, inside a per-command sandbox, the variables
+ * the sandbox sets for the command, which the session's parts could
+ * otherwise reassign.
+ */
+function commandEnvNames(
+  sandboxService: SandboxService,
+  sandboxed: boolean,
+  entries: readonly string[]
+): string[] {
+  return [
+    ...new Set([
+      ...(sandboxed ? sandboxService.getWrappedCommandEnvNames() : []),
+      ...entries,
+    ]),
+  ];
+}
+
+/**
+ * How a program receives an exited command's output: inline when the text
+ * fits the per-call cap beside the exit's own strings (`signal`, a kept
+ * `outputFile`), which the cap counts too, otherwise as the file holding it,
+ * which the program Reads in slices. The cap holds for the text the program
+ * receives: bytes no UTF-8 decoder accepts become three-byte replacement
+ * characters, so a file under the cap can decode to text over it; `read` may
+ * already know the text is past the cap. `outputBytes` is the size of the
+ * snapshot that decided: the stat's when its size alone refused, otherwise
+ * the read's, which a descendant still writing can have grown past the stat.
+ */
+async function programOutput(
+  exit: Omit<ExecuteCliResult, 'output' | 'outputBytes'>,
+  file: { path: string; bytes: number },
+  read: () => Promise<{ text: string | undefined; bytes: number }>
+): Promise<ExecuteCliResult> {
+  const room =
+    REPL_RESULT_MAX_BYTES -
+    Object.values(exit).reduce<number>(
+      (bytes, field) =>
+        typeof field === 'string' ? bytes + Buffer.byteLength(field) : bytes,
+      0
+    );
+  if (file.bytes > room) {
+    return { ...exit, outputBytes: file.bytes, outputFile: file.path };
+  }
+  const { text, bytes } = await read();
+  if (text === undefined || Buffer.byteLength(text) > room) {
+    return { ...exit, outputBytes: bytes, outputFile: file.path };
+  }
+  return { ...exit, output: text };
+}
 
 /**
  * Returns an Execute keep-alive emitter throttled to one heartbeat per
@@ -249,6 +309,25 @@ interface ResultFrame {
 
 type ExecuteResult = string | ExecuteCliResult | ToolStreamingUpdate;
 
+/**
+ * The refusal of a shell call to a droid command that runs in-process, so its
+ * confirmation and typed result stay on the one path the tool takes.
+ */
+async function inProcessCommandRefusal(
+  command: string
+): Promise<DraftToolFeedback<ExecuteResult> | undefined> {
+  const words = getSimpleDroidCliWords(command);
+  const droidCommand = words && (await findDroidCommand(words));
+  if (!droidCommand) return undefined;
+  return {
+    type: DraftToolFeedbackType.Result,
+    isError: true,
+    errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+    llmError: JSON.stringify(inProcessCommandFailure(droidCommand)),
+    userError: `droid ${droidCommand.name} runs as a tool, not through Execute`,
+  };
+}
+
 export class ExecuteCliExecutor implements ClientToolExecutor<
   CliClientSpecificToolDependencies,
   ExecuteResult,
@@ -337,13 +416,19 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       return;
     }
 
+    const refusal = await inProcessCommandRefusal(command);
+    if (refusal) {
+      yield refusal;
+      return;
+    }
+
     // Hard command rejection (blocked commands / hard denylist). executeTool
     // already rejects blocked commands before hooks run, but PreToolUse hooks
     // can rewrite the command via updatedInput afterward, so this executor is
     // the authoritative last gate before anything is spawned.
-    const blockedPattern =
-      sessionConfigService.getBlockedCommandPattern(command);
-    if (blockedPattern) {
+    const blockedMessage =
+      sessionConfigService.getBlockedCommandMessage(command);
+    if (blockedMessage) {
       // Breadcrumb + dedicated counter mirror the pre-hook gate in
       // executeTool; the two never fire for the same call. No command or
       // pattern content is recorded (CMEK policy).
@@ -355,9 +440,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError: getI18n().t('common:toolExecution.blockedCommand', {
-          pattern: blockedPattern,
-        }),
+        llmError: blockedMessage,
         userError: 'Command blocked by policy',
       };
       return;
@@ -411,6 +494,22 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       return;
     }
 
+    if (
+      !fireAndForget &&
+      timeout > SUBAGENT_MAX_EXECUTE_TIMEOUT_SECONDS &&
+      isFusionHelperSession(getSessionService())
+    ) {
+      const hours = Math.round((timeout / 3600) * 10) / 10;
+      yield {
+        type: DraftToolFeedbackType.Result,
+        isError: true,
+        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+        llmError: `Command not run: Execute \`timeout\` is in seconds, so ${timeout} means ${hours} hours, over the ${SUBAGENT_MAX_EXECUTE_TIMEOUT_SECONDS}-second limit. Use a short timeout, or start a long job with \`fireAndForget\` as your working rules describe.`,
+        userError: 'Execute timeout over the subagent limit',
+      };
+      return;
+    }
+
     // Block commands that require an interactive terminal (TTY).
     // These would hang indefinitely since stdin is ignored and TERM=dumb.
     const interactiveMatch = detectPreflightInteractiveCommand(trimmedCommand);
@@ -451,6 +550,11 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         return;
       }
     }
+
+    const sessionEnv = buildSessionCommandEnv({
+      ...dependencies,
+      sessionTags: getToolSessionTags(dependencies),
+    });
 
     // Additional validation for fire-and-forget commands
     if (fireAndForget) {
@@ -542,28 +646,28 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
           }
         );
 
-        // Sandbox command wrapping for fire-and-forget
-        let bgCommand = command;
         const bgSandboxService = getSandboxService();
-        if (
+        const bgSandboxed =
           bgSandboxService.isEnabled() &&
-          bgSandboxService.getMode() === SandboxMode.PerCommand
-        ) {
-          bgCommand = await bgSandboxService.wrapCommand(command);
-          // Prepend proxy env vars to the command string for background processes
-          const proxyEnv = bgSandboxService.getProxyEnv();
-          const envPrefix = Object.entries(proxyEnv)
-            .map(([key, value]) => `${key}=${value}`)
-            .join(' ');
-          if (envPrefix) {
-            bgCommand = `${envPrefix} ${bgCommand}`;
-          }
-        }
+          bgSandboxService.getMode() === SandboxMode.PerCommand;
+        const bgCommand = sourceSessionEnv(
+          command,
+          dependencies.sessionId,
+          commandEnvNames(
+            bgSandboxService,
+            bgSandboxed,
+            sessionEnv.map(({ name }) => name)
+          )
+        );
 
         let backgroundExitStatus: BackgroundExitStatus = { kind: 'unknown' };
         const result = await this.executeBackgroundCommand(
           bgCommand,
+          command,
           cwd,
+          // As in the foreground: commands that default to the session see
+          // it, and droid commands refuse to run outside the tool.
+          sessionEnv,
           (code, signal) => {
             backgroundExitStatus = signal
               ? { kind: 'signal', signal }
@@ -572,7 +676,8 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
                 : { kind: 'unknown' };
           },
           dependencies.sessionId,
-          dependencies.toolCallId
+          dependencies.toolCallId,
+          bgSandboxed
         );
         // The command is the tool's own input and must not reach telemetry;
         // `filePath` is a generated temp path.
@@ -606,34 +711,37 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
             };
             return;
           }
-          const captured = result.outputFile
-            ? await boundFile(
-                result.outputFile,
-                REPL_INNER_RESULT_MAX_BYTES,
-                result.outputFile
-              )
-            : { text: '', totalBytes: 0, cutBytes: 0 };
-          const programValue = {
-            output: captured.text,
+          const exit = {
             exitCode,
             pid: result.pid ?? undefined,
-            outputFile: result.outputFile,
             ...(result.signal ? { signal: result.signal } : {}),
           };
-          const serializedBytes = Buffer.byteLength(
-            JSON.stringify(programValue)
-          );
-          const userOutput = result.outputFile
+          const { outputFile } = result;
+          const captured = outputFile
+            ? await boundFile(outputFile, REPL_RESULT_MAX_BYTES, outputFile)
+            : undefined;
+          const programValue: ExecuteCliResult =
+            outputFile && captured
+              ? await programOutput(
+                  { ...exit, outputFile },
+                  { path: outputFile, bytes: captured.totalBytes },
+                  async () => ({
+                    text: captured.cutBytes === 0 ? captured.text : undefined,
+                    bytes: captured.totalBytes,
+                  })
+                )
+              : { ...exit, output: '' };
+          const userOutput = outputFile
             ? (
                 await boundFile(
-                  result.outputFile,
+                  outputFile,
                   Math.max(
                     0,
                     MODEL_RESULT_BUDGET_BYTES -
                       Buffer.byteLength(completionText) -
                       2
                   ),
-                  result.outputFile
+                  outputFile
                 )
               ).text
             : '';
@@ -649,17 +757,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
             },
             output: userOutput,
             hints: '',
-            programmaticExecution: true,
             programValue,
-            oversized:
-              result.outputFile &&
-              (captured.cutBytes > 0 ||
-                serializedBytes > REPL_INNER_RESULT_MAX_BYTES)
-                ? {
-                    bytes: Math.max(captured.totalBytes, serializedBytes),
-                    path: result.outputFile,
-                  }
-                : undefined,
           });
           return;
         }
@@ -682,8 +780,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
           toolCallId
         ) {
           const pid = result.pid;
-          // A session read as one turn (a Task child or a Software Factory
-          // worker) holds that turn open for this completion and consumes it
+          // A session read as one turn (a Task child) holds that turn open for this completion and consumes it
           // there; see createSingleTurnOwedExecuteContinuation.
           const asSystemReminder =
             dependencies.programmaticExecution === true ||
@@ -694,10 +791,12 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
             sessionId: parentSessionId,
             toolUseId: toolCallId,
           };
+          const requestAttribution = getClientRequestAttribution();
           backgroundProcessTracker.watchProcessExit(
             pid,
             async (reason: ProcessExitReason) => {
               await deliverBackgroundExecuteCompletion({
+                requestAttribution,
                 client: getTuiDaemonAdapter(),
                 parentSessionId,
                 toolCallId,
@@ -734,6 +833,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
             }),
             {
               ...owedCommand,
+              requestAttribution,
               summary: String(parameters.summary ?? ''),
               outputFile: result.outputFile,
               startedAtMs: result.startedAtMs,
@@ -741,10 +841,15 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
           );
         }
 
+        // Shutdown stops only registered commands, and a command whose PID was
+        // missed is never registered, so its launch makes no lifetime claim.
+        const lifetime = result.pid
+          ? ` The command ${describeBackgroundLifetime({ plural: false })}.`
+          : '';
         const launchText = `Background process started (${pidInfo})\nCommand: ${command}${outputFileInfo}\nStatus: Running in background${warning}\n\n${
           willDeliverBackgroundCompletionWake
-            ? "The command's result will be delivered automatically when it finishes."
-            : `Note: The command ${describeBackgroundLifetime({ plural: false })}. Use 'ps' or 'kill' commands to manage.`
+            ? `The command's result will be delivered automatically when it finishes.${lifetime}`
+            : `Note:${lifetime} Use 'ps' or 'kill' commands to manage.`
         }`;
         yield {
           type: DraftToolFeedbackType.Result,
@@ -795,22 +900,44 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         }
       );
 
-      // Sandbox command wrapping for normal execution
-      let execCommand = command;
-      let sandboxEnv: Array<{ name: string; value: string }> | undefined;
       const sandboxService = getSandboxService();
-      if (
+      const sandboxed =
         sandboxService.isEnabled() &&
-        sandboxService.getMode() === SandboxMode.PerCommand
-      ) {
-        execCommand = await sandboxService.wrapCommand(command);
-        const proxyEnv = sandboxService.getProxyEnv();
-        if (Object.keys(proxyEnv).length > 0) {
-          sandboxEnv = Object.entries(proxyEnv).map(([name, value]) => ({
-            name,
-            value,
-          }));
+        sandboxService.getMode() === SandboxMode.PerCommand;
+      const proxyEnv = sandboxed ? sandboxService.getProxyEnv() : {};
+      const sessionCommandEnv: CommandEnvEntry[] = [
+        ...Object.entries(proxyEnv).map(([name, value]) => ({ name, value })),
+        ...sessionEnv,
+      ];
+      // A side chat's git reads run with config-driven programs, optional
+      // locks, and lazy fetches off; the card and transcript keep the model's
+      // command. It runs exactly the command its read-only proof covered, so
+      // no session environment part is sourced ahead of it.
+      const isSideChat =
+        dependencies.sessionExecutionContext?.isSideChat ?? isInSideChat();
+      let execCommand: string;
+      if (isSideChat) {
+        const safeCommand = sessionConfigService.forceSafeGitReads(command);
+        if (safeCommand === undefined) {
+          throw new MetaError(
+            'A side chat cannot run git inside a shell wrapper',
+            {
+              sessionId: dependencies.sessionId,
+              toolCallId: dependencies.toolCallId,
+            }
+          );
         }
+        execCommand = safeCommand;
+      } else {
+        execCommand = sourceSessionEnv(
+          command,
+          dependencies.sessionId,
+          commandEnvNames(
+            sandboxService,
+            sandboxed,
+            sessionCommandEnv.map(({ name }) => name)
+          )
+        );
       }
 
       await getSpaceSyncService().refreshForCommand(command);
@@ -818,50 +945,35 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       // Clear any stale denied domains before execution so we only
       // capture denials from this specific command.
       consumeDeniedDomains();
-      // Cap foreground agent-browser commands so a wedged browser session
-      // can't stall the worker indefinitely.
-      const effectiveTimeout = isAgentBrowserCommand(command)
-        ? Math.min(timeout, AGENT_BROWSER_FOREGROUND_TIMEOUT_SECONDS)
-        : timeout;
-      // `droid space attach`, `detach` and `status` run by the agent default
-      // to this session.
-      const commandEnv = dependencies.sessionId
+      // Input validation already bounds timeout at the general cap, so the
+      // min only binds for agent-browser; the cap also picks the advice a
+      // timed-out command gets.
+      const timeoutCap = isAgentBrowserCommand(command)
+        ? AGENT_BROWSER_FOREGROUND_TIMEOUT_SECONDS
+        : EXECUTE_TIMEOUT_MAX_SECONDS;
+      const commandEnv = isSideChat
         ? [
-            ...(sandboxEnv ?? []),
-            { name: 'FACTORY_SESSION_ID', value: dependencies.sessionId },
+            ...sessionCommandEnv,
+            { name: 'GIT_OPTIONAL_LOCKS', value: '0' },
+            { name: 'GIT_NO_LAZY_FETCH', value: '1' },
+            // An inherited ripgrep config can add `--pre`, which runs a
+            // program on every searched file; an empty path disables it.
+            { name: 'RIPGREP_CONFIG_PATH', value: '' },
           ]
-        : sandboxEnv;
-      // Only a mission agent announces the workstreams it creates; every
-      // other session skips the result inspection.
-      const missionIdentity = dependencies.sessionId
-        ? readMissionIdentity(dependencies)
-        : undefined;
-      const announcingAgent =
-        missionIdentity?.kind === MissionV2SessionKind.Agent &&
-        dependencies.sessionId &&
-        isSoftwareFactoryWorkstreamCommand(command)
-          ? { identity: missionIdentity, sessionId: dependencies.sessionId }
-          : undefined;
+        : sessionCommandEnv;
       // Execute command with streaming
       for await (const feedback of this.executeCommandWithStreaming({
         command: execCommand,
-        timeout: effectiveTimeout,
+        sandboxed,
+        commandAsWritten: command,
+        timeout: Math.min(timeout, timeoutCap),
+        timeoutCap,
         toolId: dependencies.toolCallId,
         abortSignal: dependencies.abortSignal,
         env: commandEnv,
         cwd,
         programmaticExecution: dependencies.programmaticExecution,
         sessionId: dependencies.sessionId,
-        // Delivery runs beside the result and never changes it.
-        onSucceededOutput: announcingAgent
-          ? (output) => {
-              void announceCreatedMissionSfWorkstream({
-                ...announcingAgent,
-                command,
-                output,
-              });
-            }
-          : undefined,
       })) {
         yield feedback;
       }
@@ -884,10 +996,13 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
 
   private async executeBackgroundCommand(
     command: string,
+    commandAsWritten: string,
     cwd: string,
+    env: CommandEnvEntry[],
     onExit: (code: number | null, signal: string | null) => void,
     agentSessionId?: string,
-    toolUseId?: string
+    toolUseId?: string,
+    sandboxed?: boolean
   ): Promise<{
     pid: number | null;
     outputFile?: string;
@@ -899,9 +1014,12 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     const result = await ShellExecutor.execute(
       {
         command,
+        commandAsWritten,
         cwd,
+        env,
         fireAndForget: true,
         agentSessionId,
+        sandboxed,
         // Intentionally omitting toolId to bypass ProcessTracker: background
         // processes outlive the tool call, and BackgroundProcessTracker plus
         // the stop-with-droid watcher own their cleanup
@@ -913,23 +1031,20 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       }
     );
 
-    // Register with persistent tracker if we have a PID
-    if (!result.pid) {
-      // `outputFile` is a generated temp path, not user input; the command is
-      // the tool's own input and must not reach telemetry.
-      logWarn('[Tool] Background process started but PID is unknown', {
-        path: result.outputFile,
-      });
-    } else if (!result.isComplete) {
+    // A Windows launch whose line was not captured has no PID; ShellExecutor
+    // has already logged it, and there is nothing to own.
+    if (result.pid && !result.isComplete) {
       const sessionId = getSessionService().getCurrentSessionId() || undefined;
       backgroundProcessTracker.registerProcess({
         pid: result.pid,
-        command,
+        command: commandAsWritten,
         cwd,
         sessionId,
         outputFile: result.outputFile,
         toolUseId,
         startedAtMs: result.startedAt,
+        startToken: result.startToken,
+        release: result.release,
       });
     }
 
@@ -945,38 +1060,43 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
 
   private async *executeCommandWithStreaming({
     command,
+    sandboxed,
+    commandAsWritten,
     timeout,
+    timeoutCap,
     toolId,
     abortSignal,
     env,
     cwd,
     programmaticExecution,
     sessionId,
-    onSucceededOutput,
   }: {
+    /** What the shell runs: the model's command with the session environment sourced ahead of it. */
     command: string;
+    sandboxed?: boolean;
+    /** The model's command, which the result and its hints describe. */
+    commandAsWritten: string;
     timeout: number;
+    /** The most this command may be given; reaching it changes the advice. */
+    timeoutCap: number;
     toolId?: string;
     abortSignal?: AbortSignal;
     env?: Array<{ name: string; value: string }>;
     cwd?: string;
     programmaticExecution?: true;
     sessionId?: string;
-    /**
-     * Receives the whole output of a command that succeeded, read before the
-     * model-facing result bounds it, so a parser never sees a cut summary.
-     */
-    onSucceededOutput?: (output: string) => void;
   }): AsyncGenerator<DraftToolFeedback<ExecuteResult, ToolStreamingUpdate>> {
     const terminalService = getTerminalService();
 
     // Create terminal with toolId for cancellation tracking
     const { terminalId } = await terminalService.create({
       command,
+      commandAsWritten,
       cwd: cwd ?? getAgentWorkingDirectory(),
       toolId,
       env,
       agentSessionId: sessionId,
+      sandboxed,
     });
 
     let output = '';
@@ -987,7 +1107,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       ExecuteResult,
       ToolStreamingUpdate
     > | null = null;
-    let result: WaitForTerminalExitResponse | null = null;
+    let result: TerminalExitStatus | null = null;
     let autoStoppedMessage: string | null = null;
 
     const timeoutMs = timeout * 1000;
@@ -1247,9 +1367,10 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       const exitResult = result;
       const frameFor = (hasOutput: boolean) =>
         ExecuteCliExecutor.resultFrame({
-          command,
+          command: commandAsWritten,
           hasTimedOut,
           timeout,
+          timeoutCap,
           result: exitResult,
           autoStoppedMessage,
           hasOutput,
@@ -1276,7 +1397,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
             Buffer.byteLength(budgetFrame.before) -
             Buffer.byteLength(budgetFrame.after) -
             (budgetFrame.isError || budgetFrame.failure
-              ? Buffer.byteLength(TOOL_ERROR_PREFIX)
+              ? Buffer.byteLength(toolResultErrorMessage(''))
               : 0) -
             hintBytes,
           log.path
@@ -1284,7 +1405,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       let bounded = await boundLog(0);
       let hints = '';
       if (budgetFrame.failure) {
-        hints = ExecuteCliExecutor.failureHints(command, bounded.text);
+        hints = ExecuteCliExecutor.failureHints(commandAsWritten, bounded.text);
         if (hints) bounded = await boundLog(Buffer.byteLength(hints));
       }
       const frame = frameFor(bounded.totalBytes > 0);
@@ -1292,68 +1413,40 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       keepOutputFile = bounded.cutBytes > 0;
       if (!hasTimedOut && !autoStoppedMessage && result.exitCode === 0) {
         // Track git operations for customer telemetry
-        void trackGitOperations(command, output, result.exitCode);
-      }
-      if (
-        onSucceededOutput &&
-        !hasTimedOut &&
-        !autoStoppedMessage &&
-        result.exitCode === 0 &&
-        !frame.isError &&
-        log.bytes <= ANNOUNCED_OUTPUT_MAX_BYTES
-      ) {
-        const whole = await terminalService
-          .getOutput(terminalId)
-          .catch((error: unknown) => {
-            logWarn('[Tool] Failed to read the whole output', {
-              cause: error,
-              terminalId,
-            });
-            return undefined;
-          });
-        if (whole) onSucceededOutput(whole.output);
+        void trackGitOperations(
+          commandAsWritten,
+          output,
+          result.exitCode,
+          sessionId,
+          cwd ?? getAgentWorkingDirectory()
+        );
       }
 
       let programValue: ExecuteCliResult | undefined;
-      let oversizedBytes: number | undefined;
       if (programmaticExecution) {
-        if (log.bytes > REPL_INNER_RESULT_MAX_BYTES) {
-          oversizedBytes = log.bytes;
-        } else {
-          const whole = (await terminalService.getOutput(terminalId)).output;
-          // A program reads the deadline as one more way the process ended,
-          // with the output captured before the kill; a rejection would
-          // discard that output along with every sibling in Promise.all.
-          programValue = hasTimedOut
-            ? { output: whole, exitCode: null, signal: 'TIMEOUT' }
-            : {
-                output: whole,
-                exitCode: result.exitCode ?? null,
-                ...(result.signal ? { signal: result.signal } : {}),
-                ...(stoppedProcesses > 0 ? { stoppedProcesses } : {}),
-              };
-          // Sized as the bridge sizes a result, serialized: escaping can grow
-          // a 4 MiB text past the cap.
-          const serialized = Buffer.byteLength(JSON.stringify(programValue));
-          if (serialized > REPL_INNER_RESULT_MAX_BYTES) {
-            oversizedBytes = serialized;
-            programValue = undefined;
-          }
-        }
-        // A rejection names the log, so the log must outlive the terminal.
-        if (oversizedBytes !== undefined) keepOutputFile = true;
+        // A program reads the deadline as one more way the process ended,
+        // with the output captured before the kill; a rejection would
+        // discard that output along with every sibling in Promise.all.
+        const exit = hasTimedOut
+          ? { exitCode: null, signal: 'TIMEOUT' }
+          : {
+              exitCode: result.exitCode ?? null,
+              ...(result.signal ? { signal: result.signal } : {}),
+              ...(stoppedProcesses > 0 ? { stoppedProcesses } : {}),
+            };
+        programValue = await programOutput(exit, log, async () => {
+          const whole = await terminalService.getOutput(terminalId);
+          return { text: whole.output, bytes: whole.bytes };
+        });
+        // The program Reads the file in slices, so it outlives the terminal.
+        if ('outputBytes' in programValue) keepOutputFile = true;
       }
 
       finalFeedback = ExecuteCliExecutor.composeResult({
         frame,
         output,
         hints,
-        programmaticExecution: programmaticExecution === true,
         programValue,
-        oversized:
-          oversizedBytes === undefined
-            ? undefined
-            : { bytes: oversizedBytes, path: log.path },
       });
     } finally {
       cancelTimeout();
@@ -1371,7 +1464,8 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     command: string;
     hasTimedOut: boolean;
     timeout: number;
-    result: WaitForTerminalExitResponse;
+    timeoutCap: number;
+    result: TerminalExitStatus;
     autoStoppedMessage: string | null;
     hasOutput: boolean;
     sandboxDenialNote: string;
@@ -1388,10 +1482,13 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       noMatchesCandidate: false,
     };
     if (params.hasTimedOut) {
+      // A killed command did not finish, so a direct call reports an error;
+      // a program caller still reads it as data with signal TIMEOUT.
       return {
         ...base,
-        before: `Command timed out after ${params.timeout} seconds. Consider increasing the timeout for long-running commands.${hasOutput ? '\n\nPartial output before timeout:\n' : ''}`,
+        before: `Command timed out after ${params.timeout} seconds${params.timeout >= params.timeoutCap ? ` and was killed; ${EXECUTE_TIMEOUT_LONGER_JOBS}.` : ' and was killed. Consider increasing the timeout or using fireAndForget: true for long-running commands.'}${hasOutput ? '\n\nPartial output before timeout:\n' : ''}`,
         after: sandboxDenialNote,
+        failure: true,
       };
     }
     // Always append exit code for transparency
@@ -1472,39 +1569,26 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     frame: ResultFrame;
     output: string;
     hints: string;
-    programmaticExecution: boolean;
     programValue: ExecuteCliResult | undefined;
-    oversized: { bytes: number; path: string } | undefined;
   }): DraftToolFeedback<ExecuteResult, ToolStreamingUpdate> {
     const { frame, output } = params;
     const noMatches = frame.noMatchesCandidate && !output.trim();
     const text = noMatches
       ? `No matches found${frame.after}`
       : `${frame.before}${output || frame.emptyBody}${params.hints}${frame.after}`;
-    if (params.oversized) {
-      return {
-        type: DraftToolFeedbackType.Result,
-        isError: true,
-        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError: `Output of this Execute is ${(params.oversized.bytes / MIB).toFixed(1)} MiB, over the ${REPL_INNER_RESULT_MAX_BYTES / MIB} MiB Script result limit; the whole output is at ${params.oversized.path}; Read it in slices with offset and limit`,
-        userError: text,
-      };
-    }
-    // A process that ran and exited is a result for a program caller: a
-    // failing test command is the outcome the Script is inspecting, and a
-    // rejection would discard it along with every sibling in Promise.all.
-    // Auto-stops and sandbox denials stay errors: they are policy, not
-    // process outcomes.
-    const isError =
-      frame.isError ||
-      (frame.failure && !noMatches && !params.programmaticExecution);
-    if (isError) {
+    if (frame.isError || (frame.failure && !noMatches)) {
       return {
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: frame.errorType,
         llmError: text,
         userError: text,
+        // A program still receives a process's exit as its result: a
+        // rejection would discard it along with every sibling in Promise.all.
+        // Auto-stops and sandbox denials stay rejections.
+        ...(params.programValue && !frame.isError
+          ? { value: params.programValue }
+          : {}),
       };
     }
     if (params.programValue) {

@@ -13,6 +13,14 @@ export enum ModelApiEndpoint {
   Responses = 'responses',
 }
 
+/** Retention of a separately metered prompt-cache write. */
+export enum PromptCacheRetention {
+  FiveMinutes = '5m',
+  OneHour = '1h',
+  ThirtyMinutes = '30m',
+  TwelveHours = '12h',
+}
+
 export enum ModelSystemPromptReminder {
   /** Add Astra-specific initiative guidance to the CLI system prompt. */
   AstraAutonomy = 'astra-autonomy',
@@ -28,4 +36,6 @@ export enum ModelSystemPromptReminder {
   ParallelToolCalls = 'parallel-tool-calls',
   /** Discourage mannered prose and compressed shorthand. */
   PlainProse = 'plain-prose',
+  /** Keep Sol's file work on the user's machine instead of a hosted sandbox. */
+  SolTask = 'sol-task',
 }

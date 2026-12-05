@@ -1,4 +1,7 @@
-import { FACTORY_DESKTOP_PROTOCOLS } from '@factory/common/environment';
+import {
+  DESKTOP_NEW_WINDOW_SEARCH_PARAM,
+  FACTORY_DESKTOP_PROTOCOLS,
+} from '@factory/common/environment';
 import { RESERVED_SESSION_ROUTE_SEGMENTS } from '@factory/common/session';
 import { FactoryEnv, getBaseEnv } from '@factory/environment';
 
@@ -9,35 +12,15 @@ const DESKTOP_PROTOCOL_DEV = FACTORY_DESKTOP_PROTOCOLS[FactoryEnv.Development];
 /**
  * App pages that each show one item people share links to. Each page's path
  * is its prefix and the item's ID; `notItems` lists the static pages that
- * share the prefix, and `hasSubpages` says whether the item's tabs are pages
- * below it.
+ * share the prefix.
  */
 const SHARED_LINK_PAGES: ReadonlyArray<{
   prefix: string;
   notItems: ReadonlySet<string>;
-  hasSubpages: boolean;
 }> = [
-  {
-    prefix: '/sessions/',
-    notItems: RESERVED_SESSION_ROUTE_SEGMENTS,
-    hasSubpages: false,
-  },
-  {
-    prefix: '/automations/',
-    notItems: new Set(['new', 'templates']),
-    hasSubpages: false,
-  },
-  {
-    prefix: '/software-factory/changes/',
-    notItems: new Set(),
-    hasSubpages: false,
-  },
-  {
-    prefix: '/software-factory/workstreams/',
-    notItems: new Set(['create']),
-    hasSubpages: true,
-  },
-  { prefix: '/wiki/', notItems: new Set(), hasSubpages: false },
+  { prefix: '/sessions/', notItems: RESERVED_SESSION_ROUTE_SEGMENTS },
+  { prefix: '/automations/', notItems: new Set(['new', 'templates']) },
+  { prefix: '/wiki/', notItems: new Set() },
 ];
 
 /**
@@ -79,16 +62,81 @@ export function isDesktopProtocol(scheme: string): boolean {
 }
 
 /**
- * Whether `pathname` is an app page for one session, automation, Software
- * Factory change or workstream, or wiki run: the links people share, which
- * the desktop app can open in place of the browser.
+ * Desktop deep-link hosts that finish a sign-in or OAuth flow in the desktop
+ * main process instead of opening an app route.
+ */
+const DESKTOP_CALLBACK_HOSTS: ReadonlySet<string> = new Set([
+  'auth-return',
+  'callback',
+  'mcp-callback',
+]);
+
+/**
+ * The app route a link on this build's desktop protocol opens in the window
+ * it is clicked in. The link's host is the route's first segment, so
+ * `factory-desktop://review/a/b/pull/1?tab=files` opens
+ * `/review/a/b/pull/1?tab=files`. `newWindow` is dropped, since the link opens
+ * where it is. Undefined for another build's protocol and for the hosts that
+ * finish a sign-in or OAuth flow, which only the main process may handle.
+ */
+export function getDesktopDeepLinkRoute(url: URL): string | undefined {
+  if (
+    url.protocol !== `${getDesktopProtocol()}:` ||
+    !url.host ||
+    DESKTOP_CALLBACK_HOSTS.has(url.host)
+  ) {
+    return undefined;
+  }
+  const params = new URLSearchParams(url.search);
+  params.delete(DESKTOP_NEW_WINDOW_SEARCH_PARAM);
+  const query = params.toString();
+  return `/${url.host}${url.pathname}${query ? `?${query}` : ''}`;
+}
+
+/**
+ * Whether a URL is a desktop deep link. Both desktop protocols count whatever
+ * the caller's own tier is, since a dev desktop build can talk to a
+ * production-tier backend and the reverse.
+ */
+export function isDesktopDeepLink(url: string): boolean {
+  // `URL.canParse` is missing from browsers the web app still renders in.
+  try {
+    return isDesktopProtocol(new URL(url).protocol);
+  } catch (error) {
+    // `new URL` rejects an unparseable value with a TypeError.
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
+}
+
+/**
+ * A desktop deep link to an app route, such as
+ * `factory-desktop://settings/organization?oauth=1`. `origin` is a desktop
+ * protocol root (`factory-desktop://`) and defaults to this build's own;
+ * `path` is the app path, with or without its leading slash.
+ */
+export function buildDesktopRouteLink({
+  path,
+  query,
+  origin = `${getDesktopProtocol()}://`,
+}: {
+  path: string;
+  query?: string;
+  origin?: string;
+}): string {
+  const link = `${origin}${path.replace(/^\//, '')}`;
+  return query ? `${link}?${query}` : link;
+}
+
+/**
+ * Whether `pathname` is an app page for one session, automation, or wiki
+ * run: the links people share, which the desktop app can open in place of the
+ * browser.
  */
 export function isSharedLinkPath(pathname: string): boolean {
-  return SHARED_LINK_PAGES.some(({ prefix, notItems, hasSubpages }) => {
+  return SHARED_LINK_PAGES.some(({ prefix, notItems }) => {
     if (!pathname.startsWith(prefix)) return false;
     const [item, ...subpages] = pathname.slice(prefix.length).split('/');
-    return (
-      !!item && !notItems.has(item) && (hasSubpages || subpages.length === 0)
-    );
+    return !!item && !notItems.has(item) && subpages.length === 0;
   });
 }

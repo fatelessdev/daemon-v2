@@ -16,6 +16,10 @@ export enum CloudSessionSearchCoverageReason {
   UnsupportedMode = 'unsupported_mode',
   SourceUnavailable = 'source_unavailable',
   ContentTruncated = 'content_truncated',
+  /** The organization's search index is being rebuilt; results are partial until it finishes. */
+  Rebuilding = 'rebuilding',
+  /** The organization keeps session content outside this server, so this server does not search it. */
+  DisabledForOrg = 'disabled_for_org',
 }
 
 /** Whether the optional search-by-meaning arm was authorized. */
@@ -53,6 +57,22 @@ export enum PremCreditsPath {
   Config = '/api/external/credits/config',
   UsageEvents = '/api/internal/billing/usage/credits',
   UsageEventsOptions = '/api/internal/billing/usage/credits/options',
+  UsageEventsAggregateOptions = '/api/internal/billing/usage/credits/aggregate/options',
+}
+
+/** Shared-cap app routes and the public v0 administration entrypoint. */
+export enum SharedUsageLimitsPath {
+  Self = '/api/organization/shared-usage-limits/self',
+  SelfDollars = '/api/organization/shared-usage-limits/self/dollars',
+  /** Kept off `/principals` so it cannot be read as a principal ID. */
+  Dollars = '/api/organization/shared-usage-limits/dollars',
+  Admission = '/api/organization/shared-usage-limits/admission',
+  Principals = '/api/organization/shared-usage-limits/principals',
+  Principal = '/api/organization/shared-usage-limits/principals/:principalId',
+  PrincipalConfig = '/api/organization/shared-usage-limits/principals/:principalId/config',
+  PrincipalDollars = '/api/organization/shared-usage-limits/principals/:principalId/dollars',
+  PrincipalConfigDollars = '/api/organization/shared-usage-limits/principals/:principalId/config/dollars',
+  V0Principals = '/api/v0/organization/usage/limits/shared',
 }
 
 /** Internal user-preferences routes served by a Prem deployment. */
@@ -65,6 +85,11 @@ export enum PremSessionSidebarViewsPath {
   Collection = '/api/internal/session-sidebar-views',
 }
 
+/** Internal saved Code Review view routes served by a Prem deployment. */
+export enum PremCodeReviewViewsPath {
+  Collection = '/api/internal/code-review-views',
+}
+
 /**
  * Internal session sidebar customization routes served by a Prem deployment:
  * the layout at `/layout`, custom sections at `/sections`, and section
@@ -72,12 +97,6 @@ export enum PremSessionSidebarViewsPath {
  */
 export enum PremSessionSidebarCustomizationPath {
   Collection = '/api/internal/session-sidebar-customization',
-}
-
-/** Internal Experiment Ledger routes served by a Prem deployment. */
-export enum PremExperimentsPath {
-  Collection = '/api/internal/experiments',
-  Search = '/api/internal/experiments/search',
 }
 
 /**
@@ -107,8 +126,18 @@ export enum CloudSyncBatchOperationType {
   UpdateTitle = 'updateTitle',
   UpdateDroidStatus = 'updateDroidStatus',
   UpdateArtifacts = 'updateArtifacts',
+  /**
+   * The pull request links among a session's artifacts, applied while sync is
+   * off too unless the organization's storage policy refuses them.
+   */
+  UpdatePullRequestLinks = 'updatePullRequestLinks',
   UpdateMissionMetadata = 'updateMissionMetadata',
-  /** Content-free session record; the only session write applied while sync is off. */
+  /**
+   * The session's full message reaction list, replacing the stored one.
+   * Batch-only: it has no single-operation route.
+   */
+  UpdateMessageReactions = 'updateMessageReactions',
+  /** Content-free session record, applied while sync is off. */
   RegisterMetadata = 'registerMetadata',
 }
 
@@ -127,6 +156,11 @@ export enum CloudSyncBatchOperationStatus {
   NotFound = 'not_found',
   Conflict = 'conflict',
   TooLarge = 'too_large',
+  /**
+   * A fenced state write the session had moved past; it changed nothing.
+   * Only a writer that sends fences receives it.
+   */
+  Superseded = 'superseded',
   Error = 'error',
 }
 
@@ -148,22 +182,42 @@ export enum CloudSyncBatchErrorCode {
 export enum PremErrorCode {
   /** 403: the organization turned the personal integration off. */
   UserIntegrationDisabled = 'user_integration_disabled',
-}
-
-/** Per-integration route segments of the customer-hosted Bitbucket API. */
-export enum PremBitbucketAction {
-  Setup = 'setup',
-  Authorize = 'authorize',
-  Check = 'check',
-  Disconnect = 'disconnect',
-  Repositories = 'repositories',
-  Sync = 'sync',
-  /** Redeems the callback page's ticket for a personal or organization connection. */
-  Complete = 'complete',
+  /**
+   * 404 from the send-message route: the session was never synced to this
+   * deployment or was deleted. A deployment without the route answers 404
+   * with no code, which a client reads as the feature being unavailable.
+   */
+  InboxMessageSessionUnknown = 'inbox_message_session_unknown',
+  /**
+   * 404 from the Agent Hub session read: no readable session of the
+   * organization has that ID. A deployment without the route answers 404 with
+   * no code, which Global reads as the read being unavailable.
+   */
+  AgentHubSessionNotFound = 'agent_hub_session_not_found',
+  /**
+   * 404 from Factory-hosted Prem: Prem does not hold the organization's
+   * records for this route yet. Unlike a missing record, the same request
+   * succeeds on Factory's global API.
+   */
+  NotServedByPrem = 'not_served_by_prem',
 }
 
 /** Customer-authenticated usage and limit administration. */
 export enum PremUsageLimitsPath {
   Current = '/api/organization/usage-limits',
   Global = '/api/organization/usage-limits/global',
+  /** Factory-hosted only; dollar caps are not offered to customer-hosted Prem. */
+  DollarSpend = '/api/billing/spend',
+}
+
+/** Backend cron routes prem-eu schedules for the EU backend. */
+export enum EuBackendCronJob {
+  GcUnlistedComputers = 'gc-unlisted-computers',
+  ReconcileResourceCleanup = 'reconcile-resource-cleanup',
+  ReconcileOpenComputeComputers = 'reconcile-opencompute-computers',
+  RefreshOpenComputeBuildWarming = 'refresh-opencompute-build-warming',
+  ReconcileSandboxEnvironmentRefreshes = 'reconcile-sandbox-environment-refreshes',
+  ReconcileDelegationCapacity = 'reconcile-delegation-capacity',
+  ArchiveIdleCodeChannels = 'archive-idle-code-channels',
+  BugAttributionScheduler = 'bug-attribution-scheduler',
 }

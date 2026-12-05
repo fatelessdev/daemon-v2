@@ -1,6 +1,8 @@
 import { z } from 'zod';
 
+import { CloudSyncSessionIdSchema } from '@factory/common/api/prem';
 import { CodeChannelRepositorySchema } from '@factory/common/api/remote-delegations';
+import { DROID_TOOL_NAMES } from '@factory/droid-sdk-core/protocol/tools';
 
 export const SLACK_POST_FILE_MAX_BYTES = 100 * 1024 * 1024;
 export const SLACK_POST_FILE_TOOL_ID = 'slack_post_file';
@@ -9,16 +11,30 @@ export const SLACK_CREATE_OR_UPDATE_CODE_CHANNEL_TOOL_ID =
   'slack_create_or_update_code_channel';
 export const SLACK_ARCHIVE_CODE_CHANNEL_TOOL_ID = 'slack_archive_code_channel';
 export const SLACK_LIST_CHANNELS_TOOL_ID = 'slack_list_channels';
+/**
+ * Native Slack tools, which act through the org's Slack app rather than a
+ * user-credentialed connector. Enabled for both Slack-delegated sessions and
+ * automation runs granted the Factory posting identity; unlike the Slack
+ * connector, these cover file uploads. `SlackListChannels` rides along so
+ * the agent can look up a channel's ID.
+ */
+export const SLACK_BOT_POSTING_TOOL_IDS = [
+  SLACK_POST_FILE_TOOL_ID,
+  SLACK_POST_MESSAGE_TOOL_ID,
+  SLACK_LIST_CHANNELS_TOOL_ID,
+];
 // Model-facing names. The snake_case ids above stay as the stable registry /
 // enablement keys (enabledToolIds, sandbox policy, server routes); the model
 // sees PascalCase like every other native tool, and the ToolSearch alias
 // table maps the old snake_case spellings onto these.
-export const SLACK_POST_FILE_LLM_TOOL_ID = 'SlackPostFile';
-export const SLACK_POST_MESSAGE_LLM_TOOL_ID = 'SlackPostMessage';
+export const SLACK_POST_FILE_LLM_TOOL_ID = DROID_TOOL_NAMES.SlackPostFile;
+export const SLACK_POST_MESSAGE_LLM_TOOL_ID = DROID_TOOL_NAMES.SlackPostMessage;
 export const SLACK_CREATE_OR_UPDATE_CODE_CHANNEL_LLM_TOOL_ID =
-  'SlackCreateOrUpdateCodeChannel';
-export const SLACK_ARCHIVE_CODE_CHANNEL_LLM_TOOL_ID = 'SlackArchiveCodeChannel';
-export const SLACK_LIST_CHANNELS_LLM_TOOL_ID = 'SlackListChannels';
+  DROID_TOOL_NAMES.SlackCreateOrUpdateCodeChannel;
+export const SLACK_ARCHIVE_CODE_CHANNEL_LLM_TOOL_ID =
+  DROID_TOOL_NAMES.SlackArchiveCodeChannel;
+export const SLACK_LIST_CHANNELS_LLM_TOOL_ID =
+  DROID_TOOL_NAMES.SlackListChannels;
 export const SLACK_LIST_CHANNELS_DEFAULT_LIMIT = 100;
 const SLACK_LIST_CHANNELS_MAX_LIMIT = 500;
 
@@ -75,7 +91,7 @@ export const slackPostMessageSchema = z
       .describe('The message content to send'),
     ...createSlackPostTargetShape({
       channelDescription:
-        'The Slack channel ID to send a message to (e.g., "C365A0B3U8N"). Required unless dmUser is true.',
+        'The Slack channel ID to send a message to (e.g., "C365A0B3U8N"). In an automation run, the exact channel name (e.g., "#eng-alerts") also works, private channels included. Required unless dmUser is true.',
       dmUserDescription:
         'Set to true to send the message as a DM to the user instead of a channel. When true, channel is not required.',
       threadTsDescription:
@@ -178,10 +194,6 @@ export const slackArchiveCodeChannelSchema = z.object({
     ),
 });
 
-export type SlackArchiveCodeChannelInput = z.infer<
-  typeof slackArchiveCodeChannelSchema
->;
-
 export const slackArchiveCodeChannelUpdateSchema = z.string();
 
 export const slackArchiveCodeChannelResultSchema = z.object({
@@ -223,7 +235,7 @@ export const slackPostFileSchema = z
       ),
     ...createSlackPostTargetShape({
       channelDescription:
-        'The Slack channel ID to upload the file to (e.g., "C365A0B3U8N"). Required unless dmUser is true.',
+        'The Slack channel ID to upload the file to (e.g., "C365A0B3U8N"). In an automation run, the exact name of a channel the Factory Slack app is in (e.g., "#eng-alerts") also works, private channels included. Required unless dmUser is true.',
       dmUserDescription:
         'Set to true to upload the file in a DM to the user instead of a channel. When true, channel is not required.',
       threadTsDescription:
@@ -290,6 +302,20 @@ export const slackListChannelsSchema = z.object({
 export const slackListChannelsUpdateSchema = z.string();
 
 export type SlackListChannelsInput = z.infer<typeof slackListChannelsSchema>;
+
+/**
+ * The client's list-channels request: the tool's arguments plus the calling
+ * session, which admits a person's computer key from a Slack delegation it
+ * owns and picks the Slack app that lists them. `sessionId` stays optional
+ * because clients from before the field send none and list as the org app.
+ */
+export const slackListChannelsRequestSchema = slackListChannelsSchema.extend({
+  sessionId: CloudSyncSessionIdSchema.optional(),
+});
+
+export type SlackListChannelsRequest = z.input<
+  typeof slackListChannelsRequestSchema
+>;
 
 export type SlackListChannelsUpdate = z.infer<
   typeof slackListChannelsUpdateSchema

@@ -7,7 +7,9 @@ import {
   type EditToolConfirmationDetails,
   type ExecuteToolConfirmationDetails,
   type ExitSpecModeConfirmationDetails,
+  type McpToolConfirmationDetails,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { TOOL_LLM_ID_EXECUTE } from '@factory/droid-sdk-core/protocol/tools';
 
 import { expandScriptConfirmations } from '@/agent/tool-confirmation';
 import { COLORS } from '@/components/chat/themedColors';
@@ -16,9 +18,14 @@ import { UnifiedToolDisplay } from '@/components/UnifiedToolDisplay';
 import { ToolCallStatus } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import type { BatchToolConfirmationDetails } from '@/types/types';
+import { getSubmittedExecuteCommand } from '@/utils/command-utils';
 import { generateUnifiedDiff } from '@/utils/diff-utils';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
-import { getApplyPatchConfirmationFiles } from '@/utils/tool-display';
+import {
+  getApplyPatchConfirmationFiles,
+  getDisplayNameForTool,
+  getMcpConfirmationDisplayName,
+} from '@/utils/tool-display';
 import type { DiffLine } from '@/utils/types';
 
 interface ApprovalDetailsViewProps {
@@ -107,6 +114,11 @@ function ApprovalToolDetails({
 
   if (tool.confirmationType === ToolConfirmationType.Execute) {
     const details = tool.details as ExecuteToolConfirmationDetails;
+    const command =
+      getSubmittedExecuteCommand(tool.toolName, tool.toolInput) ??
+      details.fullCommand ??
+      details.command ??
+      '';
     const riskLabel = getExecuteRiskLabel(details.impactLevel);
     const reason =
       typeof details.riskLevelReason === 'string'
@@ -117,10 +129,14 @@ function ApprovalToolDetails({
 
     return (
       <Box flexDirection="column" marginBottom={1}>
-        <ApprovalToolDisplay
-          toolName="Execute"
-          toolInput={{ command: details.fullCommand ?? details.command ?? '' }}
-          width={width}
+        <UnifiedToolDisplay
+          toolName={TOOL_LLM_ID_EXECUTE}
+          toolInput={{ command }}
+          status={ToolCallStatus.Pending}
+          isApprovalPreview
+          isAwaitingPermission
+          isDetailedView
+          contentWidth={width}
         />
         {reason.length > 0 && (
           <Box marginLeft={4} marginTop={0}>
@@ -220,12 +236,18 @@ function ApprovalToolDetails({
     );
   }
 
+  const displayName =
+    tool.confirmationType === ToolConfirmationType.McpTool
+      ? getMcpConfirmationDisplayName(
+          tool.details as McpToolConfirmationDetails
+        )
+      : getDisplayNameForTool(tool.toolName);
   return (
     <Box flexDirection="column" marginBottom={1}>
-      <Text color={COLORS.primary}>{`${index + 1}. ${tool.toolName}`}</Text>
+      <Text color={COLORS.primary}>{`${index + 1}. ${displayName}`}</Text>
       <Text color={COLORS.text.muted} wrap="wrap">
         {t('common:batchConfirmation.defaultOperation', {
-          toolName: tool.toolName,
+          toolName: displayName,
         })}
       </Text>
     </Box>

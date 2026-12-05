@@ -4,12 +4,23 @@
 
 import PropTypes from 'prop-types';
 
-export const TEXT_RANGES_PROP_TYPE = PropTypes.arrayOf(
+import { PromptTokenKind } from '@/components/chat/enums';
+import type { ChatInputNavigation } from '@/components/chat/types';
+
+export const PROMPT_TOKENS_PROP_TYPE = PropTypes.arrayOf(
   PropTypes.shape({
     start: PropTypes.number.isRequired,
     end: PropTypes.number.isRequired,
+    kind: PropTypes.oneOf(Object.values(PromptTokenKind)).isRequired,
   }).isRequired
 ).isRequired;
+
+/** For an input whose navigation keys open nothing, so all are its own. */
+export const NO_CHAT_INPUT_NAVIGATION: ChatInputNavigation = {
+  openHelp: undefined,
+  emptyLeft: undefined,
+  droidsViewShortcut: undefined,
+};
 
 /**
  * Maximum number of lines to display in truncated diffs
@@ -23,6 +34,21 @@ export const MAX_DIFF_LINES = 20;
  * flood the terminal history.
  */
 export const DETAILED_MAX_DIFF_ROWS = 500;
+
+/**
+ * The transcript's mark before a droid's message, drawn in `COLORS.primary`;
+ * every view of a droid's messages leads them with it.
+ */
+export const ASSISTANT_MESSAGE_MARKER = '⛬';
+
+/** Columns before a message's text: its marker and the gap after it. */
+export const ASSISTANT_MESSAGE_INSET = 3;
+
+/** Columns before a user message's text: its accent bar and padding. */
+export const USER_BUBBLE_INSET = 3;
+
+/** Columns the transcript and the startup frame both leave around a message. */
+export const MESSAGE_CONTENT_INSET = 6;
 
 /**
  * The text persisted as a system message when a request is aborted.
@@ -59,6 +85,23 @@ export const ANSI = {
   DISABLE_FOCUS_REPORTING: '\x1b[?1004l',
   ENABLE_BRACKETED_PASTE: '\x1b[?2004h',
   DISABLE_BRACKETED_PASTE: '\x1b[?2004l',
+  ENABLE_COLOR_SCHEME_REPORTING: '\x1b[?2031h',
+  DISABLE_COLOR_SCHEME_REPORTING: '\x1b[?2031l',
+  // Button presses and wheel notches (1000), motion only while a button is
+  // held (1002), in SGR form (1006). Bare motion (1003) only where pointer
+  // shapes show, since it reports every cell the pointer crosses. Off resets
+  // each mode On sets.
+  ENABLE_MOUSE_REPORTING: '\x1b[?1000h\x1b[?1002h\x1b[?1006h',
+  DISABLE_MOUSE_REPORTING: '\x1b[?1006l\x1b[?1002l\x1b[?1000l',
+  ENABLE_MOUSE_HOVER_REPORTING: '\x1b[?1003h',
+  DISABLE_MOUSE_HOVER_REPORTING: '\x1b[?1003l',
+  // Wheel as arrow keys on the alternate screen while mouse reporting is off.
+  // Most terminals that implement it default it on.
+  ENABLE_ALTERNATE_SCROLL: '\x1b[?1007h',
+  DISABLE_ALTERNATE_SCROLL: '\x1b[?1007l',
+  // Kitty keyboard flags (disambiguate escape codes), one stack per screen.
+  PUSH_KITTY_KEYBOARD: '\x1b[>1u',
+  POP_KITTY_KEYBOARD: '\x1b[<u',
   ENABLE_XTERM_MODIFY_OTHER_KEYS: '\x1b[>4;1m',
   DISABLE_XTERM_MODIFY_OTHER_KEYS: '\x1b[>4;0m',
 };
@@ -119,6 +162,11 @@ const FACTORY_ROUTER_TOOLTIP =
 /** Shown only when /vim is available; see getRandomTooltip in HeaderFrame. */
 export const VIM_TOOLTIP = 'Enable vim keybindings with /vim';
 
+export const CTRL_O_TOOLTIP = 'Press Ctrl+O to toggle detailed view';
+/** CTRL_O_TOOLTIP's wording with the two-level Ctrl+O view. */
+export const CTRL_O_TWO_LEVEL_TOOLTIP =
+  'Press Ctrl+O to see recent turns in full';
+
 const MISSION_CONTROL_TOOLTIP = 'Press Ctrl+T to open Mission Control';
 const MISSIONS_TOOLTIP =
   'Use /missions to start or resume complex multi-step tasks';
@@ -136,7 +184,7 @@ export const HEADER_TOOLTIPS = [
   'Press Ctrl+N to cycle AI models',
   'Use @ to mention files in your prompt',
   'Use /review to start a code review',
-  'Press Ctrl+O to toggle detailed view',
+  CTRL_O_TOOLTIP,
   'Use /sessions to browse previous conversations',
   MISSION_CONTROL_TOOLTIP,
   'Use /settings to customize your experience',
@@ -149,7 +197,7 @@ export const HEADER_TOOLTIPS = [
   'Use /bug to report issues directly from your session',
   'Use /help to see all available commands',
   'Use /themes to customize colors and override terminal colors',
-  'Press Alt/Option+X to disable auto-compress',
+  'Press Alt/Option+X to disable auto-compact',
   'Use /context to see your context window usage breakdown',
   'Use /loop to repeat a prompt on an interval until stopped',
   'Press Ctrl+Enter to queue a message while Droid is working',

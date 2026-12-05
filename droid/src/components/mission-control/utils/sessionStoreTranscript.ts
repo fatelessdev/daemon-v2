@@ -7,19 +7,27 @@ import type {
 import { MessageType, ToolCallStatus } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
 import type { ToolExecution } from '@/types/types';
+import { getUserMessageImagesMarker } from '@/utils/messageUtils';
+import { filterUserVisibleTranscriptItems } from '@/utils/transcriptRenderPlan';
 
 export function convertHistoryMessagesToUIItems(
   messages: HistoryMessage[]
 ): TranscriptUIItem[] {
   const items: TranscriptUIItem[] = [];
   const toolExecutions = new Map<string, ToolExecution>();
-  let nextItemIndex = 0;
+  // Numbered per id, not across the list, so prepending an older page keeps
+  // the ids of the items already shown.
+  const idCounts = new Map<string, number>();
 
   function nextTranscriptItemId(prefix: 'message' | 'tool', baseId: string) {
-    return `${prefix}:${baseId}:${nextItemIndex++}`;
+    const id = `${prefix}:${baseId}`;
+    const count = idCounts.get(id) ?? 0;
+    idCounts.set(id, count + 1);
+    return `${id}:${count}`;
   }
 
-  for (const message of messages) {
+  // As in the main chat: no Script wrapper, whose calls show on their own.
+  for (const message of filterUserVisibleTranscriptItems(messages)) {
     if (
       message.messageType === MessageType.ToolCall &&
       message.toolCallId &&
@@ -29,7 +37,7 @@ export function convertHistoryMessagesToUIItems(
         id: nextTranscriptItemId('tool', message.toolCallId),
         toolName: message.toolName,
         toolInput: message.toolInput ?? {},
-        isScriptOwned: message.isScriptOwned || undefined,
+        scriptExecution: message.scriptExecution,
         status:
           message.toolCallStatus === ToolCallStatus.Error
             ? ToolCallStatus.Error
@@ -72,10 +80,25 @@ export function convertHistoryMessagesToUIItems(
       continue;
     }
 
+    // A notice the session wrote for the user, the interrupted notice
+    // included, is a System message: a prompt or reply that reads as one
+    // stays a prompt or reply.
+    const isNotice = message.role === MessageRole.System;
+    const isUser = !isNotice && message.role === MessageRole.User;
+    // A prompt's row with no text but whitespace names its images instead; with
+    // no image the marker is empty and the row keeps its text.
+    const imagesMarker =
+      isUser && !message.content.trim()
+        ? getUserMessageImagesMarker(message.images?.length ?? 0)
+        : '';
     const compactMessage: CompactMessage = {
       id: nextTranscriptItemId('message', message.id),
-      role: message.role === 'user' ? MessageRole.User : MessageRole.Assistant,
-      content: message.content,
+      role: isNotice
+        ? MessageRole.System
+        : isUser
+          ? MessageRole.User
+          : MessageRole.Assistant,
+      content: imagesMarker || message.content,
     };
     items.push({ kind: 'message', data: compactMessage });
   }

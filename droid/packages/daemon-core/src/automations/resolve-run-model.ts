@@ -3,6 +3,8 @@ import { SettingsManager } from '@factory/runtime/settings';
 import { isCustomModelID } from '@factory/utils/llm';
 import { resolveCustomModelOrFallback } from '@factory/utils/models';
 
+import { refreshDaemonSettingsRead } from '../utils/settings-read';
+
 import type { AutomationModelFallback } from '@factory/droid-sdk-core/protocol/daemon';
 
 /**
@@ -42,12 +44,8 @@ export async function resolveAutomationRunModel(
     const settingsManager =
       temporarySettingsManager ?? SettingsManager.getInstance();
     try {
-      // Force a fresh disk read so a model added since the daemon last resolved
-      // settings is seen. Deliberately not refresh(): that also tears down the
-      // folder watchers, drops the org-settings cache, and emits the global
-      // settings-changed event meant for plugin install/uninstall — all of it
-      // unrelated churn on what is just a scheduled run.
-      settingsManager.invalidateResolvedCache();
+      // A model added since the daemon last resolved settings must be seen.
+      await refreshDaemonSettingsRead(settingsManager);
       const settings = await settingsManager.getResolvedSettings();
       // The existence decision itself is shared: it lives next to
       // findCustomModel so every layer that rules on custom-model ids uses one

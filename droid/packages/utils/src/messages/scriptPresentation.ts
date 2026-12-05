@@ -1,4 +1,5 @@
 import { TOOL_LLM_ID_SCRIPT } from '@factory/droid-sdk-core/protocol/tools';
+import { MetaError } from '@factory/logging/errors';
 
 import {
   isCanonicalScriptRunResultContent,
@@ -7,343 +8,17 @@ import {
   isScriptLifecycleToolName,
   toolResultText,
 } from './contentBlocks';
-import { ScriptCallError } from './errors';
-import { parseScriptCall } from './scriptCall';
+import { UndoJournal } from './undoJournal';
 
 import type {
   ScriptPresentationAdapter,
   ScriptPresentationClassification,
   ScriptPresentationCompletedWrapper,
   ScriptPresentationPendingCallOwnership,
+  ScriptPresentationPlacedResult,
+  StreamingScript,
 } from './types';
 import type { ToolResultBlock } from '@factory/droid-sdk-core/protocol/sessionV2';
-
-// Every streamed delta rescans the program, so the scan reads only this many
-// characters; calls written past the bound are not counted.
-const SCRIPT_PREVIEW_SOURCE_LIMIT = 32_768;
-
-// These keys resolve to inherited object properties rather than a bound tool,
-// so a call through one is not counted.
-const INHERITED_OBJECT_KEYS = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-]);
-
-type ScriptLexicalContext =
-  | { kind: 'code'; templateExpressionDepth?: number }
-  | { kind: 'single-quote' }
-  | { kind: 'double-quote' }
-  | { kind: 'template' }
-  | { kind: 'line-comment' }
-  | { kind: 'block-comment' }
-  | { kind: 'regex'; inCharacterClass: boolean };
-
-function isIdentifierStart(character: string | undefined): boolean {
-  return character !== undefined && /[A-Za-z_$]/.test(character);
-}
-
-function isIdentifierPart(character: string | undefined): boolean {
-  return character !== undefined && /[A-Za-z0-9_$]/.test(character);
-}
-
-/** The last significant code token, which decides whether `/` opens a regex. */
-type ScriptPreviousToken =
-  | { kind: 'statement-start' }
-  | { kind: 'punctuator'; value: string }
-  | { kind: 'word'; value: string; endIndex: number }
-  | { kind: 'value' };
-
-const REGEX_PRECEDING_PUNCTUATORS = '([{,:;=!&|?+-*%^~<>';
-const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  'await',
-  'case',
-  'delete',
-  'do',
-  'else',
-  'in',
-  'instanceof',
-  'new',
-  'return',
-  'throw',
-  'typeof',
-  'void',
-  'yield',
-]);
-
-function isRegexLiteralStart(previous: ScriptPreviousToken): boolean {
-  if (previous.kind === 'statement-start') return true;
-  if (previous.kind === 'punctuator') {
-    return REGEX_PRECEDING_PUNCTUATORS.includes(previous.value);
-  }
-  if (previous.kind === 'word') {
-    return REGEX_PRECEDING_KEYWORDS.has(previous.value);
-  }
-  return false;
-}
-
-/** Mask comments and literal text while preserving executable source offsets. */
-function maskScriptNonCode(source: string): string {
-  const masked = source.split('');
-  const contexts: ScriptLexicalContext[] = [{ kind: 'code' }];
-  // Tracked from the raw source so literal tokens such as `"1000" / 2` still
-  // read as values, and kept incrementally so scanning stays linear.
-  let previous: ScriptPreviousToken = { kind: 'statement-start' };
-  // Whether each open paren follows `if`/`while`/`for`/`with`, after whose
-  // closing paren a `/` starts a regex rather than a division.
-  const controlParens: boolean[] = [];
-  const mask = (index: number) => {
-    if (masked[index] !== '\n' && masked[index] !== '\r') masked[index] = ' ';
-  };
-
-  for (let index = 0; index < source.length; index++) {
-    const context = contexts.at(-1);
-    if (!context) break;
-    const character = source[index] ?? '';
-    const next = source[index + 1];
-
-    if (context.kind === 'line-comment') {
-      mask(index);
-      if (character === '\n' || character === '\r') contexts.pop();
-      continue;
-    }
-    if (context.kind === 'block-comment') {
-      mask(index);
-      if (character === '*' && next === '/') {
-        mask(index + 1);
-        index++;
-        contexts.pop();
-      }
-      continue;
-    }
-    if (context.kind === 'single-quote' || context.kind === 'double-quote') {
-      mask(index);
-      if (character === '\\') {
-        mask(index + 1);
-        index++;
-      } else if (
-        (context.kind === 'single-quote' && character === "'") ||
-        (context.kind === 'double-quote' && character === '"')
-      ) {
-        contexts.pop();
-        previous = { kind: 'value' };
-      }
-      continue;
-    }
-    if (context.kind === 'template') {
-      mask(index);
-      if (character === '\\') {
-        mask(index + 1);
-        index++;
-      } else if (character === '`') {
-        contexts.pop();
-        previous = { kind: 'value' };
-      } else if (character === '$' && next === '{') {
-        mask(index + 1);
-        index++;
-        contexts.push({ kind: 'code', templateExpressionDepth: 0 });
-        previous = { kind: 'punctuator', value: '{' };
-      }
-      continue;
-    }
-    if (context.kind === 'regex') {
-      mask(index);
-      if (character === '\\') {
-        mask(index + 1);
-        index++;
-      } else if (character === '[') {
-        context.inCharacterClass = true;
-      } else if (character === ']') {
-        context.inCharacterClass = false;
-      } else if (character === '/' && !context.inCharacterClass) {
-        contexts.pop();
-        previous = { kind: 'value' };
-        while (/[A-Za-z]/.test(source[index + 1] ?? '')) {
-          mask(index + 1);
-          index++;
-        }
-      } else if (character === '\n' || character === '\r') {
-        contexts.pop();
-      }
-      continue;
-    }
-
-    if (character === '/' && next === '/') {
-      mask(index);
-      mask(index + 1);
-      index++;
-      contexts.push({ kind: 'line-comment' });
-      continue;
-    }
-    if (character === '/' && next === '*') {
-      mask(index);
-      mask(index + 1);
-      index++;
-      contexts.push({ kind: 'block-comment' });
-      continue;
-    }
-    if (character === "'") {
-      mask(index);
-      contexts.push({ kind: 'single-quote' });
-      continue;
-    }
-    if (character === '"') {
-      mask(index);
-      contexts.push({ kind: 'double-quote' });
-      continue;
-    }
-    if (character === '`') {
-      mask(index);
-      contexts.push({ kind: 'template' });
-      continue;
-    }
-    if (character === '/' && isRegexLiteralStart(previous)) {
-      mask(index);
-      contexts.push({ kind: 'regex', inCharacterClass: false });
-      continue;
-    }
-    if (context.templateExpressionDepth !== undefined) {
-      if (character === '{') {
-        context.templateExpressionDepth++;
-      } else if (character === '}' && context.templateExpressionDepth === 0) {
-        mask(index);
-        contexts.pop();
-        continue;
-      } else if (character === '}') {
-        context.templateExpressionDepth--;
-      }
-    }
-
-    if (/\s/.test(character)) continue;
-    if (isIdentifierPart(character)) {
-      previous =
-        previous.kind === 'word' && previous.endIndex === index
-          ? {
-              kind: 'word',
-              value: previous.value + character,
-              endIndex: index + 1,
-            }
-          : { kind: 'word', value: character, endIndex: index + 1 };
-    } else if (character === '(') {
-      controlParens.push(
-        previous.kind === 'word' && CONTROL_PAREN_KEYWORDS.has(previous.value)
-      );
-      previous = { kind: 'punctuator', value: character };
-    } else if (character === ')') {
-      previous = controlParens.pop()
-        ? { kind: 'statement-start' }
-        : { kind: 'value' };
-    } else if (character === ']' || character === '}') {
-      previous = { kind: 'value' };
-    } else {
-      previous = { kind: 'punctuator', value: character };
-    }
-  }
-
-  return masked.join('');
-}
-
-function skipWhitespace(source: string, startIndex: number): number {
-  let index = startIndex;
-  while (index < source.length && /\s/.test(source[index] ?? '')) index++;
-  return index;
-}
-
-function readIdentifier(
-  source: string,
-  startIndex: number
-): { value: string; endIndex: number } | undefined {
-  if (!isIdentifierStart(source[startIndex])) return undefined;
-  let endIndex = startIndex + 1;
-  while (isIdentifierPart(source[endIndex])) endIndex++;
-  return { value: source.slice(startIndex, endIndex), endIndex };
-}
-
-/**
- * The number of syntactically visible direct `tools.<path>(...)` call sites
- * in an incomplete Script source. This is display-only: it deliberately does
- * not decide which calls are reachable or safe to approve.
- */
-function countScriptToolCallSites(source: string): number {
-  const code = maskScriptNonCode(source);
-  let count = 0;
-
-  for (let index = 0; index < code.length; index++) {
-    if (
-      !code.startsWith('tools', index) ||
-      isIdentifierPart(code[index - 1]) ||
-      isIdentifierPart(code[index + 5])
-    ) {
-      continue;
-    }
-    let previousIndex = index - 1;
-    while (previousIndex >= 0 && /\s/.test(code[previousIndex] ?? '')) {
-      previousIndex--;
-    }
-    if (code[previousIndex] === '.') continue;
-
-    const path: string[] = [];
-    let cursor = index + 5;
-    while (cursor < code.length) {
-      cursor = skipWhitespace(code, cursor);
-      if (code.startsWith('?.(', cursor)) break;
-      const separatorLength = code.startsWith('?.', cursor)
-        ? 2
-        : code[cursor] === '.'
-          ? 1
-          : 0;
-      if (separatorLength === 0) break;
-      cursor = skipWhitespace(code, cursor + separatorLength);
-      const segment = readIdentifier(code, cursor);
-      if (!segment) break;
-      path.push(segment.value);
-      cursor = segment.endIndex;
-    }
-
-    cursor = skipWhitespace(code, cursor);
-    if (code.startsWith('?.', cursor)) {
-      cursor = skipWhitespace(code, cursor + 2);
-    }
-    if (path.length === 0 || code[cursor] !== '(') continue;
-
-    if (path.every((segment) => !INHERITED_OBJECT_KEYS.has(segment))) {
-      count++;
-    }
-    index = cursor;
-  }
-
-  return count;
-}
-
-/**
- * The program of a streamed Script call text. A text whose header is
- * incomplete or invalid has no program to preview yet.
- */
-function getScriptPreviewSource(
-  input: Record<string, unknown>
-): string | undefined {
-  if (typeof input.script !== 'string') return undefined;
-  try {
-    return parseScriptCall(input.script).script;
-  } catch (error) {
-    if (error instanceof ScriptCallError) return undefined;
-    throw error;
-  }
-}
-
-/**
- * How many tool call sites a streaming Script has written so far, for a
- * single "Planning" status while the source is still being written. Each
- * call site counts once, so a loop around one call counts as one. The scan
- * lexes left to right and stops at the scan bound, so the count never drops
- * as more source streams in.
- */
-export function countPlannedActions(input: Record<string, unknown>): number {
-  const source = getScriptPreviewSource(input);
-  if (source === undefined) return 0;
-  return countScriptToolCallSites(source.slice(0, SCRIPT_PREVIEW_SOURCE_LIMIT));
-}
 
 /**
  * The result Script-only mode once returned for a direct call. Direct calls
@@ -380,14 +55,563 @@ export function isScriptLifecycleWrapper(
   return !isScriptOwned && isScriptLifecycleToolName(toolName);
 }
 
+type ScriptPresentationResultOwnership = NonNullable<
+  ReturnType<
+    ScriptPresentationClassification<unknown>['getToolResultOwnership']
+  >
+>;
+
+interface ResultPairing {
+  ownership: ScriptPresentationResultOwnership;
+  /** Absent while the result pairs with a wrapper whose call is unseen. */
+  toolName?: string;
+}
+
+const UNSEEN_WRAPPER: ResultPairing = { ownership: 'wrapper' };
+
+// A block's place in the transcript, comparable across messages.
+const POSITIONS_PER_MESSAGE = 2 ** 20;
+
 /**
- * Classifies Script lifecycle blocks once for every presentation surface.
+ * Classifies Script lifecycle blocks for every presentation surface, one
+ * message at a time.
  *
  * Tool-use IDs are not globally unique, and relay hydration can deliver a
  * result before its call. The occurrence stacks and deferred-result queues
  * preserve that chronology while Script-owned inner calls prove which outer
  * lifecycle occurrence should be hidden.
+ *
+ * Every state change goes through the journal, so a live transcript rolls
+ * back to the first changed message and adds only what changed. A later
+ * message can change how an earlier block is kept (its result hides its
+ * call, or a call claims a result that arrived first); with a
+ * recording journal, `touchedMessageIndices` collects the messages whose
+ * blocks such a change or its undo reached.
  */
+export class ScriptPresentationClassifier<
+  TMessage,
+  TBlock,
+  TToolUse extends object,
+  TResult extends object,
+> implements ScriptPresentationClassification<TBlock> {
+  readonly touchedMessageIndices = new Set<number>();
+
+  private readonly adapter: ScriptPresentationAdapter<
+    TMessage,
+    TBlock,
+    TToolUse,
+    TResult
+  >;
+
+  private readonly journal: UndoJournal;
+
+  private readonly pendingCallsByToolUseId = new Map<
+    string,
+    ScriptPresentationPendingCallOwnership<TToolUse>[]
+  >();
+
+  private readonly pendingResultsByToolUseId = new Map<
+    string,
+    ScriptPresentationPlacedResult<TResult>[]
+  >();
+
+  private readonly resultPairingByBlock = new WeakMap<TResult, ResultPairing>();
+
+  private readonly representedOuterExecutions = new Set<string>();
+
+  private readonly unrepresentedCompletedWrappers = new Map<string, number>();
+
+  private readonly completedWrappersAwaitingCall = new Map<
+    string,
+    ScriptPresentationCompletedWrapper<TResult>[]
+  >();
+
+  // Calls no surface shows, with their results: one whose result only the
+  // model is shown, and a direct call Script-only mode once rejected.
+  private readonly hiddenCalls = new WeakSet<TToolUse>();
+
+  private readonly hiddenResults = new WeakSet<TResult>();
+
+  private readonly settledScriptLifecycleWrappers = new WeakSet<TToolUse>();
+
+  private readonly flags = {
+    hasHiddenCall: false,
+    hasScriptPresentationData: false,
+    hasToolResult: false,
+    hasWrapper: false,
+  };
+
+  // Indexes that answer streamingScript without walking the turn back. Only
+  // a Script call can be streaming, so only a Script call is kept; it is the
+  // candidate while it is still the newest non-result block.
+  private readonly newest: {
+    position: number;
+    script?: {
+      block: TBlock;
+      position: number;
+      toolUse: TToolUse;
+      // The latest earlier direct call with the same id, or -1.
+      sameIdUseBefore: number;
+    };
+  } = { position: -1 };
+
+  // The latest user turn given so far, and the positions by id since the
+  // user turn at `start`: the last inner call of each Script, and the latest
+  // direct call. streamingScript reads them for the newest non-result block
+  // only, searching no further back than the latest user turn before its
+  // message, so once that block sits past a user turn, `start` moves to that
+  // turn, the positions from before it are out of reach and both start over.
+  private readonly turn = {
+    latestUser: -1,
+    start: -1,
+    lastInnerCallPositionByOuterId: new Map<string, number>(),
+    latestDirectUsePositionById: new Map<string, number>(),
+  };
+
+  constructor(
+    adapter: ScriptPresentationAdapter<TMessage, TBlock, TToolUse, TResult>,
+    options: { journal?: UndoJournal } = {}
+  ) {
+    this.adapter = adapter;
+    this.journal = options.journal ?? new UndoJournal();
+    if (!options.journal) this.journal.recording = false;
+  }
+
+  get filtersScriptWrappers(): boolean {
+    return (
+      this.flags.hasScriptPresentationData &&
+      (this.flags.hasWrapper || this.flags.hasToolResult)
+    );
+  }
+
+  get requiresFiltering(): boolean {
+    return this.filtersScriptWrappers || this.flags.hasHiddenCall;
+  }
+
+  add(message: TMessage, messageIndex: number): void {
+    const adapter = this.adapter;
+    if (adapter.isTranscriptEvent(message)) return;
+    const journal = this.journal;
+    const latestTurn = this.turn.latestUser;
+    if (adapter.isUserTurn(message)) {
+      journal.assign(this.turn, 'latestUser', messageIndex);
+    }
+    const blocks = adapter.getBlocks(message);
+    if (!blocks) return;
+
+    for (const [blockIndex, block] of blocks.entries()) {
+      const position = messageIndex * POSITIONS_PER_MESSAGE + blockIndex;
+      const toolUse = adapter.getToolUse(block);
+      const blockResult = adapter.getToolResult(block);
+      if (!blockResult) {
+        if (this.turn.start < latestTurn && latestTurn < messageIndex) {
+          journal.assign(this.turn, 'start', latestTurn);
+          journal.assign(
+            this.turn,
+            'lastInnerCallPositionByOuterId',
+            new Map()
+          );
+          journal.assign(this.turn, 'latestDirectUsePositionById', new Map());
+        }
+        journal.assign(this.newest, 'position', position);
+      }
+      if (
+        toolUse &&
+        adapter.getToolUseName(toolUse) === TOOL_LLM_ID_SCRIPT &&
+        adapter.getScriptExecution(toolUse) === undefined
+      ) {
+        journal.assign(this.newest, 'script', {
+          block,
+          position,
+          toolUse,
+          sameIdUseBefore:
+            this.turn.latestDirectUsePositionById.get(
+              adapter.getToolUseId(toolUse)
+            ) ?? -1,
+        });
+      }
+      if (toolUse) {
+        this.addToolUse(toolUse, position);
+      } else if (blockResult) {
+        this.addToolResult(blockResult, messageIndex);
+      }
+    }
+  }
+
+  getToolResultOwnership(
+    block: TBlock
+  ): ScriptPresentationResultOwnership | undefined {
+    const result = this.adapter.getToolResult(block);
+    return result
+      ? this.resultPairingByBlock.get(result)?.ownership
+      : undefined;
+  }
+
+  getToolResultToolName(block: TBlock): string | undefined {
+    const result = this.adapter.getToolResult(block);
+    return result ? this.resultPairingByBlock.get(result)?.toolName : undefined;
+  }
+
+  shouldKeepBlock(block: TBlock): boolean {
+    if (!this.requiresFiltering) return true;
+    const adapter = this.adapter;
+    const toolUse = adapter.getToolUse(block);
+    if (toolUse) {
+      if (this.hiddenCalls.has(toolUse)) return false;
+      if (adapter.getScriptExecution(toolUse) !== undefined) return true;
+      return !(
+        this.filtersScriptWrappers &&
+        isScriptLifecycleToolName(adapter.getToolUseName(toolUse))
+      );
+    }
+    const toolResult = adapter.getToolResult(block);
+    if (!toolResult) return true;
+    if (this.hiddenResults.has(toolResult)) return false;
+    const ownership = this.resultPairingByBlock.get(toolResult)?.ownership;
+    return (
+      !this.filtersScriptWrappers ||
+      ownership === 'direct' ||
+      ownership === 'script-owned'
+    );
+  }
+
+  /**
+   * The Script call whose source may still be streaming: the newest non-result
+   * block, when it is an unsettled Script none of whose calls has started. A
+   * call it runs, a direct call, text, or a user turn after it means its
+   * source is complete. Relay hydration can deliver a Script's calls before
+   * the Script itself, so an earlier call of it in the same turn counts as
+   * started; that search stops at a user turn or an earlier Script with the
+   * same id, so a reused id from an earlier turn does not count.
+   */
+  streamingScript(): StreamingScript<TBlock> | undefined {
+    const newest = this.newest.script;
+    if (
+      !newest ||
+      newest.position !== this.newest.position ||
+      this.settledScriptLifecycleWrappers.has(newest.toolUse)
+    ) {
+      return undefined;
+    }
+    const id = this.adapter.getToolUseId(newest.toolUse);
+    const messageIndex = Math.floor(newest.position / POSITIONS_PER_MESSAGE);
+    // `turn.start` is the latest user turn before the newest non-result
+    // block's message, set when that block was added.
+    const searchStart = Math.max(
+      (this.turn.start + 1) * POSITIONS_PER_MESSAGE - 1,
+      newest.sameIdUseBefore
+    );
+    const lastInnerCall =
+      this.turn.lastInnerCallPositionByOuterId.get(id) ?? -1;
+    return lastInnerCall > searchStart
+      ? undefined
+      : { block: newest.block, messageIndex };
+  }
+
+  private addToolUse(toolUse: TToolUse, position: number): void {
+    const adapter = this.adapter;
+    const journal = this.journal;
+    const messageIndex = Math.floor(position / POSITIONS_PER_MESSAGE);
+    const scriptExecution = adapter.getScriptExecution(toolUse);
+    if (scriptExecution) {
+      journal.assign(this.flags, 'hasScriptPresentationData', true);
+      const { runId, outerToolUseId } = scriptExecution;
+      journal.mapSet(
+        this.turn.lastInnerCallPositionByOuterId,
+        outerToolUseId,
+        position
+      );
+      const executionKey = `${runId}:${outerToolUseId}`;
+      if (!this.representedOuterExecutions.has(executionKey)) {
+        journal.setAdd(this.representedOuterExecutions, executionKey);
+        const completedCount =
+          this.unrepresentedCompletedWrappers.get(outerToolUseId) ?? 0;
+        const unrepresentedCall = this.pendingCallsByToolUseId
+          .get(outerToolUseId)
+          ?.find((call) => call.isWrapper && !call.represented);
+        const completedAwaitingCall = this.completedWrappersAwaitingCall
+          .get(outerToolUseId)
+          ?.find((completed) => !completed.represented);
+        if (completedCount > 0) {
+          journal.mapSet(
+            this.unrepresentedCompletedWrappers,
+            outerToolUseId,
+            completedCount - 1
+          );
+        } else if (unrepresentedCall) {
+          journal.assign(unrepresentedCall, 'represented', true);
+        } else if (completedAwaitingCall) {
+          journal.assign(completedAwaitingCall, 'represented', true);
+        } else {
+          const pendingResult = this.shiftSettledResult(
+            outerToolUseId,
+            UNSEEN_WRAPPER
+          );
+          if (pendingResult) {
+            this.setPairing(pendingResult, UNSEEN_WRAPPER);
+            journal.push(
+              this.arrayIn(this.completedWrappersAwaitingCall, outerToolUseId),
+              { ...pendingResult, represented: true }
+            );
+          } else {
+            journal.push(
+              this.arrayIn(this.pendingCallsByToolUseId, outerToolUseId),
+              {
+                callMessageIndex: -1,
+                isWrapper: true,
+                represented: true,
+                synthetic: true,
+              }
+            );
+          }
+        }
+      }
+    }
+
+    const toolUseId = adapter.getToolUseId(toolUse);
+    if (!scriptExecution) {
+      journal.mapSet(
+        this.turn.latestDirectUsePositionById,
+        toolUseId,
+        position
+      );
+    }
+    const isWrapper =
+      scriptExecution === undefined &&
+      isScriptLifecycleToolName(adapter.getToolUseName(toolUse));
+    if (isWrapper) {
+      journal.assign(this.flags, 'hasScriptPresentationData', true);
+      journal.assign(this.flags, 'hasWrapper', true);
+    }
+    const pendingCalls = this.pendingCallsByToolUseId.get(toolUseId);
+    const syntheticCallIndex =
+      isWrapper && pendingCalls
+        ? pendingCalls.findIndex(
+            (call) => call.isWrapper && call.represented && call.synthetic
+          )
+        : -1;
+    if (pendingCalls && syntheticCallIndex >= 0) {
+      const syntheticCall = journal.removeAt(pendingCalls, syntheticCallIndex);
+      if (!syntheticCall) {
+        throw new MetaError('Missing synthetic Script call during adoption', {
+          value: { syntheticCallIndex, pendingCallCount: pendingCalls.length },
+        });
+      }
+      journal.assign(syntheticCall, 'call', toolUse);
+      journal.assign(syntheticCall, 'callMessageIndex', messageIndex);
+      journal.assign(syntheticCall, 'synthetic', false);
+      journal.push(pendingCalls, syntheticCall);
+      return;
+    }
+
+    const completedAwaitingCall =
+      this.completedWrappersAwaitingCall.get(toolUseId);
+    if (isWrapper && completedAwaitingCall) {
+      const completed = journal.shift(completedAwaitingCall);
+      if (completed) {
+        this.settleCall(toolUse, messageIndex, completed, true);
+        if (!completed.represented) {
+          this.countUnrepresentedCompletedWrapper(toolUseId);
+        }
+        if (completedAwaitingCall.length === 0) {
+          journal.mapDelete(this.completedWrappersAwaitingCall, toolUseId);
+        }
+        return;
+      }
+    }
+
+    const pairing = this.pairWith(toolUse);
+    const pendingResult = this.shiftSettledResult(toolUseId, pairing);
+    if (pendingResult) {
+      this.setPairing(pendingResult, pairing);
+      this.settleCall(toolUse, messageIndex, pendingResult, isWrapper);
+      if (isWrapper) this.countUnrepresentedCompletedWrapper(toolUseId);
+      return;
+    }
+
+    const completed = completedAwaitingCall
+      ? journal.shift(completedAwaitingCall)
+      : undefined;
+    if (completedAwaitingCall && completed) {
+      const content = adapter.getToolResultContent(completed.result);
+      if (completedAwaitingCall.length === 0) {
+        journal.mapDelete(this.completedWrappersAwaitingCall, toolUseId);
+      }
+      if (
+        !isCanonicalScriptRunResultContent(content) &&
+        !isErrorPrefixedToolResultContent(content)
+      ) {
+        this.setPairing(completed, pairing);
+        return;
+      }
+    }
+    journal.push(this.arrayIn(this.pendingCallsByToolUseId, toolUseId), {
+      call: toolUse,
+      callMessageIndex: messageIndex,
+      isWrapper,
+      represented: false,
+      synthetic: false,
+    });
+  }
+
+  private addToolResult(toolResult: TResult, messageIndex: number): void {
+    const adapter = this.adapter;
+    const journal = this.journal;
+    journal.assign(this.flags, 'hasToolResult', true);
+    const toolUseId = adapter.getToolResultUseId(toolResult);
+    if (!toolUseId) return;
+    const placed = { result: toolResult, messageIndex };
+    const pendingCalls = this.pendingCallsByToolUseId.get(toolUseId);
+    const pendingOwnership = pendingCalls?.at(-1);
+    if (pendingOwnership && this.isPendingResult(toolResult)) {
+      this.setPairing(placed, this.pairWith(pendingOwnership.call));
+      return;
+    }
+    const ownership = pendingCalls ? journal.pop(pendingCalls) : undefined;
+    if (pendingCalls && ownership) {
+      this.setPairing(placed, this.pairWith(ownership.call));
+      if (ownership.call) {
+        this.settleCall(
+          ownership.call,
+          ownership.callMessageIndex,
+          placed,
+          ownership.isWrapper
+        );
+      }
+      if (ownership.isWrapper) {
+        if (ownership.synthetic) {
+          journal.push(
+            this.arrayIn(this.completedWrappersAwaitingCall, toolUseId),
+            { ...placed, represented: ownership.represented }
+          );
+        } else if (!ownership.represented) {
+          this.countUnrepresentedCompletedWrapper(toolUseId);
+        }
+      }
+      if (pendingCalls.length === 0) {
+        journal.mapDelete(this.pendingCallsByToolUseId, toolUseId);
+      }
+      return;
+    }
+    if (
+      isCanonicalScriptRunResultContent(
+        adapter.getToolResultContent(toolResult)
+      )
+    ) {
+      journal.assign(this.flags, 'hasScriptPresentationData', true);
+      this.setPairing(placed, UNSEEN_WRAPPER);
+      journal.push(
+        this.arrayIn(this.completedWrappersAwaitingCall, toolUseId),
+        { ...placed, represented: false }
+      );
+    } else {
+      journal.push(
+        this.arrayIn(this.pendingResultsByToolUseId, toolUseId),
+        placed
+      );
+    }
+  }
+
+  private arrayIn<T>(map: Map<string, T[]>, key: string): T[] {
+    const existing = map.get(key);
+    if (existing) return existing;
+    const created: T[] = [];
+    this.journal.mapSet(map, key, created);
+    return created;
+  }
+
+  private countUnrepresentedCompletedWrapper(toolUseId: string): void {
+    this.journal.mapSet(
+      this.unrepresentedCompletedWrappers,
+      toolUseId,
+      (this.unrepresentedCompletedWrappers.get(toolUseId) ?? 0) + 1
+    );
+  }
+
+  private pairWith(toolUse: TToolUse | undefined): ResultPairing {
+    if (!toolUse) return UNSEEN_WRAPPER;
+    const toolName = this.adapter.getToolUseName(toolUse);
+    return {
+      ownership:
+        this.adapter.getScriptExecution(toolUse) !== undefined
+          ? 'script-owned'
+          : isScriptLifecycleToolName(toolName)
+            ? 'wrapper'
+            : 'direct',
+      toolName,
+    };
+  }
+
+  private isPendingResult(result: TResult): boolean {
+    return isPendingToolResultMarker({
+      content: this.adapter.getToolResultContent(result),
+    });
+  }
+
+  // A pending marker is a placeholder that the final result follows or
+  // replaces, so it never pairs with its call: pairing would consume the call
+  // and strand the final result without an owner.
+  private shiftSettledResult(
+    toolUseId: string,
+    pairing: ResultPairing
+  ): ScriptPresentationPlacedResult<TResult> | undefined {
+    const results = this.pendingResultsByToolUseId.get(toolUseId);
+    if (!results) return undefined;
+    let result = this.journal.shift(results);
+    while (result && this.isPendingResult(result.result)) {
+      this.setPairing(result, pairing);
+      result = this.journal.shift(results);
+    }
+    if (results.length === 0) {
+      this.journal.mapDelete(this.pendingResultsByToolUseId, toolUseId);
+    }
+    return result;
+  }
+
+  private settleCall(
+    toolUse: TToolUse,
+    toolUseMessageIndex: number,
+    { result, messageIndex }: ScriptPresentationPlacedResult<TResult>,
+    isWrapper: boolean
+  ): void {
+    if (isWrapper) {
+      this.journal.weakSetAdd(this.settledScriptLifecycleWrappers, toolUse);
+      this.touch(toolUseMessageIndex);
+    }
+    const adapter = this.adapter;
+    const isHidden =
+      adapter.getToolResultModelOnly(result) === true ||
+      (adapter.getScriptExecution(toolUse) === undefined &&
+        isDirectCallUnavailableResult(
+          adapter.getToolResultContent(result),
+          adapter.getToolResultIsError(result),
+          adapter.getToolUseName(toolUse)
+        ));
+    if (!isHidden) return;
+    this.journal.weakSetAdd(this.hiddenCalls, toolUse);
+    this.journal.weakSetAdd(this.hiddenResults, result);
+    this.journal.assign(this.flags, 'hasHiddenCall', true);
+    this.touch(toolUseMessageIndex);
+    this.touch(messageIndex);
+  }
+
+  private setPairing(
+    { result, messageIndex }: ScriptPresentationPlacedResult<TResult>,
+    pairing: ResultPairing
+  ): void {
+    this.journal.weakMapSet(this.resultPairingByBlock, result, pairing);
+    this.touch(messageIndex);
+  }
+
+  private touch(messageIndex: number): void {
+    if (!this.journal.recording) return;
+    const touched = this.touchedMessageIndices;
+    touched.add(messageIndex);
+    this.journal.record(() => touched.add(messageIndex));
+  }
+}
+
+/** Classifies a whole transcript at once; see {@link ScriptPresentationClassifier}. */
 export function classifyScriptPresentationBlocks<
   TMessage,
   TBlock,
@@ -396,345 +620,8 @@ export function classifyScriptPresentationBlocks<
 >(
   messages: readonly TMessage[],
   adapter: ScriptPresentationAdapter<TMessage, TBlock, TToolUse, TResult>
-): ScriptPresentationClassification<TBlock> {
-  const pendingCallsByToolUseId = new Map<
-    string,
-    ScriptPresentationPendingCallOwnership<TToolUse>[]
-  >();
-  const pendingResultsByToolUseId = new Map<string, TResult[]>();
-  const wrapperResultByBlock = new WeakMap<TResult, boolean>();
-  const representedOuterExecutions = new Set<string>();
-  const unrepresentedCompletedWrappers = new Map<string, number>();
-  const completedWrappersAwaitingCall = new Map<
-    string,
-    ScriptPresentationCompletedWrapper<TResult>[]
-  >();
-  const rejectedDirectCalls = new WeakSet<TToolUse>();
-  const directCallRejections = new WeakSet<TResult>();
-  const settledScriptLifecycleWrappers = new WeakSet<TToolUse>();
-  let hasDirectCallRejection = false;
-  const markDirectCallRejection = (toolUse: TToolUse, result: TResult) => {
-    if (
-      !isDirectCallUnavailableResult(
-        adapter.getToolResultContent(result),
-        adapter.getToolResultIsError(result),
-        adapter.getToolUseName(toolUse)
-      )
-    ) {
-      return;
-    }
-    rejectedDirectCalls.add(toolUse);
-    directCallRejections.add(result);
-    hasDirectCallRejection = true;
-  };
-  const settleCall = (
-    toolUse: TToolUse,
-    result: TResult,
-    isWrapper: boolean
-  ) => {
-    if (!isWrapper) {
-      if (adapter.getScriptExecution(toolUse) === undefined) {
-        markDirectCallRejection(toolUse, result);
-      }
-      return;
-    }
-    settledScriptLifecycleWrappers.add(toolUse);
-  };
-  const isPendingResult = (result: TResult) =>
-    isPendingToolResultMarker({
-      content: adapter.getToolResultContent(result),
-    });
-  // A pending marker is a placeholder that the final result follows or
-  // replaces, so it never pairs with its call: pairing would consume the call
-  // and strand the final result without an owner.
-  const shiftSettledResult = (toolUseId: string, isWrapper: boolean) => {
-    const results = pendingResultsByToolUseId.get(toolUseId);
-    let result = results?.shift();
-    while (result && isPendingResult(result)) {
-      wrapperResultByBlock.set(result, isWrapper);
-      result = results?.shift();
-    }
-    if (results?.length === 0) pendingResultsByToolUseId.delete(toolUseId);
-    return result;
-  };
-  let hasScriptPresentationData = false;
-  let hasToolResult = false;
-  let hasWrapper = false;
-
-  for (const message of messages) {
-    const blocks = adapter.getBlocks(message);
-    if (!blocks) continue;
-
-    for (const block of blocks) {
-      const toolUse = adapter.getToolUse(block);
-      if (toolUse) {
-        const scriptExecution = adapter.getScriptExecution(toolUse);
-        if (scriptExecution) {
-          hasScriptPresentationData = true;
-          const { runId, outerToolUseId } = scriptExecution;
-          const executionKey = `${runId}:${outerToolUseId}`;
-          if (!representedOuterExecutions.has(executionKey)) {
-            representedOuterExecutions.add(executionKey);
-            const completedCount =
-              unrepresentedCompletedWrappers.get(outerToolUseId) ?? 0;
-            const outerCalls =
-              pendingCallsByToolUseId.get(outerToolUseId) ?? [];
-            const unrepresentedCall = outerCalls.find(
-              (call) => call.isWrapper && !call.represented
-            );
-            const completedAwaitingCall = completedWrappersAwaitingCall
-              .get(outerToolUseId)
-              ?.find((completed) => !completed.represented);
-            if (completedCount > 0) {
-              unrepresentedCompletedWrappers.set(
-                outerToolUseId,
-                completedCount - 1
-              );
-            } else if (unrepresentedCall) {
-              unrepresentedCall.represented = true;
-            } else if (completedAwaitingCall) {
-              completedAwaitingCall.represented = true;
-            } else {
-              const pendingResult = shiftSettledResult(outerToolUseId, true);
-              if (pendingResult) {
-                wrapperResultByBlock.set(pendingResult, true);
-                const completed =
-                  completedWrappersAwaitingCall.get(outerToolUseId) ?? [];
-                completed.push({ represented: true, result: pendingResult });
-                completedWrappersAwaitingCall.set(outerToolUseId, completed);
-              } else {
-                outerCalls.push({
-                  isWrapper: true,
-                  represented: true,
-                  synthetic: true,
-                });
-                pendingCallsByToolUseId.set(outerToolUseId, outerCalls);
-              }
-            }
-          }
-        }
-
-        const toolUseId = adapter.getToolUseId(toolUse);
-        const isWrapper =
-          scriptExecution === undefined &&
-          isScriptLifecycleToolName(adapter.getToolUseName(toolUse));
-        if (isWrapper) {
-          hasScriptPresentationData = true;
-          hasWrapper = true;
-        }
-        const pendingCalls = pendingCallsByToolUseId.get(toolUseId) ?? [];
-        const syntheticCallIndex = isWrapper
-          ? pendingCalls.findIndex(
-              (call) => call.isWrapper && call.represented && call.synthetic
-            )
-          : -1;
-        if (syntheticCallIndex >= 0) {
-          const [syntheticCall] = pendingCalls.splice(syntheticCallIndex, 1);
-          if (!syntheticCall) continue;
-          syntheticCall.call = toolUse;
-          syntheticCall.synthetic = false;
-          pendingCalls.push(syntheticCall);
-          continue;
-        }
-
-        const completedAwaitingCall =
-          completedWrappersAwaitingCall.get(toolUseId);
-        if (isWrapper) {
-          const completed = completedAwaitingCall?.shift();
-          if (completed) {
-            settleCall(toolUse, completed.result, true);
-            if (!completed.represented) {
-              unrepresentedCompletedWrappers.set(
-                toolUseId,
-                (unrepresentedCompletedWrappers.get(toolUseId) ?? 0) + 1
-              );
-            }
-            if (completedAwaitingCall?.length === 0) {
-              completedWrappersAwaitingCall.delete(toolUseId);
-            }
-            continue;
-          }
-        }
-
-        const pendingResult = shiftSettledResult(toolUseId, isWrapper);
-        if (pendingResult) {
-          wrapperResultByBlock.set(pendingResult, isWrapper);
-          settleCall(toolUse, pendingResult, isWrapper);
-          if (isWrapper) {
-            unrepresentedCompletedWrappers.set(
-              toolUseId,
-              (unrepresentedCompletedWrappers.get(toolUseId) ?? 0) + 1
-            );
-          }
-          continue;
-        }
-
-        const completed = completedAwaitingCall?.shift();
-        if (completed) {
-          const content = adapter.getToolResultContent(completed.result);
-          if (
-            !isCanonicalScriptRunResultContent(content) &&
-            !isErrorPrefixedToolResultContent(content)
-          ) {
-            wrapperResultByBlock.set(completed.result, false);
-            if (completedAwaitingCall?.length === 0) {
-              completedWrappersAwaitingCall.delete(toolUseId);
-            }
-            continue;
-          }
-          if (completedAwaitingCall?.length === 0) {
-            completedWrappersAwaitingCall.delete(toolUseId);
-          }
-        }
-        pendingCalls.push({
-          call: toolUse,
-          isWrapper,
-          represented: false,
-          synthetic: false,
-        });
-        pendingCallsByToolUseId.set(toolUseId, pendingCalls);
-        continue;
-      }
-
-      const toolResult = adapter.getToolResult(block);
-      if (!toolResult) continue;
-      hasToolResult = true;
-      const toolUseId = adapter.getToolResultUseId(toolResult);
-      if (!toolUseId) continue;
-      const pendingCalls = pendingCallsByToolUseId.get(toolUseId);
-      const pendingOwnership = pendingCalls?.at(-1);
-      if (pendingOwnership && isPendingResult(toolResult)) {
-        wrapperResultByBlock.set(toolResult, pendingOwnership.isWrapper);
-        continue;
-      }
-      const ownership = pendingCalls?.pop();
-      if (ownership) {
-        wrapperResultByBlock.set(toolResult, ownership.isWrapper);
-        if (ownership.call) {
-          settleCall(ownership.call, toolResult, ownership.isWrapper);
-        }
-        if (ownership.isWrapper) {
-          if (ownership.synthetic) {
-            const completed =
-              completedWrappersAwaitingCall.get(toolUseId) ?? [];
-            completed.push({
-              represented: ownership.represented,
-              result: toolResult,
-            });
-            completedWrappersAwaitingCall.set(toolUseId, completed);
-          } else if (!ownership.represented) {
-            unrepresentedCompletedWrappers.set(
-              toolUseId,
-              (unrepresentedCompletedWrappers.get(toolUseId) ?? 0) + 1
-            );
-          }
-        }
-        if (pendingCalls?.length === 0) {
-          pendingCallsByToolUseId.delete(toolUseId);
-        }
-      } else {
-        const content = adapter.getToolResultContent(toolResult);
-        if (isCanonicalScriptRunResultContent(content)) {
-          hasScriptPresentationData = true;
-          wrapperResultByBlock.set(toolResult, true);
-          const completed = completedWrappersAwaitingCall.get(toolUseId) ?? [];
-          completed.push({ represented: false, result: toolResult });
-          completedWrappersAwaitingCall.set(toolUseId, completed);
-        } else {
-          const pendingResults = pendingResultsByToolUseId.get(toolUseId) ?? [];
-          pendingResults.push(toolResult);
-          pendingResultsByToolUseId.set(toolUseId, pendingResults);
-        }
-      }
-    }
-  }
-
-  const filtersScriptWrappers =
-    hasScriptPresentationData && (hasWrapper || hasToolResult);
-  const requiresFiltering = filtersScriptWrappers || hasDirectCallRejection;
-  return {
-    requiresFiltering,
-    isSettledScriptLifecycleWrapper: (block) => {
-      const toolUse = adapter.getToolUse(block);
-      return (
-        toolUse !== undefined && settledScriptLifecycleWrappers.has(toolUse)
-      );
-    },
-    shouldKeepBlock: (block) => {
-      if (!requiresFiltering) return true;
-      const toolUse = adapter.getToolUse(block);
-      if (toolUse) {
-        if (adapter.getScriptExecution(toolUse) !== undefined) return true;
-        if (rejectedDirectCalls.has(toolUse)) return false;
-        return !(
-          filtersScriptWrappers &&
-          isScriptLifecycleToolName(adapter.getToolUseName(toolUse))
-        );
-      }
-      const toolResult = adapter.getToolResult(block);
-      if (!toolResult) return true;
-      if (directCallRejections.has(toolResult)) return false;
-      return (
-        !filtersScriptWrappers || wrapperResultByBlock.get(toolResult) === false
-      );
-    },
-  };
-}
-
-/**
- * The Script call whose source may still be streaming: the newest non-result
- * block, when it is an unsettled Script none of whose calls has started. A
- * call it runs, a direct call, text, or a user turn after it means its source
- * is complete. Relay hydration can deliver a Script's calls before the Script
- * itself, so an earlier call of it in the same turn counts as started; that
- * scan stops at a user turn or an earlier Script with the same id, so a reused
- * id from an earlier turn does not count.
- */
-export function findStreamingScriptBlock<
-  TMessage,
-  TBlock,
-  TToolUse extends object,
-  TResult extends object,
->(
-  messages: readonly TMessage[],
-  adapter: ScriptPresentationAdapter<TMessage, TBlock, TToolUse, TResult>,
-  classification: ScriptPresentationClassification<TBlock>,
-  isUserTurn: (message: TMessage) => boolean
-): TBlock | undefined {
-  let script: { block: TBlock; id: string } | undefined;
-  for (
-    let messageIndex = messages.length - 1;
-    messageIndex >= 0;
-    messageIndex--
-  ) {
-    const message = messages[messageIndex];
-    if (message === undefined) continue;
-    if (script && isUserTurn(message)) break;
-    const blocks = adapter.getBlocks(message) ?? [];
-    for (let blockIndex = blocks.length - 1; blockIndex >= 0; blockIndex--) {
-      const block = blocks[blockIndex];
-      if (block === undefined) continue;
-      const toolUse = adapter.getToolUse(block);
-      if (script) {
-        if (!toolUse) continue;
-        const execution = adapter.getScriptExecution(toolUse);
-        if (execution?.outerToolUseId === script.id) return undefined;
-        if (!execution && adapter.getToolUseId(toolUse) === script.id) {
-          return script.block;
-        }
-        continue;
-      }
-      if (adapter.getToolResult(block)) continue;
-      if (
-        !toolUse ||
-        adapter.getScriptExecution(toolUse) !== undefined ||
-        adapter.getToolUseName(toolUse) !== TOOL_LLM_ID_SCRIPT ||
-        classification.isSettledScriptLifecycleWrapper(block)
-      ) {
-        return undefined;
-      }
-      script = { block, id: adapter.getToolUseId(toolUse) };
-    }
-  }
-  return script?.block;
+): ScriptPresentationClassifier<TMessage, TBlock, TToolUse, TResult> {
+  const classifier = new ScriptPresentationClassifier(adapter);
+  messages.forEach((message, index) => classifier.add(message, index));
+  return classifier;
 }

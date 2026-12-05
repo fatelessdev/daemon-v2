@@ -7,6 +7,7 @@ import {
   scrubTelemetryContent,
 } from '@factory/utils/secretScrubber';
 
+import { TELEMETRY_SCRUB_OPTIONS } from './constants';
 import { LogLevel } from './enums';
 import {
   isFactoryBackendWarningError,
@@ -16,15 +17,30 @@ import {
 } from './errors/index';
 import { getLogToConsole } from './getLogToConsole';
 import { ErrorMetadata, LogMetadata, LogOptions } from './metadata/types';
-import { isEnterpriseOrgRequest, isEuResidencyRequest } from './regionResolver';
+import {
+  isCmekOrgRequest,
+  isEnterpriseOrgRequest,
+  isEuResidencyRequest,
+} from './regionResolver';
 import { getSentryAdapter, isSentryEnabled } from './sentry';
 import { getCause, toSentryError, getNameAndMessage } from './utils';
 
-const TELEMETRY_SCRUB_OPTIONS = { redactTelemetryContent: true };
-
 // Sanitize tag value: max 200 chars, no newlines
+// String() throws for an object without a callable toString or valueOf (a
+// null-prototype record, or `{ toString: null }`), and a throw here would end
+// logException before it writes anything.
+const tagText = (val: unknown): string => {
+  if (val === null || (typeof val !== 'object' && typeof val !== 'function')) {
+    return String(val);
+  }
+  const toText: unknown = Reflect.get(val, 'toString');
+  return typeof toText === 'function'
+    ? String(val)
+    : Object.prototype.toString.call(val);
+};
+
 const sanitizeTagValue = (val: unknown): string => {
-  const strValue = String(val).replace(/\n/g, ' ');
+  const strValue = tagText(val).replace(/\n/g, ' ');
   return strValue.length > 200 ? `${strValue.substring(0, 197)}...` : strValue;
 };
 
@@ -50,9 +66,9 @@ const withSentryScope = (metadata: LogMetadata, callback: () => void) => {
 };
 
 // Keys whose values are user-generated content. Secret scrubbing won't
-// catch arbitrary user prose, so for EU-residency orgs and enterprise orgs
+// catch arbitrary user prose, so for EU-residency, enterprise, and CMEK orgs
 // we drop the value entirely; other orgs keep these for analytics.
-const EU_ONLY_KEYS_TO_FULLY_REDACT: ReadonlySet<string> = new Set([
+const CONTENT_KEYS_TO_FULLY_REDACT: ReadonlySet<string> = new Set([
   'textPreview',
   'summary',
   'command',
@@ -103,8 +119,12 @@ export function redactMetadata(metadata: LogMetadata = {}): LogMetadata {
     'factoryUserEmail',
     'issuesJson',
   ]);
-  if (isEuResidencyRequest() || isEnterpriseOrgRequest()) {
-    for (const key of EU_ONLY_KEYS_TO_FULLY_REDACT) {
+  if (
+    isEuResidencyRequest() ||
+    isEnterpriseOrgRequest() ||
+    isCmekOrgRequest()
+  ) {
+    for (const key of CONTENT_KEYS_TO_FULLY_REDACT) {
       keysToFullyRedact.add(key);
     }
   }
@@ -413,19 +433,28 @@ export function logWarn(
   }
 }
 
-const warnOnceKeys = new Set<string>();
+// A symbol keeps unscoped warnings apart from every string scope key, including ''.
+const UNSCOPED_WARN_ONCE_KEYS = Symbol('unscoped');
+const warnOnceKeys = new Map<
+  string | typeof UNSCOPED_WARN_ONCE_KEYS,
+  Set<string>
+>();
 
 /**
  * Like logWarn, but only emits the warning once per unique key per process.
- * Subsequent calls with the same key are silently suppressed.
+ * An optional static scope bounds its keys without affecting other warnings.
  */
 export function logWarnOnce(
   key: string,
   message: string,
   metadata?: LogMetadata,
-  options?: LogOptions
+  options?: LogOptions & { scope?: { key: string; maxKeys: number } }
 ) {
-  if (warnOnceKeys.has(key)) return;
-  warnOnceKeys.add(key);
-  logWarn(message, metadata, options);
+  const { scope, ...logOptions } = options ?? {};
+  const registryKey = scope ? scope.key : UNSCOPED_WARN_ONCE_KEYS;
+  const keys = warnOnceKeys.get(registryKey) ?? new Set<string>();
+  if (keys.has(key) || keys.size >= (scope?.maxKeys ?? Infinity)) return;
+  keys.add(key);
+  warnOnceKeys.set(registryKey, keys);
+  logWarn(message, metadata, logOptions);
 }

@@ -20,6 +20,12 @@ import {
   getCustomModelReasoningMetadata,
   parseCustomModelId,
 } from '@factory/utils/models';
+import {
+  applyDisabledReasoningEffortsToRow,
+  getEffectiveDisabledReasoningEfforts,
+  nextEnabledInCycle,
+  type ReasoningEffortRules,
+} from '@factory/utils/models/policy';
 
 import type { ImageModelId } from '@factory/common/api/image-models';
 import type { TuiModelConfig } from '@factory/common/cli';
@@ -87,6 +93,9 @@ function resolveImageModelTuiConfig(modelId: ImageModelId): TuiModelConfig {
  * only on the unknown-model fallback — matching the historical behavior of
  * `@/models/config`'s getTuiModelConfig, where known models never pay for
  * (or depend on) settings-state reads.
+ * The reasoning levels `getPolicy` disables for a built-in model are marked
+ * on the returned config; without it nothing is marked.
+ * Routers, custom models and the unknown-model fallback are never marked.
  * @returns The model configuration object
  */
 export function resolveTuiModelConfig(
@@ -94,8 +103,14 @@ export function resolveTuiModelConfig(
   deps: {
     getCustomModels: () => CustomModel[];
     getDefaultModelId: () => string;
+    getPolicy?: () => ReasoningEffortRules;
   }
 ): TuiModelConfig {
+  const withDisabledEfforts = (config: TuiModelConfig): TuiModelConfig =>
+    applyDisabledReasoningEffortsToRow(
+      config,
+      getEffectiveDisabledReasoningEfforts(deps.getPolicy?.(), model)
+    );
   if (isAvailableInCLI(model)) {
     const config = getModelConfig(model);
     if (config.kind === ModelKind.Router) {
@@ -108,7 +123,7 @@ export function resolveTuiModelConfig(
       } = config;
       return rest;
     }
-    return config;
+    return withDisabledEfforts(config);
   }
   // Alias canonicalization: a deprecated alias (e.g. `gemini-3-pro-preview`)
   // resolves via MODEL_ALIASES to a canonical id that IS in CLI_MODEL_ORDER
@@ -119,7 +134,7 @@ export function resolveTuiModelConfig(
   // the model line entirely (Pattern A of FAC-16834).
   const canonical = resolveModelId(model);
   if (canonical && canonical !== model && isAvailableInCLI(canonical)) {
-    return getModelConfig(canonical);
+    return withDisabledEfforts(getModelConfig(canonical));
   }
   // Custom model fallback
   const customModels = deps.getCustomModels();
@@ -130,6 +145,7 @@ export function resolveTuiModelConfig(
       reasoningEffort: custom.reasoningEffort,
       model: custom.model,
       baseModelId: custom.baseModelId,
+      provider: custom.provider,
     });
 
     return {
@@ -189,43 +205,22 @@ export function resolveTuiModelConfig(
 }
 
 /**
- * Clamp a reasoning effort to the supported efforts of the given model config.
- * Returns the effort if supported, otherwise the config's default effort.
- */
-export function clampReasoningEffortForConfig(
-  config: Pick<
-    TuiModelConfig,
-    'supportedReasoningEfforts' | 'defaultReasoningEffort'
-  >,
-  effort: ReasoningEffort
-): ReasoningEffort {
-  if (config.supportedReasoningEfforts.includes(effort)) {
-    return effort;
-  }
-  return config.defaultReasoningEffort;
-}
-
-/**
  * Calculate the next reasoning effort in the cycle for a given model config.
- * Cycles to the next supported effort, wrapping around; returns the current
- * effort when the model supports at most one.
+ * Cycles to the next supported effort the organization has not disabled,
+ * wrapping around; returns the current effort when the model supports at most
+ * one.
  */
 export function calculateNextReasoningEffortForConfig(
   config: TuiModelConfig,
   currentEffort: ReasoningEffort
 ): ReasoningEffort {
   const supportedEfforts = config.supportedReasoningEfforts || [];
-
-  // If model only supports one effort level, return current
-  if (supportedEfforts.length <= 1) {
-    return currentEffort;
-  }
-
-  const currentIndex = supportedEfforts.indexOf(currentEffort);
-
-  // Cycle to next effort, wrapping around
-  // If current effort not in supported list (indexOf returns -1), start from first
-  const nextIndex =
-    currentIndex === -1 ? 0 : (currentIndex + 1) % supportedEfforts.length;
-  return supportedEfforts[nextIndex];
+  if (supportedEfforts.length <= 1) return currentEffort;
+  return (
+    nextEnabledInCycle(
+      supportedEfforts,
+      currentEffort,
+      config.disabledReasoningEfforts
+    ) ?? currentEffort
+  );
 }

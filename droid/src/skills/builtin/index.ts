@@ -2,19 +2,12 @@ import fs from 'fs/promises';
 import path from 'path';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import {
-  MissionV2SessionKind,
-  SESSION_TAG_SOFTWARE_FACTORY_CHAT,
-  SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION,
-  SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT,
-  SESSION_TAG_SOFTWARE_FACTORY_TEAM_CREATION,
-  SESSION_TAG_SOFTWARE_FACTORY_WORKER,
-  SESSION_TAG_SOFTWARE_FACTORY_WORKSTREAM_CREATION,
-} from '@factory/common/session';
+import { MissionV2SessionKind } from '@factory/common/session';
 import { type Skill } from '@factory/common/settings';
 import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
 import {
   PullRequestLayerManifestActor,
+  SessionLocation,
   SessionOrigin,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
@@ -24,15 +17,17 @@ import {
 import { getFlag } from '@factory/runtime/feature-flags';
 import { loadSkillFile } from '@factory/runtime/frontmatter';
 import { SettingsOrigin } from '@factory/runtime/settings';
+import { decodeEnvironmentSetupTag } from '@factory/utils/computers';
 import { assertNever } from '@factory/utils/errors';
 import {
   getMissionV2SessionTagMetadata,
   getPullRequestLayerManifestActor,
-  isInMissionV2Session,
-  isListenerSession,
 } from '@factory/utils/session';
 
-import { isSearchSessionsToolEnabled } from '@/feature-flags/service';
+import {
+  areAutomationMemoryToolsEnabled,
+  isSearchSessionsToolEnabled,
+} from '@/feature-flags/service';
 import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
 import { isMissionsV2SharedContextEnabled } from '@/services/mission/missionV2Access';
@@ -156,6 +151,13 @@ async function loadMissionSkills(missionId?: string): Promise<Skill[]> {
   return loaded.filter((skill): skill is Skill => skill !== null);
 }
 
+const AGENT_BROWSER_DESCRIPTION =
+  'Automates browsers and Electron desktop apps (VS Code, Slack, Discord, Figma, Notion, Spotify, etc.) for testing, form filling, screenshots, and data extraction. Use when the user needs to navigate, interact with, test, or extract data from any website or Electron desktop app. Prefer dedicated tools for simple searches, documentation lookups, or app data when they cover the task.';
+
+// The skills listing keeps only the first SKILL_TRIGGER_MAX_CHARS characters
+// of a description, so the desktop pane cue has to come first to be seen.
+const AGENT_BROWSER_DESKTOP_PANE_DESCRIPTION = `Drives Factory's in-app browser pane, the built-in browser the user sees; use it to open pages there. ${AGENT_BROWSER_DESCRIPTION}`;
+
 function getBuiltinAgentBrowserSkill(): Skill {
   const hasDesktopCdp = Boolean(
     process.env.FACTORY_DESKTOP_CDP_PORT && process.env.AGENT_BROWSER_CDP
@@ -171,8 +173,9 @@ function getBuiltinAgentBrowserSkill(): Skill {
 
   return defineBuiltinSkill({
     name: 'agent-browser',
-    description:
-      'Automates browsers and Electron desktop apps (VS Code, Slack, Discord, Figma, Notion, Spotify, etc.) for testing, form filling, screenshots, and data extraction. Use when the user needs to navigate, interact with, test, or extract data from any website or Electron desktop app. Prefer dedicated tools for simple searches, documentation lookups, or app data when they cover the task.',
+    description: hasDesktopCdp
+      ? AGENT_BROWSER_DESKTOP_PANE_DESCRIPTION
+      : AGENT_BROWSER_DESCRIPTION,
     systemPrompt,
   });
 }
@@ -201,110 +204,66 @@ function getBuiltinBuildIosAppsSkill(
  * - Standard sessions get agent-browser skill only
  * - Wiki-gated skills are included only when the Wiki feature flag is enabled
  * - Incident response is available in every session
- * - Handoff-to-droid-computer is included only when the Subagents Remote
- *   Execution feature flag is enabled
  * - build-ios-apps is included only for macOS desktop-spawned sessions when
  *   the Build iOS Apps Skill feature flag is enabled
  * - pr-risk-assessment is included only when the PR Risk Assessment feature
  *   flag is enabled
  * - visualize is included only for desktop and web sessions
+ * - setup-environment is offered in Computer setup sessions, including the
+ *   original assisted setup chat after it resumes without a location
+ * - automation-memory is included only when the Automation Memory Tools
+ *   feature flag is enabled and the CLI is not airgapped, matching the memory
+ *   tools it guides
  * - review uses the recall-oriented skill content, and learn-review-guidelines
  *   ships, only when the Review Recall Skill feature flag is enabled
  * - Evaluation skills ship to standard sessions only when the AutoEvalPipeline
  *   flag is enabled, matching the evaluation tools they depend on
- * - Software Factory workstream/team creation sessions (by session tag) get
- *   the matching creation skill plus the software-factory-db skill
- * - Software Factory skills-regeneration sessions get the workstream creation
- *   skill and the software-factory-db skill, because they re-run the creation
- *   template against a workstream that already exists
- * - detect-overlapping-workstreams ships to every standard session, which is
- *   both what makes it slash-invocable and how the workstream-creation session
- *   (a standard session carrying a tag) receives it
- * - Persistent Software Factory chat sessions get the workstream creation
- *   skills so creation interviews can run without opening a second session
- * - recommend-software-factory-workstreams ships wherever Software Factory is
- *   enabled, and in chat and workstream creation sessions
- * - When Software Factory is enabled, its assistant, improvements, store,
- *   workstream creation, and spec skills are available in every session
- * - Tagged Software Factory sessions force-load their workflow-specific skills
- *   and store guidance even if the general feature flag is off
- * - Software Factory Task children get store/spec skills even with the flag off
  * - migrate is withheld from missions v1 orchestrators and workers under
  *   either marker system (structured mission tag or bare name tag) and from
- *   Missions 2.0 agents; a Missions 2.0 orchestrator gets it only while
- *   mission_ledger passes, where it turns on Ledger
- * - With Missions 2.0 and Listeners on, a Missions 2.0 session drops the
- *   Software Factory workstream skills; its orchestrator gets listeners and
- *   a listener gets listener
+ *   Missions 2.0 agents; a Missions 2.0 orchestrator gets it, where it turns
+ *   on Ledger
+ * - With Missions 2.0 and the CVE Remediation Skill flag on, Missions 2.0
+ *   orchestrators and agents get cve-remediation
+ * - fault-line ships to standard sessions, beside pdf-document, only when the
+ *   Fault Line feature flag is enabled
+ * - With the session's stored workstream tasks value and the Workstreams
+ *   Autoresearch flag on, Missions 2.0 orchestrators and agents get
+ *   autoresearch
  */
 function getBuiltinSkills({
   decompSessionType,
   isAutoEvalPipelineEnabled = false,
+  isAutomationMemoryToolsEnabled = false,
+  isAutoresearchEnabled = false,
   isBuildIosAppsEnabled = false,
-  isExperimentLedgerEnabled = false,
+  isCveRemediationEnabled = false,
+  isFaultLineEnabled = false,
   isLearnedReviewGuidelinesEnabled = false,
-  isMissionLedgerEnabled = false,
   isMissionsV2Enabled = false,
   isReviewRecallSkillEnabled = false,
   isSearchSessionsEnabled,
   isRiskAssessmentEnabled = false,
-  isSoftwareFactoryEnabled = false,
-  isSubagentsRemoteExecutionEnabled = false,
-  isListenersEnabled = false,
+  isTasksEnabled = false,
 }: {
   decompSessionType?: DecompSessionType;
   isAutoEvalPipelineEnabled?: boolean;
+  isAutomationMemoryToolsEnabled?: boolean;
+  isAutoresearchEnabled?: boolean;
   isBuildIosAppsEnabled?: boolean;
-  isExperimentLedgerEnabled?: boolean;
+  isCveRemediationEnabled?: boolean;
+  isFaultLineEnabled?: boolean;
   isLearnedReviewGuidelinesEnabled?: boolean;
-  isMissionLedgerEnabled?: boolean;
   isMissionsV2Enabled?: boolean;
   isReviewRecallSkillEnabled?: boolean;
   isSearchSessionsEnabled: boolean;
   isRiskAssessmentEnabled?: boolean;
-  isSoftwareFactoryEnabled?: boolean;
-  isSubagentsRemoteExecutionEnabled?: boolean;
-  isListenersEnabled?: boolean;
+  isTasksEnabled?: boolean;
 }): Skill[] {
   const builtin = getBuiltinSkillDefinitions();
-  const currentSessionTags = getSessionService().getCurrentSessionTags() ?? [];
-  const isSoftwareFactoryWorkstreamCreation = currentSessionTags.some(
-    (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_WORKSTREAM_CREATION
-  );
-  const isSoftwareFactoryTeamCreation = currentSessionTags.some(
-    (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_TEAM_CREATION
-  );
-  const isSoftwareFactoryChat = currentSessionTags.some(
-    (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_CHAT
-  );
-  // The Missions 2.0 Workstreams pane sends workstream questions and goals to
-  // the orchestrator, which answers the questions and hands each goal to an
-  // agent it spawns for the creation interview. Both need creation, spec, and
-  // store guidance without a Software Factory session tag.
+  const session = getSessionService();
+  const currentSessionTags = session.getCurrentSessionTags() ?? [];
   const missionIdentity = getMissionV2SessionTagMetadata(currentSessionTags);
   const isMissionV2Session = missionIdentity !== undefined;
-  const useListeners =
-    isMissionV2Session && isMissionsV2Enabled && isListenersEnabled;
-  const isSoftwareFactoryWorker = currentSessionTags.some(
-    (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_WORKER
-  );
-  const isSoftwareFactorySubagent = currentSessionTags.some(
-    (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT
-  );
-  // A regeneration re-runs the creation template against a workstream that
-  // already exists, so it needs creation and spec guidance alongside the
-  // `droid sf` reference it reads and stamps with.
-  const isSoftwareFactorySkillsRegeneration = currentSessionTags.some(
-    (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION
-  );
-  const includeWorkstreamCreationSkills =
-    isSoftwareFactoryEnabled ||
-    isSoftwareFactoryWorkstreamCreation ||
-    isSoftwareFactoryChat ||
-    isSoftwareFactorySkillsRegeneration ||
-    isMissionV2Session;
-  const layerManifestActor =
-    getPullRequestLayerManifestActor(currentSessionTags);
 
   const featureFlaggedSkills: Skill[] = [
     builtin.installQa,
@@ -312,59 +271,19 @@ function getBuiltinSkills({
     builtin.deepSecurityReview,
     builtin.incident,
   ];
-  if (isExperimentLedgerEnabled) {
-    featureFlaggedSkills.push(builtin.experimentLedger);
-  }
   if (isMissionsV2Enabled) {
     featureFlaggedSkills.push(builtin.sharedContext);
   }
   if (isRiskAssessmentEnabled) {
     featureFlaggedSkills.push(builtin.prRiskAssessment);
   }
-  if (isSoftwareFactoryEnabled || isSoftwareFactoryChat || isMissionV2Session) {
-    featureFlaggedSkills.push(
-      builtin.softwareFactory,
-      builtin.suggestImprovements,
-      builtin.softwareFactoryDb
-    );
+  if (isAutomationMemoryToolsEnabled) {
+    featureFlaggedSkills.push(builtin.automationMemory);
   }
   featureFlaggedSkills.push(builtin.wiki);
   featureFlaggedSkills.push(builtin.wikiVideoGen);
   featureFlaggedSkills.push(builtin.installWiki);
   featureFlaggedSkills.push(builtin.browseWiki);
-  if (includeWorkstreamCreationSkills) {
-    featureFlaggedSkills.push(builtin.createSoftwareFactoryWorkstream);
-  }
-  if (
-    isSoftwareFactoryEnabled ||
-    isSoftwareFactoryChat ||
-    isSoftwareFactoryWorkstreamCreation
-  ) {
-    featureFlaggedSkills.push(builtin.recommendSoftwareFactoryWorkstreams);
-  }
-  if (isSoftwareFactoryTeamCreation) {
-    featureFlaggedSkills.push(builtin.createSoftwareFactoryTeam);
-  }
-  if (
-    !isSoftwareFactoryEnabled &&
-    (isSoftwareFactoryWorkstreamCreation ||
-      isSoftwareFactoryTeamCreation ||
-      isSoftwareFactoryChat ||
-      isSoftwareFactorySubagent ||
-      isSoftwareFactorySkillsRegeneration)
-  ) {
-    featureFlaggedSkills.push(builtin.softwareFactoryDb);
-  }
-  if (
-    includeWorkstreamCreationSkills ||
-    isSoftwareFactoryWorker ||
-    isSoftwareFactorySubagent
-  ) {
-    featureFlaggedSkills.push(builtin.softwareFactoryWriteSpec);
-  }
-  if (layerManifestActor === PullRequestLayerManifestActor.Worker) {
-    featureFlaggedSkills.push(builtin.pullRequestLayerManifest);
-  }
   if (isBuildIosAppsEnabled) {
     const buildIosAppsSkill = getBuiltinBuildIosAppsSkill(builtin);
     if (buildIosAppsSkill) {
@@ -374,43 +293,48 @@ function getBuiltinSkills({
   if (isVisualizationRenderingSession()) {
     featureFlaggedSkills.push(builtin.visualize);
   }
-
-  if (useListeners) {
-    if (missionIdentity?.kind === MissionV2SessionKind.Orchestrator) {
-      featureFlaggedSkills.push(builtin.listeners);
-    }
-    const sessionId = getSessionService().getCurrentSessionId();
-    if (
-      sessionId !== null &&
-      isListenerSession(sessionId, currentSessionTags)
-    ) {
-      featureFlaggedSkills.push(builtin.listener);
-    }
+  const location = session.getSessionLocation();
+  const currentSessionId = session.getCurrentSessionId();
+  // Disk loads restore tags, not the launch location. A fork can copy the tag,
+  // so match the original session ID before offering the skill on resume.
+  const assisted = decodeEnvironmentSetupTag(
+    currentSessionTags,
+    currentSessionId ?? undefined
+  );
+  if (
+    location === SessionLocation.ComputerSetup ||
+    ((location === undefined || location === SessionLocation.Unknown) &&
+      assisted)
+  ) {
+    featureFlaggedSkills.push(
+      assisted ? builtin.setupEnvironment : builtin.installDependencies
+    );
   }
 
-  // Listeners replace the Software Factory workstream flow in missions.
-  const replacedSkills = new Set<Skill>(
-    useListeners
-      ? [
-          builtin.softwareFactory,
-          builtin.softwareFactoryDb,
-          builtin.createSoftwareFactoryWorkstream,
-          builtin.recommendSoftwareFactoryWorkstreams,
-          builtin.detectOverlappingWorkstreams,
-          builtin.suggestImprovements,
-        ]
-      : []
-  );
-  const sessionSkills = featureFlaggedSkills.filter(
-    (skill) => !replacedSkills.has(skill)
-  );
+  if (
+    isMissionsV2Enabled &&
+    isCveRemediationEnabled &&
+    (missionIdentity?.kind === MissionV2SessionKind.Orchestrator ||
+      missionIdentity?.kind === MissionV2SessionKind.Agent)
+  ) {
+    featureFlaggedSkills.push(builtin.cveRemediation);
+  }
+
+  if (
+    isTasksEnabled &&
+    isAutoresearchEnabled &&
+    (missionIdentity?.kind === MissionV2SessionKind.Orchestrator ||
+      missionIdentity?.kind === MissionV2SessionKind.Agent)
+  ) {
+    featureFlaggedSkills.push(builtin.autoresearch);
+  }
 
   if (decompSessionType === DecompSessionType.Orchestrator) {
     return [
       ...builtin.orchestrator,
       getBuiltinAgentBrowserSkill(),
       builtin.tuistory,
-      ...sessionSkills,
+      ...featureFlaggedSkills,
     ];
   }
   if (decompSessionType === DecompSessionType.Worker) {
@@ -418,24 +342,18 @@ function getBuiltinSkills({
       ...builtin.worker,
       getBuiltinAgentBrowserSkill(),
       builtin.tuistory,
-      ...sessionSkills,
+      ...featureFlaggedSkills,
     ];
   }
   return [
     getBuiltinAgentBrowserSkill(),
     builtin.tuistory,
-    ...(replacedSkills.has(builtin.detectOverlappingWorkstreams)
-      ? []
-      : [builtin.detectOverlappingWorkstreams]),
     ...(isAutoEvalPipelineEnabled ? builtin.evaluation : []),
     builtin.init,
     // In a Missions 2.0 orchestrator, /migrate turns on Ledger.
     ...(isMissionV1Session(currentSessionTags) ||
     (isMissionV2Session &&
-      !(
-        isMissionLedgerEnabled &&
-        missionIdentity.kind === MissionV2SessionKind.Orchestrator
-      ))
+      missionIdentity.kind !== MissionV2SessionKind.Orchestrator)
       ? []
       : [builtin.migrate]),
     builtin.installCodeReview,
@@ -445,6 +363,7 @@ function getBuiltinSkills({
       ? [builtin.learnReviewGuidelines]
       : []),
     builtin.simplify,
+    builtin.fixPullRequest,
     isSearchSessionsEnabled
       ? builtin.sessionNavigationSearchSessions
       : builtin.sessionNavigation,
@@ -452,13 +371,8 @@ function getBuiltinSkills({
     builtin.powerpoint,
     builtin.excel,
     builtin.wordDocument,
-    // The handoff only prepares a remote Task, which Missions v2 sessions and
-    // their subagents cannot start.
-    ...(isSubagentsRemoteExecutionEnabled &&
-    !isInMissionV2Session(currentSessionTags)
-      ? [builtin.handoffToDroidComputer]
-      : []),
-    ...sessionSkills,
+    ...(isFaultLineEnabled ? [builtin.faultLine] : []),
+    ...featureFlaggedSkills,
   ];
 }
 
@@ -605,7 +519,9 @@ export async function getEffectiveSkillsResolution(
       sessionService.areBuiltinSkillsDisabled() &&
       !ignoreSessionBuiltinSkillPolicy
         ? []
-        : [getBuiltinSkillDefinitions().pullRequestLayerManifest];
+        : await materializeBuiltinSkillFiles([
+            getBuiltinSkillDefinitions().pullRequestLayerManifest,
+          ]);
     return resolveEffectiveSkills({
       buckets:
         builtinSkills.length === 0
@@ -623,28 +539,29 @@ export async function getEffectiveSkillsResolution(
   const hierarchy = await getAgentSettingsManager().getSkillSettingsHierarchy();
   const decompSessionType = getDecompSessionTypeFromTags(tags);
 
-  const isSubagentsRemoteExecutionEnabled = getFlag(
-    FactoryFeatureFlags.SubagentsRemoteExecution
-  );
   const isAutoEvalPipelineEnabled = getFlag(
     FactoryFeatureFlags.AutoEvalPipeline
   );
+  const memoryToolsEnabled = areAutomationMemoryToolsEnabled();
   const isBuildIosAppsEnabled = getFlag(FactoryFeatureFlags.BuildIosAppsSkill);
-  const isExperimentLedgerEnabled = getFlag(
-    FactoryFeatureFlags.ExperimentLedger
+  const isCveRemediationEnabled = getFlag(
+    FactoryFeatureFlags.CveRemediationSkill
+  );
+  const isFaultLineEnabled = getFlag(FactoryFeatureFlags.FaultLine);
+  const isAutoresearchEnabled = getFlag(
+    FactoryFeatureFlags.WorkstreamsAutoresearch
   );
   const isLearnedReviewGuidelinesEnabled = getFlag(
     FactoryFeatureFlags.LearnedReviewGuidelines
   );
-  const isMissionLedgerEnabled = getFlag(FactoryFeatureFlags.MissionLedger);
   const isMissionsV2Enabled = isMissionsV2SharedContextEnabled();
   const isReviewRecallSkillEnabled = getFlag(
     FactoryFeatureFlags.ReviewRecallSkill
   );
   const isSearchSessionsEnabled = isSearchSessionsToolEnabled();
   const isRiskAssessmentEnabled = getFlag(FactoryFeatureFlags.RiskAssessment);
-  const isSoftwareFactoryEnabled = getFlag(FactoryFeatureFlags.SoftwareFactory);
-  const isListenersEnabled = getFlag(FactoryFeatureFlags.Listeners);
+  // The same test that admits the task tools, which autoresearch calls.
+  const isTasksEnabled = sessionService.getWorkstreamTasks();
   const builtinSkills =
     sessionService.areBuiltinSkillsDisabled() &&
     !ignoreSessionBuiltinSkillPolicy
@@ -653,17 +570,17 @@ export async function getEffectiveSkillsResolution(
           getBuiltinSkills({
             decompSessionType,
             isAutoEvalPipelineEnabled,
-            isSubagentsRemoteExecutionEnabled,
+            isAutomationMemoryToolsEnabled: memoryToolsEnabled,
+            isAutoresearchEnabled,
             isBuildIosAppsEnabled,
-            isExperimentLedgerEnabled,
+            isCveRemediationEnabled,
+            isFaultLineEnabled,
             isLearnedReviewGuidelinesEnabled,
-            isMissionLedgerEnabled,
             isMissionsV2Enabled,
             isReviewRecallSkillEnabled,
             isSearchSessionsEnabled,
             isRiskAssessmentEnabled,
-            isSoftwareFactoryEnabled,
-            isListenersEnabled,
+            isTasksEnabled,
           })
         );
   const missionSkills = await loadMissionSkills(
@@ -689,9 +606,7 @@ export async function getEffectiveSkillsResolution(
     buckets.push({
       bucket: SkillBucket.Dynamic,
       sourceLabel: 'dynamically discovered',
-      skills:
-        options.dynamicSkillsOverride ??
-        DynamicContextDiscovery.getInstance().getDynamicSkills(),
+      skills: DynamicContextDiscovery.getInstance().getDynamicSkills(),
     });
   }
   if (builtinSkills.length > 0) {

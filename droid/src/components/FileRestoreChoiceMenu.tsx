@@ -12,7 +12,7 @@ interface FileRestoreChoiceMenuProps {
   restoreCount: number;
   /** Number of created files that would be deleted */
   deleteCount: number;
-  /** Number of files that were evicted */
+  /** Number of files the rewind plan withholds */
   evictedCount: number;
   /** Called when user selects an option */
   onSelect: (choice: FileRestoreChoice) => void;
@@ -125,7 +125,7 @@ export function FileRestoreChoiceMenu({
                 </Text>
               </Box>
               <Box marginLeft={4}>
-                <Text dimColor>{choice.description}</Text>
+                <Text color={COLORS.text.muted}>{choice.description}</Text>
               </Box>
             </Box>
           );

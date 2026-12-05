@@ -63,11 +63,26 @@ export enum SandboxOperationType {
   Tool = 'tool',
 }
 
+/**
+ * The `permission_mode` a hook input reports: the session's autonomy mode,
+ * with `AutonomyMode.Normal` reported as `off`.
+ */
+export enum PermissionMode {
+  Off = 'off',
+  Spec = 'spec',
+  AutoLow = 'auto-low',
+  AutoMedium = 'auto-medium',
+  AutoHigh = 'auto-high',
+}
+
 // Droid server methods (client to server communication)
 export enum DroidServerMethod {
   INITIALIZE_SESSION = 'droid.initialize_session',
   LOAD_SESSION = 'droid.load_session',
+  UNLOAD_SESSION = 'droid.unload_session',
   ADD_USER_MESSAGE = 'droid.add_user_message',
+  ADMIT_SESSION_EVENT = 'droid.admit_session_event',
+  WITHDRAW_SESSION_EVENT = 'droid.withdraw_session_event',
   APPEND_MESSAGES = 'droid.append_messages',
   RESOLVE_QUEUED_USER_MESSAGE = 'droid.resolve_queued_user_message',
   CLOSE_SESSION = 'droid.close_session',
@@ -103,6 +118,9 @@ export enum DroidServerMethod {
   EXECUTE_REWIND = 'droid.execute_rewind',
   // Compaction
   COMPACT_SESSION = 'droid.compact_session',
+  // Shared-copy summaries
+  GET_HANDOFF_SUMMARY = 'droid.get_handoff_summary',
+  SUMMARIZE_FOR_MEMBERS = 'droid.summarize_for_members',
   // Fork
   FORK_SESSION = 'droid.fork_session',
   // Rename
@@ -115,6 +133,13 @@ export enum DroidServerMethod {
   WARMUP_CACHE = 'droid.warmup_cache',
   // Stop a background process the session started
   KILL_BACKGROUND_PROCESS = 'droid.kill_background_process',
+  // A shared-session member's emoji on a message
+  ADD_MESSAGE_REACTION = 'droid.add_message_reaction',
+  REMOVE_MESSAGE_REACTION = 'droid.remove_message_reaction',
+  // Count the background work a session still has
+  GET_BACKGROUND_WORK = 'droid.get_background_work',
+  // Drop a doc request once the human opened or dismissed it
+  CLEAR_ATTENTION_REQUEST = 'droid.clear_attention_request',
 }
 
 export enum QueuePlacement {
@@ -127,12 +152,29 @@ export enum ResolveQueuedUserMessageAction {
   Delete = 'delete',
 }
 
+/** Why a session's agent was interrupted, as the model is told afterwards. */
+export enum InterruptReason {
+  /** A user, or a client acting for one, stopped the agent. */
+  User = 'user',
+  /**
+   * The process hosting the session is shutting down: the daemon is stopping
+   * or restarting, or the exec process itself is exiting. A turn it stops
+   * ends `ProcessExit` with `AgentTurnStopReason.Exit`.
+   */
+  Shutdown = 'shutdown',
+}
+
 // Droid client methods (server to client communication)
 export enum DroidClientMethod {
   SESSION_NOTIFICATION = 'droid.session_notification',
   REQUEST_PERMISSION = 'droid.request_permission',
   ASK_USER = 'droid.ask_user',
   PICK_OPTIONS = 'droid.pick_options',
+  /**
+   * The droid reads no further requests. Its client counts it as disconnected
+   * from then on, even while the transport stays open.
+   */
+  DISCONNECT = 'droid.disconnect',
 }
 
 /**
@@ -161,6 +203,11 @@ export enum SessionNotificationType {
   SESSION_TITLE_UPDATED = 'session_title_updated',
   SESSION_WORKING_DIRECTORY_CHANGED = 'session_working_directory_changed',
   CHILD_SESSION_AVAILABLE = 'child_session_available',
+  /**
+   * Sent on a parent session when one of its Task children reaches a terminal
+   * outcome, so a client that cannot reach the child's computer can settle it.
+   */
+  CHILD_SESSION_SETTLED = 'child_session_settled',
   /**
    * A spec was approved into a new session the client asked to start itself;
    * carries the new session ID and the prompt that starts its implementation.
@@ -196,11 +243,39 @@ export enum SessionNotificationType {
    */
   TOOL_EXECUTION_HEARTBEAT = 'tool_execution_heartbeat',
   TOOL_EXECUTION_PHASE_CHANGED = 'tool_execution_phase_changed',
+  QUEUED_MESSAGE_HANDED_BACK = 'queued_message_handed_back',
+  ASK_USER_RESOLVED = 'ask_user_resolved',
   /**
    * Full snapshot of the background processes the session is tracking, sent
    * whenever that set changes.
    */
   BACKGROUND_PROCESSES_CHANGED = 'background_processes_changed',
+  /**
+   * The oracle's rows for a Script changed: its text grew while streaming, or
+   * the run on the complete text finished. Clients render the rows as the
+   * Script's preview and never parse the program themselves.
+   */
+  SCRIPT_ORACLE_CHANGED = 'script_oracle_changed',
+  /**
+   * Every user prompt waiting in the session's queue, in order, sent to all
+   * of the session's clients whenever that queue changes.
+   */
+  QUEUED_MESSAGES_CHANGED = 'queued_messages_changed',
+  /**
+   * Every frame addressed to one `add_user_message` request has been sent.
+   * The session's working state has its own frame and can follow.
+   */
+  USER_MESSAGE_SETTLED = 'user_message_settled',
+  /**
+   * One message's reactions after a person added or took one back, sent to
+   * all of the session's clients.
+   */
+  MESSAGE_REACTIONS_CHANGED = 'message_reactions_changed',
+  /**
+   * Every doc the session's agent asked the human to look at that is still
+   * waiting to be opened or dismissed, sent whenever that list changes.
+   */
+  ATTENTION_REQUESTS_CHANGED = 'attention_requests_changed',
 }
 
 /**
@@ -233,7 +308,8 @@ export enum LlmRetryReason {
 
 /**
  * What ended an agent turn. Orchestrators may use this fact to choose their
- * own retry policy.
+ * own retry policy. A `ProcessExit` carries an `AgentTurnStopReason` when
+ * its process recorded why it stopped the turn.
  */
 export enum AgentTurnCompletionReason {
   Completed = 'completed',
@@ -266,6 +342,24 @@ export enum AgentTurnCompletionReason {
    * approver saying no.
    */
   NoApproverAvailable = 'no_approver_available',
+  /**
+   * The host running the session ran out of a resource the turn needed (disk
+   * space or quota, memory, a process limit). Retrying on the same host fails
+   * again until the resource is freed.
+   */
+  HostResourcesExhausted = 'host_resources_exhausted',
+}
+
+/**
+ * Why a `ProcessExit` turn's own process stopped it. Absent when the process
+ * ended without recording how its turn ended.
+ */
+export enum AgentTurnStopReason {
+  /**
+   * The turn's own process shut down before the turn ended: its input closed,
+   * it got a signal, or its exit began before the turn could finish.
+   */
+  Exit = 'exit',
 }
 
 export enum StructuredOutputErrorCode {
@@ -326,6 +420,15 @@ export enum DroidWorkingState {
   WaitingForToolConfirmation = 'waiting_for_tool_confirmation',
   ExecutingTool = 'executing_tool',
   CompactingConversation = 'compacting_conversation',
+}
+
+/**
+ * Why an Idle session still displays as working. Not a DroidWorkingState: no
+ * turn runs, so sending, interrupting and queuing read the session as Idle.
+ */
+export enum DroidIdleActivity {
+  /** A background Execute wake, a Task completion or a live Script is owed. */
+  AwaitingBackgroundWork = 'awaiting_background_work',
 }
 
 /** @deprecated Loop scheduling now uses daemon cron records. */
@@ -510,6 +613,36 @@ export enum ContextCategoryColorKey {
 }
 
 /**
+ * What a `/context` map block holds; the rendering surface tints the block by
+ * it. Readers drop a block whose kind they do not know.
+ */
+export enum ContextMapBlockKind {
+  System = 'system',
+  Tools = 'tools',
+  Mcp = 'mcp',
+  Environment = 'environment',
+  Instructions = 'instructions',
+  Agents = 'agents',
+  Skills = 'skills',
+  Summary = 'summary',
+  User = 'user',
+  Assistant = 'assistant',
+  Thinking = 'thinking',
+  ToolUse = 'toolUse',
+}
+
+/**
+ * Where a `/context` map item stands relative to the session's latest
+ * compaction. An item without one is in context both before and after it.
+ */
+export enum ContextMapItemCompaction {
+  /** Folded into the summary: on the window the compaction found only. */
+  Summarized = 'summarized',
+  /** Arrived with or after the compaction: on the window now only. */
+  Added = 'added',
+}
+
+/**
  * Lifecycle mode for a worktree session.
  *
  * - `ephemeral`: the checkout is enrolled in the `worktreeAutoDeleteLimit`
@@ -533,4 +666,13 @@ export enum WorktreeLifecycle {
 export enum WorktreeBranchMode {
   Copy = 'copy',
   Existing = 'existing',
+}
+
+/**
+ * Which calls a usage object's token counts cover. Credits always cover every
+ * call. Absent means the counts cover all calls.
+ */
+export enum TokenCountsScope {
+  /** Token fields count only calls made with the org's own provider keys. */
+  ByokOnly = 'byok_only',
 }

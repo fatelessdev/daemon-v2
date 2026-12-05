@@ -9,17 +9,18 @@ import { logWarn } from '@factory/logging';
 import { FetchError, MetaError } from '@factory/logging/errors';
 import { isAbortError } from '@factory/utils/function';
 
-import { LEASED_CREDENTIAL_EXPIRY_SKEW_MS } from './constants';
-import { LeasedCredentialFailureReason } from './enums';
-import { LeasedCredentialError } from './errors';
-import { getCredentialSourceLabel } from './utils';
 import {
   startAbortableInFlight,
   waitForAbortableInFlight,
 } from '../../client/abortableInFlight';
+import { LEASED_CREDENTIAL_EXPIRY_SKEW_MS } from './constants';
+import { LeasedCredentialFailureReason } from './enums';
+import { LeasedCredentialError } from './errors';
+import { getCredentialSourceLabel } from './utils';
 
 import type {
   AbortableInFlight,
+  LeasedCredential,
   LeasedCredentialRequest,
   LeasedCredentialSource,
 } from '../../client/types';
@@ -150,10 +151,16 @@ interface LeasedCredentialCacheOptions {
   now?: () => number;
 }
 
-interface LeasedToken {
+interface LeasedToken extends LeasedCredential {
   scope: string;
-  accessToken: string;
   expiresAt: number;
+}
+
+function toLeasedCredential({
+  accessToken,
+  team,
+}: LeasedToken): LeasedCredential {
+  return team === undefined ? { accessToken } : { accessToken, team };
 }
 
 interface LeaseFlight {
@@ -181,11 +188,15 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
     this.options = options;
   }
 
-  async getAccessToken({
+  async getAccessToken(request?: LeasedCredentialRequest): Promise<string> {
+    return (await this.getCredential(request)).accessToken;
+  }
+
+  async getCredential({
     forceRefresh = false,
     rejectedAccessToken,
     signal,
-  }: LeasedCredentialRequest = {}): Promise<string> {
+  }: LeasedCredentialRequest = {}): Promise<LeasedCredential> {
     signal?.throwIfAborted();
     const { scope, request } = await this.options.resolveLease();
     signal?.throwIfAborted();
@@ -196,7 +207,7 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
       sameScope &&
       this.now() < cached.expiresAt - LEASED_CREDENTIAL_EXPIRY_SKEW_MS
     ) {
-      return cached.accessToken;
+      return toLeasedCredential(cached);
     }
     // The backend serves its stored token until close to expiry, so a forced
     // refresh must name the token it replaces or it would get the same one.
@@ -213,7 +224,7 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
         ? existing
         : this.startLease({ scope, request }, rejected);
     const leased = await waitForAbortableInFlight(flight.entry, signal);
-    return leased.accessToken;
+    return toLeasedCredential(leased);
   }
 
   invalidate(): void {
@@ -258,6 +269,7 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
         scope,
         accessToken: parsed.data.accessToken,
         expiresAt: parsed.data.expiresAt,
+        ...(parsed.data.team === undefined ? {} : { team: parsed.data.team }),
       };
       // An invalidation while this lease was in flight detached it, so its
       // token must not repopulate the cache.

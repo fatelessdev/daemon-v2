@@ -1,11 +1,11 @@
 import path from 'path';
 
 import * as Effect from 'effect/Effect';
-import * as Match from 'effect/Match';
 import * as Predicate from 'effect/Predicate';
 import * as Result from 'effect/Result';
 import { gt, valid } from 'semver';
 
+import { CustomModelTestFailureReason } from '@factory/droid-sdk-core/protocol/daemon';
 import { logWarn } from '@factory/logging';
 import {
   DroidCommandSource,
@@ -20,9 +20,13 @@ import {
 import { tryScrubSecrets } from '@factory/utils/secretScrubber';
 
 import { Env } from '@/entrypoints/bootstrap/effect/services';
+import { processLimitCheck } from '@/entrypoints/doctor/checks/processes';
 import { BreadcrumbSchema } from '@/entrypoints/doctor/checks/schemas';
 import {
   AUTO_UPDATE_STATUS_TIMEOUT_MS,
+  DUPLICATE_INSTALL_VERSION_TIMEOUT_MS,
+  PROCESS_LIMIT_ID,
+  PROCESS_LIMIT_LABEL,
   SELF_LAUNCH_FIRST_RUN_WARN_MS,
   SELF_LAUNCH_SECOND_RUN_WARN_MS,
 } from '@/entrypoints/doctor/constants';
@@ -42,9 +46,23 @@ import {
   UpdatePolicyProbe,
 } from '@/entrypoints/doctor/services';
 import { AutoUpdateReason } from '@/services/update/enums';
+import {
+  administratorDistributedOrigin,
+  describeAutoUpdateStatus,
+} from '@/services/update/status';
 import type { AutoUpdateStatus } from '@/services/update/types';
 
 const LOW_DISK_BYTES = 1024 * 1024 * 1024;
+
+/**
+ * EAGAIN when starting a process or thread means the process or thread limit
+ * is used up, which no configuration or connectivity change fixes.
+ */
+function describeErrorCode(code: string): string {
+  return code === 'EAGAIN'
+    ? `EAGAIN: process or thread limit reached, see ${PROCESS_LIMIT_LABEL} under Local system`
+    : code;
+}
 
 function result(
   category: DoctorCategory,
@@ -71,8 +89,9 @@ function runBoundedCheck<R>(
 ) {
   return operation.pipe(
     failAfter(ctx.timeoutMs, label),
-    Effect.catch((cause) =>
-      Effect.succeed(
+    Effect.catch((cause) => {
+      const code = errorCode(cause);
+      return Effect.succeed(
         result(
           category,
           id,
@@ -80,10 +99,12 @@ function runBoundedCheck<R>(
           failureStatus,
           cause instanceof ProbeTimeout
             ? `Timed out after ${ctx.timeoutMs}ms.`
-            : `Check failed${errorCode(cause) ? ` (${errorCode(cause)})` : ''}. Check the configuration, permissions, and connectivity.`
+            : code === 'EAGAIN'
+              ? `Check failed (${describeErrorCode(code)}).`
+              : `Check failed${code ? ` (${code})` : ''}. Check the configuration, permissions, and connectivity.`
         )
-      )
-    ),
+      );
+    }),
     withDuration
   );
 }
@@ -115,8 +136,9 @@ function formatLaunchMs(ms: number): string {
   return `${(ms / 1000).toFixed(1)} s`;
 }
 
-function formatLimit(ms: number): string {
-  return `${Number((ms / 1000).toFixed(1))} s`;
+/** Under a second in milliseconds, so a short limit never reads as "0 s". */
+export function formatDuration(ms: number): string {
+  return ms < 1_000 ? `${ms} ms` : `${Number((ms / 1_000).toFixed(1))} s`;
 }
 
 /**
@@ -153,16 +175,24 @@ function describeFailedRun(
     case 'spawn-error':
       return run.code === undefined
         ? 'could not start'
-        : `could not start: ${run.code}`;
+        : `could not start: ${describeErrorCode(run.code)}`;
     case 'exit':
       return `exit code ${run.exitCode}`;
     case 'signal':
       return `killed by ${run.signal}`;
     case 'timeout':
-      return `timed out after ${formatLimit(timeoutMs)}`;
+      return `timed out after ${formatDuration(timeoutMs)}`;
     default:
       return run satisfies never;
   }
+}
+
+/**
+ * Why a diagnostic command failed, as a short fact: exit code, signal,
+ * timeout, or errno code. Never the command's output.
+ */
+export function commandFailureReason(cause: unknown, timeoutMs: number) {
+  return describeFailedRun(failedRun(cause, 0), timeoutMs);
 }
 
 function overrideNote(override: ResolvedDroidCommand['override']) {
@@ -179,6 +209,14 @@ function overrideRow(override: ResolvedDroidCommand['override']): string {
   if (override.exists) return override.path;
 
   return `${override.path} (missing, ignored)`;
+}
+
+/** The first line a `--version` run printed, safe to show. */
+export function versionFromOutput(stdout: string): string | undefined {
+  return (
+    sanitizeDiagnosticText(stdout.split(/\r?\n/)[0] ?? '').slice(0, 64) ||
+    undefined
+  );
 }
 
 /** A started binary's version, when it is a release that differs from doctor's. */
@@ -229,12 +267,7 @@ const selfLaunchCheck = Effect.fn('selfLaunchCheck')(function* (
 
   const first = yield* launch;
   const version =
-    first.outcome === 'ok'
-      ? sanitizeDiagnosticText(first.stdout.split(/\r?\n/)[0] ?? '').slice(
-          0,
-          64
-        ) || undefined
-      : undefined;
+    first.outcome === 'ok' ? versionFromOutput(first.stdout) : undefined;
   const mismatch = mismatchedVersion(version, doctorVersion);
   const versionNote =
     mismatch === undefined ? undefined : `version ${mismatch}`;
@@ -313,9 +346,7 @@ export const runSystemChecks = Effect.fn('runSystemChecks')(function* (
       id,
       label,
       operation,
-      id === 'system.ripgrep' || id === 'system.shell'
-        ? DiagnosticStatus.Fail
-        : DiagnosticStatus.Warn
+      id === 'system.shell' ? DiagnosticStatus.Fail : DiagnosticStatus.Warn
     );
   const results = yield* Effect.all(
     [
@@ -345,24 +376,6 @@ export const runSystemChecks = Effect.fn('runSystemChecks')(function* (
             'Last crash breadcrumb',
             DiagnosticStatus.Warn,
             `${parsed.at}: ${message} (historical; not proof of a current failure)`
-          );
-        })
-      ),
-      check(
-        'system.ripgrep',
-        'Ripgrep executable',
-        Effect.gen(function* () {
-          const file = yield* probe.ripgrepPath;
-          const output = yield* probe.command(file, ['--version']);
-          const version = output.split(/\r?\n/)[0];
-          return result(
-            category,
-            'system.ripgrep',
-            'Ripgrep executable',
-            /^ripgrep \d/.test(version ?? '')
-              ? DiagnosticStatus.Pass
-              : DiagnosticStatus.Fail,
-            `${file}: ${version || 'No version output'}`
           );
         })
       ),
@@ -400,6 +413,7 @@ export const runSystemChecks = Effect.fn('runSystemChecks')(function* (
           };
         })
       ),
+      check(PROCESS_LIMIT_ID, PROCESS_LIMIT_LABEL, processLimitCheck),
       ...['', 'logs', 'sessions', 'bin'].map((name) => {
         const directory = path.join(host.factoryDir, name);
         const id = `system.writable.${name || 'factory'}`;
@@ -446,7 +460,7 @@ export const runSystemChecks = Effect.fn('runSystemChecks')(function* (
         'Could not read hook configuration.'
       )
     );
-  } else if (hooks.success.disabled || hooks.success.records.length === 0) {
+  } else if (hooks.success.records.length === 0) {
     results.push(
       result(
         category,
@@ -468,7 +482,7 @@ export const runSystemChecks = Effect.fn('runSystemChecks')(function* (
           id,
           label,
           probe
-            .hookExecutable(hook.command)
+            .hookExecutable(hook.command, hook.args)
             .pipe(
               Effect.map((available) =>
                 result(
@@ -504,9 +518,13 @@ const LATEST_RELEASE_LABEL = 'Latest main binary release';
 
 function latestReleaseSkipReason(
   airgapEnabled: boolean | undefined,
-  cliVersion: string
+  cliVersion: string,
+  administratorOrigin: string | undefined
 ): string | undefined {
   if (airgapEnabled) return 'Airgap Mode forbids release requests.';
+
+  if (administratorOrigin !== undefined)
+    return `The administrator of ${administratorOrigin} distributes Droid releases.`;
 
   if (!valid(cliVersion))
     return 'The installed version is not a release version.';
@@ -570,105 +588,6 @@ function makeAutoUpdateResult(
   };
 }
 
-/** The status variant a reason fixes, for typing each match arm. */
-type AutoUpdateStatusFor<Reason extends AutoUpdateReason> = Extract<
-  AutoUpdateStatus,
-  { reason: Reason }
->;
-
-const autoUpdateResultByReason = Match.type<AutoUpdateStatus>().pipe(
-  Match.discriminatorsExhaustive('reason')({
-    [AutoUpdateReason.Allowed]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.Allowed>
-    ) => {
-      if (status.source.kind === 'env') {
-        return makeAutoUpdateResult(
-          status,
-          DiagnosticStatus.Pass,
-          `on (${status.source.variable} overrides a build that disables it)`
-        );
-      }
-
-      return makeAutoUpdateResult(status, DiagnosticStatus.Pass, 'on');
-    },
-    [AutoUpdateReason.BuildDisabled]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.BuildDisabled>
-    ) =>
-      makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Warn,
-        'off; disabled in this build'
-      ),
-    [AutoUpdateReason.EnvDisabled]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.EnvDisabled>
-    ) => {
-      const { setBy, variable, value } = status.source;
-
-      if (setBy) {
-        return makeAutoUpdateResult(
-          status,
-          DiagnosticStatus.Pass,
-          `off for this process; the Droid app (${setBy}) manages updates`
-        );
-      }
-
-      return makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Warn,
-        `off; forced off by ${variable}=${value}`,
-        `Unset ${variable}`
-      );
-    },
-    [AutoUpdateReason.Airgap]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.Airgap>
-    ) =>
-      makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Pass,
-        'off; Airgap Mode forbids update downloads'
-      ),
-    [AutoUpdateReason.OrgDisabled]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.OrgDisabled>
-    ) =>
-      makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Pass,
-        "off by your organization's policy"
-      ),
-    [AutoUpdateReason.UserSettingDisabled]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.UserSettingDisabled>
-    ) => {
-      const { level, path: settingsPath } = status.source;
-      const label = level ? `your ${level} settings` : 'your settings';
-      const where = settingsPath ? `${label} (${settingsPath})` : label;
-
-      return makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Warn,
-        `off; turned off in ${where}`,
-        'Remove disableAutoUpdate from your settings file'
-      );
-    },
-    [AutoUpdateReason.LastKnownUnreadable]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.LastKnownUnreadable>
-    ) =>
-      makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Warn,
-        `off; the saved organization policy at ${status.source.path} is ${status.source.problem}`,
-        'It is rewritten on the next signed-in launch'
-      ),
-    [AutoUpdateReason.OrgPolicyPending]: (
-      status: AutoUpdateStatusFor<AutoUpdateReason.OrgPolicyPending>
-    ) =>
-      makeAutoUpdateResult(
-        status,
-        DiagnosticStatus.Warn,
-        "Organization policy not loaded yet; can't tell"
-      ),
-  })
-);
-
 const AUTO_UPDATE_BEHIND_REMEDIATION =
   'Run `droid update` to install it now, or restart `droid` so auto-update applies it. If it keeps failing, check ~/.factory/logs.';
 
@@ -713,7 +632,14 @@ export function autoUpdateResult(
     );
   }
 
-  return autoUpdateResultByReason(status);
+  const { detail, remediation, needsAttention } =
+    describeAutoUpdateStatus(status);
+  return makeAutoUpdateResult(
+    status,
+    needsAttention ? DiagnosticStatus.Warn : DiagnosticStatus.Pass,
+    detail,
+    remediation
+  );
 }
 
 /**
@@ -774,12 +700,207 @@ const autoUpdateCheck = Effect.fn('autoUpdateCheck')(function* (
     withDuration
   );
 });
+
+const DUPLICATES_ID = 'updates.duplicates';
+const DUPLICATES_LABEL = 'Duplicate installs';
+const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
+
+/** PATHEXT extensions in search order, lower-cased, without repeats. */
+function windowsExtensions(pathExt: string | undefined): string[] {
+  const extensions = [
+    ...new Set(
+      (pathExt ?? '')
+        .split(';')
+        .map((extension) => extension.trim().toLowerCase())
+        .filter((extension) => extension.startsWith('.'))
+    ),
+  ];
+  return extensions.length > 0
+    ? extensions
+    : windowsExtensions(DEFAULT_PATHEXT);
+}
+
+/** Each file `names` could be on PATH, in the order the shell looks. */
+export function commandPathCandidates(
+  pathValue: string | undefined,
+  platform: NodeJS.Platform,
+  names: readonly string[]
+): string[] {
+  if (pathValue === undefined) return [];
+  const paths = platform === 'win32' ? path.win32 : path.posix;
+
+  return pathValue
+    .split(paths.delimiter)
+    .flatMap((entry) => {
+      if (platform !== 'win32') {
+        // POSIX shells read an empty entry as the current directory.
+        return [entry === '' ? '.' : entry];
+      }
+      const unquoted = entry.replace(/^"(.*)"$/, '$1');
+      return unquoted === '' ? [] : [unquoted];
+    })
+    .flatMap((entry) => names.map((name) => paths.join(entry, name)));
+}
+
+/** Where a `droid` command could be on PATH, in the order the shell looks. */
+export function droidPathCandidates(
+  pathValue: string | undefined,
+  platform: NodeJS.Platform,
+  pathExt?: string
+): string[] {
+  return commandPathCandidates(
+    pathValue,
+    platform,
+    platform === 'win32'
+      ? windowsExtensions(pathExt).map((extension) => `droid${extension}`)
+      : ['droid']
+  );
+}
+
+/**
+ * Why doctor must not run anything that can load code from the current
+ * folder; `undefined` once the folder is trusted.
+ */
+export const untrustedFolderReason = Effect.fn('untrustedFolderReason')(
+  function* () {
+    const trust = yield* (yield* InstallationProbe).folderNeedsTrust.pipe(
+      Effect.tapError((cause) =>
+        Effect.sync(() =>
+          logWarn('[doctor] Folder trust lookup failed', { cause })
+        )
+      ),
+      Effect.result
+    );
+    if (Result.isFailure(trust)) return 'folder trust unknown';
+    return trust.success ? 'folder not trusted' : undefined;
+  }
+);
+
+/**
+ * Compares every `droid` on PATH with the running one. Other installs print
+ * their version without a shell, in parallel, each with a short limit.
+ */
+const duplicateInstallsCheck = Effect.fn('duplicateInstallsCheck')(function* (
+  executablePath: string
+) {
+  const probe = yield* InstallationProbe;
+  const doctorHost = yield* DoctorHost;
+  const host = yield* doctorHost.info;
+  const env = yield* doctorHost.env;
+  const droid = yield* (yield* ExecWorker).command;
+
+  const fileKey = (file: string) =>
+    host.platform === 'win32' ? file.toLowerCase() : file;
+
+  const candidates = droidPathCandidates(env.PATH, host.platform, env.PATHEXT);
+  const lookups = yield* Effect.forEach(
+    candidates,
+    (candidate) => probe.executableRealPath(candidate).pipe(Effect.result),
+    { concurrency: 8 }
+  );
+
+  // From source this process is bun or node, and with the Path source it
+  // isn't named droid; neither is a droid on PATH.
+  const runningLookup =
+    droid.source === DroidCommandSource.DevSource ||
+    droid.source === DroidCommandSource.Path
+      ? Result.succeed(undefined)
+      : yield* probe.executableRealPath(executablePath).pipe(Effect.result);
+
+  const unchecked = [...lookups, runningLookup].flatMap((lookup) =>
+    Result.isFailure(lookup)
+      ? [`${lookup.failure.path} (${lookup.failure.code ?? 'unknown error'})`]
+      : []
+  );
+
+  const seen = new Set<string>();
+  const installs = lookups.flatMap((lookup) => {
+    if (Result.isFailure(lookup) || lookup.success === undefined) return [];
+    const key = fileKey(lookup.success);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [lookup.success];
+  });
+
+  const running = Result.isSuccess(runningLookup)
+    ? runningLookup.success
+    : undefined;
+  const runningIndex =
+    running === undefined
+      ? -1
+      : installs.findIndex((file) => fileKey(file) === fileKey(running));
+
+  // Any droid, or what it starts through PATH (e.g. a shim's `env node`),
+  // can resolve to project code, so nothing runs before folder trust.
+  const notRunReason = yield* untrustedFolderReason();
+
+  const versions = yield* Effect.forEach(
+    installs,
+    (file, index) => {
+      if (index === runningIndex) return Effect.succeed(host.cliVersion);
+      if (notRunReason !== undefined)
+        return Effect.succeed(`version not checked: ${notRunReason}`);
+      return probe
+        .command(file, ['--version'], {
+          timeoutMs: DUPLICATE_INSTALL_VERSION_TIMEOUT_MS,
+        })
+        .pipe(
+          failAfter(DUPLICATE_INSTALL_VERSION_TIMEOUT_MS, DUPLICATES_LABEL),
+          Effect.map(versionFromOutput),
+          Effect.catch(() => Effect.succeed(undefined)),
+          Effect.map((version) => version ?? 'version unknown')
+        );
+    },
+    { concurrency: 8 }
+  );
+
+  const describe = (index: number) => `${installs[index]} (${versions[index]})`;
+
+  const [status, summary] =
+    runningIndex === -1
+      ? [
+          DiagnosticStatus.Pass,
+          installs.length === 0
+            ? "this droid isn't on PATH; no droid on PATH"
+            : `this droid isn't on PATH; droid on PATH is ${describe(0)}`,
+        ]
+      : runningIndex > 0
+        ? [DiagnosticStatus.Warn, `${describe(0)} runs before this one`]
+        : [DiagnosticStatus.Pass, `${installs.length} on PATH`];
+
+  return {
+    ...result(
+      DoctorCategory.Updates,
+      DUPLICATES_ID,
+      DUPLICATES_LABEL,
+      unchecked.length > 0 ? DiagnosticStatus.Warn : status,
+      unchecked.length > 0
+        ? `${summary}; couldn't check ${unchecked.join(', ')}`
+        : summary
+    ),
+    data: {
+      'this droid': running ?? executablePath,
+      ...Object.fromEntries(
+        installs.map((_, index) => [
+          `PATH ${index + 1}`,
+          index === runningIndex
+            ? `${describe(index)}, this one`
+            : describe(index),
+        ])
+      ),
+      ...(unchecked.length > 0 && { 'could not check': unchecked.join(', ') }),
+    },
+  } satisfies DiagnosticResult;
+});
+
 export const runUpdateChecks = Effect.fn('runUpdateChecks')(function* (
   ctx: DiagnosticContext
 ) {
   const probe = yield* InstallationProbe;
   const host = yield* (yield* DoctorHost).info;
-  const auth = yield* (yield* Env).authConfig;
+  const envService = yield* Env;
+  const auth = yield* envService.authConfig;
+  const env = yield* envService.get;
   const installation = yield* probe.installation;
   const category = DoctorCategory.Updates;
   const install = {
@@ -795,17 +916,20 @@ export const runUpdateChecks = Effect.fn('runUpdateChecks')(function* (
 
   const skipReason = latestReleaseSkipReason(
     auth.airgapEnabled,
-    host.cliVersion
+    host.cliVersion,
+    administratorDistributedOrigin(auth, env.extras.expectedPremOrigin)
   );
-  const latest = skipReason
-    ? result(
-        category,
-        'updates.latest',
-        LATEST_RELEASE_LABEL,
-        DiagnosticStatus.Skip,
-        skipReason
+  const latestRelease = skipReason
+    ? Effect.succeed(
+        result(
+          category,
+          'updates.latest',
+          LATEST_RELEASE_LABEL,
+          DiagnosticStatus.Skip,
+          skipReason
+        )
       )
-    : yield* runBoundedCheck(
+    : runBoundedCheck(
         ctx,
         category,
         'updates.latest',
@@ -819,10 +943,44 @@ export const runUpdateChecks = Effect.fn('runUpdateChecks')(function* (
           )
       );
 
-  const auto = yield* autoUpdateCheck(ctx, latest);
+  const releaseAndAuto = Effect.gen(function* () {
+    const release = yield* latestRelease;
 
-  return [install, latest, auto];
+    return [release, yield* autoUpdateCheck(ctx, release)] as const;
+  });
+  const [[latest, auto], duplicates] = yield* Effect.all(
+    [
+      releaseAndAuto,
+      runBoundedCheck(
+        ctx,
+        category,
+        DUPLICATES_ID,
+        DUPLICATES_LABEL,
+        duplicateInstallsCheck(installation.executablePath)
+      ),
+    ],
+    { concurrency: 'unbounded' }
+  );
+
+  return [install, latest, auto, duplicates];
 });
+
+const CUSTOM_MODEL_FAILURE_NEXT_STEP: Record<
+  CustomModelTestFailureReason,
+  string
+> = {
+  [CustomModelTestFailureReason.InvalidKey]: 'Check or replace the API key.',
+  [CustomModelTestFailureReason.ModelNotFound]:
+    'Check the model ID and that the API key can access that model.',
+  [CustomModelTestFailureReason.BaseUrl]:
+    'Check that the base URL is reachable and points at the provider API.',
+  [CustomModelTestFailureReason.RateLimited]:
+    'Check the provider plan or quota, or retry later.',
+  [CustomModelTestFailureReason.Network]:
+    'Check connectivity to the provider, then retry.',
+  [CustomModelTestFailureReason.Unknown]:
+    'Check the configuration, permissions, and connectivity.',
+};
 
 export const runCustomModelChecks = Effect.fn('runCustomModelChecks')(
   function* (ctx: DiagnosticContext) {
@@ -873,19 +1031,39 @@ export const runCustomModelChecks = Effect.fn('runCustomModelChecks')(
           category,
           id,
           label,
-          probe
-            .request(model.id)
-            .pipe(
-              Effect.map(() =>
-                result(
-                  category,
-                  id,
-                  label,
-                  DiagnosticStatus.Pass,
-                  'The configured provider returned text. No response content was retained.'
-                )
-              )
-            ),
+          probe.request(model.id).pipe(
+            Effect.map((probed) =>
+              !probed.ok
+                ? // The provider's own wording can echo request content, so
+                  // only the classified reason and HTTP status are reported.
+                  result(
+                    category,
+                    id,
+                    label,
+                    DiagnosticStatus.Fail,
+                    `The configured provider rejected the check (${probed.reason}${probed.status === undefined ? '' : `, HTTP ${probed.status}`}). ${CUSTOM_MODEL_FAILURE_NEXT_STEP[probed.reason]}`
+                  )
+                : model.behavesLike
+                  ? result(
+                      category,
+                      id,
+                      label,
+                      DiagnosticStatus.Pass,
+                      `The configured provider answered. No response content was retained. Behaves like ${model.behavesLike}.`
+                    )
+                  : {
+                      ...result(
+                        category,
+                        id,
+                        label,
+                        DiagnosticStatus.Warn,
+                        'The configured provider answered, but no built-in model matches this model, so it does not inherit model-specific prompts, tools, reasoning settings, or Script mode eligibility.'
+                      ),
+                      remediation:
+                        'Set "baseModelId" to the built-in model this deployment serves, or choose it under "Behaves like" in the custom model editor.',
+                    }
+            )
+          ),
           DiagnosticStatus.Fail
         );
       },

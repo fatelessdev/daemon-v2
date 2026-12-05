@@ -1,14 +1,24 @@
 export { BaseOtelTracingClient } from './BaseOtelTracingClient';
 export { getStartupTraceRecorder } from './startup';
-export { OTLP_TRACES_INGEST_PATH } from './constants';
-export { getBatchSpanProcessorConfig } from './config';
+export {
+  FACTORY_REGION_RESOURCE_ATTRIBUTE,
+  OTLP_TRACES_INGEST_PATH,
+  VERCEL_ENV_RESOURCE_ATTRIBUTE,
+} from './constants';
+export { getBatchSpanProcessorConfig, isTraceSampled } from './config';
 export { OtelTracing } from './OtelTracing';
 export { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
 export {
   ClientUiSurface,
+  ComputerListPhase,
+  ComputerReadPhase,
+  DaemonLoadSessionWorker,
+  DaemonRpcPhase,
   LlmProxyPhase,
   ProvisioningOperation,
+  RouteContextPhase,
   SessionKind,
+  SessionLoadPhase,
   SpanAttribute,
   SpanEvent,
   SpanName,
@@ -41,5 +51,6 @@ export {
   SpanStatusCode,
   type Attributes,
   type Context,
+  type Link,
   type Span,
 } from '@opentelemetry/api';

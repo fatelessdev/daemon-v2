@@ -160,6 +160,17 @@ export function getAgentTurnLatencySnapshot(
   };
 }
 
+/** The kind of a user wait still open in a session, if one is. */
+export function getOpenAgentWaitKind(
+  sessionId: string
+): AgentWaitKind | undefined {
+  const state = stateBySession.get(sessionId);
+  if (!state) return undefined;
+  return Object.values(AgentWaitKind).find(
+    (kind) => state.elicitationByKind[kind].depth > 0
+  );
+}
+
 /** Clear one completed turn while preserving any wait still spanning turns. */
 export function clearCompletedAgentTurnLatency(sessionId: string): void {
   const state = stateBySession.get(sessionId);

@@ -7,6 +7,7 @@ import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { formatMissionFactoryStandardCredits } from '@factory/utils/mission';
 
 import { ChatInput } from '@/components/chat/ChatInput';
+import { NO_CHAT_INPUT_NAVIGATION } from '@/components/chat/constants';
 import { MC_COLORS } from '@/components/mission-control/constants';
 import type {
   SessionViewerViewProps,
@@ -15,10 +16,7 @@ import type {
 import { shouldProcessMissionControlScroll } from '@/components/mission-control/utils/scrollInputGuard';
 import { convertHistoryMessagesToUIItems } from '@/components/mission-control/utils/sessionStoreTranscript';
 import { truncateWithEllipsis } from '@/components/mission-control/utils/text';
-import {
-  CompactMessageEntry,
-  CompactToolEntry,
-} from '@/components/mission-control/views/CompactTranscriptEntries';
+import { CompactTranscriptItems } from '@/components/mission-control/views/CompactTranscriptEntries';
 import { MissionWorkerActivityStatus } from '@/components/mission-control/views/MissionWorkerActivityStatus';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useMountEffect } from '@/hooks/useMountEffect';
@@ -580,23 +578,12 @@ export function SessionViewerView({
           </Text>
         </Box>
       ) : (
-        visibleItems.map((item) =>
-          item.kind === 'message' ? (
-            <CompactMessageEntry
-              key={item.data.id}
-              message={item.data}
-              contentWidth={contentWidth}
-              linesPerEntry={linesPerEntry}
-            />
-          ) : (
-            <CompactToolEntry
-              key={item.data.id}
-              tool={item.data}
-              contentWidth={contentWidth}
-              linesPerEntry={linesPerEntry}
-            />
-          )
-        )
+        <CompactTranscriptItems
+          items={visibleItems}
+          contentWidth={contentWidth}
+          linesPerEntry={linesPerEntry}
+          animateRunningTools={isActiveWorker}
+        />
       )}
 
       {showsScrollIndicator ? (
@@ -619,6 +606,7 @@ export function SessionViewerView({
             onSubmit={handleSubmitMessage}
             placeholder=""
             isFocused={!isSendingMessage}
+            navigation={NO_CHAT_INPUT_NAVIGATION}
           />
         </Box>
       ) : null}

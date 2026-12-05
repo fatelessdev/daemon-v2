@@ -6,15 +6,23 @@ import {
   wireRole,
 } from '@factory/droid-sdk-core/protocol/shared';
 
+import { GIT_OBJECT_ID_PATTERN } from '../shared/constants';
+import { RepeatedQueryValueSchema } from '../shared/schemas';
 import {
   PULL_REQUEST_HUNKS_BATCH_SIZE,
   PULL_REQUEST_LEASE_REVISION_PAIR_MESSAGE,
   PULL_REQUEST_LIST_MAX_LIMIT,
   PULL_REQUEST_METADATA_MAX_URLS,
   PULL_REQUEST_READS_MAX_READS,
+  PULL_REQUEST_REPOSITORY_PATH_MAX_LENGTH,
+  PULL_REQUEST_SEARCH_BRANCH_MAX_LENGTH,
+  PULL_REQUEST_SEARCH_MAX_VALUES,
+  PULL_REQUEST_SEARCH_TEXT_MAX_LENGTH,
+  PULL_REQUEST_SEARCH_VIEWER_LOGIN,
   PULL_REQUEST_WALKTHROUGH_LIMITS,
 } from './constants';
 import {
+  PullRequestArchitectureEdgeKind,
   PullRequestArchitectureNodeChange,
   PullRequestArchitectureNodeKind,
   PullRequestCheckStatus,
@@ -37,8 +45,13 @@ import {
   PullRequestListSort,
   PullRequestReactionContent,
   PullRequestReadKind,
+  PullRequestRepositoryOptionKind,
   PullRequestReviewDecision,
   PullRequestReviewEvent,
+  PullRequestSearchChecksState,
+  PullRequestSearchMissingField,
+  PullRequestSearchReviewState,
+  PullRequestSearchState,
   PullRequestSearchStatus,
   PullRequestState,
   PullRequestStateAction,
@@ -62,43 +75,46 @@ export const PullRequestLayerManifestGenerationMetadataSchema = z.object({
   generationEndedAt: z.coerce.number().finite().positive().optional(),
 });
 
-export const PullRequestMetadataRequestSchema = z
-  .object({
-    urls: z.array(z.string().url()).max(PULL_REQUEST_METADATA_MAX_URLS),
-  })
-  .strict();
+export const PullRequestMetadataRequestSchema = z.object({
+  urls: z.array(z.string().url()).max(PULL_REQUEST_METADATA_MAX_URLS),
+});
 
 /** Query contract of `POST /api/v1/pull-requests/metadata`. */
-export const PullRequestMetadataQuerySchema = z
-  .object({
-    /**
-     * Only the literal string `'true'` adds the summary fields. They are
-     * opt-in because older clients parse entries strictly and would reject
-     * the unknown keys.
-     */
-    summary: z.string().optional(),
-  })
-  .strict();
+export const PullRequestMetadataQuerySchema = z.object({
+  /**
+   * Only the literal string `'true'` adds the summary fields. They are
+   * opt-in because older clients parse entries strictly and would reject
+   * the unknown keys.
+   */
+  summary: z.string().optional(),
+});
 
-export const PullRequestCommentImageSchema = z
-  .object({
-    height: z.number().int().positive().optional(),
-    id: z.string().regex(/^[0-9a-f]{64}$/),
-    /**
-     * Short-lived proof that the requesting member may load this image, sent
-     * back with its image request so the backend can skip re-authorizing it.
-     */
-    grant: z.string().min(1).max(16384).optional(),
-    sourceUrl: z.string().url().max(8192),
-    width: z.number().int().positive().optional(),
-  })
-  .strict();
+export const PullRequestCommentImageSchema = z.object({
+  height: z.number().int().positive().optional(),
+  id: z.string().regex(/^[0-9a-f]{64}$/),
+  /**
+   * Short-lived proof that the requesting member may load this image, sent
+   * back with its image request so the backend can skip re-authorizing it.
+   */
+  grant: z.string().min(1).max(16384).optional(),
+  sourceUrl: z.string().url().max(8192),
+  width: z.number().int().positive().optional(),
+});
 
 /**
- * Response contract of `POST /api/v1/pull-requests/metadata`. Unlike the
- * request schemas, this one is not strict: a key this client does not know is
- * dropped, so the server can add an entry or envelope field without failing
- * the batch on clients that shipped before it.
+ * A code host label as a list row shows it. The writer sends `color` as six
+ * hex digits without a leading `#`, and leaves it out otherwise.
+ */
+const PullRequestLabelReadSchema = z.object({
+  name: z.string(),
+  color: z.string().optional(),
+  description: z.string().optional(),
+});
+
+/**
+ * Response contract of `POST /api/v1/pull-requests/metadata`. A key this
+ * client does not know is dropped, so the server can add an entry or envelope
+ * field without failing the batch on clients that shipped before it.
  */
 export const PullRequestMetadataResponseSchema = z.object({
   /** Transient provider failures do not revoke retained metadata or review data. */
@@ -116,6 +132,11 @@ export const PullRequestMetadataResponseSchema = z.object({
         headSha: z.string().optional(),
         /** The provider marks the open request as a draft. */
         isDraft: z.boolean().optional(),
+        /**
+         * The provider's labels, by name. Absent where they were not read,
+         * as for GitLab, stored fallback entries, and older servers.
+         */
+        labels: readableListSchema(PullRequestLabelReadSchema).optional(),
         openedAt: z.string(),
         state: z.nativeEnum(PullRequestState),
         title: z.string().min(1).max(500),
@@ -127,8 +148,9 @@ export const PullRequestMetadataResponseSchema = z.object({
         updatedAt: z.string().optional(),
         url: z.string().url().max(2048),
 
-        // Summary fields, served for `?summary=true` on GitHub only.
-        // Absent for GitLab, stored fallback entries, and older servers.
+        // Summary fields, served for `?summary=true` when the provider reads
+        // them. Absent for stored fallback entries and older servers, which
+        // read no GitLab author.
         // Checks can change without moving `updatedAt`.
         additions: z.number().int().nonnegative().optional(),
         /** Provider login; absent for deleted accounts. */
@@ -139,7 +161,11 @@ export const PullRequestMetadataResponseSchema = z.object({
         /** Conversation comments, excluding review threads. */
         commentCount: z.number().int().nonnegative().optional(),
         deletions: z.number().int().nonnegative().optional(),
+        /** As the `stats` group's `resolvedThreadCount` describes. */
+        resolvedThreadCount: z.number().int().nonnegative().optional(),
         reviewThreadCount: z.number().int().nonnegative().optional(),
+        /** As the `stats` group's `totalCommentCount` describes. */
+        totalCommentCount: z.number().int().nonnegative().optional(),
       })
     )
     .max(PULL_REQUEST_METADATA_MAX_URLS),
@@ -208,6 +234,16 @@ const PullRequestCoreFieldsSchema = z.object({
    * reviews, and label or state changes; absent for stored entries.
    */
   updatedAt: z.string().optional(),
+  /**
+   * The head branch, which holds the changes. Absent where it was not read,
+   * such as for stored entries, and from older servers.
+   */
+  branch: z.string().optional(),
+  /**
+   * The branch the pull request merges into. Absent where it was not read,
+   * such as for stored entries, and from older servers.
+   */
+  baseBranch: z.string().optional(),
 });
 
 /** `revision`: the commits that key diff, hunk, and layer reads. */
@@ -221,11 +257,27 @@ const PullRequestRevisionFieldsSchema = z.object({
 
 /** `stats`: totals the provider computes for the pull request. */
 const PullRequestStatsFieldsSchema = z.object({
-  additions: z.number(),
-  deletions: z.number(),
+  /** Absent where the provider could not count the diff, as GitLab may not. */
+  additions: z.number().optional(),
+  deletions: z.number().optional(),
   /** Conversation comments, excluding review threads. */
   commentCount: z.number(),
   reviewThreadCount: z.number(),
+  /**
+   * The provider's count of every comment. Adding or deleting one moves it
+   * where the provider leaves `updatedAt` alone, as GitLab does for a
+   * deletion. Absent from older servers and where the provider gives none.
+   */
+  totalCommentCount: z.number().optional(),
+  /**
+   * How many threads the provider counts resolved. Resolving or reopening
+   * one moves it where the provider leaves `updatedAt` alone, as GitLab does
+   * when a thread is reopened and GitHub does for both. GitHub's is counted
+   * from the threads the `merge` group reads, so it is absent unless that
+   * group was read too, and for a pull request with more threads than that
+   * read holds. Absent from older servers.
+   */
+  resolvedThreadCount: z.number().optional(),
 });
 
 /**
@@ -240,6 +292,11 @@ const PullRequestStatusFieldsSchema = z.object({
     .nativeEnum(PullRequestReviewDecision)
     .optional()
     .catch(undefined),
+});
+
+/** `labels`: the provider's labels on the pull request, by name. */
+const PullRequestLabelsFieldsSchema = z.object({
+  labels: readableListSchema(PullRequestLabelReadSchema),
 });
 
 const PullRequestDescriptionImageSchema = z.object({
@@ -275,6 +332,12 @@ const PullRequestMergeBlockerSchema = z.discriminatedUnion('kind', [
      * `org/team-slug`. Absent when the provider does not name them all.
      */
     owners: z.array(z.string()).optional().catch(undefined),
+    /**
+     * How many code owner review requests are still open, when `owners`
+     * does not name them all. Absent beside `owners`, and from an older
+     * server.
+     */
+    requests: z.number().optional().catch(undefined),
   }),
   z.object({
     kind: z.literal(PullRequestMergeBlockerKind.LatestPushApproval),
@@ -338,6 +401,16 @@ const PullRequestMergeFieldsSchema = z.object({
     .catch(undefined),
   /** Absent where the provider offers no auto-merge, and from older backends. */
   autoMerge: PullRequestAutoMergeSchema.optional().catch(undefined),
+  /**
+   * The merge methods the provider accepts for the pull request, in
+   * merge-menu order: those its repository enables, narrowed by its base
+   * branch's rules. A method from a newer server is skipped, which offers
+   * fewer methods rather than one this client cannot name. Absent where they
+   * could not be read, and from older servers.
+   */
+  mergeMethods: readableListSchema(z.nativeEnum(PullRequestMergeMethod))
+    .optional()
+    .catch(undefined),
 });
 
 /**
@@ -351,6 +424,17 @@ export const PullRequestChecksFieldsSchema = z.object({
   pending: z.number(),
   succeeded: z.number().optional().catch(undefined),
   total: z.number(),
+});
+
+/**
+ * `requiredChecks`: how many differently named checks the base branch
+ * requires have failed on the head commit, and how many are still running.
+ * A required check that has not reported yet counts in neither, and one
+ * running again after a failure counts as running.
+ */
+const PullRequestRequiredChecksFieldsSchema = z.object({
+  failed: z.number(),
+  pending: z.number(),
 });
 
 /** Where a pull request sits in its provider stack. */
@@ -414,9 +498,12 @@ export const PullRequestEntrySchema = z.object({
   revision: PullRequestRevisionFieldsSchema.optional().catch(undefined),
   stats: PullRequestStatsFieldsSchema.optional().catch(undefined),
   status: PullRequestStatusFieldsSchema.optional().catch(undefined),
+  labels: PullRequestLabelsFieldsSchema.optional().catch(undefined),
   description: PullRequestDescriptionFieldsSchema.optional().catch(undefined),
   merge: PullRequestMergeFieldsSchema.optional().catch(undefined),
   checks: PullRequestChecksFieldsSchema.optional().catch(undefined),
+  requiredChecks:
+    PullRequestRequiredChecksFieldsSchema.optional().catch(undefined),
   stack: PullRequestStackFieldsSchema.optional().catch(undefined),
   stackEntries: PullRequestStackEntriesFieldsSchema.optional().catch(undefined),
 });
@@ -447,28 +534,24 @@ export const PullRequestBatchGetResponseSchema = z.object({
   failedUrls: z.array(z.string()).optional(),
 });
 
-export const PullRequestImageRequestSchema = z
-  .object({
-    prUrl: z.string().url().max(2048),
-    commentId: z.string().min(1).max(128),
-    /** The image's `grant`, when its listing carried one. */
-    grant: z.string().min(1).max(16384).optional(),
-    imageId: z.string().regex(/^[0-9a-f]{64}$/),
-  })
-  .strict();
+export const PullRequestImageRequestSchema = z.object({
+  prUrl: z.string().url().max(2048),
+  commentId: z.string().min(1).max(128),
+  /** The image's `grant`, when its listing carried one. */
+  grant: z.string().min(1).max(16384).optional(),
+  imageId: z.string().regex(/^[0-9a-f]{64}$/),
+});
 
 /** Query contract of `GET /api/v1/pull-requests/file-image`. */
-export const PullRequestFileImageQuerySchema = z
-  .object({
-    url: z.string().url().max(2048),
-    path: z.string().min(1).max(1024),
-    side: z.nativeEnum(PullRequestDiffSide),
-    expectedBaseSha: z.string().min(1).max(128),
-    expectedHeadSha: z.string().min(1).max(128),
-    /** The side's entry in the omitted file's `imageGrants`, when present. */
-    grant: z.string().min(1).max(8192).optional(),
-  })
-  .strict();
+export const PullRequestFileImageQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  path: z.string().min(1).max(1024),
+  side: z.nativeEnum(PullRequestDiffSide),
+  expectedBaseSha: z.string().min(1).max(128),
+  expectedHeadSha: z.string().min(1).max(128),
+  /** The side's entry in the omitted file's `imageGrants`, when present. */
+  grant: z.string().min(1).max(8192).optional(),
+});
 
 /**
  * The revision guards a diff, hunks or layers read takes, whether from its
@@ -480,35 +563,72 @@ const PullRequestRevisionGuardShape = {
   expectedHeadSha: z.string().optional(),
 };
 
+/** A page's `nextCursor`, verbatim; absent for the first page. */
+const PullRequestDiffCursorSchema = z
+  .string()
+  .regex(/^\d{1,7}$/)
+  .optional();
+
+const PullRequestHunksPathsSchema = z
+  .array(z.string().min(1))
+  .min(1)
+  .max(PULL_REQUEST_HUNKS_BATCH_SIZE);
+
 /** Query contract of `GET /api/v1/pull-requests/diff`. */
-export const PullRequestDiffQuerySchema = z
-  .object({
-    url: z.string().url().max(2048),
-    /** Only the literal string `'true'` bypasses the diff snapshot cache. */
-    refresh: z.string().optional(),
-    ...PullRequestRevisionGuardShape,
-  })
-  .strict();
+export const PullRequestDiffQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  cursor: PullRequestDiffCursorSchema,
+  /** Only the literal string `'true'` bypasses the diff snapshot cache. */
+  refresh: z.string().optional(),
+  ...PullRequestRevisionGuardShape,
+});
+
+/** Query contract of `GET /api/v1/pull-requests/layers`. */
+export const PullRequestLayersQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  /**
+   * Only the literal string `'true'`: the client draws any architecture node
+   * kind and change, including ones added after it was built, so it gets the
+   * diagram as stored.
+   */
+  anyArchitectureValue: z.string().optional(),
+  ...PullRequestRevisionGuardShape,
+});
 
 /** Query contract of `GET /api/v1/pull-requests/hunks`. */
-export const PullRequestHunksQuerySchema = z
-  .object({
-    url: z.string().url().max(2048),
-    paths: z.array(z.string().min(1)).min(1).max(PULL_REQUEST_HUNKS_BATCH_SIZE),
-    ...PullRequestRevisionGuardShape,
-  })
-  .strict();
+export const PullRequestHunksQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  paths: PullRequestHunksPathsSchema,
+  ...PullRequestRevisionGuardShape,
+});
+
+/** A full commit SHA, as providers name a pull request's commits. */
+const PullRequestCommitShaSchema = z.string().regex(GIT_OBJECT_ID_PATTERN);
+
+/** Query contract of `GET /api/v1/pull-requests/commit-diff`. */
+export const PullRequestCommitDiffQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  /** One of the commits the pull request's commits feed lists. */
+  sha: PullRequestCommitShaSchema,
+  cursor: PullRequestDiffCursorSchema,
+});
+
+/** Query contract of `GET /api/v1/pull-requests/commit-hunks`. */
+export const PullRequestCommitHunksQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  sha: PullRequestCommitShaSchema,
+  paths: PullRequestHunksPathsSchema,
+});
 
 /**
- * Query contract shared by `GET /api/v1/pull-requests/{comments,threads,checks}`.
+ * Query contract shared by
+ * `GET /api/v1/pull-requests/{comments,threads,checks,participants,timeline,commits}`.
  */
-export const PullRequestFeedQuerySchema = z
-  .object({
-    url: z.string().url().max(2048),
-    /** Only the literal string `'true'` bypasses the feed snapshot cache. */
-    refresh: z.string().optional(),
-  })
-  .strict();
+export const PullRequestFeedQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  /** Only the literal string `'true'` bypasses the feed snapshot cache. */
+  refresh: z.string().optional(),
+});
 
 const PullRequestReadIdSchema = z.string().min(1).max(64);
 
@@ -546,15 +666,23 @@ export const PullRequestReadSchema = z.discriminatedUnion('kind', [
   z.object({
     id: PullRequestReadIdSchema,
     kind: z.literal(PullRequestReadKind.Layers),
+    /** Like the route's `anyArchitectureValue=true`. */
+    anyArchitectureValue: z.boolean().optional(),
     ...PullRequestRevisionGuardShape,
   }),
   pullRequestFeedReadSchema(PullRequestReadKind.Comments),
   pullRequestFeedReadSchema(PullRequestReadKind.Threads),
   pullRequestFeedReadSchema(PullRequestReadKind.Checks),
   pullRequestFeedReadSchema(PullRequestReadKind.Participants),
+  pullRequestFeedReadSchema(PullRequestReadKind.Timeline),
+  pullRequestFeedReadSchema(PullRequestReadKind.Commits),
   z.object({
     id: PullRequestReadIdSchema,
     kind: z.literal(PullRequestReadKind.ViewerActions),
+  }),
+  z.object({
+    id: PullRequestReadIdSchema,
+    kind: z.literal(PullRequestReadKind.AutomationState),
   }),
 ]);
 
@@ -573,8 +701,8 @@ export const PullRequestReadsRequestSchema = z.object({
 
 /**
  * One event of the `POST /api/v1/pull-requests/reads` stream: a read's body
- * exactly as its own route answers it, or the status and public error body
- * that route would have failed with.
+ * exactly as its own route answers it, or the status, public error body and
+ * `Retry-After` wait that route would have failed with.
  */
 export const PullRequestReadRecordSchema = z.discriminatedUnion('ok', [
   z.object({ id: z.string(), ok: z.literal(true), value: z.unknown() }),
@@ -583,14 +711,14 @@ export const PullRequestReadRecordSchema = z.discriminatedUnion('ok', [
     ok: z.literal(false),
     status: z.number(),
     error: z.record(z.string(), z.unknown()).optional(),
+    // Added after the stream shipped; a backend that predates it omits it.
+    retryAfterSeconds: z.number().int().nonnegative().optional(),
   }),
 ]);
 
-export const PullRequestAutomationStateRequestSchema = z
-  .object({
-    url: z.string().url().max(2048),
-  })
-  .strict();
+export const PullRequestAutomationStateRequestSchema = z.object({
+  url: z.string().url().max(2048),
+});
 
 // ── Pull-request layer manifests ───────────────────────────────────────────
 //
@@ -614,7 +742,6 @@ export const PullRequestDiffSegmentSchema = z
     startLine: z.number().int().min(1).optional(),
     endLine: z.number().int().min(1).optional(),
   })
-  .strict()
   .superRefine((segment, ctx) => {
     if ((segment.startLine === undefined) !== (segment.endLine === undefined)) {
       ctx.addIssue({
@@ -645,34 +772,27 @@ export const PullRequestDiffSegmentSchema = z
 const MAX_SECTION_SEGMENTS = 2000;
 
 /**
- * Stored layers strip keys this build does not know, so a newer writer's
- * optional field cannot fail the whole manifest. That includes the sublayer
- * `summary` that manifests saved before it was dropped still hold.
+ * Stored and submitted layers strip keys this build does not know, so a newer
+ * writer's optional field cannot fail the whole manifest. That includes the
+ * sublayer `summary` that older CLIs still send and that manifests saved
+ * before it was dropped still hold.
  */
 export const PullRequestSublayerSchema = z.object({
-  id: z.string().min(1).max(128),
+  id: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.sectionId),
   /** Free-form display name ("HTTP contract", "Retry unit tests", ...). */
-  name: z.string().min(1).max(120),
+  name: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.sectionName),
   segments: z
     .array(PullRequestDiffSegmentSchema)
     .min(1)
     .max(MAX_SECTION_SEGMENTS),
 });
 
-/**
- * Older CLIs still send a sublayer `summary`, so submissions accept and
- * discard it. Other unknown keys still fail, which keeps rejecting legacy
- * `kind` sublayers.
- */
-const PullRequestSublayerSubmissionSchema = PullRequestSublayerSchema.extend({
-  summary: z.unknown(),
-})
-  .strict()
-  .transform(({ id, name, segments }) => ({ id, name, segments }));
-
 export const PullRequestPrimaryLayerSchema = PullRequestSublayerSchema.extend({
   /** Short prose introduction shown on the layer's card. */
-  summary: z.string().max(2000).optional(),
+  summary: z
+    .string()
+    .max(PULL_REQUEST_WALKTHROUGH_LIMITS.layerSummary)
+    .optional(),
   /** When present, at least two sublayers must exactly cover this layer. */
   sublayers: z.array(PullRequestSublayerSchema).min(2).max(50).optional(),
 });
@@ -715,35 +835,28 @@ const PullRequestLayerManifestPrimaryLayerSchema =
       .array(PullRequestDiffSegmentSchema)
       .max(MAX_SECTION_SEGMENTS)
       .optional(),
-    sublayers: z
-      .array(PullRequestSublayerSubmissionSchema)
-      .min(2)
-      .max(50)
-      .optional(),
-  })
-    .strict()
-    .transform(({ segments, ...layer }, ctx) => {
-      const resolved = segments?.length
-        ? segments
-        : unionSublayerSegments(layer.sublayers ?? []);
-      if (resolved.length === 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['segments'],
-          message: 'a layer without sublayers needs at least one segment',
-        });
-        return z.NEVER;
-      }
-      if (resolved.length > MAX_SECTION_SEGMENTS) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['segments'],
-          message: `the sublayers' segments union to ${resolved.length} parent segments, more than ${MAX_SECTION_SEGMENTS}`,
-        });
-        return z.NEVER;
-      }
-      return { ...layer, segments: resolved };
-    });
+  }).transform(({ segments, ...layer }, ctx) => {
+    const resolved = segments?.length
+      ? segments
+      : unionSublayerSegments(layer.sublayers ?? []);
+    if (resolved.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['segments'],
+        message: 'a layer without sublayers needs at least one segment',
+      });
+      return z.NEVER;
+    }
+    if (resolved.length > MAX_SECTION_SEGMENTS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['segments'],
+        message: `the sublayers' segments union to ${resolved.length} parent segments, more than ${MAX_SECTION_SEGMENTS}`,
+      });
+      return z.NEVER;
+    }
+    return { ...layer, segments: resolved };
+  });
 
 // ── Walkthrough insights ──────────────────────────────────────────────────
 //
@@ -775,7 +888,11 @@ const PullRequestCodeRefSubmissionSchema = z
     side: z.nativeEnum(PullRequestDiffSide).optional(),
     line: z.number().int().min(1).optional(),
     endLine: z.number().int().min(1).optional(),
-    symbol: z.string().min(1).max(120).optional(),
+    symbol: z
+      .string()
+      .min(1)
+      .max(PULL_REQUEST_WALKTHROUGH_LIMITS.refSymbol)
+      .optional(),
   })
   .superRefine((ref, ctx) => {
     if (ref.endLine === undefined) return;
@@ -812,12 +929,16 @@ export const PullRequestProductChangeSchema = z.object({
 });
 
 const PullRequestProductChangeSubmissionSchema = z.object({
-  id: z.string().min(1).max(128),
-  title: z.string().min(1).max(120),
+  id: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeId),
+  title: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeTitle),
   impact: z.nativeEnum(PullRequestWalkthroughChangeImpact),
-  surface: z.string().min(1).max(80),
-  before: z.string().min(1).max(600).optional(),
-  after: z.string().min(1).max(600),
+  surface: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeSurface),
+  before: z
+    .string()
+    .min(1)
+    .max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeText)
+    .optional(),
+  after: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeText),
   refs: z
     .array(PullRequestCodeRefSubmissionSchema)
     .min(1)
@@ -845,12 +966,15 @@ export const PullRequestInternalChangeSchema = z.object({
 });
 
 const PullRequestInternalChangeSubmissionSchema = z.object({
-  id: z.string().min(1).max(128),
-  title: z.string().min(1).max(120),
+  id: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeId),
+  title: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeTitle),
   category: z.nativeEnum(PullRequestInternalChangeCategory),
   impact: z.nativeEnum(PullRequestWalkthroughChangeImpact),
-  summary: z.string().min(1).max(600),
-  whyItMatters: z.string().min(1).max(600),
+  summary: z.string().min(1).max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeText),
+  whyItMatters: z
+    .string()
+    .min(1)
+    .max(PULL_REQUEST_WALKTHROUGH_LIMITS.changeText),
   refs: z
     .array(PullRequestCodeRefSubmissionSchema)
     .min(1)
@@ -869,12 +993,23 @@ export const PullRequestArchitectureNodeSchema = z.object({
   /** Band the node is drawn in, such as "Frontend" or "Backend". */
   group: z.string().optional(),
   description: z.string().optional(),
+  /**
+   * The declarations a node stands for, such as the components "Provider
+   * cards" groups, or a route family's operations. A member that refs cite
+   * with its name as `symbol` links to the walkthrough sections those refs
+   * do.
+   */
+  members: readableListSchema(z.string()).optional(),
   refs: readableListSchema(PullRequestCodeRefSchema).optional(),
 });
 
 export const PullRequestArchitectureEdgeSchema = z.object({
   from: z.string(),
   to: z.string(),
+  kind: z
+    .nativeEnum(PullRequestArchitectureEdgeKind)
+    .optional()
+    .catch(undefined),
   label: z.string().optional(),
 });
 
@@ -888,15 +1023,39 @@ const PullRequestArchitectureSubmissionSchema = z.object({
   nodes: z
     .array(
       z.object({
-        id: z.string().min(1).max(64),
+        id: z
+          .string()
+          .min(1)
+          .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeId),
         label: z
           .string()
           .min(1)
           .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeLabel),
-        kind: z.nativeEnum(PullRequestArchitectureNodeKind),
+        /** A kind this build does not know, such as a newer CLI's, is stored as a module. */
+        kind: z
+          .nativeEnum(PullRequestArchitectureNodeKind)
+          .catch(PullRequestArchitectureNodeKind.Module),
         change: z.nativeEnum(PullRequestArchitectureNodeChange),
-        group: z.string().min(1).max(40).optional(),
-        description: z.string().min(1).max(400).optional(),
+        group: z
+          .string()
+          .min(1)
+          .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeGroup)
+          .optional(),
+        description: z
+          .string()
+          .min(1)
+          .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeDescription)
+          .optional(),
+        members: z
+          .array(
+            z
+              .string()
+              .min(1)
+              .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeMember)
+          )
+          .min(1)
+          .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeMembers)
+          .optional(),
         refs: z
           .array(PullRequestCodeRefSubmissionSchema)
           .max(PULL_REQUEST_WALKTHROUGH_LIMITS.refsPerItem)
@@ -908,8 +1067,19 @@ const PullRequestArchitectureSubmissionSchema = z.object({
   edges: z
     .array(
       z.object({
-        from: z.string().min(1).max(64),
-        to: z.string().min(1).max(64),
+        from: z
+          .string()
+          .min(1)
+          .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeId),
+        to: z
+          .string()
+          .min(1)
+          .max(PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeId),
+        /** A kind this build does not know, such as a newer CLI's, is dropped. */
+        kind: z
+          .nativeEnum(PullRequestArchitectureEdgeKind)
+          .optional()
+          .catch(undefined),
         label: z
           .string()
           .min(1)
@@ -1053,21 +1223,21 @@ function validateWalkthroughInsights(
   }
 }
 
-/** Exact provider revision shared by manifests and their generation leases. */
-export const PullRequestRevisionSchema = z
-  .object({
-    baseSha: z.string().min(1).max(64),
-    headSha: z.string().min(1).max(64),
-  })
-  .strict();
+/** Exact provider revision a manifest describes. */
+export const PullRequestRevisionSchema = z.object({
+  baseSha: z.string().min(1).max(64),
+  headSha: z.string().min(1).max(64),
+});
 
-/** Identifies the session-owned generation lease used by acquire and submit. */
-export const PullRequestLayerManifestLeaseIdentitySchema = z
-  .object({
-    sessionId: z.string().uuid(),
-    leaseId: z.string().uuid(),
-  })
-  .strict();
+/**
+ * Identifies one generation run. `leaseId` keeps its name from the retired
+ * generation lease; `manifest-begin` mints it, and a submit carrying the same
+ * pair as the accepted manifest is a replay.
+ */
+export const PullRequestLayerManifestLeaseIdentitySchema = z.object({
+  sessionId: z.string().uuid(),
+  leaseId: z.string().uuid(),
+});
 
 function validateUniqueLayerIds(
   manifest: {
@@ -1133,7 +1303,7 @@ function rejectPostgresUnsupportedText(
 const PullRequestLayerManifestObjectSchema = PullRequestRevisionSchema.extend({
   prUrl: z.string().url().max(2048),
   /** Prose introduction to the whole layer manifest, shown before the layers. */
-  overview: z.string().max(4000).optional(),
+  overview: z.string().max(PULL_REQUEST_WALKTHROUGH_LIMITS.overview).optional(),
   /**
    * Legacy Mermaid source shown after the overview. Still read for manifests
    * written before `architecture` replaced it.
@@ -1146,13 +1316,16 @@ const PullRequestLayerManifestObjectSchema = PullRequestRevisionSchema.extend({
     PullRequestInternalChangeSchema
   ).optional(),
   architecture: PullRequestArchitectureSchema.optional(),
-  primaryLayers: z.array(PullRequestPrimaryLayerSchema).min(1).max(50),
+  primaryLayers: z
+    .array(PullRequestPrimaryLayerSchema)
+    .min(1)
+    .max(PULL_REQUEST_WALKTHROUGH_LIMITS.primaryLayers),
   /**
    * Legacy closing synthesis shown after the last layer. Older CLIs still
    * send it; the sectioned overview and architecture replaced it.
    */
   howItFitsTogether: z.string().max(4000).optional(),
-}).strip();
+});
 
 /**
  * Stored/read shape, including manifests written before narration was
@@ -1179,14 +1352,12 @@ export const PullRequestLayerManifestSubmissionSchema =
     primaryLayers: z
       .array(PullRequestLayerManifestPrimaryLayerSchema)
       .min(1)
-      .max(50),
-  })
-    .strict()
-    .superRefine((manifest, ctx) => {
-      validateUniqueLayerIds(manifest, ctx);
-      rejectPostgresUnsupportedText(manifest, ctx);
-      validateWalkthroughInsights(manifest, ctx);
-    });
+      .max(PULL_REQUEST_WALKTHROUGH_LIMITS.primaryLayers),
+  }).superRefine((manifest, ctx) => {
+    validateUniqueLayerIds(manifest, ctx);
+    rejectPostgresUnsupportedText(manifest, ctx);
+    validateWalkthroughInsights(manifest, ctx);
+  });
 
 /** Agent submission content before the canonical PR target is attached. */
 export const PullRequestLayerManifestContentSchema =
@@ -1213,7 +1384,6 @@ const PullRequestDiffCoverageFileSchema = z
     oldRanges: z.array(PullRequestDiffLineRangeSchema).max(10_000),
     newRanges: z.array(PullRequestDiffLineRangeSchema).max(10_000),
   })
-  .strict()
   .superRefine(
     ({ changeKind, newRanges, oldRanges, previousPath, path }, ctx) => {
       if (changeKind === 'renamed' && previousPath === undefined) {
@@ -1285,7 +1455,6 @@ export const PullRequestDiffCoverageSchema = z
   .object({
     files: z.array(PullRequestDiffCoverageFileSchema).max(10_000),
   })
-  .strict()
   .superRefine(({ files }, ctx) => {
     const paths = new Set<string>();
     let changedLineCount = 0;
@@ -1329,42 +1498,12 @@ export const PullRequestDiffCoverageSchema = z
     }
   });
 
-/**
- * Status reads do not require a provider diff to have loaded. Starts require both SHAs.
- *
- * @deprecated Contract of `/api/v1/pull-requests/layer-manifest-generation`.
- * The PR review page no longer starts walkthrough runs; CI generates
- * walkthroughs with the `pull-request-layer-manifest` skill. Kept for older
- * clients until telemetry shows no remaining callers.
- */
-export const PullRequestLayerManifestRecoveryRequestSchema =
-  PullRequestRevisionSchema.partial()
-    .extend({
-      url: z.string().url(),
-      sessionId: z.string().uuid(),
-    })
-    .strict();
-
-/**
- * Business status only. Coordination and expiry remain backend-owned.
- *
- * @deprecated See `PullRequestLayerManifestRecoveryRequestSchema`.
- */
-export const PullRequestLayerManifestRecoveryResponseSchema =
-  z.discriminatedUnion('status', [
-    z.object({ status: z.literal('saved') }).strict(),
-    z
-      .object({ status: z.literal('active'), sessionId: z.string().uuid() })
-      .strict(),
-    z.object({ status: z.literal('retryable') }).strict(),
-  ]);
-
 /** Body of PUT /api/v1/pull-requests/layer-manifest. */
 export const PullRequestLayerManifestPutRequestSchema =
   PullRequestLayerManifestLeaseIdentitySchema.extend({
     manifest: PullRequestLayerManifestSubmissionSchema,
     coverage: PullRequestDiffCoverageSchema,
-  }).strict();
+  });
 
 /** A contiguous run of changed lines on one side of one file. */
 export const PullRequestLayerCoverageGapSchema = z.object({
@@ -1600,20 +1739,40 @@ export const PullRequestUnstackRequestSchema = z.object({
 });
 
 /**
+ * Body of POST pr-stack endpoints. The server reads the pull requests that
+ * line up with `url` again and refuses when they are no longer
+ * `expectedPullRequestNumbers` merging into `expectedBaseBranch`, so a
+ * stale view never stacks pull requests the viewer did not confirm.
+ */
+export const PullRequestCreateStackRequestSchema = z.object({
+  url: z.string().url(),
+  /** The would-be stack's pull requests, bottom first, `url`'s included. */
+  expectedPullRequestNumbers: z
+    .array(z.number().int().positive())
+    .min(2)
+    .max(100),
+  /** The branch the would-be stack merges into. */
+  expectedBaseBranch: z.string().min(1).max(255),
+});
+
+/** Query of `GET /api/v1/pull-requests/stack-candidates`. */
+export const PullRequestStackCandidatesQuerySchema = z.object({
+  url: z.string().url().max(2048),
+});
+
+/**
  * Body of POST pr-review endpoints. GitHub requires a body for
  * `request_changes` and `comment` verdicts unless they submit the user's
  * pending review, whose comments carry the feedback; the action refuses a
  * missing body otherwise so the provider error never surfaces as a generic
  * failure.
  */
-export const PullRequestReviewRequestSchema = z
-  .object({
-    url: z.string().url(),
-    event: z.nativeEnum(PullRequestReviewEvent),
-    body: z.string().max(65_536).optional(),
-    expectedHeadSha: PullRequestRevisionSchema.shape.headSha,
-  })
-  .strict();
+export const PullRequestReviewRequestSchema = z.object({
+  url: z.string().url(),
+  event: z.nativeEnum(PullRequestReviewEvent),
+  body: z.string().max(65_536).optional(),
+  expectedHeadSha: PullRequestRevisionSchema.shape.headSha,
+});
 
 /**
  * Body of POST pr-comment endpoints: one inline comment anchored to a diff
@@ -1621,17 +1780,18 @@ export const PullRequestReviewRequestSchema = z
  * in the file version `side` addresses (head for `new`, base for `old`),
  * matching how provider review comments are anchored.
  */
-export const PullRequestCommentRequestSchema = z
-  .object({
-    url: z.string().url(),
-    body: z.string().min(1).max(65_536),
-    path: z.string().min(1).max(1024),
-    side: z.nativeEnum(PullRequestDiffSide),
-    line: z.number().int().min(1),
-    mode: z.nativeEnum(PullRequestCommentMode),
-    expectedHeadSha: PullRequestRevisionSchema.shape.headSha,
-  })
-  .strict();
+export const PullRequestCommentRequestSchema = z.object({
+  url: z.string().url(),
+  body: z.string().min(1).max(65_536),
+  path: z.string().min(1).max(1024),
+  side: z.nativeEnum(PullRequestDiffSide),
+  line: z.number().int().min(1),
+  mode: z.nativeEnum(PullRequestCommentMode),
+  expectedHeadSha: PullRequestRevisionSchema.shape.headSha,
+});
+
+/** A previous page's `nextCursor`, opaque to clients. */
+const PageCursorSchema = z.string().min(1).max(512);
 
 /**
  * Query contract of `GET /api/v1/pull-requests/participant-options`: the
@@ -1639,51 +1799,116 @@ export const PullRequestCommentRequestSchema = z
  * when given. `cursor` is a previous page's `nextCursor`, continuing the
  * same search.
  */
-export const PullRequestParticipantOptionsQuerySchema = z
-  .object({
-    url: z.string().url().max(2048),
-    kind: z.nativeEnum(PullRequestParticipantKind),
-    query: z.string().max(100).optional(),
-    cursor: z.string().min(1).max(512).optional(),
-  })
-  .strict();
+export const PullRequestParticipantOptionsQuerySchema = z.object({
+  url: z.string().url().max(2048),
+  kind: z.nativeEnum(PullRequestParticipantKind),
+  query: z.string().max(100).optional(),
+  cursor: PageCursorSchema.optional(),
+});
 
 /**
- * The code host a pull request search or inbox reads, by hostname, as
- * listed by `GET /api/v1/pull-requests/hosts`.
+ * The code host a pull request search or inbox reads, by hostname or
+ * bracketed IPv6 address and any port, as listed by
+ * `GET /api/v1/pull-requests/hosts`.
  */
 const PullRequestCodeHostNameSchema = z
   .string()
-  .max(253)
-  .regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/);
+  .max(259)
+  .regex(/^(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:]+\])(?::\d{1,5})?$/);
 
 /**
- * One repository's `owner/name` path on its code host. Narrows a pull
- * request search or inbox to that repository.
+ * One repository's path on its code host: `owner/name`, or a GitLab
+ * project's full path through its subgroups. Narrows a pull request search
+ * or inbox to that repository.
  */
-const PullRequestRepositoryScopeSchema = z
+export const PullRequestRepositoryScopeSchema = z
   .string()
-  .max(255)
-  .regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/);
+  .max(PULL_REQUEST_REPOSITORY_PATH_MAX_LENGTH)
+  .regex(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/);
 
 /**
- * A provider login to filter a search by. Whitespace, quotes, and
- * parentheses are refused so a value can never add terms to the provider's
- * query.
+ * A provider login to filter a search by, or
+ * `PULL_REQUEST_SEARCH_VIEWER_LOGIN` for the requesting user, which servers
+ * that predate `PullRequestSearchQualifier.ViewerLogin` refuse. Whitespace,
+ * quotes, and parentheses are refused so a value can never add terms to the
+ * provider's query.
  */
-const PullRequestSearchLoginSchema = z
+export const PullRequestSearchLoginSchema = z
   .string()
   .trim()
   .max(100)
-  .regex(/^[A-Za-z0-9][\w.[\]/-]*$/);
+  .regex(
+    new RegExp(
+      `^(?:${PULL_REQUEST_SEARCH_VIEWER_LOGIN}|[A-Za-z0-9][\\w.[\\]/-]*)$`
+    )
+  );
 
-/** A label name to filter a search by; providers receive it quoted. */
-const PullRequestSearchLabelSchema = z
+/**
+ * A label or milestone name to filter a search by; providers receive it
+ * quoted.
+ */
+export const PullRequestSearchLabelSchema = z
   .string()
   .trim()
   .min(1)
   .max(100)
   .regex(/^[^"]+$/);
+
+/**
+ * A branch name to filter a search by. Whitespace, quotes, colons, and
+ * parentheses are refused, as Git refuses most of them in a ref, so a value
+ * can never add terms to the provider's query.
+ */
+export const PullRequestSearchBranchSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(PULL_REQUEST_SEARCH_BRANCH_MAX_LENGTH)
+  .regex(/^(?!-)[^\s"():\\~^?*[]+$/);
+
+/**
+ * A team to filter a search by, as `org/team-slug`. Whitespace, quotes, and
+ * parentheses are refused so a value can never add terms to the provider's
+ * query.
+ */
+export const PullRequestSearchTeamSchema = z
+  .string()
+  .trim()
+  .max(200)
+  .regex(/^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/);
+
+const SEARCH_DAY = String.raw`\d{4}-\d{2}-\d{2}`;
+
+const SEARCH_DATE_PATTERN = new RegExp(SEARCH_DAY, 'g');
+
+/** `YYYY-MM-DD` naming a day on the calendar, not one like `2026-02-30`. */
+const CalendarDateSchema = z.string().date();
+
+/** A day, optionally with a time of day and an offset, as GitHub reads one. */
+const SEARCH_MOMENT = String.raw`${SEARCH_DAY}(?:T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?`;
+
+/**
+ * A date or range to filter a search by: `YYYY-MM-DD`, alone or after one
+ * of `>`, `>=`, `<`, and `<=`, or `YYYY-MM-DD..YYYY-MM-DD`, every day of
+ * which is on the calendar. A date may also carry a time of day, as in
+ * `>=2026-10-01T09:30:00Z`, and `*` may stand for one open end of a range,
+ * as in `2026-10-01..*`; a server reads those two only once the host lists
+ * `PullRequestSearchQualifier.ExtendedDates`.
+ */
+export const PullRequestSearchDateSchema = z
+  .string()
+  .trim()
+  .max(64)
+  .regex(
+    new RegExp(
+      `^(?:(?:[<>]=?)?${SEARCH_MOMENT}|${SEARCH_MOMENT}\\.\\.(?:${SEARCH_MOMENT}|\\*)|\\*\\.\\.${SEARCH_MOMENT})$`
+    )
+  )
+  .refine((value) =>
+    [...value.matchAll(SEARCH_DATE_PATTERN)].every(
+      ([date]) => CalendarDateSchema.safeParse(date).success
+    )
+  );
 
 /**
  * Query contract of `GET /api/v1/pull-requests/search`: free text plus a
@@ -1692,70 +1917,174 @@ const PullRequestSearchLabelSchema = z
  * `@factory/utils/pull-requests`) and is never read as a filter.
  * `cursor` is a previous page's `nextCursor`, continuing the same search.
  */
-export const PullRequestSearchQuerySchema = z
-  .object({
-    host: PullRequestCodeHostNameSchema,
-    text: z.string().trim().max(256).optional(),
-    status: z.nativeEnum(PullRequestSearchStatus),
-    author: PullRequestSearchLoginSchema.optional(),
-    /** A user whose review is requested. */
-    reviewer: PullRequestSearchLoginSchema.optional(),
-    assignee: PullRequestSearchLoginSchema.optional(),
-    label: PullRequestSearchLabelSchema.optional(),
-    cursor: z.string().min(1).max(512).optional(),
-    repository: PullRequestRepositoryScopeSchema.optional(),
-  })
-  .strict();
-
-/**
- * Query contract of `GET /api/v1/pull-requests/repository-options`: one
- * page of a repository's accounts (`reviewer` and `assignee` read the same
- * ones) or labels, offered as Code Review search filters, narrowed by
- * `query` when given. `cursor` is a previous page's `nextCursor`, continuing
- * the same search.
- */
-export const PullRequestRepositoryOptionsQuerySchema = z
-  .object({
-    host: PullRequestCodeHostNameSchema,
-    repository: PullRequestRepositoryScopeSchema,
-    kind: z.nativeEnum(PullRequestParticipantKind),
-    query: z.string().max(100).optional(),
-    cursor: z.string().min(1).max(512).optional(),
-  })
-  .strict();
-
-/** Query contract of `GET /api/v1/pull-requests/inbox`. */
-export const PullRequestInboxQuerySchema = z
-  .object({
-    host: PullRequestCodeHostNameSchema,
-    section: z.nativeEnum(PullRequestInboxSection),
-    repository: PullRequestRepositoryScopeSchema.optional(),
-  })
-  .strict();
-
-/**
- * Query of `GET /api/v1/pull-requests`: one page of the requesting user's
- * pull requests on one code host. `view` names a preset, such as the pull
- * requests waiting on their review, and the filters narrow it or search on
- * their own.
- */
-export const PullRequestListQuerySchema = z.object({
+export const PullRequestSearchQuerySchema = z.object({
   host: PullRequestCodeHostNameSchema,
-  view: z.nativeEnum(PullRequestInboxSection).optional(),
-  /** Open pull requests when absent. */
-  status: z.nativeEnum(PullRequestSearchStatus).optional(),
-  /** Split into terms by `getPullRequestSearchTerms`; never read as a filter. */
-  text: z.string().trim().max(256).optional(),
+  text: z.string().trim().max(PULL_REQUEST_SEARCH_TEXT_MAX_LENGTH).optional(),
+  status: z.nativeEnum(PullRequestSearchStatus),
   author: PullRequestSearchLoginSchema.optional(),
   /** A user whose review is requested. */
   reviewer: PullRequestSearchLoginSchema.optional(),
   assignee: PullRequestSearchLoginSchema.optional(),
   label: PullRequestSearchLabelSchema.optional(),
+  cursor: PageCursorSchema.optional(),
   repository: PullRequestRepositoryScopeSchema.optional(),
+});
+
+/**
+ * Query contract of `GET /api/v1/pull-requests/repository-options`: one
+ * page of a repository's accounts (`reviewer` and `assignee` read the same
+ * ones), labels, branches, teams, or milestones, offered as Code Review
+ * search filters, narrowed by `query` when given. `cursor` is a previous
+ * page's `nextCursor`, continuing the same search.
+ */
+export const PullRequestRepositoryOptionsQuerySchema = z.object({
+  host: PullRequestCodeHostNameSchema,
+  repository: PullRequestRepositoryScopeSchema,
+  kind: z.union([
+    z.nativeEnum(PullRequestParticipantKind),
+    z.nativeEnum(PullRequestRepositoryOptionKind),
+  ]),
+  /** Long enough for a whole branch name, the longest value it looks up. */
+  query: z.string().max(PULL_REQUEST_SEARCH_BRANCH_MAX_LENGTH).optional(),
+  cursor: PageCursorSchema.optional(),
+});
+
+/**
+ * Query contract of `GET /api/v1/pull-requests/repositories`: one page of
+ * the paths of the repositories the requesting user can access on `host`,
+ * narrowed to the ones containing `query`, compared without letter case,
+ * when given. `cursor` is a previous page's `nextCursor`, continuing the
+ * same search.
+ */
+export const PullRequestRepositoriesQuerySchema = z.object({
+  host: PullRequestCodeHostNameSchema,
+  query: z
+    .string()
+    .trim()
+    .max(PULL_REQUEST_REPOSITORY_PATH_MAX_LENGTH)
+    .optional(),
+  cursor: PageCursorSchema.optional(),
+});
+
+/** Query contract of `GET /api/v1/pull-requests/inbox`. */
+export const PullRequestInboxQuerySchema = z.object({
+  host: PullRequestCodeHostNameSchema,
+  section: z.nativeEnum(PullRequestInboxSection),
+  repository: PullRequestRepositoryScopeSchema.optional(),
+});
+
+/** A search filter given once per value, as in `label=bug&label=ui`. */
+function searchFilterValues<Value extends z.ZodTypeAny>(schema: Value) {
+  return RepeatedQueryValueSchema.pipe(
+    z.array(schema).max(PULL_REQUEST_SEARCH_MAX_VALUES)
+  );
+}
+
+/**
+ * Query of `GET /api/v1/pull-requests`: one page of the requesting user's
+ * pull requests on one code host. `view` names a preset, such as the pull
+ * requests waiting on their review, and the filters narrow it as far as the
+ * host's search can combine them with it, or search on their own. Every
+ * filter but `status` and `text` is given once per value. A host reads a
+ * second value of the original filters, and the filters newer than them,
+ * only when it lists them in `searchQualifiers`.
+ * Values combine as the host's own search combines them: on GitHub, a pull
+ * request must carry every label and none of the excluded values, and any
+ * one value of most other filters may match.
+ */
+export const PullRequestListQuerySchema = z.object({
+  host: PullRequestCodeHostNameSchema,
+  view: z.nativeEnum(PullRequestInboxSection).optional(),
+  /** Open pull requests when absent; not read when `state` is given. */
+  status: z.nativeEnum(PullRequestSearchStatus).optional(),
+  /**
+   * The states a search names, in its order, since the last state of a kind
+   * wins. Read in place of `status`.
+   */
+  state: searchFilterValues(z.nativeEnum(PullRequestSearchState)).optional(),
+  /** Split into terms by `getPullRequestSearchTerms`; never read as a filter. */
+  text: z.string().trim().max(PULL_REQUEST_SEARCH_TEXT_MAX_LENGTH).optional(),
+  author: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users whose review is requested, directly or through a team. */
+  reviewer: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users whose review is requested directly, not only through a team. */
+  directReviewer: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users whose review a pull request must not request directly. */
+  excludedDirectReviewers: searchFilterValues(
+    PullRequestSearchLoginSchema
+  ).optional(),
+  /** Teams whose review is requested. */
+  teamReviewer: searchFilterValues(PullRequestSearchTeamSchema).optional(),
+  /** Teams whose review a pull request must not request. */
+  excludedTeamReviewers: searchFilterValues(
+    PullRequestSearchTeamSchema
+  ).optional(),
+  /** Users who reviewed the pull request. */
+  reviewedBy: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users who must not have reviewed the pull request. */
+  excludedReviewedBy: searchFilterValues(
+    PullRequestSearchLoginSchema
+  ).optional(),
+  assignee: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users a pull request must not be assigned to. */
+  excludedAssignees: searchFilterValues(
+    PullRequestSearchLoginSchema
+  ).optional(),
+  /**
+   * Users the pull request involves: its author, an assignee, or someone it
+   * mentions or who commented on it.
+   */
+  involves: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users the pull request must not involve. */
+  excludedInvolves: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users the pull request mentions. */
+  mentions: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users the pull request must not mention. */
+  excludedMentions: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users who commented on the pull request. */
+  commenter: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Users who must not have commented on the pull request. */
+  excludedCommenters: searchFilterValues(
+    PullRequestSearchLoginSchema
+  ).optional(),
+  label: searchFilterValues(PullRequestSearchLabelSchema).optional(),
+  /** Labels a pull request must carry none of. */
+  excludedLabels: searchFilterValues(PullRequestSearchLabelSchema).optional(),
+  /** Authors whose pull requests are left out. */
+  excludedAuthors: searchFilterValues(PullRequestSearchLoginSchema).optional(),
+  /** Milestones by name. */
+  milestone: searchFilterValues(PullRequestSearchLabelSchema).optional(),
+  /** Milestones a pull request must not be in. */
+  excludedMilestones: searchFilterValues(
+    PullRequestSearchLabelSchema
+  ).optional(),
+  /** What a pull request must have none of. */
+  missing: searchFilterValues(
+    z.nativeEnum(PullRequestSearchMissingField)
+  ).optional(),
+  review: searchFilterValues(
+    z.nativeEnum(PullRequestSearchReviewState)
+  ).optional(),
+  checks: searchFilterValues(
+    z.nativeEnum(PullRequestSearchChecksState)
+  ).optional(),
+  /** Branches the pull request merges into. */
+  base: searchFilterValues(PullRequestSearchBranchSchema).optional(),
+  /** Branches the pull request merges from. */
+  head: searchFilterValues(PullRequestSearchBranchSchema).optional(),
+  updated: searchFilterValues(PullRequestSearchDateSchema).optional(),
+  created: searchFilterValues(PullRequestSearchDateSchema).optional(),
+  closed: searchFilterValues(PullRequestSearchDateSchema).optional(),
+  merged: searchFilterValues(PullRequestSearchDateSchema).optional(),
+  repository: searchFilterValues(PullRequestRepositoryScopeSchema).optional(),
+  /** Repositories whose pull requests are left out. */
+  excludedRepositories: searchFilterValues(
+    PullRequestRepositoryScopeSchema
+  ).optional(),
   /** Most recently updated first with a `view`, best match first without. */
   sort: z.nativeEnum(PullRequestListSort).optional(),
   /** A previous page's `nextCursor`, continuing the same list. */
-  cursor: z.string().min(1).max(512).optional(),
+  cursor: PageCursorSchema.optional(),
   /** `PULL_REQUEST_LIST_DEFAULT_LIMIT` when absent. */
   limit: z
     .string()
@@ -1819,12 +2148,10 @@ export const PullRequestRemoveParticipantRequestSchema = z.object({
  * as the requesting user. The lifecycle is not tied to a revision, so there
  * is no head SHA.
  */
-export const PullRequestStateActionRequestSchema = z
-  .object({
-    url: z.string().url(),
-    action: z.nativeEnum(PullRequestStateAction),
-  })
-  .strict();
+export const PullRequestStateActionRequestSchema = z.object({
+  url: z.string().url(),
+  action: z.nativeEnum(PullRequestStateAction),
+});
 
 /**
  * Body of `POST /api/v1/pull-requests/auto-merge`: turn on auto-merge, which
@@ -1851,14 +2178,12 @@ export const PullRequestAutoMergeRequestSchema = z.discriminatedUnion(
  * `commentId` is the comment's `id` from the threads feed. Reactions are not
  * tied to a revision, so there is no head SHA.
  */
-export const PullRequestCommentReactionRequestSchema = z
-  .object({
-    url: z.string().url(),
-    commentId: z.string().trim().min(1).max(64),
-    content: z.nativeEnum(PullRequestReactionContent),
-    reacted: z.boolean(),
-  })
-  .strict();
+export const PullRequestCommentReactionRequestSchema = z.object({
+  url: z.string().url(),
+  commentId: z.string().trim().min(1).max(64),
+  content: z.nativeEnum(PullRequestReactionContent),
+  reacted: z.boolean(),
+});
 
 /**
  * Body of `POST /api/v1/pull-requests/pending-review`: edit or delete one
@@ -1869,31 +2194,25 @@ export const PullRequestCommentReactionRequestSchema = z
 export const PullRequestPendingReviewRequestSchema = z.discriminatedUnion(
   'action',
   [
-    z
-      .object({
-        url: z.string().url(),
-        action: z.literal(PullRequestPendingReviewAction.EditComment),
-        commentId: z.string().trim().min(1).max(64),
-        // Untrimmed: leading indentation can make Markdown a code block.
-        body: z
-          .string()
-          .max(65_536)
-          .refine((body) => body.trim() !== '', 'Enter a comment.'),
-      })
-      .strict(),
-    z
-      .object({
-        url: z.string().url(),
-        action: z.literal(PullRequestPendingReviewAction.DeleteComment),
-        commentId: z.string().trim().min(1).max(64),
-      })
-      .strict(),
-    z
-      .object({
-        url: z.string().url(),
-        action: z.literal(PullRequestPendingReviewAction.Discard),
-      })
-      .strict(),
+    z.object({
+      url: z.string().url(),
+      action: z.literal(PullRequestPendingReviewAction.EditComment),
+      commentId: z.string().trim().min(1).max(64),
+      // Untrimmed: leading indentation can make Markdown a code block.
+      body: z
+        .string()
+        .max(65_536)
+        .refine((body) => body.trim() !== '', 'Enter a comment.'),
+    }),
+    z.object({
+      url: z.string().url(),
+      action: z.literal(PullRequestPendingReviewAction.DeleteComment),
+      commentId: z.string().trim().min(1).max(64),
+    }),
+    z.object({
+      url: z.string().url(),
+      action: z.literal(PullRequestPendingReviewAction.Discard),
+    }),
   ]
 );
 
@@ -1908,26 +2227,22 @@ export const PullRequestPendingReviewRequestSchema = z.discriminatedUnion(
 export const PullRequestCommentChangeRequestSchema = z.discriminatedUnion(
   'action',
   [
-    z
-      .object({
-        url: z.string().url(),
-        action: z.literal(PullRequestCommentChangeAction.Edit),
-        kind: z.nativeEnum(PullRequestValidationCommentKind),
-        commentId: z.string().trim().min(1).max(64),
-        body: z.string().trim().min(1).max(65_536),
-      })
-      .strict(),
-    z
-      .object({
-        url: z.string().url(),
-        action: z.literal(PullRequestCommentChangeAction.Delete),
-        kind: z.enum([
-          PullRequestValidationCommentKind.IssueComment,
-          PullRequestValidationCommentKind.InlineReviewComment,
-        ]),
-        commentId: z.string().trim().min(1).max(64),
-      })
-      .strict(),
+    z.object({
+      url: z.string().url(),
+      action: z.literal(PullRequestCommentChangeAction.Edit),
+      kind: z.nativeEnum(PullRequestValidationCommentKind),
+      commentId: z.string().trim().min(1).max(64),
+      body: z.string().trim().min(1).max(65_536),
+    }),
+    z.object({
+      url: z.string().url(),
+      action: z.literal(PullRequestCommentChangeAction.Delete),
+      kind: z.enum([
+        PullRequestValidationCommentKind.IssueComment,
+        PullRequestValidationCommentKind.InlineReviewComment,
+      ]),
+      commentId: z.string().trim().min(1).max(64),
+    }),
   ]
 );
 
@@ -1986,14 +2301,17 @@ export const PullRequestIssueCommentActionRequestSchema = z.discriminatedUnion(
   ]
 );
 
-/** Coordinates one bounded layer manifest-generation lease for a PR revision. */
+/**
+ * Body of POST /api/v1/pull-requests/layer-manifest-lease, which begins
+ * generation for the live revision. No lease is taken; the path and field
+ * names stay for released CLIs.
+ */
 export const PullRequestLayerManifestLeaseRequestSchema =
   PullRequestRevisionSchema.partial()
     .merge(PullRequestLayerManifestLeaseIdentitySchema)
     .extend({
       url: z.string().url(),
     })
-    .strict()
     .refine(
       ({ baseSha, headSha }) =>
         (baseSha === undefined) === (headSha === undefined),
@@ -2003,15 +2321,18 @@ export const PullRequestLayerManifestLeaseRequestSchema =
     );
 
 /**
- * Release is idempotent, so the DELETE response carries no outcome beyond
- * acknowledgment.
+ * @deprecated There is no lease to release. Released CLIs still call DELETE
+ * after a failed run, and the server acknowledges it.
  */
-export const PullRequestLayerManifestLeaseReleaseResponseSchema = z
-  .object({
-    released: z.literal(true),
-  })
-  .strict();
+export const PullRequestLayerManifestLeaseReleaseResponseSchema = z.object({
+  released: z.literal(true),
+});
 
+/**
+ * Released CLIs require `acquired` and `expiresAt`. Current servers always
+ * answer `acquired: true` and enforce no expiry; `acquired: false` comes only
+ * from servers that still took a lease.
+ */
 export const PullRequestLayerManifestLeaseResponseSchema = z.discriminatedUnion(
   'acquired',
   [
@@ -2019,15 +2340,13 @@ export const PullRequestLayerManifestLeaseResponseSchema = z.discriminatedUnion(
       acquired: z.literal(true),
       expiresAt: z.number().finite(),
       previousManifest: PullRequestLayerManifestSchema.optional(),
-    }).strict(),
-    z
-      .object({
-        acquired: z.literal(false),
-        expiresAt: z.number().finite(),
-        /** Present on current servers; optional for older-server compatibility. */
-        sessionId:
-          PullRequestLayerManifestLeaseIdentitySchema.shape.sessionId.optional(),
-      })
-      .strict(),
+    }),
+    z.object({
+      acquired: z.literal(false),
+      expiresAt: z.number().finite(),
+      /** Present on current servers; optional for older-server compatibility. */
+      sessionId:
+        PullRequestLayerManifestLeaseIdentitySchema.shape.sessionId.optional(),
+    }),
   ]
 );

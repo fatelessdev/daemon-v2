@@ -1,11 +1,11 @@
+import { TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT } from '@factory/common/sessionV2';
+import { ToolInputParseFailureKind } from '@factory/droid-core/llms/client/enums';
 import { STRUCTURED_OUTPUT_TOOL_LLM_ID } from '@factory/droid-core/tools/definitions/cli/constants';
-import { TOOL_ERROR_PREFIX } from '@factory/droid-core/tools/utils/constants';
 import {
-  SandboxOperationType,
+  InterruptReason,
   ToolConfirmationOutcome,
   ToolConfirmationType,
   ToolExecutionLifecyclePhase,
-  type ScriptToolConfirmationDetails,
   type ToolConfirmationInfo,
   type ToolStreamingUpdate,
 } from '@factory/droid-sdk-core/protocol/droid';
@@ -17,39 +17,55 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   AutonomyLevel,
-  AutonomyMode,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { logException, logInfo, logWarn } from '@factory/logging';
+import { TOOL_LLM_ID_SCRIPT } from '@factory/droid-sdk-core/protocol/tools';
+import { logInfo, logWarn } from '@factory/logging';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import {
   isNewSessionOutcome,
   newSessionOutcomeToAutonomyLevel,
+  parseAutonomyMode,
 } from '@factory/utils';
-import { toolResultText } from '@factory/utils/messages';
+import { assertNever } from '@factory/utils/errors';
+import {
+  toolResultDisplayText,
+  toolResultErrorMessage,
+  toolResultText,
+} from '@factory/utils/messages';
 import { hasSubagentSessionTag } from '@factory/utils/session';
 
-import { resolveConfirmationAutonomyLevel } from '@/agent/autonomy';
+import {
+  getRequiredAutonomyLevel,
+  resolveConfirmationSessionPolicy,
+} from '@/agent/autonomy';
 import {
   getSystemExitSpecModeEditMessage,
   getSystemExitSpecModeMessage,
   getToolConfirmationInfo,
-  isScriptConfirmation,
+  isMcpToolConfirmationInfo,
   persistMcpConfirmationOutcome,
   processConfirmationOutcome,
 } from '@/agent/tool-confirmation';
 import {
-  admitToolCall,
+  admitToolUse,
+  buildToolDependencies,
   denyInvalidToolInput,
   executeTool,
   getDispatchableTool,
   getToolSandboxViolations,
+  isRefusedInSideChat,
   isScriptOnlyTool,
+  isSpecModeRestrictedTool,
   isToolAllowedInSpecMode,
+  runPostToolUseHooks,
   runSingleToolPolicyPreflight,
+  withRepairedInputs,
 } from '@/agent/tools';
+import { addTurnContributors } from '@/agent/turnContext';
 import type {
   AdmittedTool,
+  AdvertisedMcpTools,
   ApprovedSpecNewSessionPayload,
   ExitSpecModeResult,
   PermissionResponse,
@@ -59,10 +75,13 @@ import type {
   ToolExecutionContext,
 } from '@/agent/types';
 import {
-  SPEC_MODE_FULL_ERROR_WITH_PREFIX,
+  SPEC_MODE_FULL_ERROR,
   EXIT_SPEC_MODE_REJECTED,
-  ERROR_PREFIX,
+  INCOMPLETE_TOOL_ARGUMENTS_GUIDANCE,
   INVALID_TOOL_ARGUMENTS_REJECTION,
+  MALFORMED_TOOL_ARGUMENTS_GUIDANCE,
+  NON_OBJECT_TOOL_ARGUMENTS_GUIDANCE,
+  TOOL_CANCELLED_PREFIX,
 } from '@/constants/constants';
 import { getExecutionPolicy } from '@/core/executionPolicy';
 import type {
@@ -77,36 +96,25 @@ import {
   agentEventBus,
   subscribeToAgentEvents,
 } from '@/events/AgentEventBus';
-import {
-  ToolCallStatus,
-  HookEventName,
-  MessageRole,
-  MessageType,
-} from '@/hooks/enums';
-import {
-  AgentAbortError,
-  HookStopError,
-  ToolFeedbackError,
-} from '@/hooks/errors';
+import { ToolCallStatus, MessageRole, MessageType } from '@/hooks/enums';
+import { HookStopError, ToolFeedbackError } from '@/hooks/errors';
 import {
   orderSegmentsForProposalPhases,
   runHumanInputFirst,
   segmentToolUsesByConcurrency,
   segmentToolUsesForExecution,
   buildLlmidToIdMap,
-  FILE_MOD_TOOL_IDS,
   serializeIfFileMutation,
 } from '@/hooks/segmentToolUsesByConcurrency';
 import { ToolExecutionResult, ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import { exactSelector } from '@/mcp/utils';
+import { getReplBindingSnapshot } from '@/repl/bindings';
+import { getScriptToolsCalledDirectlyText } from '@/repl/toolExecutionMode';
 import { ScriptRunError } from '@/repl/worker/errors';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
-import { handleAllowAlways } from '@/sandbox/allowAlwaysPersistence';
-import { SandboxPromptResult } from '@/sandbox/enums';
-import {
-  setSandboxDomainRequestFn,
-  requestSandboxPermission,
-} from '@/sandbox/SandboxPermissionPrompt';
+import { requestToolSandboxAccess } from '@/sandbox/sandboxGuard';
+import { setSandboxDomainRequestFn } from '@/sandbox/SandboxPermissionPrompt';
 import { backgroundTaskManager } from '@/services/BackgroundTaskManager';
 import {
   isReadOnlySession,
@@ -114,16 +122,12 @@ import {
 } from '@/services/delegatedSession/detection';
 import { buildDelegatedDenialMessage } from '@/services/delegatedSession/permissionGate';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
-import {
-  emitNotificationHook,
-  executeHooksWithDisplay,
-} from '@/services/hook-utils';
+import { emitNotificationHook } from '@/services/hook-utils';
 import { withMissionAwaitingUserInput } from '@/services/mission/missionRunnerOperations';
 import { getMissionApprovalReminder } from '@/services/mission/prompts';
 import { processTracker } from '@/services/ProcessTracker';
 import {
-  getPermissionModeString,
+  clampToManagedMaxAutonomyLevel,
   getSessionService,
 } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -143,15 +147,16 @@ import type {
   ToolSpanOptions,
 } from '@/telemetry/agent/types';
 import { recordToolExecutionMetrics } from '@/telemetry/agentTurnMetrics';
-import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
-import {
-  getDeferredToolsForSearch,
-  markDeferredToolsLoadedFromNames,
-} from '@/tools/executors/client/tool-search-cli';
+import { refuseScriptCallBeforePrompt } from '@/tools/executors/client/script-cli';
+import type { ShownToolConfirmation } from '@/tools/types';
 import type { BatchToolConfirmationDetails } from '@/types/types';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import { playCompletionSound } from '@/utils/soundPlayer';
+import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 import { ToolExecutionSurface } from '@/utils/toolAvailability/enums';
+
+import type { ToolInputParseFailure } from '@factory/droid-core/llms/client/types';
+import type { FactoryTool } from '@factory/droid-core/tools/types';
 
 type ToolApprovalDecision = Pick<
   ToolSpanOptions,
@@ -174,8 +179,6 @@ function isStreamingUpdate(update: unknown): update is ToolStreamingUpdate {
 type ProposeMissionResult = {
   accepted?: boolean;
   missionDir?: string;
-  isEdited?: boolean;
-  llmGuidance?: string;
 };
 
 function parseProposeMissionResult(
@@ -210,6 +213,9 @@ function parseProposeMissionResult(
  */
 type DispatchToolUse = ToolUseItem & AdmittedTool;
 
+/** A refused call, with the registration it was refused on when it had one. */
+type RefusedToolUse = ToolUseItem & Partial<Pick<AdmittedTool, 'tool'>>;
+
 type PreflightedToolUse = DispatchToolUse & {
   preToolUsePreflight: Exclude<PreToolUsePreflightResult, { kind: 'deny' }>;
 };
@@ -224,11 +230,23 @@ type ToolBatchExecutionResult = {
   permissionRejected: boolean;
   shouldStopAfterTools: boolean;
   specHandoffPayload?: ApprovedSpecNewSessionPayload;
-  /** Script-only tools the model called directly and that ran anyway. */
-  scriptToolsCalledDirectly?: string[];
+  /**
+   * What the batch says to the model alone, in the order it was said: hook
+   * feedback, approval reminders, and last the correction for Script-only
+   * tools it called directly that ran anyway. Each is persisted behind
+   * `results`.
+   */
+  llmOnlyReminders?: string[];
+  /**
+   * The hook verdict that ended the turn. `results` still answers every call:
+   * persist it, then throw this.
+   */
+  hookTurnEnd?: HookStopError;
 };
 
 type ToolBatchExecutionState = {
+  /** The MCP tools the request these calls came from declared. */
+  advertisedMcpTools: AdvertisedMcpTools;
   abortController: AbortController;
   committedToolIds: Set<string>;
   /**
@@ -244,6 +262,42 @@ function toolMetricsSessionAttributes() {
   return {
     autonomyMode: getSessionService().getCurrentAutonomyMode(),
     environmentType: getDroidRuntimeService().getDroidMode(),
+  };
+}
+
+/**
+ * Model-facing rejection for a call whose arguments never parsed. The generic
+ * "re-send valid JSON" left models resending the same oversized call, so name
+ * what went wrong and what to change when the reason is known.
+ */
+export function invalidToolArgumentsRejection(
+  failure: ToolInputParseFailure
+): string {
+  switch (failure.kind) {
+    case ToolInputParseFailureKind.Incomplete:
+      return `Tool call rejected, nothing was run: its arguments stopped after ${failure.length} characters, before the JSON object was complete. ${INCOMPLETE_TOOL_ARGUMENTS_GUIDANCE}`;
+    case ToolInputParseFailureKind.Malformed:
+      return `Tool call rejected, nothing was run: its arguments (${failure.length} characters) were complete but not valid JSON. ${MALFORMED_TOOL_ARGUMENTS_GUIDANCE}`;
+    case ToolInputParseFailureKind.NotObject:
+      return `Tool call rejected, nothing was run: its arguments were valid JSON but not an object. ${NON_OBJECT_TOOL_ARGUMENTS_GUIDANCE}`;
+    case ToolInputParseFailureKind.Restored:
+      return INVALID_TOOL_ARGUMENTS_REJECTION;
+    default:
+      return assertNever(failure);
+  }
+}
+
+/**
+ * Settles a call whose arguments never parsed as a correctable error, without
+ * policy, permissions, hooks or dispatch.
+ */
+function invalidArgumentsDecision(
+  failure: ToolInputParseFailure
+): ToolExecutionDecision {
+  return {
+    kind: 'injected',
+    content: toolResultErrorMessage(invalidToolArgumentsRejection(failure)),
+    isError: true,
   };
 }
 
@@ -285,6 +339,12 @@ export class ToolExecutor {
 
   private _cancelledTools = new Set<string>();
 
+  // Tool calls whose execution started, over this executor's life. A reader
+  // takes the difference across the span it measures: when a hook ends the
+  // turn, the loop's tool step throws after it stores the batch's results, so
+  // no return value could carry the count to the turn's wrap-up.
+  private _startedExecutionCount = 0;
+
   private _activeBatch: ToolBatchExecutionState | undefined;
 
   private _immediateExit = false;
@@ -311,9 +371,9 @@ export class ToolExecutor {
     ToolConfirmationOutcome
   >();
 
-  private _scriptConfirmationsByToolId = new Map<
+  private _approvedConfirmationsByToolId = new Map<
     string,
-    Omit<ScriptToolConfirmationDetails, 'onConfirm'>
+    ShownToolConfirmation
   >();
 
   private _confirmationAutonomyLevelsByToolId = new Map<
@@ -370,33 +430,6 @@ export class ToolExecutor {
   }
 
   /**
-   * Update mutable dependencies. Called by the React hook on each render
-   * to keep callbacks in sync without recreating the ToolExecutor.
-   */
-  updateParams(params: Partial<ToolExecutorParams>): void {
-    // Unconditionally assign all fields so explicit `undefined` clears them
-    if ('updateToolResult' in params)
-      this.onToolResult = params.updateToolResult!;
-    if ('setToolError' in params) this.onToolError = params.setToolError!;
-    if ('updateToolStatus' in params)
-      this.updateToolStatus = params.updateToolStatus;
-    if ('updateToolExecutionPhase' in params)
-      this.updateToolExecutionPhase = params.updateToolExecutionPhase;
-    if ('updateToolCallInput' in params)
-      this.updateToolCallInput = params.updateToolCallInput;
-    if ('context' in params) this.context = params.context;
-    if ('updateAction' in params) this.updateAction = params.updateAction;
-    if ('getToolExecutions' in params)
-      this.getToolExecutions = params.getToolExecutions;
-    if ('onToolStreamingUpdate' in params)
-      this.onToolStreamingUpdate = params.onToolStreamingUpdate;
-    if ('keypressCallbacks' in params)
-      this.keypressCallbacks = params.keypressCallbacks ?? null;
-    if ('onPendingConfirmationChange' in params)
-      this.onPendingConfirmationChange = params.onPendingConfirmationChange;
-  }
-
-  /**
    * Cleanup resources (replaces useEffect cleanup).
    */
   dispose(): void {
@@ -424,6 +457,10 @@ export class ToolExecutor {
    */
   getPendingConfirmation(): BatchToolConfirmationDetails | null {
     return this._pendingConfirmation?.details ?? null;
+  }
+
+  getStartedExecutionCount(): number {
+    return this._startedExecutionCount;
   }
 
   setSuppressNextAwaitingSound(value: boolean): void {
@@ -464,9 +501,7 @@ export class ToolExecutor {
   ): void {
     for (const tool of tools) {
       this._confirmationOutcomesByToolId.set(tool.toolUseId, outcome);
-      if (isScriptConfirmation(tool)) {
-        this._scriptConfirmationsByToolId.set(tool.toolUseId, tool.details);
-      }
+      this._approvedConfirmationsByToolId.set(tool.toolUseId, tool.details);
     }
     const hasExitSpecMode = tools.some(
       (tool) => tool.confirmationType === ToolConfirmationType.ExitSpecMode
@@ -559,7 +594,8 @@ export class ToolExecutor {
 
   private async prepareToolUsesForConfirmation(
     toolUses: DispatchToolUse[],
-    messageId: string
+    messageId: string,
+    abortSignal: AbortSignal
   ): Promise<DispatchToolUse[]> {
     const isNonInteractiveExec =
       getDroidRuntimeService().isNonInteractiveCLIMode();
@@ -579,9 +615,12 @@ export class ToolExecutor {
           !denyInvalidToolInput(toolUse.name, toolUse.input, toolUse.tool)
       );
       if (hasExitSpecMode) {
-        getSessionService().setAutonomyMode(
-          getExecRuntimeConfig().getTargetAutonomyMode() ?? AutonomyMode.AutoLow
-        );
+        // Exec leaves Spec as a change of mode only: a run does not enter
+        // Spec through the Auto-to-Spec effort carry, so there is none to
+        // return.
+        getSessionService().setInteractionMode(DroidInteractionMode.Auto, {
+          carryReasoningEffort: false,
+        });
       }
     }
 
@@ -592,13 +631,18 @@ export class ToolExecutor {
     const sandboxDeniedToolIds = new Set<string>();
 
     for (const toolUse of filteredToolUses) {
-      // Preflight denies a malformed input, so never prompt for its access.
-      if (denyInvalidToolInput(toolUse.name, toolUse.input, toolUse.tool)) {
+      // Preflight denies a malformed input and a call a side chat may not
+      // make, so never prompt for their access.
+      if (
+        denyInvalidToolInput(toolUse.name, toolUse.input, toolUse.tool) ||
+        isRefusedInSideChat(toolUse.name, toolUse.input, this.context)
+      ) {
         continue;
       }
       const sandboxAllowed = await this.requestSandboxAccessForToolUse(
         toolUse,
-        messageId
+        messageId,
+        abortSignal
       );
       if (!sandboxAllowed) {
         sandboxDeniedToolIds.add(toolUse.id);
@@ -616,7 +660,8 @@ export class ToolExecutor {
 
   private async requestSandboxAccessForToolUse(
     toolUse: DispatchToolUse,
-    messageId: string
+    messageId: string,
+    abortSignal: AbortSignal
   ): Promise<boolean> {
     const isNonInteractiveExec =
       getDroidRuntimeService().isNonInteractiveCLIMode();
@@ -632,50 +677,25 @@ export class ToolExecutor {
     });
     if (violations.length === 0) return true;
 
-    for (const violation of violations) {
-      const result = await requestSandboxPermission(
-        toolUse.id,
-        toolUse.name,
-        toolUse.input,
-        violation,
-        sandboxRequestFn
-      );
-
-      if (
-        result === SandboxPromptResult.AllowOnce ||
-        result === SandboxPromptResult.AllowAlways ||
-        result === SandboxPromptResult.AllowAlwaysForExactPath
-      ) {
-        if (result === SandboxPromptResult.AllowAlways) {
-          await handleAllowAlways(violation);
-        } else if (result === SandboxPromptResult.AllowAlwaysForExactPath) {
-          await handleAllowAlways(violation, true);
-        }
-        // Record a tool-call-scoped read grant so read executors (e.g. LS) can
-        // list the just-approved path's children without persisting a carve-out.
-        // The credential floor is non-overridable, so floor children stay hidden.
-        if (
-          violation.operation === SandboxOperationType.Read &&
-          typeof violation.path === 'string'
-        ) {
-          const grants = this._sandboxScopedReadGrants.get(toolUse.id) ?? [];
-          grants.push(violation.path);
-          this._sandboxScopedReadGrants.set(toolUse.id, grants);
-        }
-        continue;
-      }
-
-      const target = violation.path ?? violation.domain ?? 'unknown';
-      const denialMessage =
-        violation.type === 'tool' || violation.promptable === false
-          ? violation.message
-          : violation.domain
-            ? `Sandbox: network access denied to ${target}`
-            : `Sandbox: ${violation.operation} denied to ${target}`;
-      this._sandboxDenialMessages.set(toolUse.id, denialMessage);
+    const access = await requestToolSandboxAccess({
+      toolUseId: toolUse.id,
+      toolName: toolUse.name,
+      toolInput: toolUse.input,
+      violations,
+      requestPermissionFn: sandboxRequestFn,
+      abortSignal,
+    });
+    this.recordRespondedBy([toolUse.id], access.respondedBy);
+    if (!access.allowed) {
+      this._sandboxDenialMessages.set(toolUse.id, access.message);
       return false;
     }
-
+    // Tool-call-scoped read grants let read executors (e.g. LS) list the
+    // just-approved path's children without persisting a carve-out. The
+    // credential floor is non-overridable, so floor children stay hidden.
+    if (access.scopedReadPaths.length > 0) {
+      this._sandboxScopedReadGrants.set(toolUse.id, access.scopedReadPaths);
+    }
     return true;
   }
 
@@ -685,6 +705,24 @@ export class ToolExecutor {
       getSessionService().getCurrentSessionId() ||
       undefined
     );
+  }
+
+  /** A Script call's {@link AdmittedTool.scriptBindings}; nothing for any other call. */
+  private async scriptBindingsFor(
+    toolName: string,
+    advertisedMcpTools: AdvertisedMcpTools
+  ): Promise<Pick<AdmittedTool, 'scriptBindings'>> {
+    if (toolName !== TOOL_LLM_ID_SCRIPT) return {};
+    const sessionId = this.resolveSessionId();
+    if (!sessionId) {
+      throw new MetaError('Script execution requires an active parent session');
+    }
+    return {
+      scriptBindings: await getReplBindingSnapshot(
+        sessionId,
+        advertisedMcpTools
+      ),
+    };
   }
 
   private recordToolDecisions(
@@ -719,12 +757,28 @@ export class ToolExecutor {
     );
   }
 
-  private setToolError(toolId: string, error: string, llmError?: string): void {
+  /**
+   * Settle a failed tool with the content the model reads, shaped by the caller
+   * that holds what the call produced: content blocks as they are, or a message
+   * already carrying the `Error:` envelope.
+   */
+  private setToolError(
+    toolId: string,
+    error: string,
+    modelContent: ToolResultContent,
+    modelOnly?: boolean
+  ): void {
+    const respondedBy = this._respondedByByToolId.get(toolId);
     this.onToolError(
       toolId,
       error,
-      llmError,
-      this._respondedByByToolId.get(toolId)
+      modelContent,
+      respondedBy || modelOnly
+        ? {
+            ...(respondedBy && { respondedBy }),
+            ...(modelOnly && { modelOnly }),
+          }
+        : undefined
     );
   }
 
@@ -747,7 +801,7 @@ export class ToolExecutor {
    * that never reached an approver is not a decision.
    */
   private recordRejectedToolSpans(
-    confirmationCandidates: ToolUseItem[],
+    confirmationCandidates: DispatchToolUse[],
     approvedToolIds: string[],
     batch: ToolBatchExecutionState
   ): void {
@@ -767,6 +821,7 @@ export class ToolExecutor {
         sessionId,
         toolUseId: candidate.id,
         toolName: candidate.name,
+        tool: candidate.tool,
         input: candidate.input,
         ...this.toolDecisionFor(candidate.id),
       });
@@ -774,9 +829,10 @@ export class ToolExecutor {
   }
 
   private async requestConfirmationForToolUses(
-    filteredToolUses: DispatchToolUse[],
+    initialToolUses: DispatchToolUse[],
     messageId: string,
-    batch: ToolBatchExecutionState
+    batch: ToolBatchExecutionState,
+    onRefusal: (toolUse: RefusedToolUse, error: unknown) => void
   ): Promise<string[]> {
     const isNonInteractiveExec =
       getDroidRuntimeService().isNonInteractiveCLIMode();
@@ -787,16 +843,31 @@ export class ToolExecutor {
 
     // An "always allow" answer raises the session's level before the calls
     // run, so keep the level their confirmation was decided under.
-    const confirmationAutonomyLevel = resolveConfirmationAutonomyLevel();
-    for (const toolUse of filteredToolUses) {
+    const confirmationAutonomyLevel =
+      resolveConfirmationSessionPolicy().autonomyLevel;
+    for (const toolUse of initialToolUses) {
       this._confirmationAutonomyLevelsByToolId.set(
         toolUse.id,
         confirmationAutonomyLevel
       );
     }
-    const confirmationBatch = await getToolConfirmationInfo(filteredToolUses);
+    const refusedToolIds = new Set<string>();
+    const confirmationBatch = await getToolConfirmationInfo(
+      initialToolUses,
+      {
+        abortSignal: batch.abortController.signal,
+        sessionId: this.resolveSessionId(),
+      },
+      (toolUse, error) => {
+        onRefusal(toolUse, error);
+        refusedToolIds.add(toolUse.id);
+      }
+    );
+    const filteredToolUses = initialToolUses.filter(
+      (toolUse) => !refusedToolIds.has(toolUse.id)
+    );
 
-    if (getExecRuntimeConfig().getSkipAllConfirmations()) {
+    if (getSessionService().skipsConfirmations()) {
       const approvedToolIds = filteredToolUses.map((tool) => tool.id);
       this.recordToolDecisions(approvedToolIds, {
         decisionSource: ToolDecisionSource.Auto,
@@ -832,24 +903,26 @@ export class ToolExecutor {
           info.confirmationType === ToolConfirmationType.McpTool ||
           info.confirmationType === ToolConfirmationType.Script
       );
-      if (
-        hasExecPermissionDenial &&
-        !getExecRuntimeConfig().getSkipAllConfirmations()
-      ) {
+      if (hasExecPermissionDenial) {
         this._immediateExit = true;
       }
       return nonConfirmationToolIds;
     }
 
-    await emitNotificationHook({
-      message: `Factory CLI needs permission to execute ${confirmationBatch.toolUses.length} tool(s)`,
-      notificationType: 'permission_prompt',
-      sessionId:
-        this.context?.sessionId ||
-        getSessionService().getCurrentSessionId() ||
-        'unknown',
-      updateAction: this.updateAction,
-    });
+    // A batch this session auto-denies never waits on anyone, so there is
+    // no prompt to announce; the Script path skips it the same way.
+    if (!shouldAutoRejectPermissionRequest()) {
+      await emitNotificationHook({
+        message: `Factory CLI needs permission to execute ${confirmationBatch.toolUses.length} tool(s)`,
+        notificationType: 'permission_prompt',
+        sessionId:
+          this.context?.sessionId ||
+          getSessionService().getCurrentSessionId() ||
+          'unknown',
+        updateAction: this.updateAction,
+        abortSignal: batch.abortController.signal,
+      });
+    }
 
     const confirmationStartedAtMs = Date.now();
 
@@ -1028,11 +1101,27 @@ export class ToolExecutor {
     return [...confirmationResult.approvedToolIds, ...nonConfirmationToolIds];
   }
 
-  private static getExecModeGuidance(): string {
+  /**
+   * The next step for a run that exec ends on a denied confirmation. When
+   * the denied calls need a level the organization's maximum does not admit,
+   * no flag can grant it, so the maximum is named instead of a flag to raise.
+   */
+  getExecModeGuidance(): string {
     const sessionService = getSessionService();
     const interactionMode = sessionService.getInteractionMode();
     const autonomyLevel = sessionService.getAutonomyLevel();
     const t = getI18n().t;
+
+    const denied = [...this._deniedConfirmationInfoByToolId.values()];
+    if (denied.length > 0) {
+      const required = parseAutonomyMode(
+        getRequiredAutonomyLevel(denied)
+      ).level;
+      const max = clampToManagedMaxAutonomyLevel(required);
+      if (max !== required) {
+        return t('common:execMode.guidanceMaxAutonomy', { required, max });
+      }
+    }
 
     if (interactionMode === DroidInteractionMode.Spec) {
       return t('common:execMode.guidanceSpec');
@@ -1056,6 +1145,7 @@ export class ToolExecutor {
     return t('common:execMode.guidanceDefault');
   }
 
+  /** Why an exec-mode run could not proceed, as the model reads it. */
   private getExecModeCancellationMessage(toolUse: ToolUseItem): string | null {
     if (!this._immediateExit) {
       return null;
@@ -1067,22 +1157,28 @@ export class ToolExecutor {
     }
 
     const t = getI18n().t;
-    const guidance = ToolExecutor.getExecModeGuidance();
+    const guidance = this.getExecModeGuidance();
 
     if (deniedInfo.confirmationType === ToolConfirmationType.McpTool) {
-      // Connector tools confirm as McpTool but are not MCP server tools, so
-      // the MCP-specific denial wording would mislabel them.
-      if (parseConnectorToolName(deniedInfo.toolName) !== null) {
-        return `${ERROR_PREFIX} ${t('common:execMode.insufficientPermission', { guidance })}`;
+      // A connector's or an editor's tool confirms as McpTool but names no
+      // MCP server, so the MCP-specific denial wording would mislabel it.
+      if (
+        !isMcpToolConfirmationInfo(deniedInfo) ||
+        deniedInfo.details.serverName === undefined
+      ) {
+        return t('common:execMode.insufficientPermission', { guidance });
       }
-      return `${ERROR_PREFIX} ${t('common:execMode.mcpToolInsufficientPermission', { toolName: deniedInfo.toolName, guidance })}`;
+      return t('common:execMode.mcpToolInsufficientPermission', {
+        toolName: deniedInfo.toolName,
+        guidance,
+      });
     }
 
     if (
       deniedInfo.confirmationType === ToolConfirmationType.Execute ||
       deniedInfo.confirmationType === ToolConfirmationType.Script
     ) {
-      return `${ERROR_PREFIX} ${t('common:execMode.insufficientPermission', { guidance })}`;
+      return t('common:execMode.insufficientPermission', { guidance });
     }
 
     return null;
@@ -1253,7 +1349,8 @@ export class ToolExecutor {
   }
 
   private resetBatchExecutionState(
-    batchToolIds: string[]
+    batchToolIds: string[],
+    advertisedMcpTools: AdvertisedMcpTools
   ): ToolBatchExecutionState {
     this._immediateExit = false;
     this._permissionRejectionEndedTurn = false;
@@ -1262,7 +1359,7 @@ export class ToolExecutor {
     this._exitSpecModeEditedContent = undefined;
     this._missionProposalComment = undefined;
     this._confirmationOutcomesByToolId.clear();
-    this._scriptConfirmationsByToolId.clear();
+    this._approvedConfirmationsByToolId.clear();
     this._confirmationAutonomyLevelsByToolId.clear();
     this.keypressCallbacks?.setExitSpecModeComment(undefined);
     this.keypressCallbacks?.setMissionProposalComment(undefined);
@@ -1275,6 +1372,7 @@ export class ToolExecutor {
     this._toolDecisions.clear();
     this._respondedByByToolId.clear();
     const batch = {
+      advertisedMcpTools,
       abortController: new AbortController(),
       committedToolIds: new Set<string>(),
       cancelledToolIds: new Set<string>(),
@@ -1300,44 +1398,32 @@ export class ToolExecutor {
   ): Promise<ToolBatchExecutionResult> {
     const policy = getExecutionPolicy();
     // A call whose arguments never parsed carries a placeholder input, so it
-    // is settled as a correctable error through the injected path below
-    // (no policy, permissions, hooks, or dispatch) while its siblings run.
-    const invalidArgumentsDecision: ToolExecutionDecision = {
-      kind: 'injected',
-      content: `${ERROR_PREFIX} ${INVALID_TOOL_ARGUMENTS_REJECTION}`,
-      isError: true,
-    };
+    // is settled through the injected path below while its siblings run.
     const decisions = toolUses.map((toolUse) => ({
       toolUse,
-      decision: toolUse.inputParseFailed
-        ? invalidArgumentsDecision
+      decision: toolUse.inputParseFailure
+        ? invalidArgumentsDecision(toolUse.inputParseFailure)
         : policy.decideToolExecution({
             toolUseId: toolUse.id,
             toolName: toolUse.name,
-            toolInput: toolUse.input,
           }),
     }));
-    // A policy that leaves every use on the live path with untouched input
-    // (production's live policy always does) takes the identical dispatch
-    // path as before policies existed, including its result ordering, which
-    // the request-order merge below does not reproduce for parallel live
-    // execution.
-    const allLiveUnchanged = decisions.every(
-      ({ toolUse, decision }) =>
-        decision.kind === 'live' && decision.toolInput === toolUse.input
-    );
-    if (allLiveUnchanged) {
+    // A batch that is live throughout (production's live policy always
+    // decides so) takes the identical dispatch path as before policies
+    // existed, including its result ordering, which the request-order merge
+    // below does not reproduce for parallel live execution.
+    if (decisions.every(({ decision }) => decision.kind === 'live')) {
       return this.executeToolBatchLive(toolUses, messageId, batch);
     }
-    // A policy-driven batch can mix injected uses with uses that execute for
-    // real (replay carves Task uses out of the injection plan at compile
-    // time). Split, resolve each side, and merge in request order so the
-    // tool_result blocks line up with the follow-up request.
+    // A batch can mix injected uses with uses that execute for real: a call
+    // whose arguments never parsed settles as an injected error beside its
+    // live siblings. Split, resolve each side, and merge in request order so
+    // the tool_result blocks line up with the follow-up request.
     const liveToolUses: ToolUseItem[] = [];
     const injectedResults = new Map<string, ToolExecutionResult>();
     for (const { toolUse, decision } of decisions) {
       if (decision.kind === 'live') {
-        liveToolUses.push({ ...toolUse, input: decision.toolInput });
+        liveToolUses.push(toolUse);
         continue;
       }
       // Publish the same Executing transition real dispatch does, so the
@@ -1359,13 +1445,13 @@ export class ToolExecutor {
       // still needs a concrete ToolResultContent.
       const content = parsed.content ?? '';
 
-      if (toolUse.inputParseFailed) {
+      if (toolUse.inputParseFailure) {
         // The corrective reason is for the model; the user only needs to
         // see that the call failed and why.
         this.setToolError(
           toolUse.id,
           getI18n().t('common:toolExecution.invalidArguments'),
-          INVALID_TOOL_ARGUMENTS_REJECTION
+          content
         );
         const sessionId = this.resolveSessionId();
         if (sessionId) {
@@ -1379,10 +1465,7 @@ export class ToolExecutor {
           });
         }
       } else if (parsed.isError) {
-        this.setToolError(
-          toolUse.id,
-          typeof content === 'string' ? content : JSON.stringify(content)
-        );
+        this.setToolError(toolUse.id, toolResultDisplayText(content), content);
       } else {
         // A recorded result carries no model text: its content is what the
         // model read.
@@ -1422,6 +1505,7 @@ export class ToolExecutor {
     // absent from the live subset. Share the controller + committed set so
     // cancellation and dispatch state remain one physical batch.
     const liveBatch: ToolBatchExecutionState = {
+      advertisedMcpTools: batch.advertisedMcpTools,
       abortController: batch.abortController,
       committedToolIds: batch.committedToolIds,
       cancelledToolIds: batch.cancelledToolIds,
@@ -1456,9 +1540,134 @@ export class ToolExecutor {
     let shouldStopAfterTools = false;
     let specHandoffPayload: ApprovedSpecNewSessionPayload | undefined;
 
+    /**
+     * The one writer of a batch tool's result: it publishes the result live
+     * (history and `tool_result` notification) and records it as what the
+     * model reads, from one value. Every way a call ends (its own run, a
+     * cancellation, a refusal, a sibling or the user aborting the batch)
+     * reaches here, and a call's first result is its result. `error` is the
+     * user's copy of a failure; `content` is what the model reads.
+     */
+    const settle = (
+      toolUseId: string,
+      {
+        content,
+        modelContent,
+        error,
+        modelOnly,
+      }: {
+        content: ToolResultContent;
+        modelContent?: string;
+        error?: string;
+        /** See `ToolResultSchema.modelOnly`; only a failure can be one. */
+        modelOnly?: boolean;
+      }
+    ): boolean => {
+      if (toolResultsMap.has(toolUseId)) {
+        logWarn('[Tool] Skipping duplicate tool result', { toolId: toolUseId });
+        return false;
+      }
+      if (error === undefined) {
+        this.updateToolResult(toolUseId, content, modelContent);
+      } else {
+        this.setToolError(toolUseId, error, content, modelOnly);
+      }
+      toolResultsMap.set(toolUseId, {
+        type: MessageContentBlockType.ToolResult,
+        toolUseId,
+        content,
+        isError: error !== undefined,
+        ...(modelContent === undefined ? {} : { modelContent }),
+        ...(modelOnly && { modelOnly }),
+      });
+      return true;
+    };
+
+    /**
+     * Settle a call whose whole failure is one message: the model reads
+     * `message` under the `Error:` envelope. `userMessage` is what the user
+     * reads when it differs, for example a localized copy of a hook's English
+     * reason.
+     */
+    const settleFromMessage = (
+      toolUse: ToolUseItem,
+      message: string,
+      userMessage = message
+    ): void => {
+      settle(toolUse.id, {
+        content: toolResultErrorMessage(message),
+        error: userMessage,
+      });
+    };
+
+    const recordPolicyRefusal = (
+      toolUse: RefusedToolUse,
+      error: unknown
+    ): void => {
+      if (batch.abortController.signal.aborted) return;
+      if (error instanceof Error && error.name === 'ToolAbortError')
+        throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      settleFromMessage(toolUse, reason);
+      // A refusal is a decision like a preflight denial: without a rejected-
+      // tool span the trace undercounts attempted tool calls.
+      const sessionId = this.resolveSessionId();
+      if (sessionId) {
+        recordRejectedTool({
+          sessionId,
+          toolUseId: toolUse.id,
+          toolName: toolUse.name,
+          tool: toolUse.tool,
+          input: toolUse.input,
+          decisionSource: ToolDecisionSource.Policy,
+        });
+      }
+      logInfo('[Tool] Tool call refused by policy', {
+        name: toolUse.name,
+        succeeded: false,
+        modelId: getSessionService().getModel(),
+      });
+    };
+
+    let hookTurnEnd: HookStopError | undefined;
+    /**
+     * A hook ended the turn. This only aborts the batch's signal: running
+     * calls are cut off, later segments never start, and the calls this
+     * leaves without a result read `cancellationMessage`. Unlike
+     * `cancelAllTools` it claims no call, answers no pending confirmation and
+     * kills no tracked process or background task. The end is reported beside
+     * the results. After the user's cancel the hook's end is that cancellation
+     * and reports nothing.
+     */
+    const endTurn = (error: HookStopError): void => {
+      logInfo('[Tool] Hook ended the turn, keeping the batch results', {
+        errorName: error.name,
+      });
+      wasCancelled = true;
+      if (!batch.abortController.signal.aborted) {
+        hookTurnEnd = error;
+        batch.abortController.abort();
+      }
+    };
+
+    /**
+     * What the model reads for a call the batch cut off: the hook's reason
+     * when a hook ended the turn, the turn's stop otherwise. The hook's text
+     * takes its cancel prefix here and not from a translation: tool displays
+     * match that prefix to show the call as cancelled instead of failed.
+     */
+    const cancellationMessage = (): string =>
+      hookTurnEnd === undefined
+        ? this.stoppedCallText()
+        : `${TOOL_CANCELLED_PREFIX} ${getI18n().t(
+            'common:toolExecution.cancelledByHookStop',
+            { reason: hookTurnEnd.message }
+          )}`;
+
     const filteredToolUses = toolUses;
     const approvedToolIds: string[] = [];
     const scriptToolsCalledDirectly = new Set<string>();
+    const llmOnlyReminders: string[] = [];
 
     const recordCancelledTools = (cancelledToolIds: string[]): void => {
       const nonAutoDeniedCancelledToolIds = cancelledToolIds.filter(
@@ -1477,7 +1686,7 @@ export class ToolExecutor {
             return false;
           }
           const toolId = llmToId[toolUse.name] || toolUse.name;
-          return FILE_MOD_TOOL_IDS.has(toolId);
+          return isSpecModeRestrictedTool(toolId);
         });
 
       wasCancelled =
@@ -1503,29 +1712,19 @@ export class ToolExecutor {
         }
 
         if (this._delegatedAutoDeniedToolIds.has(toolUse.id)) {
-          const blockedMessage = buildDelegatedDenialMessage({
-            autonomyLevel: getSessionService().getAutonomyLevel(),
+          settleFromMessage(
             toolUse,
-          });
-          this.setToolError(toolUse.id, blockedMessage);
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: `${ERROR_PREFIX} ${blockedMessage}`,
-            isError: true,
-          });
+            buildDelegatedDenialMessage({
+              autonomyLevel: getSessionService().getAutonomyLevel(),
+              toolUse,
+            })
+          );
           return;
         }
 
         const sandboxDenial = this._sandboxDenialMessages.get(toolUse.id);
         if (sandboxDenial) {
-          this.setToolError(toolUse.id, sandboxDenial);
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: sandboxDenial,
-            isError: true,
-          });
+          settleFromMessage(toolUse, sandboxDenial);
           return;
         }
 
@@ -1537,33 +1736,30 @@ export class ToolExecutor {
           this.getExecModeCancellationMessage(toolUse);
 
         const toolId = llmToId[toolUse.name] || toolUse.name;
+        // A decision that turned the call down, or a permission request that
+        // failed, answered it before the hook spoke: it keeps that answer.
+        const refused =
+          permissionFailureMessage !== undefined ||
+          (this._toolDecisions.has(toolUse.id) &&
+            !approvedToolIds.includes(toolUse.id));
 
-        if (isReadOnlyMode && FILE_MOD_TOOL_IDS.has(toolId)) {
-          const cancelMessage = SPEC_MODE_FULL_ERROR_WITH_PREFIX;
-          this.setToolError(toolUse.id, cancelMessage);
-
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: cancelMessage,
-            isError: true,
-          });
+        if (isReadOnlyMode && isSpecModeRestrictedTool(toolId)) {
+          settleFromMessage(toolUse, SPEC_MODE_FULL_ERROR);
+        } else if (hookTurnEnd !== undefined && !refused) {
+          settleFromMessage(toolUse, cancellationMessage());
+        } else if (this.stopCause === InterruptReason.Shutdown) {
+          // A shutdown answers no prompt: the cancel it gives a pending
+          // approval and the abort that ends a pending permission request are
+          // the stop, not a refusal, so what it cut off reads as interrupted.
+          settleFromMessage(toolUse, TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT);
         } else if (toolUse.name === 'ExitSpecMode') {
-          const cancelMessage = EXIT_SPEC_MODE_REJECTED;
-          this.setToolError(toolUse.id, cancelMessage);
-
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: cancelMessage,
-            isError: true,
-          });
+          settleFromMessage(toolUse, EXIT_SPEC_MODE_REJECTED);
 
           if (this.updateAction) {
             this.updateAction({
               type: 'ADD_MESSAGE',
               role: MessageRole.System,
-              content: cancelMessage,
+              content: EXIT_SPEC_MODE_REJECTED,
               options: {
                 messageType: MessageType.SystemNotification,
                 visibility: MessageVisibility.UserOnly,
@@ -1571,32 +1767,24 @@ export class ToolExecutor {
             });
           }
         } else if (getDroidRuntimeService().isNonInteractiveCLIMode()) {
-          const cancelMessage = permissionFailureMessage
-            ? `${ERROR_PREFIX} ${getI18n().t('common:toolExecution.cancelledWithReasonShort', { reason: permissionFailureMessage })}`
-            : execModeCancellationMessage ||
-              `${ERROR_PREFIX} ${getI18n().t('common:toolExecution.cancelledByUserShort')}`;
-          this.setToolError(toolUse.id, cancelMessage);
-
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: cancelMessage,
-            isError: true,
-          });
+          settleFromMessage(
+            toolUse,
+            permissionFailureMessage
+              ? getI18n().t('common:toolExecution.cancelledWithReasonShort', {
+                  reason: permissionFailureMessage,
+                })
+              : (execModeCancellationMessage ??
+                  getI18n().t('common:toolExecution.cancelledByUserShort'))
+          );
         } else {
-          const cancelMessage = permissionFailureMessage
-            ? getI18n().t('common:toolExecution.cancelledWithReason', {
-                reason: permissionFailureMessage,
-              })
-            : getI18n().t('common:toolExecution.cancelledByUser');
-          this.setToolError(toolUse.id, cancelMessage);
-
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: cancelMessage,
-            isError: true,
-          });
+          settleFromMessage(
+            toolUse,
+            permissionFailureMessage
+              ? getI18n().t('common:toolExecution.cancelledWithReason', {
+                  reason: permissionFailureMessage,
+                })
+              : getI18n().t('common:toolExecution.cancelledByUser')
+          );
         }
       });
     };
@@ -1608,6 +1796,8 @@ export class ToolExecutor {
       result: ToolResultContent | null;
       modelContent?: string;
       error: string | null;
+      /** The user's copy of `error`, when it is worded differently. */
+      userError?: string;
     } | null;
 
     const executeOne = async (
@@ -1636,32 +1826,21 @@ export class ToolExecutor {
         });
         wasCancelled = true;
 
-        this.setToolError(
-          toolUse.id,
-          getI18n().t('common:toolExecution.cancelledByUser')
-        );
-
         return {
           id: toolUse.id,
           name: toolUse.name,
           input: toolUse.input,
           result: null,
-          error: getI18n().t('common:toolExecution.cancelledByUser'),
+          error: cancellationMessage(),
         };
       }
 
       const scriptOnlyDirectCall = isScriptOnlyTool(toolUse.name);
       let succeeded = false;
       let errorMessage: string | undefined;
-      let toolResult: {
-        id: string;
-        name: string;
-        input: Record<string, unknown>;
-        result: ToolResultContent | null;
-        error: string | null;
-      };
+      let toolResult: NonNullable<ExecOneResult>;
       const toolStartTime = Date.now();
-      // Opened once the effective input is known; ended explicitly wherever the
+      // Opened once the call starts; ended explicitly wherever the
       // outcome is, and unconditionally in the `finally` so cancellations and
       // rethrown aborts still close it (with no status).
       let toolSpan: ToolExecutionSpanHandle | undefined;
@@ -1669,24 +1848,24 @@ export class ToolExecutor {
       try {
         this._runningTools.add(toolUse.id);
         let executionStarted = false;
-        const handleExecutionStarted = () => {
+        const handleExecutionStarted = (tool: FactoryTool) => {
           if (executionStarted || toolResultsMap.has(toolUse.id)) {
             return;
           }
           executionStarted = true;
+          this._startedExecutionCount += 1;
           // Recorded only once dispatch reaches the tool, so the reminder
           // never claims a denied, cancelled, or unavailable call ran.
           if (scriptOnlyDirectCall) {
             scriptToolsCalledDirectly.add(toolUse.name);
-            // The reminder points the model at its `tools.<path>`, so a deferred
-            // tool it reached without ToolSearch must be bound in its next
-            // Script, not only after the next turn rebuilds the loaded set.
-            const sessionId = this.resolveSessionId();
-            markDeferredToolsLoadedFromNames(
-              sessionId,
-              getDeferredToolsForSearch(sessionId),
-              [toolUse.name]
-            );
+          }
+          // A deferred tool reached without ToolSearch is loaded from here
+          // on when its load can be recorded, so the next request offers its
+          // schema and the next Script binds it.
+          if (tool.deferred) {
+            getSessionService().preloadDeferredTools(this.resolveSessionId(), [
+              exactSelector(tool),
+            ]);
           }
           this.updateToolStatus?.(toolUse.id, ToolCallStatus.Executing);
           this.publishToolExecutionPhase(
@@ -1724,39 +1903,6 @@ export class ToolExecutor {
           });
         };
 
-        // `toolUse.input` is the preflighted effective input, including any
-        // accepted hook rewrite. Conversation state is a streaming display
-        // mirror and is never read here: an optimistic partial parse must
-        // not outrank finalized, policy-checked arguments.
-        const traceSessionId = this.resolveSessionId();
-        if (traceSessionId) {
-          toolSpan = startToolExecution({
-            sessionId: traceSessionId,
-            toolUseId: toolUse.id,
-            toolName: toolUse.name,
-            input: toolUse.input,
-            ...this.toolDecisionFor(toolUse.id),
-            scriptOnlyDirectCall,
-          });
-        }
-
-        // Re-check after asynchronous preflight/approval, with the effective
-        // input. A mode change must also stop an already-approved queued edit.
-        if (!isToolAllowedInSpecMode(toolUse.name, toolUse.input)) {
-          this.setToolError(toolUse.id, SPEC_MODE_FULL_ERROR_WITH_PREFIX);
-          toolSpan?.end({
-            errorMessage: SPEC_MODE_FULL_ERROR_WITH_PREFIX,
-            errorType: ToolSpanErrorType.StaleApproval,
-          });
-          return {
-            id: toolUse.id,
-            name: toolUse.name,
-            input: toolUse.input,
-            result: SPEC_MODE_FULL_ERROR_WITH_PREFIX,
-            error: SPEC_MODE_FULL_ERROR_WITH_PREFIX,
-          };
-        }
-
         // Provide requestPermissionFn for sandbox prompts in TUI mode.
         // Always inject regardless of autonomy mode — sandbox violations
         // must always show an interactive prompt, even at Auto High.
@@ -1768,10 +1914,6 @@ export class ToolExecutor {
           ? this.context?.requestPermissionFn
           : (this.context?.requestPermissionFn ??
             this.createTuiRequestPermissionFn(messageId));
-
-        // Update SRT's domain prompt delegate so Execute tool's network
-        // requests can trigger interactive prompts through the proxy.
-        setSandboxDomainRequestFn(requestPermissionFn ?? null);
 
         const runTool = () =>
           executeTool(toolUse.name, toolUse.input, toolUse, {
@@ -1793,12 +1935,15 @@ export class ToolExecutor {
             },
             onRespondedBy: (respondedBy) => {
               this._respondedByByToolId.set(toolUse.id, respondedBy);
+              // Tool calls dispatched later in the turn may act on the answer.
+              addTurnContributors([respondedBy]);
             },
             onCancellationResultClaimed: () => {
               wasCancelled = true;
               batch.committedToolIds.add(toolUse.id);
               this._cancelledTools.delete(toolUse.id);
             },
+            endTurnOnHookStop: endTurn,
             sandboxScopedReadPaths: this._sandboxScopedReadGrants.get(
               toolUse.id
             ),
@@ -1806,9 +1951,12 @@ export class ToolExecutor {
               toolUse.name === 'ExitSpecMode'
                 ? this._exitSpecModeConfirmationOutcome
                 : this._confirmationOutcomesByToolId.get(toolUse.id),
+            // Set when the call's permission request was answered, which
+            // happens before it executes; the call's own answers come later.
+            confirmationRespondedBy: this._respondedByByToolId.get(toolUse.id),
             confirmationAutonomyLevel:
               this._confirmationAutonomyLevelsByToolId.get(toolUse.id),
-            scriptConfirmation: this._scriptConfirmationsByToolId.get(
+            approvedConfirmation: this._approvedConfirmationsByToolId.get(
               toolUse.id
             ),
             exitSpecModeComment:
@@ -1824,22 +1972,61 @@ export class ToolExecutor {
                 ? this._missionProposalComment
                 : undefined,
           });
+        const sessionId = this.resolveSessionId();
+        // Read before the call joins the file-edit queue and again right
+        // before dispatch, with the effective input: the session can stop or
+        // enter Spec Mode after approval, including while an approved edit
+        // waits in that queue. A refused call changes nothing, opens no
+        // execution span, and is recorded as a policy rejection.
+        const mayStart = () => {
+          if (batch.abortController.signal.aborted) {
+            throw new ToolAbortError();
+          }
+          return isToolAllowedInSpecMode(toolUse.name, toolUse.input);
+        };
+        const startTool = async () => {
+          if (!mayStart()) return undefined;
+          // `toolUse.input` is the preflighted effective input, including any
+          // accepted hook rewrite. Conversation state is a streaming display
+          // mirror and is never read here: an optimistic partial parse must
+          // not outrank finalized, policy-checked arguments.
+          if (sessionId) {
+            toolSpan = startToolExecution({
+              sessionId,
+              toolUseId: toolUse.id,
+              toolName: toolUse.name,
+              tool: toolUse.tool,
+              input: toolUse.input,
+              ...this.toolDecisionFor(toolUse.id),
+              scriptOnlyDirectCall,
+            });
+          }
+          // Update SRT's domain prompt delegate so Execute tool's network
+          // requests can trigger interactive prompts through the proxy.
+          setSandboxDomainRequestFn(requestPermissionFn ?? null);
+          return await runTool();
+        };
         // Script edits queue per session rather than per batch, so a direct
         // edit joins that queue or it can race a Script's edit of the same
         // file, including a Script that outlived a switch to direct tools.
-        // Only the edit itself queues: the queue waits for the edit even
-        // after the turn stops waiting for it, and the abort race below
-        // also covers the time spent in line.
-        const sessionId = this.resolveSessionId();
-        const toolRun = sessionId
-          ? serializeIfFileMutation(sessionId, toolUse.tool, () =>
-              batch.abortController.signal.aborted
-                ? Promise.reject(new ToolAbortError())
-                : runTool()
+        // A direct edit queues only to run, its prompt already answered, but
+        // may wait in line on a Script edit's start-time prompt. The queue
+        // waits for the edit even after the turn stops waiting for it, and
+        // the abort race below also covers the time spent in line.
+        const output = mayStart()
+          ? await this.raceToolWithBatchAbort(
+              batch,
+              toolUse.id,
+              sessionId
+                ? serializeIfFileMutation(sessionId, toolUse.tool, startTool)
+                : startTool()
             )
-          : runTool();
-        const { content: result, modelContent } =
-          await this.raceToolWithBatchAbort(batch, toolUse.id, toolRun);
+          : undefined;
+        if (output === undefined) {
+          recordPolicyRefusal(toolUse, SPEC_MODE_FULL_ERROR);
+          return null;
+        }
+        const { content: result, modelContent } = output;
 
         // Reset state after ExitSpecMode execution
         if (toolUse.name === 'ExitSpecMode') {
@@ -1875,34 +2062,21 @@ export class ToolExecutor {
           );
           wasCancelled = true;
 
-          this.setToolError(
-            toolUse.id,
-            getI18n().t('common:toolExecution.cancelledByUser')
-          );
-
           return {
             id: toolUse.id,
             name: toolUse.name,
             input: toolUse.input,
             result: null,
-            error: getI18n().t('common:toolExecution.cancelledByUser'),
+            error: cancellationMessage(),
           };
         }
 
-        if (toolUse.name === 'ProposeMission' && this.updateAction) {
+        if (toolUse.name === 'ProposeMission') {
           const parsedResult = parseProposeMissionResult(result);
           if (parsedResult?.accepted && parsedResult.missionDir) {
-            if (parsedResult.isEdited && parsedResult.llmGuidance) {
-              this.updateAction({
-                type: 'ADD_SYSTEM_NOTIFICATION',
-                content: parsedResult.llmGuidance,
-              });
-            } else {
-              this.updateAction({
-                type: 'ADD_SYSTEM_NOTIFICATION',
-                content: getMissionApprovalReminder(parsedResult.missionDir),
-              });
-            }
+            llmOnlyReminders.push(
+              getMissionApprovalReminder(parsedResult.missionDir)
+            );
           }
         }
 
@@ -1917,171 +2091,59 @@ export class ToolExecutor {
           );
           wasCancelled = true;
 
-          const cancelMessage = getI18n().t(
-            'common:toolExecution.cancelledByUser'
+          return {
+            id: toolUse.id,
+            name: toolUse.name,
+            input: toolUse.input,
+            result: null,
+            error: cancellationMessage(),
+          };
+        }
+
+        // Execute PostToolUse hooks
+        const hookResult = await runPostToolUseHooks({
+          toolName: toolUse.name,
+          toolInput: toolUse.input,
+          toolResponse: result,
+          tool: toolUse.tool,
+          context: {
+            ...this.context,
+            updateAction: this.updateAction,
+            toolCallId: toolUse.id,
+            abortSignal: batch.abortController.signal,
+          },
+        });
+
+        if (
+          !batch.committedToolIds.has(toolUse.id) &&
+          (this._cancelledTools.has(toolUse.id) ||
+            batch.abortController.signal.aborted)
+        ) {
+          logWarn(
+            '[Tool] Tool was cancelled during PostToolUse hooks, discarding result',
+            {
+              toolId: toolUse.id,
+              toolName: toolUse.name,
+            }
           );
-          this.setToolError(toolUse.id, cancelMessage);
+          wasCancelled = true;
 
           return {
             id: toolUse.id,
             name: toolUse.name,
             input: toolUse.input,
             result: null,
-            error: cancelMessage,
+            error: cancellationMessage(),
           };
         }
 
-        // Execute PostToolUse hooks
-        try {
-          const currentMode = getSessionService().getCurrentAutonomyMode();
-          const hookSessionId =
-            this.context?.sessionId ||
-            getSessionService().getCurrentSessionId() ||
-            'unknown';
-          const transcriptPath =
-            getSessionService().getSessionTranscriptPath() || '';
-          const hookResults = await executeHooksWithDisplay(
-            HookEventName.PostToolUse,
-            {
-              session_id: hookSessionId,
-              transcript_path: transcriptPath,
-              cwd: getAgentWorkingDirectory(),
-              permission_mode: getPermissionModeString(currentMode),
-              hook_event_name: HookEventName.PostToolUse,
-              tool_name: toolUse.name,
-              tool_input: toolUse.input,
-              tool_response: result,
-            },
-            toolUse.name,
-            {
-              ...this.context,
-              updateAction: this.updateAction,
-              sessionId: hookSessionId,
-              toolCallId: toolUse.id,
-              abortSignal: batch.abortController.signal,
-            }
-          );
-
-          if (
-            !batch.committedToolIds.has(toolUse.id) &&
-            (this._cancelledTools.has(toolUse.id) ||
-              batch.abortController.signal.aborted)
-          ) {
-            logWarn(
-              '[Tool] Tool was cancelled during PostToolUse hooks, discarding result',
-              {
-                toolId: toolUse.id,
-                toolName: toolUse.name,
-              }
-            );
-            wasCancelled = true;
-
-            const cancelMessage = getI18n().t(
-              'common:toolExecution.cancelledByUser'
-            );
-            this.setToolError(toolUse.id, cancelMessage);
-
-            return {
-              id: toolUse.id,
-              name: toolUse.name,
-              input: toolUse.input,
-              result: null,
-              error: cancelMessage,
-            };
-          }
-
-          // Process hook results in priority order
-
-          // 1. Check `continue` field first (highest priority)
-          const stopResult = hookResults.find((r) => r.continue === false);
-          if (stopResult) {
-            const reason =
-              stopResult.stopReason ||
-              getI18n().t('common:toolExecution.hookRequestedStop');
-            throw new HookStopError(reason);
-          }
-
-          // 2. Add additionalContext to conversation
-          const contextResult = hookResults.find(
-            (r) => r.hookSpecificOutput?.additionalContext
-          );
-          if (
-            contextResult?.hookSpecificOutput?.additionalContext &&
-            this.updateAction
-          ) {
-            this.updateAction({
-              type: 'ADD_MESSAGE',
-              role: MessageRole.System,
-              content: contextResult.hookSpecificOutput.additionalContext,
-              options: { visibility: MessageVisibility.LLMOnly },
-            });
-          }
-
-          // 3. Display systemMessage if provided
-          const systemMsgResult = hookResults.find((r) => r.systemMessage);
-          if (systemMsgResult && this.updateAction) {
-            this.updateAction({
-              type: 'ADD_MESSAGE',
-              role: MessageRole.System,
-              content: `${getI18n().t('common:hooks.warningPrefix')} ${systemMsgResult.systemMessage}`,
-              options: { visibility: MessageVisibility.UserOnly },
-            });
-          }
-
-          // 4. Exit code 3: Abort agent entirely (custom droid behavior)
-          const abortResult = hookResults.find((r) => r.exitCode === 3);
-          if (abortResult) {
-            const errorMsg =
-              abortResult.stderr ||
-              getI18n().t('common:toolExecution.agentAbortedByHook');
-            throw new AgentAbortError(errorMsg);
-          }
-
-          // 5. Exit code 2: Show stderr to Droid (Claude Code standard)
-          const blockingResult = hookResults.find((r) => r.exitCode === 2);
-          if (blockingResult) {
-            const message =
-              blockingResult.stderr ||
-              getI18n().t('common:toolExecution.hookReportedIssue');
-            if (this.updateAction) {
-              this.updateAction({
-                type: 'ADD_MESSAGE',
-                role: MessageRole.System,
-                content: `${getI18n().t('common:hooks.postToolUseFeedbackPrefix')} ${message}`,
-                options: { visibility: MessageVisibility.LLMOnly },
-              });
-            }
-          }
-
-          // 6. Exit code 1: Show stderr to user only (non-blocking)
-          const errorResult = hookResults.find((r) => r.exitCode === 1);
-          if (errorResult && errorResult.stderr) {
-            if (this.updateAction) {
-              this.updateAction({
-                type: 'ADD_MESSAGE',
-                role: MessageRole.System,
-                content: `${getI18n().t('common:hooks.postToolUseWarningPrefix')} ${errorResult.stderr}`,
-                options: { visibility: MessageVisibility.UserOnly },
-              });
-            }
-          }
-        } catch (hookError) {
-          const hookErrorName =
-            hookError instanceof Error ? hookError.name : '';
-          if (
-            hookErrorName === 'HookExecutionError' ||
-            hookErrorName === 'HookStopError' ||
-            hookErrorName === 'AgentAbortError' ||
-            hookErrorName === 'ToolExecutionControlError'
-          ) {
-            throw hookError;
-          }
-          logException(hookError, '[Tool] PostToolUse hook execution failed');
+        // A hook that ends the turn does not take back the result this tool
+        // produced.
+        if (hookResult.hookStop) {
+          endTurn(hookResult.hookStop);
         }
 
-        if (!toolResultsMap.has(toolUse.id)) {
-          this.updateToolResult(toolUse.id, result, modelContent);
-        }
+        llmOnlyReminders.push(...hookResult.llmReminders);
 
         toolSpan?.end({ result });
 
@@ -2098,17 +2160,7 @@ export class ToolExecutor {
 
         const errorName = toolError instanceof Error ? toolError.name : '';
 
-        // 1. AgentAbortError: Abort entire agent (most critical)
-        if (errorName === 'AgentAbortError') {
-          throw toolError;
-        }
-
-        // 2. HookStopError: Stop current execution flow
-        if (errorName === 'HookStopError') {
-          throw toolError;
-        }
-
-        // 2b. ToolAbortError: a tool aborted (e.g. user cancelled an AskUser
+        // 1. ToolAbortError: a tool aborted (e.g. user cancelled an AskUser
         // prompt). Treat it as a cancellation that ends the turn even when the
         // batch was not aborted, so the agent loop stops rather than feeding a
         // recoverable error result back to the model, and calls that have not
@@ -2117,27 +2169,17 @@ export class ToolExecutor {
           wasCancelled = true;
           batch.abortController.abort();
 
-          const cancelMessage = getI18n().t(
-            'common:toolExecution.cancelledByUser'
-          );
-          if (!toolResultsMap.has(toolUse.id)) {
-            this.setToolError(toolUse.id, cancelMessage);
-          }
-
           return {
             id: toolUse.id,
             name: toolUse.name,
             input: toolUse.input,
             result: null,
-            error: cancelMessage,
+            error: cancellationMessage(),
           };
         }
 
-        // 3. HookExecutionError / ToolExecutionControlError
-        if (
-          errorName === 'HookExecutionError' ||
-          errorName === 'ToolExecutionControlError'
-        ) {
+        // 2. ToolExecutionControlError
+        if (errorName === 'ToolExecutionControlError') {
           recordToolExecutionMetrics({
             toolName: toolUse.name,
             latencyMs: Date.now() - toolStartTime,
@@ -2148,9 +2190,6 @@ export class ToolExecutor {
 
           errorMessage =
             toolError instanceof Error ? toolError.message : String(toolError);
-          if (!toolResultsMap.has(toolUse.id)) {
-            this.setToolError(toolUse.id, errorMessage);
-          }
 
           if (this.updateAction) {
             this.updateAction({
@@ -2193,17 +2232,12 @@ export class ToolExecutor {
           );
           wasCancelled = true;
 
-          this.setToolError(
-            toolUse.id,
-            getI18n().t('common:toolExecution.cancelledByUser')
-          );
-
           return {
             id: toolUse.id,
             name: toolUse.name,
             input: toolUse.input,
             result: null,
-            error: getI18n().t('common:toolExecution.cancelledByUser'),
+            error: cancellationMessage(),
           };
         }
 
@@ -2242,14 +2276,6 @@ export class ToolExecutor {
           parsedErrorValue?.success === true
             ? (parsedErrorValue.data.content ?? null)
             : null;
-        if (!toolResultsMap.has(toolUse.id)) {
-          if (userErrorMessage === errorMessage) {
-            this.setToolError(toolUse.id, errorMessage);
-          } else {
-            this.setToolError(toolUse.id, userErrorMessage, errorMessage);
-          }
-        }
-
         const scriptFailure =
           toolError instanceof ToolFeedbackError
             ? toolError.scriptFailure
@@ -2262,12 +2288,18 @@ export class ToolExecutor {
           ...(scriptFailure ? { scriptFailure } : {}),
         });
 
+        // The model reads the call's own message (`errorMessage`), under the
+        // envelope when the call produced no content of its own; a
+        // ToolFeedbackError may word the user's copy differently.
         toolResult = {
           id: toolUse.id,
           name: toolUse.name,
           input: toolUse.input,
           result: errorValue,
           error: errorMessage ?? null,
+          ...(userErrorMessage === errorMessage
+            ? {}
+            : { userError: userErrorMessage }),
         };
       } finally {
         this._runningTools.delete(toolUse.id);
@@ -2288,26 +2320,20 @@ export class ToolExecutor {
     const storeExecResult = async (execResult: ExecOneResult) => {
       if (!execResult) return;
 
-      if (toolResultsMap.has(execResult.id)) {
-        logWarn('[Tool] Skipping duplicate tool result', {
-          toolId: execResult.id,
-        });
-        return;
-      }
-      const content =
-        execResult.result ??
-        (execResult.error ? `${TOOL_ERROR_PREFIX}${execResult.error}` : '');
-      toolResultsMap.set(execResult.id, {
-        type: MessageContentBlockType.ToolResult,
-        toolUseId: execResult.id,
-        content,
-        isError: !!execResult.error,
-        ...(execResult.modelContent === undefined
+      const settled = settle(execResult.id, {
+        content:
+          execResult.result ??
+          (execResult.error === null
+            ? ''
+            : toolResultErrorMessage(execResult.error)),
+        modelContent: execResult.modelContent,
+        ...(execResult.error === null
           ? {}
-          : { modelContent: execResult.modelContent }),
+          : { error: execResult.userError ?? execResult.error }),
       });
+      if (!settled) return;
       if (
-        !execResult.error &&
+        execResult.error === null &&
         TERMINAL_CHILD_OUTCOME_TOOL_NAMES.has(execResult.name)
       ) {
         shouldStopAfterTools = true;
@@ -2315,7 +2341,7 @@ export class ToolExecutor {
 
       // Add system message after ExitSpecMode tool completes
       if (execResult.name === 'ExitSpecMode') {
-        if (execResult.error) {
+        if (execResult.error !== null) {
           if (this.updateAction) {
             this.updateAction({
               type: 'ADD_MESSAGE',
@@ -2365,18 +2391,12 @@ export class ToolExecutor {
               );
               // A handed-off plan is implemented in the new session; telling
               // this session to proceed makes any later turn here build it too.
-              if (this.updateAction && !isNewSessionHandoff) {
-                if (!resultObj.isEdited) {
-                  this.updateAction({
-                    type: 'ADD_SYSTEM_NOTIFICATION',
-                    content: getSystemExitSpecModeMessage(),
-                  });
-                } else {
-                  this.updateAction({
-                    type: 'ADD_SYSTEM_NOTIFICATION',
-                    content: getSystemExitSpecModeEditMessage(),
-                  });
-                }
+              if (!isNewSessionHandoff) {
+                llmOnlyReminders.push(
+                  resultObj.isEdited
+                    ? getSystemExitSpecModeEditMessage()
+                    : getSystemExitSpecModeMessage()
+                );
               }
 
               if (resultObj.handoff?.isNewSession && resultObj.handoff.plan) {
@@ -2451,10 +2471,13 @@ export class ToolExecutor {
       await segments.reduce<Promise<void>>(async (prev, seg) => {
         await prev;
         if (seg.parallel.length > 0) {
-          const batchResults = await Promise.all(
-            seg.parallel.map(executeApprovedTool)
+          // Each call settles as it ends, so a sibling still running (or one
+          // that aborts the batch) cannot hold back or drop its result.
+          await Promise.all(
+            seg.parallel.map(async (toolUse) =>
+              storeExecResult(await executeApprovedTool(toolUse))
+            )
           );
-          await Promise.all(batchResults.map(storeExecResult));
         }
         if (seg.sequential) {
           const result = await executeApprovedTool(seg.sequential);
@@ -2468,10 +2491,17 @@ export class ToolExecutor {
       {
         reason,
         userReason = reason,
-        notifyUser = true,
+        modelOnly,
+        notifyUser = !modelOnly,
       }: PreToolUsePreflightDenial
     ): void => {
-      this.setToolError(toolUse.id, userReason, reason);
+      // `reason` is model-facing prose and `userReason` the user's, so the two
+      // surfaces differ by wording, not by envelope.
+      settle(toolUse.id, {
+        content: toolResultErrorMessage(reason),
+        error: userReason,
+        modelOnly,
+      });
       if (notifyUser && this.updateAction) {
         this.updateAction({
           type: 'ADD_MESSAGE',
@@ -2482,43 +2512,7 @@ export class ToolExecutor {
           options: { visibility: MessageVisibility.UserOnly },
         });
       }
-      toolResultsMap.set(toolUse.id, {
-        type: MessageContentBlockType.ToolResult,
-        toolUseId: toolUse.id,
-        content: `Error: ${reason}`,
-        isError: true,
-      });
       logInfo('[Tool] Tool execution denied by preflight hook', {
-        name: toolUse.name,
-        succeeded: false,
-        modelId: getSessionService().getModel(),
-      });
-    };
-
-    const recordAdmissionRefusal = (
-      toolUse: ToolUseItem,
-      reason: string
-    ): void => {
-      this.setToolError(toolUse.id, reason);
-      toolResultsMap.set(toolUse.id, {
-        type: MessageContentBlockType.ToolResult,
-        toolUseId: toolUse.id,
-        content: `${TOOL_ERROR_PREFIX}${reason}`,
-        isError: true,
-      });
-      // A refusal is a decision like a preflight denial: without a rejected-
-      // tool span the trace undercounts attempted tool calls.
-      const sessionId = this.resolveSessionId();
-      if (sessionId) {
-        recordRejectedTool({
-          sessionId,
-          toolUseId: toolUse.id,
-          toolName: toolUse.name,
-          input: toolUse.input,
-          decisionSource: ToolDecisionSource.Policy,
-        });
-      }
-      logInfo('[Tool] Tool call refused at admission', {
         name: toolUse.name,
         succeeded: false,
         modelId: getSessionService().getModel(),
@@ -2534,23 +2528,29 @@ export class ToolExecutor {
       segmentToolUses: ToolUseItem[]
     ): Promise<DispatchToolUse[]> => {
       const admissions = await Promise.all(
-        segmentToolUses.map(async (toolUse) => {
-          try {
-            return {
-              ...toolUse,
-              ...(await admitToolCall(toolUse.name, this.context)),
-            };
-          } catch (error) {
-            if (error instanceof Error && error.name === 'ToolAbortError') {
-              throw error;
+        segmentToolUses
+          .filter((toolUse) => !toolResultsMap.has(toolUse.id))
+          .map(async (toolUse) => {
+            try {
+              return {
+                ...toolUse,
+                ...(await admitToolUse(toolUse, {
+                  ...this.context,
+                  advertisedMcpTools: batch.advertisedMcpTools,
+                  abortSignal: batch.abortController.signal,
+                })),
+                ...(await this.scriptBindingsFor(
+                  toolUse.name,
+                  batch.advertisedMcpTools
+                )),
+              };
+            } catch (error) {
+              // Leave the result to the batch's cancellation accounting, not
+              // the policy-refusal path, regardless of the abort reason type.
+              recordPolicyRefusal(toolUse, error);
+              return undefined;
             }
-            recordAdmissionRefusal(
-              toolUse,
-              error instanceof Error ? error.message : String(error)
-            );
-            return undefined;
-          }
-        })
+          })
       );
       return admissions.filter((toolUse) => toolUse !== undefined);
     };
@@ -2587,8 +2587,31 @@ export class ToolExecutor {
               toolName: toolUse.name,
               toolInput: toolUse.input,
               tool: toolUse.tool,
+              surface: ToolExecutionSurface.Direct,
               context,
             });
+            const scriptRefusal =
+              preflight.kind !== 'deny' && toolUse.scriptBindings
+                ? await refuseScriptCallBeforePrompt(
+                    buildToolDependencies(
+                      context,
+                      context.confirmationAutonomyLevel
+                    ),
+                    preflight.effectiveInput,
+                    toolUse.scriptBindings
+                  )
+                : undefined;
+            if (scriptRefusal) {
+              return {
+                toolUse,
+                preflight: {
+                  kind: 'deny' as const,
+                  reason: scriptRefusal,
+                  modelOnly: true,
+                  source: ToolDecisionSource.Policy,
+                },
+              };
+            }
 
             // Only an accepted hook rewrite yields a new effective input; a
             // denial carries none, so the live card keeps the model's input.
@@ -2618,10 +2641,7 @@ export class ToolExecutor {
             if (errorName === 'ToolAbortError') {
               return { toolUse, cancelled: true as const };
             }
-            if (
-              errorName !== 'HookExecutionError' &&
-              errorName !== 'ToolExecutionControlError'
-            ) {
+            if (errorName !== 'ToolExecutionControlError') {
               throw error;
             }
 
@@ -2641,16 +2661,7 @@ export class ToolExecutor {
         const { toolUse } = preflightResult;
         if ('cancelled' in preflightResult) {
           wasCancelled = true;
-          const cancelMessage = getI18n().t(
-            'common:toolExecution.cancelledByUser'
-          );
-          this.setToolError(toolUse.id, cancelMessage);
-          toolResultsMap.set(toolUse.id, {
-            type: MessageContentBlockType.ToolResult,
-            toolUseId: toolUse.id,
-            content: `Error: ${cancelMessage}`,
-            isError: true,
-          });
+          settleFromMessage(toolUse, cancellationMessage());
           continue;
         }
 
@@ -2665,6 +2676,7 @@ export class ToolExecutor {
               sessionId,
               toolUseId: toolUse.id,
               toolName: toolUse.name,
+              tool: toolUse.tool,
               input: toolUse.input,
               decisionSource: preflight.source ?? ToolDecisionSource.Hook,
             });
@@ -2695,7 +2707,8 @@ export class ToolExecutor {
       // each segment using live state rather than filtering the whole batch.
       const allowedToolUses = await this.prepareToolUsesForConfirmation(
         admittedToolUses,
-        messageId
+        messageId,
+        batch.abortController.signal
       );
       const allowedToolIds = new Set(allowedToolUses.map((tool) => tool.id));
       if (
@@ -2714,29 +2727,46 @@ export class ToolExecutor {
           .map((tool) => tool.id)
       );
       const preflightedToolUses = await runPreflightForSegment(allowedToolUses);
-      const autoApprovedToolIds = preflightedToolUses
-        .filter(
-          (toolUse) => toolUse.preToolUsePreflight.kind === 'allow-bypass'
-        )
-        .map((toolUse) => toolUse.id);
-      this.recordToolDecisions(autoApprovedToolIds, {
-        decisionSource: ToolDecisionSource.Hook,
-      });
+      const autoApprovedToolUses = preflightedToolUses.filter(
+        (toolUse) => toolUse.preToolUsePreflight.kind === 'allow-bypass'
+      );
+      const autoApprovedToolIds = autoApprovedToolUses.map(
+        (toolUse) => toolUse.id
+      );
+      for (const toolUse of autoApprovedToolUses) {
+        this.recordToolDecisions([toolUse.id], {
+          decisionSource:
+            toolUse.preToolUsePreflight.source ?? ToolDecisionSource.Hook,
+        });
+      }
       const confirmationCandidates = preflightedToolUses
         .filter((toolUse) => toolUse.preToolUsePreflight.kind === 'proceed')
-        .map(({ id, name, input, tool, executor }) => ({
-          id,
-          name,
-          input,
-          tool,
-          executor,
-        }));
+        .map(
+          ({
+            id,
+            name,
+            input,
+            tool,
+            executor,
+            mcpInvocation,
+            scriptBindings,
+          }) => ({
+            id,
+            name,
+            input,
+            tool,
+            executor,
+            mcpInvocation,
+            scriptBindings,
+          })
+        );
       const confirmedToolIds =
         confirmationCandidates.length > 0
           ? await this.requestConfirmationForToolUses(
               confirmationCandidates,
               messageId,
-              batch
+              batch,
+              recordPolicyRefusal
             )
           : [];
       const segmentApprovedToolIds = [
@@ -2744,7 +2774,9 @@ export class ToolExecutor {
         ...confirmedToolIds,
       ];
       this.recordRejectedToolSpans(
-        confirmationCandidates,
+        confirmationCandidates.filter(
+          (toolUse) => !toolResultsMap.has(toolUse.id)
+        ),
         segmentApprovedToolIds,
         batch
       );
@@ -2763,7 +2795,7 @@ export class ToolExecutor {
     const filteredSegments = segmentToolUsesByConcurrency(filteredToolUses);
     let orderedSegments = runHumanInputFirst(filteredSegments);
     if (hasApprovalProposal) {
-      // Orders segments only; no call is admitted or decided here. Classifies
+      // Orders segments; confirmation failures are per-call refusals. Classifies
       // with the tools the batch starts with, since a segment admits its own
       // after earlier segments ran. A call that resolves to nothing now stays
       // behind the proposal: approving it can switch the model, and with it
@@ -2771,17 +2803,41 @@ export class ToolExecutor {
       // proposal's. A call preflight will deny for its shape never reaches a
       // prompt and keeps its place.
       const unresolvedToolUseIds = new Set<string>();
-      const confirmationBatch = await getToolConfirmationInfo(
-        filteredToolUses.flatMap((toolUse) => {
+      const repaired = withRepairedInputs(filteredToolUses, this.context);
+      const classified = await Promise.all(
+        repaired.map(async (toolUse) => {
           const tool = getDispatchableTool(toolUse.name, this.context);
           if (!tool) {
             unresolvedToolUseIds.add(toolUse.id);
             return [];
           }
-          return denyInvalidToolInput(toolUse.name, toolUse.input, tool)
-            ? []
-            : [{ ...toolUse, tool }];
+          if (denyInvalidToolInput(toolUse.name, toolUse.input, tool)) {
+            return [];
+          }
+          try {
+            return [
+              {
+                ...toolUse,
+                tool,
+                ...(await this.scriptBindingsFor(
+                  toolUse.name,
+                  batch.advertisedMcpTools
+                )),
+              },
+            ];
+          } catch (error) {
+            recordPolicyRefusal({ ...toolUse, tool }, error);
+            return [];
+          }
         })
+      );
+      const confirmationBatch = await getToolConfirmationInfo(
+        classified.flat(),
+        {
+          abortSignal: batch.abortController.signal,
+          sessionId: this.resolveSessionId(),
+        },
+        recordPolicyRefusal
       );
       const confirmationToolIds = new Set(
         confirmationBatch.toolUses.map((info) => info.toolUseId)
@@ -2794,14 +2850,24 @@ export class ToolExecutor {
       );
     }
 
-    for (const segment of orderedSegments) {
-      if (segment.parallel.length > 0) {
-        await executePreflightedSegment(segment.parallel);
-      }
+    try {
+      for (const segment of orderedSegments) {
+        if (segment.parallel.length > 0) {
+          await executePreflightedSegment(segment.parallel);
+        }
 
-      if (segment.sequential) {
-        await executePreflightedSegment([segment.sequential]);
+        if (segment.sequential) {
+          await executePreflightedSegment([segment.sequential]);
+        }
       }
+    } catch (error) {
+      // A PreToolUse hook ended the turn before its call ran. The calls left
+      // without a result settle below instead of the end escaping past the
+      // results the batch owes.
+      if (!(error instanceof HookStopError)) {
+        throw error;
+      }
+      endTurn(error);
     }
 
     const cancelledToolIds = Array.from(
@@ -2821,15 +2887,21 @@ export class ToolExecutor {
       const respondedBy = this._respondedByByToolId.get(toolUse.id);
       return [respondedBy ? { ...result, respondedBy } : result];
     });
+    if (scriptToolsCalledDirectly.size > 0) {
+      llmOnlyReminders.push(
+        wrapInSystemReminder(
+          getScriptToolsCalledDirectlyText([...scriptToolsCalledDirectly])
+        )
+      );
+    }
     return {
       results: toolResults,
       wasCancelled,
       permissionRejected: this._permissionRejectionEndedTurn,
       shouldStopAfterTools,
       specHandoffPayload,
-      ...(scriptToolsCalledDirectly.size === 0
-        ? {}
-        : { scriptToolsCalledDirectly: [...scriptToolsCalledDirectly] }),
+      ...(llmOnlyReminders.length === 0 ? {} : { llmOnlyReminders }),
+      ...(hookTurnEnd === undefined ? {} : { hookTurnEnd }),
     };
   }
 
@@ -2855,10 +2927,15 @@ export class ToolExecutor {
   async executeTools(
     toolUses: ToolUseItem[],
     messageId: string,
-    toolResultPublicationAborted?: AbortSignal
+    toolResultPublicationAborted: AbortSignal | undefined,
+    advertisedMcpTools: AdvertisedMcpTools,
+    replaysPendingCalls = false
   ): Promise<ToolBatchExecutionResult> {
     const batchToolIds = toolUses.map((toolUse) => toolUse.id);
-    const batch = this.resetBatchExecutionState(batchToolIds);
+    const batch = this.resetBatchExecutionState(
+      batchToolIds,
+      advertisedMcpTools
+    );
     for (const toolUse of toolUses) {
       this.publishToolExecutionPhase(
         toolUse,
@@ -2871,6 +2948,7 @@ export class ToolExecutor {
       this.context = {
         ...previousContext,
         toolResultPublicationAborted,
+        replaysPendingCall: replaysPendingCalls,
       };
       try {
         return await this.executeToolBatch(toolUses, messageId, batch);
@@ -2942,6 +3020,35 @@ export class ToolExecutor {
     });
   }
 
+  /**
+   * The result a call cut off by its turn's stop, if any, reports. Readers
+   * recognize an interrupted call by the verbatim persisted literal, so only
+   * a user's stop is localized.
+   */
+  private stoppedCallText(): string {
+    const cause = this.stopCause;
+    switch (cause) {
+      case InterruptReason.User:
+        return getI18n().t('common:toolExecution.cancelledByUser');
+      case InterruptReason.Shutdown:
+        return TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT;
+      default:
+        return assertNever(cause);
+    }
+  }
+
+  /** The cause of the turn's stop; a cancel with none recorded is the user's. */
+  private get stopCause(): InterruptReason {
+    return this.context?.interruptReason?.() ?? InterruptReason.User;
+  }
+
+  /**
+   * Cancel the active batch and return every tool id it owns. After the abort
+   * the batch settles each of them itself: committed tools through their own
+   * run, the rest (a tool still waiting for approval, running, or in its
+   * PostToolUse hook included) through its cancelled results, so no other
+   * writer should give them a result.
+   */
   async cancelAllTools(): Promise<ReadonlySet<string>> {
     const sessionId =
       this.context?.sessionId ||
@@ -2973,21 +3080,12 @@ export class ToolExecutor {
     // Abort the batch controller to signal all running tools
     batch?.abortController.abort();
 
-    // Mark all running tools with error status immediately (non-blocking)
     const runningToolIds = batch
       ? Array.from(this._runningTools).filter(
           (toolId) =>
             batch.toolIds.has(toolId) && !batch.committedToolIds.has(toolId)
         )
       : [];
-    runningToolIds.forEach((toolId) => {
-      this.setToolError(
-        toolId,
-        getI18n().t('common:toolExecution.cancelledByUser')
-      );
-      this.updateToolStatus?.(toolId, ToolCallStatus.Error);
-      this._runningTools.delete(toolId);
-    });
 
     // Kill processes and terminals in background (fire-and-forget)
     // This avoids blocking cancellation on slow process cleanup
@@ -3007,6 +3105,6 @@ export class ToolExecutor {
         cause: error,
       });
     }
-    return new Set(batch?.committedToolIds);
+    return new Set(batch?.toolIds);
   }
 }

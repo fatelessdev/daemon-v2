@@ -11,19 +11,19 @@ import {
 } from '@factory/droid-sdk-core/protocol/llm';
 
 import type {
-  GenerateImageInputImageConstraints,
+  GenerateImageReferenceConstraints,
   ImageModelConfig,
 } from './types';
 
 /**
  * Baseline `generate_image` reference-image constraints, applied to any image
  * model without an entry in
- * {@link GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS_BY_MODEL}. The media types are
+ * {@link GENERATE_IMAGE_REFERENCE_CONSTRAINTS_BY_MODEL}. The media types are
  * gated on what the CLI's re-encoding pipeline can decode (PNG and JPEG), not
  * only on what a provider accepts; the byte cap bounds what the CLI is willing
  * to read and re-encode, since uploads are compressed far below it either way.
  */
-export const DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS: GenerateImageInputImageConstraints =
+export const DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS: GenerateImageReferenceConstraints =
   {
     mediaTypes: ['image/png', 'image/jpeg'],
     maxImageBytes: 5 * 1024 * 1024,
@@ -35,34 +35,34 @@ export const DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS: GenerateImageInputI
  * PNG or JPEG, which the OpenAI Images edits API and Gemini both accept; a
  * model that diverges (formats or size) gets its own entry here.
  */
-export const GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS_BY_MODEL: Partial<
-  Record<ImageModelId, GenerateImageInputImageConstraints>
+export const GENERATE_IMAGE_REFERENCE_CONSTRAINTS_BY_MODEL: Partial<
+  Record<ImageModelId, GenerateImageReferenceConstraints>
 > = {
-  [ImageModelId.GptImage2]: DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS,
+  [ImageModelId.GptImage2]: DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
   [ImageModelId.GptImage25Sunburst]:
-    DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS,
-  [ImageModelId.GptImage25Flare]:
-    DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS,
-  [ImageModelId.Gemini3ProImage]:
-    DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS,
+    DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
+  [ImageModelId.GptImage25Flare]: DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
+  [ImageModelId.GptImage26Sunburst]:
+    DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
+  [ImageModelId.GptImage26Flare]: DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
+  [ImageModelId.Gemini3ProImage]: DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
 };
 
 /**
  * Image models in tool preference order: the `generate_image` tool drives the
  * first entry and falls back to later entries when a provider refuses the
- * prompt or fails. Flare sits between Sunburst and Gemini so an OpenAI-side
- * failure of the base model (outage, rate limit, model not enabled on the
- * account) is retried on the small variant before the prompt crosses to
- * Google. The two 2.5 variants share content filters, so a refusal cascades
- * straight through Flare to Gemini.
+ * prompt or fails. Flare sits right after Sunburst, so an OpenAI-side failure
+ * (outage, rate limit, model not enabled on the account) is retried on another
+ * OpenAI model before the prompt crosses to Google. Calls that use a 2.6-only
+ * control (complexity, SVG, GIF) narrow this chain to the models that support it.
  *
  * Only these models are selectable in the pickers and the org allowlist.
- * Registry models outside the chain (GPT Image 2) are retired the same way a
- * chat model dropped from `CLI_MODEL_ORDER` is.
+ * Registry models outside the chain (GPT Image 2 and 2.5) remain supported for
+ * older clients, but new clients no longer offer or fall back to them.
  */
 export const IMAGE_GENERATION_MODEL_PREFERENCE: readonly ImageModelId[] = [
-  ImageModelId.GptImage25Sunburst,
-  ImageModelId.GptImage25Flare,
+  ImageModelId.GptImage26Sunburst,
+  ImageModelId.GptImage26Flare,
   ImageModelId.Gemini3ProImage,
 ];
 
@@ -82,7 +82,8 @@ const OPENAI_IMAGE_REGIONS: readonly InferenceRegion[] = [
 
 // Text input $5/M (2.0 at the $2.5/M baseline). Image output is $30/M = 6x
 // input. Reference images sent by `generate_image` bill as image input
-// tokens, which this multiplier charges at the text-input rate.
+// tokens, which this multiplier charges at the text-input rate. OpenAI lists
+// the same rates for every GPT Image 2.5 and 2.6 variant.
 const OPENAI_IMAGE_COST: ImageModelConfig['cost'] = {
   tokenMultiplier: 2.0,
   outputTokenMultiplier: 6,
@@ -100,7 +101,7 @@ const IMAGE_MODEL_BILLING: Pick<
 };
 
 export const IMAGE_MODEL_REGISTRY: Record<ImageModelId, ImageModelConfig> = {
-  // Superseded by GPT Image 2.5 and kept so historical usage still attributes
+  // Superseded by GPT Image 2.5 and 2.6 and kept so historical usage still attributes
   // cost and BYOK strings still resolve.
   [ImageModelId.GptImage2]: {
     ...IMAGE_MODEL_BILLING,
@@ -112,8 +113,8 @@ export const IMAGE_MODEL_REGISTRY: Record<ImageModelId, ImageModelConfig> = {
     regions: OPENAI_IMAGE_REGIONS,
     cost: OPENAI_IMAGE_COST,
     // The bare pattern is the catch-all for "gpt image" names that carry no
-    // version; the 2.5 entries below match more specifically.
-    matchPatterns: [/gpt[^a-z0-9]*image(?![^a-z0-9]*2[^a-z0-9]*5)/i],
+    // version; the 2.5 and 2.6 entries below match more specifically.
+    matchPatterns: [/gpt[^a-z0-9]*image(?![^a-z0-9]*2[^a-z0-9]*[56])/i],
   },
   [ImageModelId.GptImage25Sunburst]: {
     ...IMAGE_MODEL_BILLING,
@@ -141,6 +142,32 @@ export const IMAGE_MODEL_REGISTRY: Record<ImageModelId, ImageModelConfig> = {
     regions: OPENAI_IMAGE_REGIONS,
     cost: OPENAI_IMAGE_COST,
     matchPatterns: [/gpt[^a-z0-9]*image[^a-z0-9]*2[^a-z0-9]*5[^a-z0-9]*flare/i],
+  },
+  [ImageModelId.GptImage26Sunburst]: {
+    ...IMAGE_MODEL_BILLING,
+    id: ImageModelId.GptImage26Sunburst,
+    name: 'GPT Image 2.6 Sunburst',
+    shortName: 'GPT Image 2.6',
+    provider: ImageModelProvider.OpenAI,
+    apiProviders: [ApiProvider.OPENAI],
+    regions: OPENAI_IMAGE_REGIONS,
+    cost: OPENAI_IMAGE_COST,
+    matchPatterns: [
+      /gpt[^a-z0-9]*image[^a-z0-9]*2[^a-z0-9]*6(?![^a-z0-9]*flare)/i,
+    ],
+    controls: ['complexity', 'animation', 'svg'],
+  },
+  [ImageModelId.GptImage26Flare]: {
+    ...IMAGE_MODEL_BILLING,
+    id: ImageModelId.GptImage26Flare,
+    name: 'GPT Image 2.6 Flare',
+    shortName: 'GPT Image 2.6 Flare',
+    provider: ImageModelProvider.OpenAI,
+    apiProviders: [ApiProvider.OPENAI],
+    regions: OPENAI_IMAGE_REGIONS,
+    cost: OPENAI_IMAGE_COST,
+    matchPatterns: [/gpt[^a-z0-9]*image[^a-z0-9]*2[^a-z0-9]*6[^a-z0-9]*flare/i],
+    controls: ['complexity', 'animation', 'svg'],
   },
   [ImageModelId.Gemini3ProImage]: {
     ...IMAGE_MODEL_BILLING,

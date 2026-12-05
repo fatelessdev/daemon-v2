@@ -6,6 +6,7 @@ import { WebSocketCloseCode } from '@factory/common/shared';
 import {
   DAEMON_SERVE_BIND_INITIAL_DELAY_MS,
   DAEMON_SERVE_BIND_MAX_RETRIES,
+  isLoopbackHost,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   ChannelFailure,
@@ -15,13 +16,18 @@ import {
   logException,
   logInfo,
   logWarn,
+  logWarnOnce,
   Metric,
   Metrics,
 } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
+import { timingSafeStringEqual } from '@factory/utils/security';
 import { DEFAULT_E2B_KILL_TIMEOUT_MS } from '@factory/utils/workspaces';
 
+import { ServerChannel } from '../transport-protocol/ServerChannel';
+import { debugLog } from '../utils/debug-log';
+import { MonotonicClock } from '../utils/monotonic-clock';
 import {
   DAEMON_PROXY_TOKEN_COOKIE_NAME,
   DAEMON_PROXY_TOKEN_QUERY_PARAM,
@@ -29,11 +35,9 @@ import {
 import { getDaemonProxyToken } from './auth/proxy-token';
 import { ChannelServerTransport } from './channel-server-transport';
 import { WebSocketType } from './enums';
+import { isActivityNeutralClientMessage } from './envelope-helpers';
 import { UnauthedDaemonConnection } from './unauthed-daemon-connection';
 import { UnauthedWebSocketConnection } from './unauthed-web-socket-connection';
-import { ServerChannel } from '../transport-protocol/ServerChannel';
-import { debugLog } from '../utils/debug-log';
-import { MonotonicClock } from '../utils/monotonic-clock';
 
 import type {
   AuthGateConnection,
@@ -117,13 +121,14 @@ function buildPortProxyAuthCookie(
   return reqUrl.protocol === 'https:' ? `${base}; Secure` : base;
 }
 
-function authorizeProxyRequest(
-  req: Request,
-  url: URL
-): { authorized: boolean; shouldSetCookie: boolean } {
+type ProxyAuthorization =
+  | { authorized: false }
+  | { authorized: true; cookieToken: string | null };
+
+function authorizeProxyRequest(req: Request, url: URL): ProxyAuthorization {
   const expected = getDaemonProxyToken();
   if (!expected) {
-    return { authorized: false, shouldSetCookie: false };
+    return { authorized: false };
   }
 
   const cookieHeader = req.headers.get('cookie') ?? '';
@@ -134,27 +139,40 @@ function authorizeProxyRequest(
       .filter(Boolean)
       .map((part) => {
         const idx = part.indexOf('=');
-        return idx === -1
-          ? [part, '']
-          : [part.slice(0, idx), decodeURIComponent(part.slice(idx + 1))];
+        if (idx === -1) return [part, ''];
+        try {
+          return [part.slice(0, idx), decodeURIComponent(part.slice(idx + 1))];
+        } catch (err) {
+          // Cookies are not port-scoped, so one undecodable cookie from any
+          // localhost app rides along on every proxied request; warning per
+          // request would repeat it for every asset load.
+          logWarnOnce(
+            'daemon-port-proxy-undecodable-cookie',
+            '[Daemon] Port proxy ignored an undecodable cookie',
+            { cause: err }
+          );
+          return [part.slice(0, idx), ''];
+        }
       })
   );
 
-  if (cookies[DAEMON_PROXY_TOKEN_COOKIE_NAME] === expected) {
-    return { authorized: true, shouldSetCookie: false };
+  if (
+    timingSafeStringEqual(cookies[DAEMON_PROXY_TOKEN_COOKIE_NAME], expected)
+  ) {
+    return { authorized: true, cookieToken: null };
   }
 
   const queryToken = url.searchParams.get(DAEMON_PROXY_TOKEN_QUERY_PARAM);
-  if (queryToken === expected) {
-    return { authorized: true, shouldSetCookie: true };
+  if (timingSafeStringEqual(queryToken, expected)) {
+    return { authorized: true, cookieToken: expected };
   }
 
   const headerToken = req.headers.get('x-factoryd-proxy-token');
-  if (headerToken === expected) {
-    return { authorized: true, shouldSetCookie: false };
+  if (timingSafeStringEqual(headerToken, expected)) {
+    return { authorized: true, cookieToken: null };
   }
 
-  return { authorized: false, shouldSetCookie: false };
+  return { authorized: false };
 }
 
 function rewritePortProxyLocation(location: string, port: number): string {
@@ -310,7 +328,7 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
       if (req.method === 'GET' && url.pathname === '/health') {
         // Body is intentionally specific (rather than a bare "ok") so the
         // desktop's pre-kill HTTP probe in
-        // `apps/desktop/src/main/daemon/manager.ts::probeFactoryDaemonOnPort`
+        // `apps/desktop/src/main/daemon/diagnostics/portHolder.ts::probeFactoryDaemonOnPort`
         // can positively identify a Factory daemon on a fixed preselected
         // port without depending on `Win32_Process` introspection (which
         // EDR / Windows 24H2 hardening can silently filter). The desktop
@@ -337,24 +355,29 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
           return new Response('Unauthorized', { status: 401 });
         }
 
-        const queryToken = url.searchParams.get(DAEMON_PROXY_TOKEN_QUERY_PARAM);
         const isWebSocketUpgrade =
           req.headers.get('upgrade')?.toLowerCase() === 'websocket';
+        // Redirect whenever a query token is present so the credential leaves
+        // the address bar; only a token that authorized this request becomes
+        // a cookie.
         if (
-          queryToken &&
+          url.searchParams.get(DAEMON_PROXY_TOKEN_QUERY_PARAM) &&
           !isWebSocketUpgrade &&
           (req.method === 'GET' || req.method === 'HEAD')
         ) {
           const cleanAuthUrl = new URL(req.url);
           cleanAuthUrl.searchParams.delete(DAEMON_PROXY_TOKEN_QUERY_PARAM);
-          return new Response(null, {
-            status: 302,
-            headers: {
-              Location: `${cleanAuthUrl.pathname}${cleanAuthUrl.search}`,
-              'Referrer-Policy': 'no-referrer',
-              'Set-Cookie': buildPortProxyAuthCookie(queryToken, port, url),
-            },
+          const headers = new Headers({
+            Location: `${cleanAuthUrl.pathname}${cleanAuthUrl.search}`,
+            'Referrer-Policy': 'no-referrer',
           });
+          if (auth.cookieToken !== null) {
+            headers.set(
+              'Set-Cookie',
+              buildPortProxyAuthCookie(auth.cookieToken, port, url)
+            );
+          }
+          return new Response(null, { status: 302, headers });
         }
 
         const forwardPath = match[2] ?? '/';
@@ -431,8 +454,8 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
         ws: ServerWebSocket<WebSocketData>,
         message: string | Buffer
       ) => {
-        this.activityClock.update();
         if (ws.data.type === WebSocketType.PORT_PROXY) {
+          this.activityClock.update();
           this.handlePortProxyWsMessage(ws, message);
         } else if (isJsonRpcWs(ws)) {
           void jsonRpcWebSocketHandler.message(ws, message);
@@ -665,7 +688,8 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
           },
         });
         const gate = new UnauthedDaemonConnection(
-          new ChannelServerTransport(channel)
+          new ChannelServerTransport(channel, isLoopbackHost(ws.remoteAddress)),
+          { isExternalClientConnection: true }
         );
         connection = { gate, channel };
       } else {
@@ -702,7 +726,10 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
     message: string | Buffer
   ): Promise<void> {
     const connection = this.unauthenticatedConnections.get(ws);
-    if (!connection || !this.activeJsonRpcWebSockets.has(ws)) return;
+    if (!connection || !this.activeJsonRpcWebSockets.has(ws)) {
+      this.activityClock.update();
+      return;
+    }
     const { gate, channel } = connection;
     let data: string;
     if (channel) {
@@ -711,11 +738,17 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
           ? { type: TransportFrameType.Text, data: message }
           : { type: TransportFrameType.Binary, data: message }
       );
-      if (bytes === undefined || !channel.isOpen()) return;
+      if (bytes === undefined || !channel.isOpen()) {
+        this.activityClock.update();
+        return;
+      }
       data = Buffer.from(bytes).toString('utf8');
     } else {
       data = typeof message === 'string' ? message : message.toString();
     }
+    // Activity is judged on the decoded message: an encrypted frame does not
+    // show whether it is a presence report.
+    if (!isActivityNeutralClientMessage(data)) this.activityClock.update();
     if (!gate.isOpen()) return;
     await this.connectionHandler.handleMessage(gate, data);
   }
@@ -809,7 +842,10 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
     this.activeJsonRpcWebSockets.clear();
 
     if (this.server) {
-      await this.server.stop();
+      // Closes the connections still open rather than waiting for their
+      // clients: a port-proxy client that keeps talking would otherwise hold
+      // the daemon's exit open. The JSON-RPC close frames above still arrive.
+      await this.server.stop(true);
       this.server = null;
       if (this.config.debug) {
         debugLog('WebSocket server closed');

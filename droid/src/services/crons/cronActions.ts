@@ -1,3 +1,5 @@
+import { SESSION_GOAL_ID_PREFIX } from '@factory/droid-sdk-core/protocol/daemon';
+
 import { intervalToCron } from '@/services/crons/loopSchedule';
 import type {
   CreateSessionCronParams,
@@ -5,6 +7,7 @@ import type {
 } from '@/services/crons/types';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 
+import type { DaemonSessionController } from '@factory/daemon-sdk';
 import type { CronRecord } from '@factory/droid-sdk-core/protocol/daemon';
 
 export async function createSessionCron(
@@ -88,8 +91,22 @@ export async function resumeCron(
 
 export async function deleteCronAction(
   cronId: string,
-  sessionId?: string
+  sessionId: string
 ): Promise<void> {
   const c = await getTuiDaemonAdapter().getCronControllerForSession(sessionId);
   await c.deleteCron({ cronId, sessionId });
+}
+
+/**
+ * Cancels the timer or the goal a session has under an id, and says whether
+ * it had one. Only a goal's id has the prefix, so the id alone says which.
+ */
+export async function cancelLoop(
+  c: DaemonSessionController,
+  sessionId: string,
+  loopId: string
+): Promise<boolean> {
+  return loopId.startsWith(SESSION_GOAL_ID_PREFIX)
+    ? (await c.cancelSessionGoal({ sessionId, goalId: loopId })).cancelled
+    : (await c.deleteCron({ cronId: loopId, sessionId })).deleted;
 }

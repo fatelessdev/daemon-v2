@@ -1,6 +1,6 @@
 ---
 name: word-document
-description: Produce polished Word documents (reports, letters, proposals, printable docs, any .docx deliverable). Use whenever the user asks for a Word document or a .docx file.
+description: Create or change Word documents (.docx), such as reports, letters, proposals or printable docs. Use when the user asks for a Word document, or to change or fill in an existing .docx.
 ---
 
 # Authoring Word documents
@@ -12,6 +12,20 @@ user with only the internal JSON source.
 The spec is pure data (no scripts, no remote resources), which keeps generation
 safe. Factory validates it and shows it inline as a Word preview while you
 iterate.
+
+## Changing an existing file
+
+When the user asks to change or fill in an existing `.docx`, skip the spec
+and conversion steps below and work on the user's file.
+
+{{EDIT_EXISTING_FILE}}
+
+For a document:
+
+- Edit it with python-docx, which keeps the formatting and styles of the
+  parts it does not change.
+- After saving, reopen it and check that the text you changed is there and
+  the rest of the document is unchanged.
 
 ## How to produce the document
 
@@ -38,8 +52,9 @@ iterate.
 
 ## What to tell the user
 
-Talk about it as a **Word document** and link the finished `outputs/*.docx`
-path. Never mention JSON, the conversion script, or the spec format.
+Talk about it as a **Word document**. For a new document, link the finished
+`outputs/*.docx` path; for a changed one, link the path you saved it to. Never
+mention JSON, the conversion script, or the spec format.
 
 ## Document schema
 

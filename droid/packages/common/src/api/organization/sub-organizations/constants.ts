@@ -20,3 +20,6 @@ export const SUB_ORGANIZATION_FULL_NAME_DELIMITER = '/';
 export const SUB_ORGANIZATION_MAX_COUNT = 8;
 
 export const SUB_ORGANIZATION_BINDING_CLAIM_VALUE_MAX_BYTES = 512;
+
+export const SUB_ORGANIZATION_PARENT_NOT_ROOT_MESSAGE =
+  'Sub-organizations can only be created directly under the root organization.';

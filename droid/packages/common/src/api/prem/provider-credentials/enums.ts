@@ -11,7 +11,6 @@ export enum ProviderCredentialName {
   FireworksApiKey = 'fireworks_api_key',
   BasetenApiKey = 'baseten_api_key',
   TogetherApiKey = 'together_api_key',
-  TypesafeApiKey = 'typesafe_api_key',
   VertexAICredentials = 'vertex_ai_credentials',
   VertexZdrCredentials = 'vertex_zdr_credentials',
   BedrockZdrWorkspaceId = 'bedrock_zdr_workspace_id',
@@ -44,4 +43,12 @@ export enum ProviderConfigurationPhase {
   Applying = 'Applying',
   Active = 'Active',
   ApplyFailed = 'ApplyFailed',
+}
+
+/** How the operator applies a validated proposal. */
+export enum ProviderConfigurationActivation {
+  /** Running pods pick up the change; no restart or downtime. */
+  Live = 'Live',
+  /** Prem is briefly stopped while Helm changes its pod configuration. */
+  Maintenance = 'Maintenance',
 }

@@ -6,15 +6,15 @@
 import z from 'zod';
 
 import {
-  DaemonDesktopMethod,
-  DaemonDesktopState,
-  DaemonDesktopUnavailableReason,
-} from './enums';
-import {
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseFailureSchema,
   JsonRpcBaseResponseSuccessSchema,
 } from '../../shared';
+import {
+  DaemonDesktopMethod,
+  DaemonDesktopState,
+  DaemonDesktopUnavailableReason,
+} from './enums';
 
 const DaemonDesktopEndpointSchema = z.object({
   /** Raw RFB port of the VNC server on the computer's loopback. */

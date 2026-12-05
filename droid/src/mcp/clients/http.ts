@@ -9,12 +9,11 @@ import type {
   InitializeHttpClientArgs,
   OnAuthFlowCompleted,
 } from '@/mcp/clients/http/types';
+import type { McpClient } from '@/mcp/clients/McpClient';
 import { connectWithProtocolEra } from '@/mcp/clients/protocolEraConnect';
 import { McpConnectBudget } from '@/mcp/clients/shared';
 import { MCP_SERVER_CONNECT_TIMEOUT_MS } from '@/mcp/constants';
 import { McpProbeTransport } from '@/mcp/enums';
-
-import type { Client } from '@modelcontextprotocol/client';
 
 export async function initializeHttpClient({
   serverArgs,
@@ -22,12 +21,13 @@ export async function initializeHttpClient({
   clientInfo,
   oauthDriver,
   onAuthFlowCompleted,
+  onSessionRenewalSettled,
   transportKind,
   protocolEra,
   eraNegotiation,
   deadline,
 }: InitializeHttpClientArgs): Promise<{
-  client: Client;
+  client: McpClient;
   transport: HttpClientTransport;
 }> {
   const connectionUrl = new URL(serverArgs.url);
@@ -61,7 +61,7 @@ export async function initializeHttpClient({
     serverArgs.connectTimeoutMs ?? MCP_SERVER_CONNECT_TIMEOUT_MS;
   const budget = new McpConnectBudget(serverArgs.name, timeoutMs, deadline);
   const connecting = connectWithProtocolEra<{
-    client: Client;
+    client: McpClient;
     transport: HttpClientTransport;
   }>({
     serverName: serverArgs.name,
@@ -91,13 +91,14 @@ export async function initializeHttpClient({
             clientInfo,
             oauthDriver,
             onAuthFlowCompleted: holdAuthOutcome,
+            onSessionRenewalSettled,
             connectionUrl,
             plan,
             budget,
           }),
   });
 
-  let connection: { client: Client; transport: HttpClientTransport };
+  let connection: { client: McpClient; transport: HttpClientTransport };
   try {
     connection = await connecting;
   } catch (error) {

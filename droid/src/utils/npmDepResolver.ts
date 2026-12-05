@@ -19,6 +19,7 @@ import {
 import { logInfo, logWarn } from '@factory/logging';
 
 import { NpmDepKind } from '@/utils/enums';
+import type { IgnoredNpmDepOverride } from '@/utils/types';
 
 interface DepSpec {
   overrideEnvVar: EnvironmentVariableName;
@@ -340,6 +341,32 @@ export function resolveNpmDep(kind: NpmDepKind): string | undefined {
   if (fromDir) return fromDir;
 
   // 3. Caller falls through to embedded extraction.
+  return undefined;
+}
+
+/**
+ * {@link resolveNpmDep}, plus the configured override it ignored when it
+ * falls through to embedded extraction: the per-dep variable first, then
+ * FACTORY_NPM_MODULES_DIR.
+ */
+export function inspectNpmDep(
+  kind: NpmDepKind
+):
+  | { readonly path: string }
+  | { readonly ignored: IgnoredNpmDepOverride }
+  | undefined {
+  const resolved = resolveNpmDep(kind);
+  if (resolved) return { path: resolved };
+
+  for (const variable of [
+    DEP_SPECS[kind].overrideEnvVar,
+    EnvironmentVariable.FACTORY_NPM_MODULES_DIR,
+  ]) {
+    const value = resolveEnv({ name: variable })?.trim();
+    if (value) {
+      return { ignored: { variable, value, exists: fs.existsSync(value) } };
+    }
+  }
   return undefined;
 }
 

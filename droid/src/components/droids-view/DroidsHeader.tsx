@@ -9,6 +9,7 @@ import { MachineGlyph } from '@/components/droids-view/DroidsList';
 import type { DroidsListSharedLocation } from '@/components/droids-view/types';
 import {
   getDroidsBranchPrefix,
+  getMachineDaemonVersionLabel,
   layoutDroidsHeader,
 } from '@/components/droids-view/utils';
 import { getI18n } from '@/i18n';
@@ -69,6 +70,9 @@ export function DroidsHeader({
       .filter(Boolean)
       .join(DROIDS_LIST_SUMMARY_SEPARATOR),
     machine: shared.machine?.name,
+    machineVersion: getMachineDaemonVersionLabel(
+      shared.machine?.entry?.daemonVersion
+    ),
     grouping: showGrouping
       ? `${groupingLabels.status}${DROIDS_LIST_SUMMARY_SEPARATOR}${groupingLabels.machine}`
       : '',
@@ -136,6 +140,9 @@ export function DroidsHeader({
                 startFailed={shared.machine.startFailed}
               />{' '}
               <Text color={COLORS.text.muted}>{shared.machine.name}</Text>
+              {header.version ? (
+                <Text color={COLORS.text.muted}> {header.version}</Text>
+              ) : null}
             </Text>
           ) : null}
           <Text color={COLORS.text.muted}>

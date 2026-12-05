@@ -8,25 +8,28 @@ import { CredentialAvailability } from '@factory/utils/api';
 import { getErrorCode } from '@factory/utils/errors';
 import { sleep } from '@factory/utils/time';
 
-import { normalizeActiveOrganizationId } from './active-organization';
+import { FileLockTimeoutError } from '../../../file-lock/src';
 import { getCredentialsStorage } from '../credentials/CredentialsStorage';
 import { hasPersistedCredentialsSync } from '../credentials/presence';
+import { TokenSourceType } from '../storage/common/enums';
+import { normalizeActiveOrganizationId } from './active-organization';
 import { AIRGAPPED_TOKEN } from './common/constants';
 import { isTokenExpired } from './common/utils';
 import { getRuntimePremCredentials } from './prem/client';
 import { getCustomerPremOrigin } from './prem/config';
 import { TokenRefreshError } from './workos/errors';
 import { refreshWorkOSToken } from './workos/refresh';
-import { TokenSourceType } from '../storage/common/enums';
 
-import type { RuntimeAuthConfig } from './common/types';
-import type { PremAuthSnapshot } from './prem/schemas';
+import type { CredentialsStorage } from '../credentials/CredentialsStorage';
 import type { KeyringFailureReason } from '../storage/common/enums';
 import type {
   CredentialResolution,
   StoredCredentials,
   TokenWithSource,
 } from '../storage/common/types';
+import type { RuntimeAuthConfig } from './common/types';
+import type { PremAuthSnapshot } from './prem/schemas';
+import type { PremCredentialReadOptions } from './prem/types';
 
 const ABSENT: CredentialResolution = {
   availability: CredentialAvailability.Absent,
@@ -47,15 +50,16 @@ function isPresent<
   return resolution.availability === CredentialAvailability.Present;
 }
 
+/** Every present credential, so each names its selection the same way. */
 function present(
   token: TokenWithSource,
-  activeOrganizationId: string | null,
+  activeOrganizationId: string | null | undefined,
   prem: PremAuthSnapshot | null = null
 ): CredentialResolution {
   return {
     availability: CredentialAvailability.Present,
     token,
-    activeOrganizationId,
+    activeOrganizationId: normalizeActiveOrganizationId(activeOrganizationId),
     prem,
   };
 }
@@ -63,7 +67,7 @@ function present(
 function storedWorkOS(credentials: StoredCredentials): CredentialResolution {
   return present(
     { type: TokenSourceType.WorkOS, token: credentials.access_token },
-    normalizeActiveOrganizationId(credentials.active_organization_id)
+    credentials.active_organization_id
   );
 }
 
@@ -230,9 +234,14 @@ function missingStoredLogin(): CredentialResolution {
  * rejecting with the external provider's TokenRefreshError so the strict
  * readers can tell a supervisor that could not answer from one that answered
  * "signed out".
+ *
+ * `readOnly` also keeps the customer owner from refreshing or locking its
+ * store, and reports the external provider unavailable, because its
+ * supervisor may refresh to answer.
  */
 async function readCredential(
-  config: RuntimeAuthConfig
+  config: RuntimeAuthConfig,
+  { readOnly = false }: PremCredentialReadOptions = {}
 ): Promise<CredentialResolution> {
   if (config.airgapEnabled) {
     return AIRGAPPED_CREDENTIAL;
@@ -248,11 +257,11 @@ async function readCredential(
   // The customer owner answers for itself; its sign-out is never
   // reinterpreted through Factory storage.
   if (getCustomerPremOrigin(config)) {
-    const credentials = await getRuntimePremCredentials(config);
+    const credentials = await getRuntimePremCredentials(config, { readOnly });
     return credentials
       ? present(
           { type: TokenSourceType.Prem, token: credentials.accessToken },
-          credentials.activeOrganizationId ?? null,
+          credentials.activeOrganizationId,
           credentials
         )
       : ABSENT;
@@ -260,6 +269,7 @@ async function readCredential(
 
   // 2. An external provider replaces storage when auth files are unreadable.
   if (externalWorkOSTokenProvider) {
+    if (readOnly) return UNAVAILABLE;
     const brokered = await externalWorkOSTokenProvider();
     return brokered
       ? present(
@@ -274,9 +284,21 @@ async function readCredential(
   const storage = getCredentialsStorage({
     disableKeyring: config.disableKeyring,
   });
+  // A read that may change state also retries saving a redemption the
+  // credential file refused, so other processes find it there.
+  if (!readOnly) void storage.flushPendingCommit();
   const credentials = await storage.load();
 
   if (credentials) {
+    // A peek cannot refresh, so it reports the rejection a refresh in this
+    // process already received instead of an expired login as present.
+    if (
+      readOnly &&
+      credentials.refresh_token === deadRefreshToken &&
+      isTokenExpired(credentials.access_token)
+    ) {
+      return ABSENT;
+    }
     return storedWorkOS(credentials);
   }
 
@@ -301,6 +323,36 @@ function readsStoredWorkOSLogin(config: RuntimeAuthConfig): boolean {
 }
 
 /**
+ * Whether {@link readCredential} reaches the selected customer deployment's
+ * record: nothing configured answers ahead of it.
+ */
+export function readsCustomerDeploymentRecord(
+  config: RuntimeAuthConfig
+): boolean {
+  return (
+    !config.airgapEnabled &&
+    !config.apiKey?.trim() &&
+    getCustomerPremOrigin(config) !== undefined
+  );
+}
+
+/**
+ * The credential {@link getTokenWithSource} reads, naming what its null folds
+ * together: a sign-out is absent, while a stored login that cannot be read
+ * or an external provider that could not answer is unavailable.
+ */
+export function resolveUnrefreshedCredential(
+  config: RuntimeAuthConfig
+): Promise<CredentialResolution> {
+  return readCredential(config).catch((error: unknown) => {
+    if (error instanceof TokenRefreshError) {
+      return error.permanent ? ABSENT : UNAVAILABLE;
+    }
+    throw error;
+  });
+}
+
+/**
  * Get the current authentication token with its source. Factory credentials are
  * read without refresh; customer credentials come from a fresh coherent snapshot.
  *
@@ -322,7 +374,24 @@ function readsStoredWorkOSLogin(config: RuntimeAuthConfig): boolean {
 export function getTokenWithSource(
   config: RuntimeAuthConfig
 ): Promise<TokenWithSource | null> {
-  return readCredential(config).then(tokenOf, nullOnTransientRefreshFailure);
+  return resolveUnrefreshedCredential(config).then(tokenOf);
+}
+
+/**
+ * The credential as it stands, read without refreshing, locking, or asking a
+ * supervisor, so a status reader never changes what it reports. An expired
+ * Factory login is still present; a credential that cannot be read this way
+ * is unavailable.
+ */
+export function peekCredential(
+  config: RuntimeAuthConfig
+): Promise<CredentialResolution> {
+  return readCredential(config, { readOnly: true }).catch((error: unknown) => {
+    logWarn('Credential could not be read without refreshing it', {
+      cause: error,
+    });
+    return UNAVAILABLE;
+  });
 }
 
 /**
@@ -372,54 +441,117 @@ async function redeemRefreshToken(
   }
 }
 
+/** How a redemption's commit ended. */
+type RedemptionCommit =
+  | { status: 'applied'; credentials: StoredCredentials }
+  | { status: 'rejected' | 'unavailable' | 'failed'; cause?: unknown };
+
 /**
- * One queued refresh. The login found in the store is redeemed and committed
- * while it still owns the store; whatever the outcome, the store is read
- * again, and a login that replaced the redeemed one in the meantime is
- * continued under instead: returned if fresh, refreshed if expired, absent
- * if dead, and classified by {@link missingStoredLogin} if gone.
- *
- * `force` redeems the login found first even if its token is fresh;
- * otherwise a fresh token is returned as is, which is what a refresh queued
- * behind an organization switch finds.
+ * Commit a redemption of `redeemedLogin`, the login as loaded, while it
+ * still owns the store; `build` makes the stored value from the current
+ * one. WorkOS has already rotated that login's refresh token, so a
+ * redemption the store did not take is held for this process's reads (see
+ * {@link CredentialsStorage.keepUnsavedCommit}) until it can be saved,
+ * never dropped for the spent token to be redeemed again.
  */
-async function refreshStoredWorkOSTokenOnce(
+async function commitRedemption(
+  storage: CredentialsStorage,
+  redeemedLogin: StoredCredentials,
+  build: (current: StoredCredentials) => StoredCredentials,
+  refreshContext?: ReturnType<CredentialsStorage['getRefreshContext']>
+): Promise<RedemptionCommit> {
+  let committed = build(redeemedLogin);
+  let commit: RedemptionCommit;
+  try {
+    const status = await storage.updateCredentials(
+      (current) => {
+        if (current.refresh_token !== redeemedLogin.refresh_token) {
+          return undefined;
+        }
+        committed = build(current);
+        return committed;
+      },
+      refreshContext === undefined
+        ? undefined
+        : { refreshContextOverride: refreshContext ?? undefined }
+    );
+    commit =
+      status === 'applied' ? { status, credentials: committed } : { status };
+  } catch (error) {
+    logWarn('Saving the redeemed WorkOS login failed', { cause: error });
+    commit = { status: 'failed', cause: error };
+  }
+  if (commit.status !== 'applied') {
+    storage.keepUnsavedCommit(redeemedLogin.refresh_token, committed);
+  }
+  return commit;
+}
+
+/**
+ * Run a redemption under the store's cross-process refresh lock. Another
+ * process keeping the lock past its wait is a transient failure: the login
+ * is still there, and that process is most likely refreshing it. So is a
+ * lock the filesystem refused before the redemption began (a scanner or an
+ * ACL on the lock directory): nothing was redeemed.
+ */
+async function withRefreshLock<T>(
+  storage: CredentialsStorage,
+  redeem: () => Promise<T>
+): Promise<T> {
+  let redeeming = false;
+  try {
+    return await storage.withRefreshLock(() => {
+      redeeming = true;
+      return redeem();
+    });
+  } catch (error) {
+    if (error instanceof FileLockTimeoutError) {
+      throw new TokenRefreshError(
+        'Another process kept the WorkOS login refresh',
+        false,
+        { cause: error }
+      );
+    }
+    const errnoCode = getErrorCode(error);
+    if (!redeeming && errnoCode !== undefined) {
+      throw new TokenRefreshError(
+        'The WorkOS login refresh lock could not be taken',
+        false,
+        { cause: error, errnoCode }
+      );
+    }
+    throw error;
+  }
+}
+
+async function refreshStoredWorkOSTokenLocked(
+  storage: CredentialsStorage,
   config: RuntimeAuthConfig,
   force: boolean
 ): Promise<CredentialResolution> {
-  const storage = getCredentialsStorage({
-    disableKeyring: config.disableKeyring,
-  });
-  // The login redeemed last, with what the redemption came to, once the
-  // store did not take its result.
-  let previous: {
-    refreshToken: string;
-    outcome: StoredCredentials | TokenRefreshError;
-  } | null = null;
+  // The login WorkOS last failed to redeem, with that failure.
+  let failure: { refreshToken: string; error: TokenRefreshError } | null = null;
 
   for (let redemptions = 0; ; redemptions++) {
-    const credentials = await storage.load();
-    if (!credentials) {
+    // A redemption the store did not take is held by the storage, so this
+    // reads it rather than the spent login it replaced.
+    const stored = await storage.load();
+    if (!stored) {
       return missingStoredLogin();
     }
 
     // Short-circuit if this refresh token already failed permanently
-    if (deadRefreshToken && credentials.refresh_token === deadRefreshToken) {
+    if (deadRefreshToken && stored.refresh_token === deadRefreshToken) {
       return ABSENT;
     }
 
-    if (previous && credentials.refresh_token === previous.refreshToken) {
-      // Nothing replaced the login: the store declined the write (its
-      // backend selection changed under the refresh) or WorkOS stopped
-      // answering. Either way this call holds the only answer there is.
-      if (previous.outcome instanceof TokenRefreshError) throw previous.outcome;
-      return storedWorkOS({
-        ...previous.outcome,
-        active_organization_id: credentials.active_organization_id,
-      });
+    // Nothing replaced the login WorkOS failed to redeem, so that failure
+    // is the answer.
+    if (failure && stored.refresh_token === failure.refreshToken) {
+      throw failure.error;
     }
-    if ((previous || !force) && !isTokenExpired(credentials.access_token)) {
-      return storedWorkOS(credentials);
+    if ((redemptions > 0 || !force) && !isTokenExpired(stored.access_token)) {
+      return storedWorkOS(stored);
     }
     if (redemptions === REFRESH_REDEMPTION_LIMIT) {
       logWarn('WorkOS token refresh gave up: the stored login kept changing');
@@ -432,15 +564,12 @@ async function refreshStoredWorkOSTokenOnce(
     const refreshContext = storage.getRefreshContext();
 
     logInfo('Refreshing WorkOS access token');
-    const redeemed = await redeemRefreshToken(
-      credentials.refresh_token,
-      config
-    );
+    const redeemed = await redeemRefreshToken(stored.refresh_token, config);
     if (redeemed instanceof TokenRefreshError) {
       // Only the token WorkOS itself rejected is dead; the login that may
       // have replaced it in the meantime is judged on its own next round.
-      if (redeemed.permanent) deadRefreshToken = credentials.refresh_token;
-      previous = { refreshToken: credentials.refresh_token, outcome: redeemed };
+      if (redeemed.permanent) deadRefreshToken = stored.refresh_token;
+      failure = { refreshToken: stored.refresh_token, error: redeemed };
       continue;
     }
 
@@ -450,29 +579,51 @@ async function refreshStoredWorkOSTokenOnce(
     // org and its whoami answer are taken from the store at commit time: an
     // org switch during the refresh keeps the login and must survive it,
     // and the whoami resolved for that org stays valid, so dropping it
-    // would make the next process wait on whoami again.
-    let committed: StoredCredentials | undefined;
-    const commit = await storage.updateCredentials(
-      (current) => {
-        if (current.refresh_token !== credentials.refresh_token) {
-          return undefined;
-        }
-        committed = {
-          ...redeemed,
-          active_organization_id: current.active_organization_id,
-          whoami: current.whoami,
-        };
-        return committed;
-      },
-      { refreshContextOverride: refreshContext ?? undefined }
+    // would make the next process wait on whoami again. A redemption the
+    // store did not take is held, and the next round answers with it.
+    const commit = await commitRedemption(
+      storage,
+      stored,
+      (current) => ({
+        ...redeemed,
+        active_organization_id: current.active_organization_id,
+        whoami: current.whoami,
+      }),
+      refreshContext
     );
-    if (commit === 'applied' && committed) {
+    if (commit.status === 'applied') {
       deadRefreshToken = null;
-      return storedWorkOS(committed);
+      return storedWorkOS(commit.credentials);
     }
-    logInfo('WorkOS token refresh was not committed', { reason: commit });
-    previous = { refreshToken: credentials.refresh_token, outcome: redeemed };
+    logInfo('WorkOS token refresh was not committed', {
+      reason: commit.status,
+    });
   }
+}
+
+/**
+ * One queued refresh, run under the cross-process refresh lock so the store
+ * is read only once no other process can be redeeming its token. The login
+ * found in the store is redeemed and committed while it still owns the
+ * store; whatever the outcome, the store is read again, and a login that
+ * replaced the redeemed one in the meantime is continued under instead:
+ * returned if fresh, refreshed if expired, absent if dead, and classified by
+ * {@link missingStoredLogin} if gone.
+ *
+ * `force` redeems the login found first even if its token is fresh;
+ * otherwise a fresh token is returned as is, which is what a refresh queued
+ * behind an organization switch, or behind another process's refresh, finds.
+ */
+function refreshStoredWorkOSTokenOnce(
+  config: RuntimeAuthConfig,
+  force: boolean
+): Promise<CredentialResolution> {
+  const storage = getCredentialsStorage({
+    disableKeyring: config.disableKeyring,
+  });
+  return withRefreshLock(storage, () =>
+    refreshStoredWorkOSTokenLocked(storage, config, force)
+  );
 }
 
 /**
@@ -508,45 +659,59 @@ function refreshStoredWorkOSToken(
   );
 }
 
-async function switchStoredWorkOSOrganizationOnce(
+async function switchStoredWorkOSOrganizationLocked(
+  storage: CredentialsStorage,
   organizationId: string,
   config?: RuntimeAuthConfig
 ): Promise<StoredCredentials> {
-  const storage = getCredentialsStorage({
-    disableKeyring: config?.disableKeyring,
-  });
-  const credentials = await storage.load();
-  if (!credentials?.refresh_token) {
+  const stored = await storage.load();
+  if (!stored?.refresh_token) {
     throw new MetaError('No refresh token available for organization switch');
   }
 
   const switched = await refreshWorkOSToken(
-    credentials.refresh_token,
+    stored.refresh_token,
     organizationId,
     config
   );
 
   // Commit only while the login that asked for the switch still owns the
   // store; a sign-in, sign-out, or refresh that landed during the round trip
-  // is the newer session and must not be overwritten or resurrected.
-  const commit = await storage.updateCredentials((current) =>
-    current.refresh_token === credentials.refresh_token
-      ? {
-          ...switched,
-          // `organizationId` is a WorkOS org ID for token scoping, while
-          // `active_organization_id` stores the Firestore org ID used by
-          // X-Factory-Org-Id. Clear it until whoami resolves the Firestore org.
-          active_organization_id: null,
-        }
-      : undefined
-  );
-  if (commit !== 'applied') {
+  // is the newer session and must not be overwritten or resurrected. A
+  // switch the store did not take is held whole, its organization cleared
+  // as on any switch, so the new organization's token is never read under
+  // the old one's selection or routing.
+  const commit = await commitRedemption(storage, stored, () => ({
+    ...switched,
+    // `organizationId` is a WorkOS org ID for token scoping, while
+    // `active_organization_id` stores the Firestore org ID used by
+    // X-Factory-Org-Id. Clear it until whoami resolves the Firestore org.
+    active_organization_id: null,
+  }));
+  if (commit.status === 'failed') {
+    throw new MetaError('The organization switch could not be saved', {
+      cause: commit.cause,
+    });
+  }
+  if (commit.status !== 'applied') {
     throw new MetaError(
       'Organization switch superseded by a newer stored session',
-      { reason: commit }
+      { reason: commit.status }
     );
   }
   return switched;
+}
+
+function switchStoredWorkOSOrganizationOnce(
+  organizationId: string,
+  config?: RuntimeAuthConfig
+): Promise<StoredCredentials> {
+  const storage = getCredentialsStorage({
+    disableKeyring: config?.disableKeyring,
+  });
+  return withRefreshLock(storage, () =>
+    switchStoredWorkOSOrganizationLocked(storage, organizationId, config)
+  );
 }
 
 /**

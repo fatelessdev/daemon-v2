@@ -89,6 +89,7 @@ export class EndFeatureRunExecutor implements ClientToolExecutor<
       toolName: 'EndFeatureRun',
       toolInput: featureId ? { featureId } : {},
       requestPermissionFn: dependencies.requestPermissionFn,
+      abortSignal: dependencies.abortSignal,
     });
   }
 

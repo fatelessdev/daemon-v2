@@ -5,19 +5,20 @@ import {
 } from '@factory/droid-sdk-core/protocol/llm';
 import { logWarn } from '@factory/logging';
 
-import { buildChatCompletionsReasoningRequestConfig } from './buildChatCompletionsReasoningRequestConfig';
-import {
-  clampMaxTokensAboveThinkingBudget,
-  mapToOpenAIEffort,
-} from './reasoning';
 import { assertNever } from '../../errors';
 import {
   coerceProviderReasoningEffort,
+  getCustomEndpointThinkingBudget,
   getProviderThinkingOptInParam,
   resolveProviderReasoningEffortValue,
   shouldOmitDisabledReasoningParams,
   supportsProviderReasoningHistory,
 } from '../provider-registry';
+import { buildChatCompletionsReasoningRequestConfig } from './buildChatCompletionsReasoningRequestConfig';
+import {
+  clampMaxTokensAboveThinkingBudget,
+  mapToOpenAIEffort,
+} from './reasoning';
 
 import type {
   ChatCompletionRequestConfig,
@@ -102,6 +103,39 @@ export function chatCompletionsProviderParams({
   }
 }
 
+/**
+ * Whether `extraArgs` set the reasoning level through a `reasoning` object
+ * without their own `reasoning_effort`. OpenRouter-compatible servers reject
+ * a top-level `reasoning_effort` that differs from `reasoning.effort`, or any
+ * beside `reasoning.max_tokens`, so the generated one yields to the override.
+ */
+function extraArgsSetReasoningObjectLevel(
+  extraArgs: Record<string, unknown> | undefined
+): boolean {
+  const reasoning: unknown = extraArgs?.reasoning;
+  return (
+    !!extraArgs &&
+    !Object.hasOwn(extraArgs, 'reasoning_effort') &&
+    typeof reasoning === 'object' &&
+    reasoning !== null &&
+    (Reflect.get(reasoning, 'effort') != null ||
+      Reflect.get(reasoning, 'max_tokens') != null)
+  );
+}
+
+/**
+ * The request fields a usage report reads a Chat Completions effort from: the
+ * `reasoning` object once `extraArgs` set its level, since the generated
+ * `reasoning_effort` yields to it, otherwise `reasoning_effort`.
+ */
+export function getChatCompletionsEffortFields(
+  extraArgs: Record<string, unknown> | undefined
+): ['reasoning'] | ['reasoning_effort'] {
+  return extraArgsSetReasoningObjectLevel(extraArgs)
+    ? ['reasoning']
+    : ['reasoning_effort'];
+}
+
 export function resolveChatCompletionsReasoningRequestConfig({
   apiProvider,
   customModel,
@@ -111,10 +145,17 @@ export function resolveChatCompletionsReasoningRequestConfig({
   model,
 }: {
   apiProvider?: ApiProvider | null;
-  customModel?: Pick<
-    CustomModel,
-    'enableThinking' | 'thinkingMaxTokens' | 'reasoningEffort' | 'model'
-  > | null;
+  customModel?:
+    | (Pick<
+        CustomModel,
+        | 'enableThinking'
+        | 'thinkingMaxTokens'
+        | 'reasoningEffort'
+        | 'model'
+        | 'extraArgs'
+      > &
+        Partial<Pick<CustomModel, 'baseUrl'>>)
+    | null;
   customModelSupportedEfforts?: readonly ReasoningEffort[];
   config?: Pick<LLMModelConfig, 'apiProviderConfig' | 'reasoningEffort'>;
   reasoningEffort: ReasoningEffort;
@@ -147,6 +188,7 @@ export function resolveChatCompletionsReasoningRequestConfig({
       thinkingTokens: customModel?.thinkingMaxTokens,
       buildRequestParams,
       emitGenericReasoningEffort: !!customModel || !config,
+      thinkingBudget: getCustomEndpointThinkingBudget(customModel?.baseUrl),
     });
 
   if (shouldLogUnsupportedEffort) {
@@ -158,22 +200,39 @@ export function resolveChatCompletionsReasoningRequestConfig({
     });
   }
 
+  if (
+    extraArgsSetReasoningObjectLevel(customModel?.extraArgs) &&
+    'reasoning_effort' in requestConfig
+  ) {
+    const { reasoning_effort: _omitted, ...rest } = requestConfig;
+    return rest;
+  }
+
   return requestConfig;
 }
 
 /**
- * Bound the final Chat Completions cap aliases and passthrough thinking after
- * all request options have been merged.
+ * Finish a Chat Completions request after all request options have been
+ * merged: drop the `stream_options` or `temperature` that `extraArgs` set to
+ * null for strict BYOK proxies (e.g. `"extraArgs": { "stream_options": null }`),
+ * then bound the final cap aliases and passthrough thinking.
+ * `completionTokensOnly` endpoints (Azure OpenAI) reject `max_tokens`, even as
+ * null, so the cap moves to `max_completion_tokens`.
  */
 export function configureChatCompletionsOutputBudget({
   params,
   ceiling: maxOutputTokens = Number.POSITIVE_INFINITY,
   configuredMaxOutput,
+  completionTokensOnly = false,
 }: {
   params: Record<string, unknown>;
   ceiling: number | undefined;
   configuredMaxOutput: number | undefined;
+  completionTokensOnly?: boolean;
 }): void {
+  for (const key of ['stream_options', 'temperature']) {
+    if (params[key] == null) delete params[key];
+  }
   if (
     params.max_tokens == null &&
     typeof params.max_completion_tokens !== 'number' &&
@@ -217,6 +276,15 @@ export function configureChatCompletionsOutputBudget({
     });
     params[maxTokensKey] = maxTokens;
     params.thinking = { ...thinking, budget_tokens: budgetTokens };
+  }
+  if (completionTokensOnly) {
+    if (
+      params.max_completion_tokens === undefined &&
+      typeof params.max_tokens === 'number'
+    ) {
+      params.max_completion_tokens = params.max_tokens;
+    }
+    delete params.max_tokens;
   }
 }
 
@@ -299,6 +367,8 @@ export function kimiReasoningReplayConfig({
 } = {}): ChatCompletionRequestConfig {
   return {
     ...reasoningContentReplayConfig(),
+    restrictedToolSchemas: true,
+    replaysReasoningDetails: true,
     ...(toolMessageIncludesName ? { toolMessageIncludesName } : {}),
   };
 }
@@ -365,8 +435,13 @@ export function inklingReasoningBodyParams(): ChatCompletionRequestParamsBuilder
   });
 }
 
+/**
+ * GLM replay. Families that only share its `reasoning_content` format use
+ * `reasoningContentReplayConfig` instead, since their templates have no
+ * `clear_thinking` switch.
+ */
 export function glmReasoningReplayConfig(): ChatCompletionRequestConfig {
-  return reasoningContentReplayConfig();
+  return { ...reasoningContentReplayConfig(), templateClearsThinking: true };
 }
 
 export function glmReasoningBodyParams({

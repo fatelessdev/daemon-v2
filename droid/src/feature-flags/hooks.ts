@@ -1,37 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
 import { FactoryFeatureFlag } from '@factory/common/feature-flags';
-import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
+import {
+  fetchFeatureFlags,
+  getFeatureFlagsGeneration,
+  getFlag,
+  subscribeFeatureFlagChanges,
+} from '@factory/runtime/feature-flags';
 
-/**
- * Hook to get the value of a feature flag.
- *
- * Delegates to `@factory/runtime/feature-flags` for all flag resolution.
- * The hook only adds React-specific glue: re-rendering when the remote
- * fetch completes and cancellation on unmount / dependency change.
- *
- * @param flag The feature flag to check
- * @returns The current value of the feature flag
- */
+import { useMountEffect } from '@/hooks/useMountEffect';
+
+/** Read the live flag store, including commits after initial hydration. */
 export function useFeatureFlagValue(flag: FactoryFeatureFlag): boolean {
-  const [value, setValue] = useState<boolean>(() => getFlag(flag));
-
-  useEffect(() => {
-    let cancelled = false;
-
-    const fetchPromise = fetchFeatureFlags();
-    setValue(getFlag(flag));
-
-    // Update state when the remote fetch resolves
-    void fetchPromise.then(() => {
-      if (cancelled) return;
-      setValue(getFlag(flag));
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [flag]);
-
-  return value;
+  useSyncExternalStore(subscribeFeatureFlagChanges, getFeatureFlagsGeneration);
+  useMountEffect(() => {
+    void fetchFeatureFlags();
+  });
+  return getFlag(flag);
 }

@@ -1,11 +1,11 @@
 import { riskLevelToNumber } from '@factory/droid-core/messages/utils';
+import { sendInboxMessageCliTool } from '@factory/droid-core/tools/definitions';
 import { parseRiskLevel } from '@factory/droid-core/tools/utils';
 import {
   ToolConfirmationOutcome,
   ToolConfirmationType,
   type ExecuteToolConfirmationDetails,
   type McpToolConfirmationDetails,
-  type ScriptToolConfirmationDetails,
   type ToolConfirmationListItem,
   type ToolConfirmationInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
@@ -19,23 +19,27 @@ import {
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo, logWarn } from '@factory/logging';
 import {
+  autoRunOutcomeToAutonomyMode,
   autonomyLevelToModeForAutoApproval,
   autonomyModeToLevelForAutoApproval,
   isAutonomyLevelAllowed,
   isNewSessionOutcome,
 } from '@factory/utils';
+import { hasMissionV2SessionTag } from '@factory/utils/session';
 
 import { getRequiredAutonomyLevel } from '@/agent/autonomy';
 import { shouldConfirmExecution } from '@/agent/shouldConfirmExecution';
+import type { AdmittedTool } from '@/agent/types';
 import { getThemedColors } from '@/components/chat/themedColors';
 import { getSessionController } from '@/controllers/SessionController';
-import { isAirgapEnabled } from '@/environment';
 import { getI18n } from '@/i18n';
+import type { McpPreparedInvocation } from '@/mcp/types';
 import { getMcpPermissionService } from '@/services/mcp/McpPermissionService';
 import { sessionConfigService } from '@/services/SessionConfigService';
+import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
 import { formatAutonomyLevelName } from '@/utils/format';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
 import type { FactoryTool } from '@factory/droid-core/tools/types';
 
@@ -58,7 +62,7 @@ type ConfirmationOption = ToolConfirmationListItem & {
   selectedPrefix?: string;
 };
 
-function isMcpToolConfirmationInfo(
+export function isMcpToolConfirmationInfo(
   tool: ToolConfirmationInfo
 ): tool is ToolConfirmationInfo & {
   details: Pick<
@@ -154,35 +158,23 @@ function getStandardConfirmationOptions({
   return options;
 }
 
-/**
- * Droid Shield warnings are advisory, so the user may proceed past them. The
- * false-positive option also files a bug report, which needs the Factory
- * backend and is therefore withheld in Airgap Mode.
- */
+/** Droid Shield warnings are advisory, so the user may proceed past them. */
 export function getDroidShieldConfirmationOptions(): ConfirmationOption[] {
   const colors = getThemedColors();
   const t = getI18n().t;
-  const options: ConfirmationOption[] = [
+  return [
     {
       label: t('common:droidShield.proceedAnyway'),
       value: ToolConfirmationOutcome.ProceedOnce,
       selectedColor: colors.highlightDanger,
     },
-  ];
-  if (!isAirgapEnabled()) {
-    options.push({
-      label: t('common:droidShield.reportFalsePositive'),
-      value: ToolConfirmationOutcome.ProceedReportFalsePositive,
+    {
+      label: t('common:droidShield.cancel'),
+      value: ToolConfirmationOutcome.Cancel,
       selectedColor: colors.highlightDanger,
-    });
-  }
-  options.push({
-    label: t('common:droidShield.cancel'),
-    value: ToolConfirmationOutcome.Cancel,
-    selectedColor: colors.highlightDanger,
-    selectedPrefix: '✕ ',
-  });
-  return options;
+      selectedPrefix: '✕ ',
+    },
+  ];
 }
 
 function getManagedMaxAutonomyLevel(): AutonomyLevel | undefined {
@@ -202,16 +194,6 @@ function getManagedMaxAutonomyLevel(): AutonomyLevel | undefined {
 type ToolConfirmationInfoInput = Omit<ToolConfirmationInfo, 'options'>;
 
 /**
- * Narrow a confirmation to a Script confirmation. Checking `details.type`
- * cannot narrow `details` because `Omit` over the details union collapses it.
- */
-export function isScriptConfirmation<T extends ToolConfirmationInfoInput>(
-  tool: T
-): tool is T & { details: Omit<ScriptToolConfirmationDetails, 'onConfirm'> } {
-  return tool.confirmationType === ToolConfirmationType.Script;
-}
-
-/**
  * Replace each Script confirmation with the calls it covers, shaped like the
  * confirmations those calls would get if the model made them directly, so
  * approval UIs present both the same way.
@@ -220,7 +202,7 @@ export function expandScriptConfirmations<T extends ToolConfirmationInfoInput>(
   tools: T[]
 ): T[] {
   return tools.flatMap((tool) => {
-    if (!isScriptConfirmation(tool)) return [tool];
+    if (tool.details.type !== ToolConfirmationType.Script) return [tool];
     return tool.details.calls.map((call, index) => ({
       ...tool,
       toolUseId: `${tool.toolUseId}:${index}`,
@@ -232,54 +214,67 @@ export function expandScriptConfirmations<T extends ToolConfirmationInfoInput>(
   });
 }
 
-export function hasDenylistedExecuteCommand(
-  tools: ToolConfirmationInfoInput[]
+/** Whether a confirmed tool shows a diff it can expand. */
+export function isExpandableDiffTool(
+  tool: Pick<ToolConfirmationInfoInput, 'confirmationType'>
 ): boolean {
+  return (
+    tool.confirmationType === ToolConfirmationType.Edit ||
+    tool.confirmationType === ToolConfirmationType.Create ||
+    tool.confirmationType === ToolConfirmationType.ApplyPatch
+  );
+}
+
+/**
+ * Whether a confirmation shows a diff it can expand, a Script's calls
+ * included, which takes Ctrl+O from the screen around it.
+ */
+export function hasExpandableDiff(tools: ToolConfirmationInfoInput[]): boolean {
+  return expandScriptConfirmations(tools).some(isExpandableDiffTool);
+}
+
+function hasAlwaysAskCommand(tools: ToolConfirmationInfoInput[]): boolean {
   return tools.some((tool) => {
-    if (isScriptConfirmation(tool)) {
-      return tool.details.calls.some((call) => call.alwaysAsk === true);
-    }
+    // An Execute-shaped prompt for a tool that runs no shell command is not
+    // read as one: its summary is free text.
     if (
       tool.confirmationType !== ToolConfirmationType.Execute ||
       tool.toolName === TOOL_LLM_ID_WEB_SEARCH ||
-      tool.toolName === TOOL_LLM_ID_FETCH_URL
+      tool.toolName === TOOL_LLM_ID_FETCH_URL ||
+      tool.toolName === sendInboxMessageCliTool.llmId
     ) {
       return false;
     }
     const details = tool.details as ExecuteToolConfirmationDetails;
-    return sessionConfigService.isCommandDenied(details.fullCommand);
+    return sessionConfigService.isAlwaysAskCommand(details.fullCommand);
   });
 }
 
 /**
  * Generate batch confirmation options for multiple tools
  *
- * This function matches the exact logic from getBatchConfirmationOptions
- * in BatchToolConfirmationMessage.tsx to ensure 1:1 parity.
- *
  * @param params - Batch confirmation parameters
  * @param params.hasExitSpecMode - Whether any tool is ExitSpecMode
  * @param params.toolCount - Number of tools requiring confirmation
  * @param params.toolConfirmationInfoInputs - Array of tool confirmation info
+ * @param params.sessionId - The session whose turn asks; the current one when unset
  * @returns Array of selectable list items for the confirmation prompt
  */
 export function getBatchConfirmationOptions({
   hasExitSpecMode,
-  hasDeniedCommands: precomputedHasDeniedCommands,
   toolCount,
   toolConfirmationInfoInputs: tools,
+  sessionId,
 }: {
   hasExitSpecMode: boolean;
-  hasDeniedCommands?: boolean;
   toolCount: number;
   toolConfirmationInfoInputs: ToolConfirmationInfoInput[];
+  sessionId?: string;
 }): (ToolConfirmationListItem & {
   selectedColor: string;
   selectedPrefix?: string;
 })[] {
   const maxAutonomyLevel = getManagedMaxAutonomyLevel();
-  const hasDeniedCommands =
-    precomputedHasDeniedCommands ?? hasDenylistedExecuteCommand(tools);
   const colors = getThemedColors();
 
   if (hasExitSpecMode) {
@@ -316,34 +311,45 @@ export function getBatchConfirmationOptions({
       colors
     );
 
-    options.push({
-      label: t('common:confirmation.proceedInNewSession'),
-      value: ToolConfirmationOutcome.ProceedNewSession,
-      selectedColor: colors.highlight,
-    });
-    pushAutonomyTierOptions(
-      options,
-      [
-        {
-          level: AutonomyLevel.Low,
-          label: t('common:confirmation.proceedInNewSessionLow'),
-          value: ToolConfirmationOutcome.ProceedNewSessionLow,
-        },
-        {
-          level: AutonomyLevel.Medium,
-          label: t('common:confirmation.proceedInNewSessionMedium'),
-          value: ToolConfirmationOutcome.ProceedNewSessionMedium,
-        },
-        {
-          level: AutonomyLevel.High,
-          label: t('common:confirmation.proceedInNewSessionHigh'),
-          value: ToolConfirmationOutcome.ProceedNewSessionHigh,
-          dangerColor: true,
-        },
-      ],
-      maxAutonomyLevel,
-      colors
-    );
+    // A workstream session is the workstream's identity, so its spec is
+    // implemented in place, never in a new session outside the workstream.
+    // Read the turn's session: load_session can replace the current one
+    // while the card waits.
+    const sessionService = getSessionService();
+    const sessionTags =
+      sessionId === undefined
+        ? sessionService.getCurrentSessionTags()
+        : sessionService.getSessionTags(sessionId);
+    if (!hasMissionV2SessionTag(sessionTags)) {
+      options.push({
+        label: t('common:confirmation.proceedInNewSession'),
+        value: ToolConfirmationOutcome.ProceedNewSession,
+        selectedColor: colors.highlight,
+      });
+      pushAutonomyTierOptions(
+        options,
+        [
+          {
+            level: AutonomyLevel.Low,
+            label: t('common:confirmation.proceedInNewSessionLow'),
+            value: ToolConfirmationOutcome.ProceedNewSessionLow,
+          },
+          {
+            level: AutonomyLevel.Medium,
+            label: t('common:confirmation.proceedInNewSessionMedium'),
+            value: ToolConfirmationOutcome.ProceedNewSessionMedium,
+          },
+          {
+            level: AutonomyLevel.High,
+            label: t('common:confirmation.proceedInNewSessionHigh'),
+            value: ToolConfirmationOutcome.ProceedNewSessionHigh,
+            dangerColor: true,
+          },
+        ],
+        maxAutonomyLevel,
+        colors
+      );
+    }
 
     options.push({
       label: t('common:confirmation.noKeepIterating'),
@@ -387,7 +393,7 @@ export function getBatchConfirmationOptions({
   const canRaiseAutonomy =
     maxAutonomyLevel !== AutonomyLevel.Off && !isAboveManagedMax;
 
-  if (hasDeniedCommands) {
+  if (hasAlwaysAskCommand(tools)) {
     return getStandardConfirmationOptions({
       toolCount,
       rememberLabel,
@@ -405,28 +411,31 @@ export function getBatchConfirmationOptions({
     colors,
   });
 
-  if (singleMcpTool) {
-    const isConnector = parseConnectorToolName(singleMcpTool.toolName) !== null;
-    if (!isAboveManagedMax && !isConnector) {
-      const { actualToolName, serverName } = singleMcpTool.details;
-      const persistenceOptions: ConfirmationOption[] = [
-        {
-          label: `Always allow ${actualToolName ?? singleMcpTool.toolName}`,
-          value: ToolConfirmationOutcome.ProceedAlwaysTools,
-          selectedColor: colors.highlight,
-        },
-      ];
-
-      if (serverName) {
-        persistenceOptions.push({
-          label: `Always allow all "${serverName}" tools`,
-          value: ToolConfirmationOutcome.ProceedAlwaysServer,
-          selectedColor: colors.highlight,
-        });
+  // MCP persistent approval is keyed by the server's identity, so only a
+  // confirmation that names a server can offer it: a connector's or an
+  // editor's names none.
+  if (singleMcpTool?.details.serverName !== undefined && !isAboveManagedMax) {
+    const { actualToolName, serverName } = singleMcpTool.details;
+    // A tool's name is whatever its server's catalog says and a client prints
+    // a label as written, so styling in it could conceal what is being allowed.
+    const printableToolName = sanitizeTerminalDisplayText(
+      actualToolName ?? singleMcpTool.toolName,
+      { stripSgr: true }
+    );
+    options.splice(
+      options.length - 1,
+      0,
+      {
+        label: `Always allow ${printableToolName}`,
+        value: ToolConfirmationOutcome.ProceedAlwaysTools,
+        selectedColor: colors.highlight,
+      },
+      {
+        label: `Always allow all "${serverName}" tools`,
+        value: ToolConfirmationOutcome.ProceedAlwaysServer,
+        selectedColor: colors.highlight,
       }
-
-      options.splice(options.length - 1, 0, ...persistenceOptions);
-    }
+    );
   }
 
   return options;
@@ -442,22 +451,43 @@ export async function getToolConfirmationInfo(
     input: Record<string, unknown>;
     /** The registration dispatch resolved for `name`. */
     tool: FactoryTool;
+    mcpInvocation?: McpPreparedInvocation;
+    scriptBindings?: AdmittedTool['scriptBindings'];
   }>,
-  confirmationOptions?: Parameters<typeof shouldConfirmExecution>[3]
+  confirmationOptions?: Parameters<typeof shouldConfirmExecution>[3] & {
+    /** The session whose turn asks. */
+    sessionId?: string;
+  },
+  onConfirmationError?: (
+    toolUse: (typeof toolUses)[number],
+    error: unknown
+  ) => void
 ): Promise<{
   toolUses: ToolConfirmationInfo[];
   options: ToolConfirmationListItem[];
 }> {
+  const { sessionId, ...shouldConfirmOptions } = confirmationOptions ?? {};
   // First pass: collect all tools that need confirmation
   const confirmationInfos: ToolConfirmationInfo[] = [];
 
   for (const toolUse of toolUses) {
-    const confirmationDetails = await shouldConfirmExecution(
-      toolUse.name,
-      toolUse.input,
-      toolUse.tool,
-      confirmationOptions
-    );
+    let confirmationDetails: Awaited<ReturnType<typeof shouldConfirmExecution>>;
+    try {
+      confirmationDetails = await shouldConfirmExecution(
+        toolUse.name,
+        toolUse.input,
+        toolUse.tool,
+        {
+          ...shouldConfirmOptions,
+          mcpInvocation: toolUse.mcpInvocation,
+          scriptBindings: toolUse.scriptBindings,
+        }
+      );
+    } catch (error) {
+      if (!onConfirmationError) throw error;
+      onConfirmationError(toolUse, error);
+      continue;
+    }
 
     if (confirmationDetails) {
       confirmationInfos.push({
@@ -480,6 +510,7 @@ export async function getToolConfirmationInfo(
     hasExitSpecMode,
     toolCount: expandScriptConfirmations(confirmationInfos).length,
     toolConfirmationInfoInputs: confirmationInfos,
+    sessionId,
   });
 
   return {
@@ -491,9 +522,9 @@ export async function getToolConfirmationInfo(
 /**
  * Persist an MCP "always allow" decision for any confirmation surface.
  *
- * Connector tools intentionally do not participate: they share the MCP
- * confirmation type but are governed by connector permissions rather than
- * mcp.json.
+ * Tools no MCP server serves intentionally do not participate: a connector's
+ * or an editor's call shares the MCP confirmation type but names no server
+ * for an approval to be kept under.
  */
 export async function persistMcpConfirmationOutcome(params: {
   outcome: ToolConfirmationOutcome;
@@ -513,7 +544,7 @@ export async function persistMcpConfirmationOutcome(params: {
       .filter(
         (tool) =>
           params.approvedToolIds.includes(tool.toolUseId) &&
-          parseConnectorToolName(tool.toolName) === null
+          tool.details.serverName !== undefined
       );
     if (approvedMcpTools.length === 0) {
       return;
@@ -659,22 +690,8 @@ export function processConfirmationOutcome({
     return tools.map((tool) => tool.toolUseId);
   }
 
-  if (
-    [
-      ToolConfirmationOutcome.ProceedAutoRunLow,
-      ToolConfirmationOutcome.ProceedAutoRunMedium,
-      ToolConfirmationOutcome.ProceedAutoRunHigh,
-    ].includes(outcome)
-  ) {
-    let newMode: AutonomyMode = AutonomyMode.AutoLow;
-    if (outcome === ToolConfirmationOutcome.ProceedAutoRunLow) {
-      newMode = AutonomyMode.AutoLow;
-    } else if (outcome === ToolConfirmationOutcome.ProceedAutoRunMedium) {
-      newMode = AutonomyMode.AutoMedium;
-    } else {
-      newMode = AutonomyMode.AutoHigh;
-    }
-
+  const newMode = autoRunOutcomeToAutonomyMode(outcome);
+  if (newMode) {
     tools.forEach((toolInfo) => {
       if (toolInfo.confirmationType === ToolConfirmationType.ExitSpecMode) {
         // Exit spec mode with specified mode

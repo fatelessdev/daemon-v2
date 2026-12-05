@@ -4,6 +4,7 @@ import { MissionRole, SettingsRowId } from '@/components/enums';
 import { RemoteSettingUnavailableReason } from '@/components/remote-settings/enums';
 
 export const SUBAGENT_INHERIT_OPTION_ID = '__remote_subagent_inherit__';
+export const SUBAGENT_ORG_DEFAULT_OPTION_ID = '__subagent_org_default__';
 export const SPEC_SAME_AS_MAIN_OPTION_ID = '__remote_spec_same_as_main__';
 
 export const MISSION_ROLE_ROWS = [
@@ -93,6 +94,17 @@ export const PREFERENCES_UNAVAILABLE_ROWS_BOTTOM = [
     id: SettingsRowId.ShowThinking,
     labelKey: 'common:settings.showThinking',
     reason: ThisComputer,
+  },
+  {
+    id: SettingsRowId.InlineImages,
+    labelKey: 'common:settings.inlineImages',
+    reason: ThisComputer,
+  },
+  {
+    id: SettingsRowId.TuiDisplay,
+    labelKey: 'common:settings.tuiDisplay',
+    reason: ThisComputer,
+    flag: 'tuiFullscreen',
   },
   {
     id: SettingsRowId.StreamAssistantResponses,

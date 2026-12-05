@@ -13,6 +13,14 @@ export class SessionPathReadError extends Error {
   }
 }
 
+/**
+ * The transcript holds a receipt for the turn that cannot be certified: two
+ * that differ, or one that does not parse. The transcript is append-only, so
+ * every later read of the turn meets it again. It keeps its parent's name, so
+ * logs and queries that look for `SessionPathReadError` still find it.
+ */
+export class AgentTurnOutcomeDisputedError extends SessionPathReadError {}
+
 /** A scan stopped because its caller-supplied deadline had already passed. */
 export class SessionTranscriptDeadlineError extends Error {
   constructor(message = 'Session transcript scan exceeded its deadline') {

@@ -18,7 +18,12 @@ import {
   DraftToolFeedback,
   DraftToolResult,
 } from '@factory/droid-core/tools/types';
-import { ToolAbortError } from '@factory/logging/errors';
+import {
+  HttpStatusCode,
+  isFetchError,
+  isFetchErrorWithStatus,
+  ToolAbortError,
+} from '@factory/logging/errors';
 
 import { getFactoryApiConfig } from '@/api/config';
 import { getSessionService } from '@/services/SessionService';
@@ -28,6 +33,42 @@ import {
 } from '@/tools/types';
 
 import type { CodeChannelDiffConfig } from '@factory/common/api/remote-delegations';
+
+const PublicErrorDetailSchema = z.object({ detail: z.string().trim().min(1) });
+
+/**
+ * The tool error for a native Slack tool call the backend refused with 403,
+ * such as a key that was not minted for that tool. The fetch wrapper throws on
+ * the 403 before the body can be read as a tool result, so the backend's
+ * guidance is recovered from the public error `detail` the error kept.
+ */
+export function slackToolRefusal(
+  error: unknown
+): Extract<DraftToolResult<never>, { isError: true }> | undefined {
+  if (
+    !isFetchError(error) ||
+    !isFetchErrorWithStatus(error, [HttpStatusCode.Forbidden])
+  ) {
+    return undefined;
+  }
+  let detail: string | undefined;
+  const body = error.metadata?.errorMessage;
+  if (typeof body === 'string') {
+    try {
+      const parsed = PublicErrorDetailSchema.safeParse(JSON.parse(body));
+      detail = parsed.success ? parsed.data.detail : undefined;
+    } catch {
+      detail = undefined;
+    }
+  }
+  return {
+    type: DraftToolFeedbackType.Result,
+    isError: true,
+    errorType: ToolExecutionErrorType.EnvironmentStateError,
+    llmError: detail ?? 'Factory refused this Slack tool call.',
+    userError: 'This Slack tool call was not allowed',
+  };
+}
 
 /**
  * The backend owns Slack calls and delegation routing for both code-channel tools.
@@ -57,15 +98,22 @@ export async function callSlackCodeChannelRoute<TResult>({
     toolCallId: dependencies.toolCallId,
     toolMessageId: dependencies.toolMessageId,
   };
-  const response = await fetch(
-    path,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    },
-    getFactoryApiConfig()
-  );
+  let response: Response;
+  try {
+    response = await fetch(
+      path,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+      getFactoryApiConfig()
+    );
+  } catch (error) {
+    const refusal = slackToolRefusal(error);
+    if (refusal) return { ok: false, feedback: refusal };
+    throw error;
+  }
   const result = await response.json();
   if (result.isError) {
     return {

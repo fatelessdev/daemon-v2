@@ -17,7 +17,7 @@ import {
 import type {
   ConnectedHttpClient,
   HttpClientTransport,
-  HttpConnectionArgs,
+  StreamableHttpConnectionArgs,
 } from '@/mcp/clients/http/types';
 import {
   MCP_LEGACY_HANDSHAKE_REJECTION_STATUSES,
@@ -135,6 +135,7 @@ function createStreamableHttpTransport({
 } {
   const responseTracker: StreamableHttpResponseTracker = {};
   const oauthFetch = createMcpOAuthFetch({
+    serverName,
     oauthDriver,
     onResponse: (requestUrl, response) => {
       if (
@@ -291,10 +292,13 @@ export async function initializeStreamableHttpClientConnection({
   clientInfo,
   oauthDriver,
   onAuthFlowCompleted,
+  onSessionRenewalSettled,
   connectionUrl,
   plan,
   budget,
-}: HttpConnectionArgs): Promise<ConnectedHttpClient<HttpClientTransport>> {
+}: StreamableHttpConnectionArgs): Promise<
+  ConnectedHttpClient<HttpClientTransport>
+> {
   const { name: serverName, headers, serverIdentity } = serverArgs;
   const connectTimeoutMs = budget.claimRemainingMs();
   const { responseTracker, transport } = createStreamableHttpTransport({
@@ -363,6 +367,7 @@ export async function initializeStreamableHttpClientConnection({
         clientInfo,
         oauthDriver,
         onAuthFlowCompleted,
+        onSessionRenewalSettled,
         connectionUrl,
         plan,
         budget,
@@ -375,6 +380,24 @@ export async function initializeStreamableHttpClientConnection({
         oauthDriver,
       }),
   });
+  if (connection.transport === transport) {
+    const { client } = connection;
+    // A 2025 server that forgets a session (restart, idle expiry, a gateway
+    // forcing re-authentication) answers 404 to its `Mcp-Session-Id`, and the
+    // spec has the client start a new one. Every request on the dead session
+    // waits on this one renewal, so the connect timeout bounds it rather than
+    // any one caller's deadline.
+    transport.onsessionexpired = () =>
+      client.renewSession({ timeout: connectTimeoutMs }).then(
+        () => onSessionRenewalSettled?.(undefined),
+        (error: unknown) => {
+          onSessionRenewalSettled?.({
+            status: error instanceof SdkHttpError ? error.status : undefined,
+          });
+          throw error;
+        }
+      );
+  }
   // The SDK reads any probe status but 401, 403 and 5xx as a 2025 server and
   // initializes in place; only a 400, 404 or 405 is a reply a 2025 server
   // gives instead of an answer. A 401 reconnect reports for itself.

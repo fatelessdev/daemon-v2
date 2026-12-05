@@ -2,7 +2,10 @@ import { visit } from 'unist-util-visit';
 
 import { PullRequestState } from '@factory/common/api/pull-requests';
 import {
-  SESSION_ARTIFACT_LINKS_MAX,
+  SESSION_ARTIFACT_BULK_MAX,
+  SESSION_ARTIFACT_EXTERNAL_ID_MAX_LENGTH,
+  SESSION_ARTIFACT_FILES_MAX,
+  SESSION_ARTIFACT_ID_MAX_LENGTH,
   SESSION_ARTIFACT_TITLE_MAX_LENGTH,
   SESSION_ARTIFACT_URL_MAX_LENGTH,
   SESSION_ARTIFACTS_MAX,
@@ -13,19 +16,37 @@ import {
 } from '@factory/droid-sdk-core/protocol/session';
 
 import {
+  getConnectorRecordHost,
+  isConnectorServiceUrl,
+  normalizeConnectorSlug,
+} from '../connectors';
+import {
   formatPullRequestReference,
-  GitProvider,
+  getKnownHostProvider,
+  GIT_REMOTE_HOSTS,
+  parseSupportedOrSelfHostedPullRequest,
   parseSupportedPullRequest,
+  toPullRequestIdentityKey,
 } from '../git';
 import { tryScrubSecrets } from '../secretScrubber';
 import { parseMarkdown } from '../text/markdown';
 import { parseWorkItemUrl } from '../workItem';
+import {
+  CONNECTOR_SLUG_MAX_LENGTH,
+  GIT_PROVIDER_TO_OUTPUT_PROVIDER,
+  SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS,
+  SESSION_FILE_TIME_STEP_MS,
+} from './constants';
+import { parseSessionFileUrl } from './files';
 
+import type { PullRequestReference } from '../git';
 import type {
   ActedOnPullRequest,
   CreateSessionArtifactParams,
   ParsedSessionArtifactUrl,
   ParseSessionArtifactUrlOptions,
+  PullRequestActingSession,
+  SessionArtifactLists,
 } from './types';
 import type { SessionArtifact } from '@factory/droid-sdk-core/protocol/session';
 
@@ -33,7 +54,15 @@ export type {
   ActedOnPullRequest,
   CreateSessionArtifactParams,
   ParsedSessionArtifactUrl,
+  PullRequestActingSession,
+  SessionArtifactLists,
+  SessionFileTypeId,
 } from './types';
+export {
+  GIT_PROVIDER_TO_OUTPUT_PROVIDER,
+  SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS,
+} from './constants';
+export { getSessionFileType, getSessionFileUrl } from './files';
 
 /**
  * Strength of each action, weakest first. Having created an artifact is the
@@ -83,10 +112,17 @@ const PATH_TOKEN_URL_PATTERNS = [
   /^https:\/\/api\.telegram\.org\/(?:file\/)?bot/i,
   /^https:\/\/(?:(?:ptb|canary)\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\//i,
 ];
-const GIT_PROVIDER_TO_OUTPUT_PROVIDER = {
-  [GitProvider.GitHub]: SessionArtifactProvider.GitHub,
-  [GitProvider.GitLab]: SessionArtifactProvider.GitLab,
-} as const satisfies Record<GitProvider, SessionArtifactProvider>;
+// An app's API answers often name the record's API endpoint beside its page
+// (GitHub's `url`, Zendesk's `url`); neither an `api.` host nor an `/api/`
+// path is a page anyone reads.
+const API_HOST_PATTERN = /^api\./;
+const API_PATH_PATTERN = /^\/api(?:\/|$)/;
+/** The kinds that share {@link SESSION_ARTIFACT_BULK_MAX}. */
+const BULK_KINDS: ReadonlySet<SessionArtifactKind> = new Set([
+  SessionArtifactKind.Link,
+  SessionArtifactKind.File,
+  SessionArtifactKind.Record,
+]);
 /**
  * FetchUrl titles an integration page with the backend's context display
  * name, which labels the title with the artifact it belongs to:
@@ -115,24 +151,10 @@ function toHttpsUrl(raw: string): URL | null {
   return url;
 }
 
-function parsePullRequest(raw: string): ParsedSessionArtifactUrl | null {
-  const pullRequest = parseSupportedPullRequest(raw);
-  if (!pullRequest) return null;
-  const provider = GIT_PROVIDER_TO_OUTPUT_PROVIDER[pullRequest.provider];
-  const externalId = `${pullRequest.repositoryPath}${formatPullRequestReference(pullRequest)}`;
-  return {
-    id: `${provider}:${pullRequest.host}/${externalId}`,
-    url: pullRequest.url,
-    provider,
-    kind: SessionArtifactKind.PullRequest,
-    externalId,
-  };
-}
-
 function parseGitIssue(url: URL): ParsedSessionArtifactUrl | null {
   const host = url.hostname.toLowerCase();
   const segments = url.pathname.split('/').filter(Boolean);
-  let provider: SessionArtifactProvider;
+  let provider: SessionArtifactProvider.GitHub | SessionArtifactProvider.GitLab;
   let repositorySegments: string[];
   let number: number;
   if (host === 'github.com') {
@@ -237,13 +259,21 @@ function carriesCredential(canonicalUrl: string): boolean {
   return !scrubbed.success || scrubbed.value !== canonicalUrl;
 }
 
+/** A public HTTPS page as {@link toPublicPage} reduces it. */
+interface PublicPage {
+  /** Host and path, without the scheme. */
+  address: string;
+  canonicalUrl: string;
+  hostname: string;
+}
+
 /**
- * Any other public HTTPS page, reduced to its host and path. The query string
- * and fragment are dropped because they can carry tokens, even though a page
+ * A public HTTPS page, reduced to its host and path. The query string and
+ * fragment are dropped because they can carry tokens, even though a page
  * addressed by its query then dedupes with its siblings. A page whose path
- * still carries a credential is not a link at all.
+ * still carries a credential is no page at all.
  */
-function parseWebLink(url: URL): ParsedSessionArtifactUrl | null {
+function toPublicPage(url: URL): PublicPage | null {
   if (url.protocol !== 'https:') return null;
   const hostname = url.hostname.replace(/\.$/, '');
   if (!isPublicHostname(hostname)) return null;
@@ -252,26 +282,154 @@ function parseWebLink(url: URL): ParsedSessionArtifactUrl | null {
   const canonicalUrl = `https://${address}`;
   if (canonicalUrl.length > SESSION_ARTIFACT_URL_MAX_LENGTH) return null;
   if (carriesCredential(canonicalUrl)) return null;
+  return { address, canonicalUrl, hostname };
+}
+
+/**
+ * The request `raw` names: on github.com or gitlab.com, or, when
+ * `pullRequestProvider` is GitLab, a merge request on a self-hosted
+ * instance, whose host alone cannot say it runs GitLab. A self-hosted
+ * request is recognized only on a public page (see {@link toPublicPage}), as
+ * any other page is, and never on github.com or gitlab.com or under a
+ * subdomain of either, such as the redirect links release notes cite
+ * requests through, nor under a hostname written with a trailing dot, which
+ * neither known host is recognized under.
+ */
+function parseArtifactPullRequest(
+  raw: string,
+  pullRequestProvider: SessionArtifactProvider | undefined
+): PullRequestReference | null {
+  const knownHostPullRequest = parseSupportedPullRequest(raw);
+  if (knownHostPullRequest || pullRequestProvider === undefined) {
+    return knownHostPullRequest;
+  }
+  const provider =
+    SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS.get(pullRequestProvider);
+  const url = toHttpsUrl(raw);
+  if (
+    !provider ||
+    !url ||
+    url.hostname.endsWith('.') ||
+    GIT_REMOTE_HOSTS.some(
+      (host) => url.hostname === host || url.hostname.endsWith(`.${host}`)
+    ) ||
+    !toPublicPage(url)
+  ) {
+    return null;
+  }
+  const pullRequest = parseSupportedOrSelfHostedPullRequest(raw);
+  return pullRequest?.provider === provider ? pullRequest : null;
+}
+
+function parsePullRequest(
+  raw: string,
+  pullRequestProvider: SessionArtifactProvider | undefined
+): ParsedSessionArtifactUrl | null {
+  const pullRequest = parseArtifactPullRequest(raw, pullRequestProvider);
+  if (!pullRequest) return null;
+  const provider = GIT_PROVIDER_TO_OUTPUT_PROVIDER[pullRequest.provider];
+  const reference = formatPullRequestReference(pullRequest);
+  const externalId = `${pullRequest.repositoryPath}${reference}`;
+  // A self-hosted request's id keeps its URL's port, so instances that share
+  // a hostname stay distinct, and lowercases its path as
+  // {@link toPullRequestIdentityKey} does, so every spelling of one request
+  // shares it. Ids on github.com and gitlab.com are unchanged.
+  const isSelfHosted = getKnownHostProvider(pullRequest.host) === null;
+  const address = isSelfHosted
+    ? new URL(pullRequest.url).host
+    : pullRequest.host;
+  const idPath = isSelfHosted
+    ? `${pullRequest.repositoryPath.toLowerCase()}${reference}`
+    : externalId;
   return {
-    id: `${SessionArtifactProvider.Web}:${address}`,
-    url: canonicalUrl,
+    id: `${provider}:${address}/${idPath}`,
+    url: pullRequest.url,
+    provider,
+    kind: SessionArtifactKind.PullRequest,
+    // A nested GitLab path can outgrow the record's external id, and readers
+    // drop a record that fails its schema; the URL still names the request.
+    ...(externalId.length <= SESSION_ARTIFACT_EXTERNAL_ID_MAX_LENGTH
+      ? { externalId }
+      : {}),
+  };
+}
+
+/** Any other public HTTPS page (see {@link toPublicPage}). */
+function parseWebLink(url: URL): ParsedSessionArtifactUrl | null {
+  const page = toPublicPage(url);
+  if (!page) return null;
+  return {
+    id: `${SessionArtifactProvider.Web}:${page.address}`,
+    url: page.canonicalUrl,
     provider: SessionArtifactProvider.Web,
     kind: SessionArtifactKind.Link,
   };
 }
 
 /**
+ * The page a connected app gave for one of its records, reduced the way a
+ * web link is (see {@link toPublicPage}). An API endpoint or a connect link
+ * is not the record's page. The identity names the connector, so a page
+ * reached through two connectors (Sentry's own and Zapier) is one artifact
+ * per connector, each keeping the id that connector's later calls name the
+ * record by.
+ */
+function parseConnectorRecord(
+  url: URL,
+  connector: string
+): ParsedSessionArtifactUrl | null {
+  if (
+    !connector ||
+    connector.length > CONNECTOR_SLUG_MAX_LENGTH ||
+    normalizeConnectorSlug(connector) !== connector
+  ) {
+    return null;
+  }
+  const page = toPublicPage(url);
+  if (
+    !page ||
+    API_HOST_PATTERN.test(page.hostname) ||
+    API_PATH_PATTERN.test(url.pathname) ||
+    isConnectorServiceUrl(page.canonicalUrl)
+  ) {
+    return null;
+  }
+  const host = getConnectorRecordHost(connector, page.hostname);
+  const id = `${SessionArtifactProvider.Connector}:${connector}:${host}${page.address.slice(page.hostname.length)}`;
+  // `connector:<slug>:` is longer than `https://`, so a URL that fits its
+  // limit can still give an id that does not fit its own.
+  if (id.length > SESSION_ARTIFACT_ID_MAX_LENGTH) return null;
+  return {
+    id,
+    url: page.canonicalUrl,
+    provider: SessionArtifactProvider.Connector,
+    kind: SessionArtifactKind.Record,
+    connector,
+  };
+}
+/**
  * Recognizes a URL that addresses an artifact in a supported integration and
  * reduces it to a canonical identity. Query strings, fragments, slugs, and
  * credentials never survive, so the persisted URL carries identity only.
- * With `includeWebLinks`, any other public HTTPS page is recognized as a
- * `link`. Returns null for anything else.
+ * With `connector`, any other public HTTPS page is recognized as that
+ * connected app's `record`; with `includeWebLinks`, as a `link`. With
+ * `includeFiles`, a document or image's `file://` URL is recognized as a
+ * `file`. Returns null for anything else.
  */
 export function parseSessionArtifactUrl(
   raw: string,
-  { includeWebLinks = false }: ParseSessionArtifactUrlOptions = {}
+  {
+    connector,
+    includeFiles = false,
+    includeWebLinks = false,
+    pullRequestProvider,
+  }: ParseSessionArtifactUrlOptions = {}
 ): ParsedSessionArtifactUrl | null {
-  const pullRequest = parsePullRequest(raw);
+  if (includeFiles) {
+    const file = parseSessionFileUrl(raw);
+    if (file) return file;
+  }
+  const pullRequest = parsePullRequest(raw, pullRequestProvider);
   if (pullRequest) return pullRequest;
   const linear = parseLinearIssue(raw);
   if (linear) return linear;
@@ -281,7 +439,11 @@ export function parseSessionArtifactUrl(
     parseGitIssue(url) ??
     parseJiraIssue(url) ??
     parseNotionPage(url) ??
-    (includeWebLinks ? parseWebLink(url) : null)
+    (connector !== undefined
+      ? parseConnectorRecord(url, connector)
+      : includeWebLinks
+        ? parseWebLink(url)
+        : null)
   );
 }
 
@@ -308,12 +470,19 @@ function isTitleLabelFor(
 }
 
 /**
- * Caps a title at the record schema's limit. Readers drop a record that fails
- * the schema, so an over-long title would hide the artifact, not shorten it.
+ * Masks any secret a title carries, then caps it at the record schema's
+ * limit. A page or record names itself, so its title can hold a token, and
+ * titles sync and render like the rest of the record. Masking comes first
+ * because a cut can leave a secret the scrubber no longer recognizes, and a
+ * scrubber failure drops the title. Readers drop a record that fails the
+ * schema, so an over-long title would hide the artifact, not shorten it.
  */
 function capSessionArtifactTitle(title: string): string | undefined {
+  const scrubbed = tryScrubSecrets(title);
+  if (!scrubbed.success) return undefined;
   return (
-    title.slice(0, SESSION_ARTIFACT_TITLE_MAX_LENGTH).trimEnd() || undefined
+    scrubbed.value.slice(0, SESSION_ARTIFACT_TITLE_MAX_LENGTH).trimEnd() ||
+    undefined
   );
 }
 
@@ -339,24 +508,49 @@ export function getSessionArtifactTitle(
   return capSessionArtifactTitle(unlabeled.trim());
 }
 
+/**
+ * A connected app's own id for a record, when it fits the record. Cutting an
+ * id short would name another record, so a longer one is left out.
+ */
+function getRecordExternalId(
+  artifact: ParsedSessionArtifactUrl,
+  externalId: string | undefined
+): string | undefined {
+  if (artifact.kind !== SessionArtifactKind.Record) return undefined;
+  const trimmed = externalId?.trim();
+  return trimmed && trimmed.length <= SESSION_ARTIFACT_EXTERNAL_ID_MAX_LENGTH
+    ? trimmed
+    : undefined;
+}
+
 /** Builds an artifact for `url`, or null when the URL is not a recognized artifact. */
 export function createSessionArtifact(
   params: CreateSessionArtifactParams
 ): SessionArtifact | null {
   const parsed = parseSessionArtifactUrl(params.url, {
+    connector: params.connector,
+    includeFiles: params.includeFiles,
     includeWebLinks: params.includeWebLinks,
+    pullRequestProvider: params.pullRequestProvider,
   });
   if (!parsed) return null;
   const title = getSessionArtifactTitle(parsed, params.title);
+  const externalId =
+    parsed.externalId ?? getRecordExternalId(parsed, params.externalId);
   return {
     id: parsed.id,
     url: parsed.url,
     ...(title ? { title } : {}),
-    ...(parsed.externalId !== undefined
-      ? { externalId: parsed.externalId }
-      : {}),
+    ...(externalId !== undefined ? { externalId } : {}),
     provider: parsed.provider,
     kind: parsed.kind,
+    ...(parsed.provider === SessionArtifactProvider.Connector
+      ? { connector: parsed.connector }
+      : {}),
+    ...(parsed.kind === SessionArtifactKind.File &&
+    params.fileRole !== undefined
+      ? { fileRole: params.fileRole }
+      : {}),
     action: params.action ?? SessionArtifactAction.Create,
     source: params.source,
     createdAt: params.createdAt ?? new Date().toISOString(),
@@ -430,30 +624,60 @@ export function isStrongerSessionArtifactAction(
 }
 
 /**
+ * Whether `incoming`'s action replaces the one `current` holds. Actions rank
+ * by strength, except that a file is in the state its latest write or removal
+ * left it: a removal replaces a write recorded no later than it, and a write
+ * brings back a file removed no later than it.
+ */
+function replacesSessionArtifactAction(
+  current: SessionArtifact,
+  incoming: SessionArtifact
+): boolean {
+  const removes = incoming.action === SessionArtifactAction.Delete;
+  if (
+    current.kind === SessionArtifactKind.File &&
+    removes !== (current.action === SessionArtifactAction.Delete)
+  ) {
+    return Date.parse(incoming.createdAt) >= Date.parse(current.createdAt);
+  }
+  return isStrongerSessionArtifactAction(incoming.action, current.action);
+}
+
+/**
  * Unions two artifact lists by `id`, keeping first-seen order and the earliest
- * record for each id. A later record only contributes a title the earlier one
- * lacked, or a stronger action (with the provenance of the call that took
- * it); a weaker action never demotes the record. A tool call that views an
- * artifact the user linked takes over its provenance, since the session has
- * now read it. Capped at
- * {@link SESSION_ARTIFACTS_MAX}, of which at most
- * {@link SESSION_ARTIFACT_LINKS_MAX} may be links; entries past either cap are
- * dropped rather than evicting older ones.
+ * record for each id. A later record only contributes a title, an app's own
+ * id, or a file's role the earlier one lacked, or a stronger action (with the
+ * time and provenance of the call that took it); a weaker action never demotes
+ * the record. A file's removal and a later write to its path replace each other
+ * instead (see {@link replacesSessionArtifactAction}), and a file's record
+ * carries the time of the latest write or removal either list recorded, so an
+ * older one cannot undo it. A tool call that views an artifact the user linked
+ * takes over its provenance, since the session has now read it. A write to a
+ * file moves its time only once {@link SESSION_FILE_TIME_STEP_MS} has passed,
+ * unless it also changes the file's state. Capped at
+ * {@link SESSION_ARTIFACTS_MAX}, of which links, files, and app records
+ * together may take at most {@link SESSION_ARTIFACT_BULK_MAX}, and files alone
+ * at most {@link SESSION_ARTIFACT_FILES_MAX}; entries past a cap are dropped
+ * rather than evicting older ones, since Prem merges the same way and would
+ * bring an evicted entry back.
  */
 export function mergeSessionArtifacts(
   existing: readonly SessionArtifact[] | undefined,
   incoming: readonly SessionArtifact[]
 ): { artifacts: SessionArtifact[]; changed: boolean } {
   const byId = new Map<string, SessionArtifact>();
-  let linkCount = 0;
+  let bulkCount = 0;
+  let fileCount = 0;
   let changed = false;
   const hasRoomFor = (artifact: SessionArtifact): boolean =>
     byId.size < SESSION_ARTIFACTS_MAX &&
-    (artifact.kind !== SessionArtifactKind.Link ||
-      linkCount < SESSION_ARTIFACT_LINKS_MAX);
+    (!BULK_KINDS.has(artifact.kind) || bulkCount < SESSION_ARTIFACT_BULK_MAX) &&
+    (artifact.kind !== SessionArtifactKind.File ||
+      fileCount < SESSION_ARTIFACT_FILES_MAX);
   const add = (artifact: SessionArtifact): void => {
     byId.set(artifact.id, artifact);
-    if (artifact.kind === SessionArtifactKind.Link) linkCount += 1;
+    if (BULK_KINDS.has(artifact.kind)) bulkCount += 1;
+    if (artifact.kind === SessionArtifactKind.File) fileCount += 1;
   };
   for (const artifact of existing ?? []) {
     if (!byId.has(artifact.id) && hasRoomFor(artifact)) {
@@ -474,23 +698,42 @@ export function mergeSessionArtifacts(
     if (current.title === undefined && artifact.title !== undefined) {
       merged = { ...merged, title: artifact.title };
     }
+    if (current.externalId === undefined && artifact.externalId !== undefined) {
+      merged = { ...merged, externalId: artifact.externalId };
+    }
+    if (current.fileRole === undefined && artifact.fileRole !== undefined) {
+      merged = { ...merged, fileRole: artifact.fileRole };
+    }
     const viewsLinkedArtifact =
       current.source === SessionArtifactSource.UserMessage &&
       artifact.source === SessionArtifactSource.Tool &&
       artifact.action === current.action;
-    if (
-      viewsLinkedArtifact ||
-      isStrongerSessionArtifactAction(artifact.action, current.action)
-    ) {
+    const takesAction = replacesSessionArtifactAction(current, artifact);
+    if (viewsLinkedArtifact || takesAction) {
       const { toolCallId: _dropped, ...withoutToolCall } = merged;
       merged = {
         ...withoutToolCall,
         action: artifact.action,
         source: artifact.source,
+        // A file's time follows its latest write or removal instead, below.
+        ...(takesAction && artifact.kind !== SessionArtifactKind.File
+          ? { createdAt: artifact.createdAt }
+          : {}),
         ...(artifact.toolCallId !== undefined
           ? { toolCallId: artifact.toolCallId }
           : {}),
       };
+    }
+    if (artifact.kind === SessionArtifactKind.File) {
+      const elapsedMs =
+        Date.parse(artifact.createdAt) - Date.parse(merged.createdAt);
+      if (
+        elapsedMs > 0 &&
+        (merged.action !== current.action ||
+          elapsedMs >= SESSION_FILE_TIME_STEP_MS)
+      ) {
+        merged = { ...merged, createdAt: artifact.createdAt };
+      }
     }
     if (merged !== current) {
       byId.set(artifact.id, merged);
@@ -524,6 +767,36 @@ const ACTED_ON_PULL_REQUEST_ACTIONS: ReadonlySet<SessionArtifactAction> =
   ]);
 
 /**
+ * The pull request links a session whose contents are not synced still
+ * records as metadata: each request it acted on, reduced to its provider, URL,
+ * repository and number (`externalId`), what the session did to it and when.
+ * Titles, tool calls and every other kind of artifact are left out.
+ */
+export function toPullRequestLinkArtifacts(
+  artifacts: readonly SessionArtifact[]
+): SessionArtifact[] {
+  return artifacts.flatMap((artifact) =>
+    artifact.kind === SessionArtifactKind.PullRequest &&
+    ACTED_ON_PULL_REQUEST_ACTIONS.has(artifact.action)
+      ? [
+          {
+            id: artifact.id,
+            url: artifact.url,
+            provider: artifact.provider,
+            kind: artifact.kind,
+            source: artifact.source,
+            action: artifact.action,
+            createdAt: artifact.createdAt,
+            ...(artifact.externalId !== undefined && {
+              externalId: artifact.externalId,
+            }),
+          },
+        ]
+      : []
+  );
+}
+
+/**
  * Which lifecycle action places a request, unlike {@link ACTION_RANK}, which
  * ranks a session's claim on an artifact and puts `create` first.
  */
@@ -532,49 +805,66 @@ const TERMINAL_ACTION_RANK: Partial<Record<SessionArtifactAction, number>> = {
   [SessionArtifactAction.Close]: 1,
 };
 
+/**
+ * The request a pull request artifact names, on a self-hosted GitLab
+ * instance too when it records GitLab. Null for any other artifact.
+ */
+export function parseSessionArtifactPullRequest(
+  artifact: Pick<SessionArtifact, 'kind' | 'provider' | 'url'>
+): PullRequestReference | null {
+  return artifact.kind === SessionArtifactKind.PullRequest
+    ? parseArtifactPullRequest(artifact.url, artifact.provider)
+    : null;
+}
+
+/** An acted-on request, with the reference its record names it by. */
 function parseActedOnPullRequest(
   artifact: SessionArtifact
-): ActedOnPullRequest | undefined {
-  if (
-    artifact.kind !== SessionArtifactKind.PullRequest ||
-    !ACTED_ON_PULL_REQUEST_ACTIONS.has(artifact.action)
-  ) {
-    return undefined;
-  }
-  const reference = parseSupportedPullRequest(artifact.url);
+):
+  | { pullRequest: ActedOnPullRequest; reference: PullRequestReference }
+  | undefined {
+  if (!ACTED_ON_PULL_REQUEST_ACTIONS.has(artifact.action)) return undefined;
+  const reference = parseSessionArtifactPullRequest(artifact);
   if (!reference) return undefined;
   return {
-    url: reference.url,
-    number: reference.number,
-    ...(artifact.title ? { title: artifact.title } : {}),
-    lastAction: artifact.action,
-    recordedAtMs: Date.parse(artifact.createdAt),
+    pullRequest: {
+      url: reference.url,
+      number: reference.number,
+      ...(artifact.title ? { title: artifact.title } : {}),
+      lastAction: artifact.action,
+      recordedAtMs: Date.parse(artifact.createdAt),
+    },
+    reference,
   };
 }
 
 /**
- * Folds the artifact records of every source into one request per canonical
- * URL. The newest record supplies the title; a terminal action anywhere wins
- * over the rest, since a merge or close is the fact that places the request.
+ * Folds the artifact records of every source into one request per
+ * {@link toPullRequestIdentityKey}, so spellings of one request's repository
+ * fold together as the reverse lookup matches them, under the URL first seen.
+ * The newest record supplies the title; a terminal action anywhere wins over
+ * the rest, since a merge or close is the fact that places the request.
  */
 export function getActedOnPullRequests(
-  artifactLists: readonly (readonly SessionArtifact[] | undefined)[]
+  artifactLists: SessionArtifactLists
 ): ActedOnPullRequest[] {
-  const byUrl = new Map<string, ActedOnPullRequest>();
+  const byIdentity = new Map<string, ActedOnPullRequest>();
   for (const artifacts of artifactLists) {
     for (const artifact of artifacts ?? []) {
-      const pullRequest = parseActedOnPullRequest(artifact);
-      if (!pullRequest) continue;
-      const existing = byUrl.get(pullRequest.url);
+      const actedOn = parseActedOnPullRequest(artifact);
+      const key = toPullRequestIdentityKey(actedOn?.reference ?? null);
+      if (!actedOn || key === undefined) continue;
+      const { pullRequest } = actedOn;
+      const existing = byIdentity.get(key);
       if (!existing) {
-        byUrl.set(pullRequest.url, pullRequest);
+        byIdentity.set(key, pullRequest);
         continue;
       }
       const isNewer = pullRequest.recordedAtMs >= existing.recordedAtMs;
       const title = isNewer
         ? (pullRequest.title ?? existing.title)
         : (existing.title ?? pullRequest.title);
-      byUrl.set(pullRequest.url, {
+      byIdentity.set(key, {
         ...existing,
         ...(title ? { title } : {}),
         lastAction:
@@ -586,7 +876,56 @@ export function getActedOnPullRequests(
       });
     }
   }
-  return [...byUrl.values()];
+  return [...byIdentity.values()];
+}
+
+/**
+ * The reverse of {@link getActedOnPullRequests}: the sessions that acted on
+ * the request, on github.com, gitlab.com, or a self-hosted GitLab instance,
+ * matched by {@link toPullRequestIdentityKey}. Each session is
+ * represented by one record of the request, its strongest by
+ * {@link isStrongerSessionArtifactAction} and the earliest of equals, as
+ * {@link mergeSessionArtifacts} keeps one record per artifact, so a session
+ * that several sources list, such as its synced record and a daemon's
+ * catalog, folds into one entry. Sessions whose record was first made most
+ * recently come first.
+ */
+export function getSessionsActedOnPullRequest(
+  sessions: Iterable<{
+    sessionId: string;
+    artifactLists: SessionArtifactLists;
+  }>,
+  pullRequestUrl: string
+): PullRequestActingSession[] {
+  const target = parseSupportedOrSelfHostedPullRequest(pullRequestUrl);
+  const key = toPullRequestIdentityKey(target);
+  if (!target || key === undefined) return [];
+  // Parsing a URL dominates the scan, and every URL of the request names its
+  // number, so records without it are skipped unparsed.
+  const number = String(target.number);
+  const bySession = new Map<string, PullRequestActingSession>();
+  for (const { sessionId, artifactLists } of sessions) {
+    for (const artifacts of artifactLists) {
+      for (const artifact of artifacts ?? []) {
+        if (!artifact.url.includes(number)) continue;
+        const actedOn = parseActedOnPullRequest(artifact);
+        if (!actedOn || toPullRequestIdentityKey(actedOn.reference) !== key)
+          continue;
+        const existing = bySession.get(sessionId);
+        const { lastAction: action, recordedAtMs } = actedOn.pullRequest;
+        if (
+          !existing ||
+          isStrongerSessionArtifactAction(action, existing.action) ||
+          (action === existing.action && recordedAtMs < existing.recordedAtMs)
+        ) {
+          bySession.set(sessionId, { sessionId, action, recordedAtMs });
+        }
+      }
+    }
+  }
+  return [...bySession.values()].sort(
+    (a, b) => b.recordedAtMs - a.recordedAtMs
+  );
 }
 
 /**

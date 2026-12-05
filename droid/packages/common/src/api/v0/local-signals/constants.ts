@@ -1,5 +1,5 @@
-import { FrictionCategory, FrictionOwner } from './enums';
 import { LLMMessageCallType } from '../../../llm/enums';
+import { FrictionCategory, FrictionOwner } from './enums';
 
 /**
  * Max bytes of a `PersistLocalSignalsRequest` body, enforced by both the
@@ -39,10 +39,9 @@ export const LOCAL_SIGNALS_OTHER_ARTIFACTS_MAX_ITEMS = 5;
 export const LOCAL_SIGNALS_ADDITIONAL_ARTIFACTS_MAX_ITEMS = 10;
 
 /**
- * Current `intent_completeness` rubric schema version (summary-only). Kept in
- * sync with the CLI rubric module (`rubric.ts`); the intent classification
- * schema uses it to fill `rubricVersion` when a client omits it, and it is
- * stamped onto every intent-completeness result.
+ * Current `intent_completeness` rubric schema version (summary-only). The
+ * intent classification schema uses it to fill `rubricVersion` when a client
+ * omits it, and it is stamped onto every intent-completeness result.
  *
  * MAJOR bumps (here and on the other rubric version constants) are
  * re-classification events only when `advanced_analytics`, `signals_async`,
@@ -55,11 +54,8 @@ export const LOCAL_SIGNALS_ADDITIONAL_ARTIFACTS_MAX_ITEMS = 10;
  */
 export const LOCAL_SIGNALS_INTENT_COMPLETENESS_RUBRIC_VERSION = '3.3.0';
 
-/**
- * Current `friction` rubric schema version. Kept in sync with the CLI rubric
- * module (`rubric.ts`); stamped onto every friction result.
- */
-export const LOCAL_SIGNALS_FRICTION_RUBRIC_VERSION = '1.3.0';
+/** Current `friction` rubric schema version; stamped onto every friction result. */
+export const LOCAL_SIGNALS_FRICTION_RUBRIC_VERSION = '1.5.0';
 
 /**
  * Owner of each friction category, stamped onto friction findings so reports
@@ -88,10 +84,7 @@ export const LOCAL_SIGNALS_FRICTION_OWNER_BY_CATEGORY: Readonly<
   [FrictionCategory.Other]: null,
 };
 
-/**
- * Current `expertise` rubric schema version. Kept in sync with
- * the CLI rubric module (`rubric.ts`); stamped onto every expertise result.
- */
+/** Current `expertise` rubric schema version; stamped onto every expertise result. */
 export const LOCAL_SIGNALS_EXPERTISE_RUBRIC_VERSION = '1.0.0';
 
 /** Decision-attribution shares are integer percentages in [0, 100]. */

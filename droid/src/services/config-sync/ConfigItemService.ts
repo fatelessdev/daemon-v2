@@ -1,7 +1,10 @@
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { logWarn } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { StartupOperationOutcome } from '@factory/logging/tracing/startup';
+import {
+  StartupOperationOutcome,
+  StartupPhase,
+} from '@factory/logging/tracing/startup';
 import { getFactoryHome } from '@factory/runtime/cli';
 import { getFlag } from '@factory/runtime/feature-flags';
 import {
@@ -21,6 +24,7 @@ import {
   findAllAgentsMdGuidelines,
   isDirectGuidelinePath,
 } from '@/utils/factoryPaths';
+import { startBackgroundStartupOperation } from '@/utils/startupLatency';
 
 import type {
   ConfigInstructionSource,
@@ -51,9 +55,26 @@ export async function pullConfigurations(
       'Configuration pull budget must be positive and finite'
     );
   const maxAttempts = 3;
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let phase: 'admission' | 'pull' | 'refresh' = 'admission';
+  let outcome: StartupOperationOutcome = StartupOperationOutcome.Error;
+  const finish = (value: StartupOperationOutcome) => {
+    outcome = value;
+    return value;
+  };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => {
+    logWarn(
+      'Configuration Pull budget exhausted; cancelling outstanding work',
+      {
+        phase,
+        outcome: 'draining',
+        durationMs: Date.now() - startedAt,
+      }
+    );
+    controller.abort();
+  }, timeoutMs);
   const completed = new Map<string, ConfigPullReceipt>();
   let failureAttempts = 0;
   let settingsRetryDelayMs = 1_000;
@@ -68,7 +89,9 @@ export async function pullConfigurations(
   try {
     for (let attempt = 1; ; attempt++) {
       const stopped = stoppedOutcome();
-      if (stopped) return stopped;
+      if (stopped) return finish(stopped);
+      phase = 'admission';
+      logInfo('Configuration Pull attempt started', { attempt, phase });
       let retryDelayMs = 1_000;
       const attemptController = new AbortController();
       const signal = AbortSignal.any([
@@ -86,25 +109,26 @@ export async function pullConfigurations(
           signal
         );
         const afterRead = stoppedOutcome();
-        if (afterRead) return afterRead;
+        if (afterRead) return finish(afterRead);
         if (!isCloudItemPullEnabled(raw.cloudItemPull))
-          return StartupOperationOutcome.Skipped;
+          return finish(StartupOperationOutcome.Skipped);
         const canContinue = () => !signal.aborted && isCurrent();
         if (attempt > 1 && !manager.isOrgPolicyAuthoritative()) {
           // Joining completed hydration cannot recover a degraded policy snapshot.
           await waitForCloudOperation(manager.refetchOrgSettings(), signal);
           const afterRecovery = stoppedOutcome();
-          if (afterRecovery) return afterRecovery;
+          if (afterRecovery) return finish(afterRecovery);
           const refreshed = await waitForCloudOperation(
             manager.readUserSettingsJsonRaw(),
             signal
           );
           const afterConsentRead = stoppedOutcome();
-          if (afterConsentRead) return afterConsentRead;
+          if (afterConsentRead) return finish(afterConsentRead);
           if (!isCloudItemPullEnabled(refreshed.cloudItemPull))
-            return StartupOperationOutcome.Skipped;
+            return finish(StartupOperationOutcome.Skipped);
         }
         const cwd = getFactoryHome();
+        phase = 'pull';
         pull = createUserConfigItems({
           settingsManager: manager,
           runtimeAuthConfig: getRuntimeAuthConfig(),
@@ -117,14 +141,23 @@ export async function pullConfigurations(
         const report = await waitForCloudOperation(pull, signal);
         pullCompleted = true;
         const afterPull = stoppedOutcome();
-        if (afterPull) return afterPull;
+        if (afterPull) return finish(afterPull);
         // Bound the join without replaying a completed Pull if refresh stalls.
+        phase = 'refresh';
         await waitForCloudOperation(
           settingsService.refreshFromSettingsManager({ scope: 'local' }),
           signal
         );
         const afterRefresh = stoppedOutcome();
-        if (afterRefresh) return afterRefresh;
+        if (afterRefresh) return finish(afterRefresh);
+        const blockedCount = report.items.filter(
+          (item) => item.status === 'blocked'
+        ).length;
+        if (blockedCount > 0)
+          logInfo('Configuration Pull completed with blocked imports', {
+            count: blockedCount,
+            totalCount: report.items.length,
+          });
         const failedCount = report.items.filter(
           (item) => item.status === 'conflict' || item.status === 'unavailable'
         ).length;
@@ -133,18 +166,22 @@ export async function pullConfigurations(
             count: report.items.length,
             errorCount: failedCount,
           });
-          return StartupOperationOutcome.Error;
+          return finish(StartupOperationOutcome.Error);
         }
-        return report.items.length > 0
-          ? StartupOperationOutcome.Success
-          : StartupOperationOutcome.Skipped;
+        return finish(
+          blockedCount > 0
+            ? StartupOperationOutcome.Blocked
+            : report.items.length > 0
+              ? StartupOperationOutcome.Success
+              : StartupOperationOutcome.Skipped
+        );
       } catch (error) {
         const afterFailure = stoppedOutcome();
-        if (afterFailure) return afterFailure;
+        if (afterFailure) return finish(afterFailure);
         const failure = getConfigSyncFailure(error);
         const reason = failure.reason;
         if (reason === ConfigSyncFailureReason.ConsentRequired)
-          return StartupOperationOutcome.Skipped;
+          return finish(StartupOperationOutcome.Skipped);
         const settingsChanged =
           reason === ConfigSyncFailureReason.SettingsChanged;
         if (!settingsChanged) failureAttempts++;
@@ -167,9 +204,11 @@ export async function pullConfigurations(
           outcome: willRetry ? 'retrying' : 'stopped',
         });
         if (!willRetry)
-          return reason === ConfigSyncFailureReason.Expired
-            ? StartupOperationOutcome.Timeout
-            : StartupOperationOutcome.Error;
+          return finish(
+            reason === ConfigSyncFailureReason.Expired
+              ? StartupOperationOutcome.Timeout
+              : StartupOperationOutcome.Error
+          );
         if (settingsChanged) {
           retryDelayMs = settingsRetryDelayMs;
           settingsRetryDelayMs = Math.min(settingsRetryDelayMs * 2, 30_000);
@@ -178,12 +217,47 @@ export async function pullConfigurations(
         attemptController.abort();
         // The manager drains entered writes, activation and acknowledgements.
         // The deadline may abort our join first; never overlap the next attempt.
-        if (pull) await Promise.allSettled([pull]);
+        if (pull) {
+          if (!pullCompleted)
+            logInfo('Configuration Pull draining attempt', { attempt, phase });
+          await Promise.allSettled([pull]);
+        }
       }
       await sleep(Math.min(retryDelayMs, Math.max(0, deadline - Date.now())));
     }
   } finally {
     clearTimeout(timer);
     controller.abort();
+    logInfo('Configuration Pull finished', {
+      outcome,
+      durationMs: Date.now() - startedAt,
+    });
   }
+}
+
+/** One Pull per daemon lifetime; sessions join it without starting duplicate work. */
+export function createConfigPullStartup(
+  isCurrent: () => boolean
+): () => Promise<boolean> {
+  let pending: Promise<boolean> | undefined;
+  return () => {
+    pending ??= startBackgroundStartupOperation(
+      StartupPhase.DaemonConfigPull,
+      () => pullConfigurations(isCurrent),
+      { outcome: (outcome) => outcome }
+    )
+      .then(
+        (outcome) =>
+          outcome === StartupOperationOutcome.Success ||
+          outcome === StartupOperationOutcome.Blocked ||
+          outcome === StartupOperationOutcome.Skipped
+      )
+      .catch((error: unknown) => {
+        logWarn('Configuration Pull failed at startup', {
+          reason: getConfigSyncFailure(error).reason,
+        });
+        return false;
+      });
+    return pending;
+  };
 }

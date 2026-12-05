@@ -1,10 +1,15 @@
 import chalk from 'chalk';
-import { SemVer, valid as semverValid } from 'semver';
+import { valid as semverValid } from 'semver';
 
 import { logException, logInfo } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import { StartupPhase } from '@factory/logging/tracing/startup';
-import { Updater, UpdateOutcome } from '@factory/updater';
+import {
+  Updater,
+  UpdateOutcome,
+  UpdateSkipReason,
+  UpdaterStateType,
+} from '@factory/updater';
 
 import { createUpdateProgressHandlers } from '@/entrypoints/update/utils';
 import {
@@ -14,12 +19,21 @@ import {
 } from '@/environment';
 import { getI18n } from '@/i18n';
 import { settingsService } from '@/services/SettingsService';
-import { getCliRemoteConfig } from '@/services/update/getUpdateService';
 import {
+  getCliRemoteConfig,
+  getManualUpdateCommand,
+} from '@/services/update/getUpdateService';
+import { getAdministratorDistributedOrigin } from '@/services/update/status';
+import {
+  UNPUBLISHED_PREM_RELEASE,
+  beginUpdateInstallPhase,
+  classifyUnpublishedPremRelease,
+  premReleaseCheckOutcome,
   reportUpdateInstallLatency,
   reportUpdateLatency,
 } from '@/services/update/UpdateService';
 import { waitForFactoryTelemetryConsent } from '@/telemetry/consent';
+import { ShutdownSignal } from '@/utils/enums';
 import {
   beginStartupMetricPhase,
   initializeStartupTelemetry,
@@ -32,9 +46,35 @@ import type { UpdateInfo } from '@factory/updater';
 
 const UPDATE_SOURCE = 'manual';
 
+/**
+ * Interrupts the swap must outlive: on Windows it moves the running binary
+ * aside before linking the new one into its name, so dying in between
+ * leaves no binary to launch, and it retries a locked binary for up to
+ * `DAEMON_UPDATE_FILE_LOCK_RETRY_MS` before moving it.
+ */
+const SWAP_INTERRUPTS = [
+  ShutdownSignal.SIGINT,
+  ShutdownSignal.SIGTERM,
+  ShutdownSignal.SIGHUP,
+  ShutdownSignal.SIGBREAK,
+] as const;
+
+function ignoreInterrupt(): void {}
+
 interface UpdateCommandOptions {
   check?: boolean;
   version?: string;
+}
+
+/** What one `droid update` run did. */
+interface UpdateRunResult {
+  /** Absent when the run reports no update metric. */
+  outcome?: UpdateOutcome;
+  installAttempted: boolean;
+}
+
+function withoutInstall(outcome?: UpdateOutcome): UpdateRunResult {
+  return { outcome, installAttempted: false };
 }
 
 function writeStdout(message: string): void {
@@ -47,58 +87,19 @@ function writeStderr(message: string): void {
 
 function printManualUpdateInstructions(): void {
   const t = getI18n().t;
-  const manualUpdateCommand =
-    process.platform === 'win32'
-      ? 'irm https://app.factory.ai/cli/windows | iex'
-      : 'curl -fsSL https://app.factory.ai/cli | sh';
+  const manualUpdateCommand = getManualUpdateCommand();
+  if (manualUpdateCommand === undefined) {
+    writeStdout(chalk.gray(t('commands:update.customerPremUpdateHint')));
+    return;
+  }
 
   writeStdout(chalk.gray(t('commands:update.manualUpdateHint')));
   writeStdout(chalk.cyan(`  ${manualUpdateCommand}`));
 }
 
-function resolvePlatform(): 'darwin' | 'linux' | 'windows' {
-  switch (process.platform) {
-    case 'darwin':
-    case 'linux':
-      return process.platform;
-    case 'win32':
-      return 'windows';
-    default:
-      return process.platform as 'linux';
-  }
-}
-
-function resolveArch(): 'x64' | 'arm64' | 'x64-baseline' {
-  const arch = process.arch === 'arm64' ? 'arm64' : 'x64';
-  if (arch === 'x64' && process.env.IS_BASELINE === 'true') {
-    return 'x64-baseline';
-  }
-  return arch;
-}
-
-function buildUpdateInfoForVersion(
-  targetVersion: string,
-  currentVersion: string
-): UpdateInfo {
-  const targetSemVer = new SemVer(targetVersion);
-  const currentSemVer = new SemVer(currentVersion);
-  const platform = resolvePlatform();
-  const arch = resolveArch();
-  const binaryName = process.platform === 'win32' ? 'droid.exe' : 'droid';
-  const releasePath = `releases/${targetSemVer.toString()}/${platform}/${arch}`;
-
-  return {
-    version: targetSemVer,
-    binPath: `${releasePath}/${binaryName}`,
-    checksumPath: `${releasePath}/${binaryName}.sha256`,
-    isRollback: targetSemVer.compare(currentSemVer) < 0,
-  };
-}
-
-/** Resolves to the outcome of the update it attempted, if it attempted one. */
 async function runUpdate(
   options: UpdateCommandOptions
-): Promise<UpdateOutcome | undefined> {
+): Promise<UpdateRunResult> {
   const t = getI18n().t;
   const environment = getEnv();
   const { extras } = environment;
@@ -106,21 +107,27 @@ async function runUpdate(
   if (!extras.autoUpdateEnabled) {
     writeStdout(chalk.yellow(t('commands:update.autoUpdateNotAvailable')));
     writeStdout(chalk.gray(t('commands:update.runNpmUpdate')));
-    return;
+    return withoutInstall();
   }
 
   if (getRuntimeAuthConfig().airgapEnabled) {
     writeStdout(
       chalk.yellow('Auto-update is disabled because Airgap Mode is enabled.')
     );
-    return;
+    return withoutInstall();
+  }
+
+  if (getAdministratorDistributedOrigin() !== undefined) {
+    writeStdout(chalk.yellow(t('commands:update.administratorDistributed')));
+    writeStdout(chalk.gray(t('commands:update.customerPremUpdateHint')));
+    return withoutInstall();
   }
 
   const currentVersion = process.env.CLI_VERSION;
 
   if (!currentVersion || !semverValid(currentVersion)) {
     writeStderr(chalk.yellow(t('commands:update.cannotDetermineVersion')));
-    return;
+    return withoutInstall();
   }
 
   writeStdout(chalk.bold(t('commands:update.title')));
@@ -133,45 +140,68 @@ async function runUpdate(
 
   const targetVersionRef = { value: '' };
   const progress = createUpdateProgressHandlers(targetVersionRef);
+  let skipReason: UpdateSkipReason | undefined;
 
   const updater = new Updater({
     currentVersion,
-    binaryName: process.platform === 'win32' ? 'droid.exe' : 'droid',
     remoteConfig: getCliRemoteConfig(),
     deploymentEnv: environment.deploymentEnv,
-    onStateChange: progress.onStateChange,
+    onStateChange: (state) => {
+      if (state.type === UpdaterStateType.Installing) {
+        for (const signal of SWAP_INTERRUPTS) {
+          process.on(signal, ignoreInterrupt);
+        }
+      }
+      if (state.type === UpdaterStateType.Complete && state.skipped) {
+        skipReason = state.reason;
+      }
+      progress.onStateChange(state);
+    },
     onDownloadProgress: progress.onDownloadProgress,
   });
 
   // An empty --version (e.g. an unset shell variable) must fail validation
-  // rather than fall through to updating to the latest release.
-  const isTargetedUpdate = options.version !== undefined;
-  let updateInfo: UpdateInfo | null;
-
-  if (options.version !== undefined) {
-    if (!semverValid(options.version)) {
-      writeStderr(
-        chalk.red(
-          t('commands:update.invalidVersionFormat', {
-            version: options.version,
-          })
-        )
-      );
-      writeStdout(chalk.gray(t('commands:update.validSemverHint')));
-      process.exitCode = 1;
-      return;
-    }
-    updateInfo = buildUpdateInfoForVersion(options.version, currentVersion);
-  } else {
-    writeStdout(chalk.gray(t('commands:update.checkingForUpdates')));
-    updateInfo = await runBlockingStartupPhase(StartupPhase.UpdateCheck, () =>
-      updater.checkForUpdates()
+  // rather than fall through to updating to the latest release. A valid one
+  // is normalized (`v1.2.3` to `1.2.3`), the form release paths and the
+  // download plan use.
+  const requestedVersion = options.version;
+  const targetedVersion =
+    requestedVersion === undefined ? undefined : semverValid(requestedVersion);
+  if (targetedVersion === null) {
+    writeStderr(
+      chalk.red(
+        t('commands:update.invalidVersionFormat', {
+          version: requestedVersion,
+        })
+      )
     );
+    writeStdout(chalk.gray(t('commands:update.validSemverHint')));
+    process.exitCode = 1;
+    return withoutInstall();
+  }
+  const isTargetedUpdate = targetedVersion !== undefined;
+  if (!isTargetedUpdate) {
+    writeStdout(chalk.gray(t('commands:update.checkingForUpdates')));
+  }
+  const updateInfo = await runBlockingStartupPhase(
+    StartupPhase.UpdateCheck,
+    () =>
+      classifyUnpublishedPremRelease<UpdateInfo | null>(() =>
+        targetedVersion === undefined
+          ? updater.checkForUpdates()
+          : updater.resolveUpdate(targetedVersion)
+      ),
+    { outcome: premReleaseCheckOutcome }
+  );
+  if (updateInfo === UNPUBLISHED_PREM_RELEASE) {
+    writeStdout(chalk.yellow(t('commands:update.noApprovedRelease')));
+    writeStdout(chalk.gray(t('commands:update.customerPremUpdateHint')));
+    return withoutInstall(UpdateOutcome.Skipped);
   }
 
   if (!updateInfo) {
     writeStdout(chalk.green(t('commands:update.alreadyUpToDate')));
-    return UpdateOutcome.NoUpdate;
+    return withoutInstall(UpdateOutcome.NoUpdate);
   }
 
   const targetVersion = updateInfo.version.version;
@@ -186,7 +216,7 @@ async function runUpdate(
     }
     writeStdout('');
     writeStdout(chalk.gray(t('commands:update.runWithoutCheck')));
-    return;
+    return withoutInstall();
   }
 
   if (isTargetedUpdate) {
@@ -210,15 +240,16 @@ async function runUpdate(
 
   logInfo('Starting manual update', { version: targetVersion });
 
-  const installPhase = beginStartupMetricPhase(
-    Metric.CLI_STARTUP_UPDATE_INSTALL_LATENCY
-  );
+  const installPhase = beginUpdateInstallPhase();
   try {
     const outcome = await installPhase
-      .runInContext(() =>
-        updater.performUpdate(updateInfo, { launchUpdatedAsChild: false })
-      )
-      .finally(progress.finish);
+      .runInContext(() => updater.performUpdate(updateInfo))
+      .finally(() => {
+        for (const signal of SWAP_INTERRUPTS) {
+          process.removeListener(signal, ignoreInterrupt);
+        }
+        return progress.finish();
+      });
     reportUpdateInstallLatency(installPhase, outcome, UPDATE_SOURCE);
 
     writeStdout('');
@@ -231,17 +262,12 @@ async function runUpdate(
           })
         )
       );
-    } else if (outcome === UpdateOutcome.PendingRestart) {
-      writeStdout(
-        chalk.green(
-          t('commands:update.updateStaged', { version: targetVersion })
-        )
-      );
-      writeStdout(chalk.gray(t('commands:update.appliedOnNextLaunch')));
     } else if (outcome === UpdateOutcome.Skipped) {
       writeStdout(
         chalk.yellow(
-          t('commands:update.updateSkipped', { version: targetVersion })
+          skipReason === UpdateSkipReason.InProgress
+            ? t('commands:update.updateInProgress')
+            : t('commands:update.updateSkipped', { version: targetVersion })
         )
       );
     } else if (outcome === UpdateOutcome.Error) {
@@ -250,7 +276,7 @@ async function runUpdate(
       printManualUpdateInstructions();
       process.exitCode = 1;
     }
-    return outcome;
+    return { outcome, installAttempted: true };
   } catch (error) {
     reportUpdateInstallLatency(
       installPhase,
@@ -268,7 +294,7 @@ async function runUpdate(
     writeStdout('');
     printManualUpdateInstructions();
     process.exitCode = 1;
-    return UpdateOutcome.Error;
+    return { outcome: UpdateOutcome.Error, installAttempted: true };
   }
 }
 
@@ -293,21 +319,21 @@ export async function run(options: UpdateCommandOptions): Promise<void> {
   const updatePhase = beginStartupMetricPhase(
     Metric.CLI_STARTUP_UPDATE_LATENCY
   );
-  let outcome: UpdateOutcome | undefined;
+  let result: UpdateRunResult;
   try {
-    outcome = await updatePhase.runInContext(() => runUpdate(options));
+    result = await updatePhase.runInContext(() => runUpdate(options));
   } catch (error) {
     reportUpdateLatency(updatePhase, UpdateOutcome.Error, UPDATE_SOURCE);
     markStartupFailed(error);
     throw error;
   }
-  if (outcome === undefined) {
+  if (result.outcome === undefined) {
     updatePhase.endWithoutMetric();
   } else {
-    reportUpdateLatency(updatePhase, outcome, UPDATE_SOURCE);
+    reportUpdateLatency(updatePhase, result.outcome, UPDATE_SOURCE);
   }
   markStartupReady();
-  if (outcome !== undefined && outcome !== UpdateOutcome.NoUpdate) {
+  if (result.installAttempted) {
     await waitForFactoryTelemetryConsent();
   }
 }

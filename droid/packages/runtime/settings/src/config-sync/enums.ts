@@ -1,3 +1,12 @@
+/** Local recovery choices; multiple causes can share a wire reason. */
+export enum ConfigImportBlockCause {
+  OccupiedFile = 'occupied-file',
+  FolderLayout = 'folder-layout',
+  SameItemBinding = 'same-item-binding',
+  OtherOwner = 'other-owner',
+  MarkerRejected = 'marker-rejected',
+}
+
 /** Stable local conflict reasons for the explicit sync and resolution surfaces. */
 export enum ConfigConflictReason {
   Text = 'text',

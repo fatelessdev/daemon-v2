@@ -1,9 +1,18 @@
 import {
+  bucketSecureChannelSize,
+  buildNativeErrorDetails,
+  classifySecureChannelNativeError,
   completeClientHandshake,
   createClientHello,
+  createSecureChannelSizeSampler,
   destroyClientHandshake,
   EncryptedRecordSchema,
+  isLocalResourceErrorClass,
+  monotonicNowMs,
+  SECURE_CHANNEL_VERSION,
   SecureChannel,
+  SecureChannelDirection,
+  SecureChannelError,
   SecureChannelFailureCode,
   SecureChannelPhase,
   SecureChannelSide,
@@ -18,18 +27,17 @@ import {
 } from '@factory/droid-sdk-core/observability';
 import { TransportFrameType } from '@factory/droid-sdk-core/transport-protocol';
 
+import { getSecureChannelObservability, OtelTracing } from '../deps';
+import { Metric, SpanAttribute, SpanName } from '../enums';
 import { SecureSessionFailure, SecureSessionStateKind } from './enums';
 import { SecureSessionError } from './errors';
-import {
-  getSecureChannelObservability,
-  Metric,
-  OtelTracing,
-  SpanAttribute,
-  SpanName,
-} from '../deps';
 
 import type { SecureSessionOptions, SecureSessionPayload } from './types';
-import type { ServerHello, SessionKeys } from '@factory/crypto/secure-channel';
+import type {
+  SecureChannelCleanupErrorDetails,
+  ServerHello,
+  SessionKeys,
+} from '@factory/crypto/secure-channel';
 import type { DroidLogInput } from '@factory/droid-sdk-core/observability';
 import type { TransportFrame } from '@factory/droid-sdk-core/transport-protocol';
 
@@ -79,6 +87,10 @@ export class SecureSession {
   private receivedRecords = 0;
 
   private sentRecords = 0;
+
+  private readonly sizeSampler = createSecureChannelSizeSampler();
+
+  private handshakeStartedAt: number | undefined;
 
   constructor(options: SecureSessionOptions) {
     this.options = {
@@ -155,6 +167,7 @@ export class SecureSession {
         },
       };
       this.state = { kind: SecureSessionStateKind.Initializing, lifecycle };
+      this.handshakeStartedAt = monotonicNowMs();
       this.options.signal.addEventListener('abort', onAbort, { once: true });
       if (this.options.signal.aborted) {
         this.dispose();
@@ -190,24 +203,51 @@ export class SecureSession {
   ): SecureSessionPayload | SecureSessionError | undefined {
     const state = this.state;
     if (state.kind === SecureSessionStateKind.Closed) return undefined;
+    const phase =
+      state.kind === SecureSessionStateKind.Ready
+        ? SecureChannelPhase.Record
+        : SecureChannelPhase.Handshake;
     try {
       if (frame.type !== TransportFrameType.Binary) {
         throw new SecureSessionError(
           SecureSessionFailure.ProtocolViolation,
           'Peer attempted plaintext downgrade on a secure channel',
           undefined,
-          SecureChannelFailureCode.UnexpectedFrame
+          SecureChannelFailureCode.UnexpectedFrame,
+          phase
         );
       }
       let json: unknown;
       try {
         json = JSON.parse(new TextDecoder().decode(frame.data));
       } catch (cause) {
+        if (cause instanceof SyntaxError) {
+          throw new SecureSessionError(
+            SecureSessionFailure.ProtocolViolation,
+            'Malformed secure-channel JSON',
+            cause,
+            SecureChannelFailureCode.MalformedJson,
+            phase
+          );
+        }
+        const nativeError = buildNativeErrorDetails({
+          error: cause,
+          recordSizeBytes: frame.data.byteLength,
+        });
+        const code = isLocalResourceErrorClass(nativeError.errorClass)
+          ? SecureChannelFailureCode.LocalResourceFailure
+          : SecureChannelFailureCode.MalformedJson;
         throw new SecureSessionError(
           SecureSessionFailure.ProtocolViolation,
-          'Malformed secure-channel JSON',
-          cause,
-          SecureChannelFailureCode.MalformedJson
+          code === SecureChannelFailureCode.LocalResourceFailure
+            ? 'Failed to decode secure-channel frame'
+            : 'Malformed secure-channel JSON',
+          new SecureChannelError('Secure-channel frame decode failed', code, {
+            cause,
+            nativeError,
+          }),
+          code,
+          phase
         );
       }
       if (state.kind === SecureSessionStateKind.AwaitingHello) {
@@ -217,7 +257,8 @@ export class SecureSession {
             SecureSessionFailure.ProtocolViolation,
             'Invalid secure-channel hello',
             parsed.error,
-            SecureChannelFailureCode.InvalidHandshakeSchema
+            SecureChannelFailureCode.InvalidHandshakeSchema,
+            SecureChannelPhase.Handshake
           );
         }
         const hello = parsed.data;
@@ -226,14 +267,40 @@ export class SecureSession {
           undefined,
           (cause: unknown) => {
             if (!this.isCurrent(state.lifecycle)) return;
+            if (cause instanceof SecureSessionError) {
+              this.dispose(cause);
+              return;
+            }
+            const nativeError =
+              cause instanceof SecureChannelError && cause.nativeError
+                ? cause.nativeError
+                : buildNativeErrorDetails({ error: cause });
+            if (isLocalResourceErrorClass(nativeError.errorClass)) {
+              this.dispose(
+                new SecureSessionError(
+                  SecureSessionFailure.ProtocolViolation,
+                  'Local resource failure during secure-channel handshake',
+                  cause instanceof SecureChannelError
+                    ? cause
+                    : new SecureChannelError(
+                        'Local resource failure during secure-channel handshake',
+                        SecureChannelFailureCode.LocalResourceFailure,
+                        { cause, nativeError }
+                      ),
+                  SecureChannelFailureCode.LocalResourceFailure,
+                  SecureChannelPhase.Handshake
+                )
+              );
+              return;
+            }
             this.dispose(
-              cause instanceof SecureSessionError
-                ? cause
-                : new SecureSessionError(
-                    SecureSessionFailure.IdentityRejected,
-                    'Could not verify the pinned daemon identity',
-                    cause
-                  )
+              new SecureSessionError(
+                SecureSessionFailure.IdentityRejected,
+                'Could not verify the pinned daemon identity',
+                cause,
+                SecureChannelFailureCode.IdentityRejected,
+                SecureChannelPhase.Handshake
+              )
             );
           }
         );
@@ -245,7 +312,8 @@ export class SecureSession {
           SecureSessionFailure.ProtocolViolation,
           'Unexpected frame during secure-channel negotiation',
           undefined,
-          SecureChannelFailureCode.UnexpectedHandshakeFrame
+          SecureChannelFailureCode.UnexpectedHandshakeFrame,
+          SecureChannelPhase.Handshake
         );
       }
       const parsed = EncryptedRecordSchema.safeParse(json);
@@ -254,11 +322,17 @@ export class SecureSession {
           SecureSessionFailure.ProtocolViolation,
           'Invalid secure-channel record',
           parsed.error,
-          SecureChannelFailureCode.InvalidRecordSchema
+          SecureChannelFailureCode.InvalidRecordSchema,
+          SecureChannelPhase.Record
         );
       }
       const payload = state.channel.open(parsed.data);
       this.receivedRecords += 1;
+      this.recordPayloadSizes({
+        direction: SecureChannelDirection.Inbound,
+        messageBytes: payload.message.byteLength,
+        recordBytes: frame.data.byteLength,
+      });
       return payload;
     } catch (cause) {
       const error =
@@ -267,7 +341,9 @@ export class SecureSession {
           : new SecureSessionError(
               SecureSessionFailure.ProtocolViolation,
               'Invalid secure-channel frame',
-              cause
+              cause,
+              cause instanceof SecureChannelError ? cause.code : undefined,
+              phase
             );
       const warning = this.terminate(
         error,
@@ -282,7 +358,8 @@ export class SecureSession {
   }
 
   /** Seals and writes synchronously; a failed write invalidates stream counters. */
-  send(payload: Uint8Array, final = false): void {
+  send(payload: Uint8Array, final?: boolean, method?: string): void {
+    const isFinal = final ?? false;
     if (this.state.kind !== SecureSessionStateKind.Ready) {
       throw this.state.kind === SecureSessionStateKind.Closed
         ? this.state.error
@@ -290,27 +367,57 @@ export class SecureSession {
             SecureSessionFailure.ProtocolViolation,
             'Secure channel is not established',
             undefined,
-            SecureChannelFailureCode.NotReady
+            SecureChannelFailureCode.NotReady,
+            SecureChannelPhase.Handshake
           );
     }
     let bytes: Uint8Array;
     try {
       bytes = new TextEncoder().encode(
-        JSON.stringify(this.state.channel.seal(payload, final))
+        JSON.stringify(this.state.channel.seal(payload, isFinal))
       );
     } catch (cause) {
+      const wrappedCause =
+        cause instanceof SecureChannelError
+          ? cause
+          : (() => {
+              const nativeError = buildNativeErrorDetails({
+                error: cause,
+                recordSizeBytes: payload.byteLength,
+              });
+              const code = isLocalResourceErrorClass(nativeError.errorClass)
+                ? SecureChannelFailureCode.LocalResourceFailure
+                : SecureChannelFailureCode.InternalFailure;
+              return new SecureChannelError(
+                'Failed to encode secure-channel record',
+                code,
+                { cause, nativeError }
+              );
+            })();
       const error = new SecureSessionError(
         SecureSessionFailure.ProtocolViolation,
         'Failed to seal secure-channel record',
-        cause
+        wrappedCause,
+        wrappedCause.code,
+        SecureChannelPhase.Record
       );
-      const warning = this.terminate(error, SecureChannelOperation.Send);
+      const warning = this.terminate(
+        error,
+        SecureChannelOperation.Send,
+        payload.byteLength
+      );
       if (warning) logWarn(getSecureChannelObservability(), warning);
       throw error;
     }
     try {
       this.options.sendBinary(bytes);
       this.sentRecords += 1;
+      this.recordPayloadSizes({
+        direction: SecureChannelDirection.Outbound,
+        messageBytes: payload.byteLength,
+        recordBytes: bytes.byteLength,
+        method,
+      });
     } catch (cause) {
       const error = new SecureSessionError(
         SecureSessionFailure.Transport,
@@ -367,7 +474,20 @@ export class SecureSession {
     switch (previous.kind) {
       case SecureSessionStateKind.AwaitingHello:
       case SecureSessionStateKind.Establishing:
-        this.destroyHandshake(previous.handshake);
+        try {
+          this.destroyHandshake(previous.handshake);
+        } catch (cleanupCause) {
+          const cleanupError = classifySecureChannelNativeError(cleanupCause);
+          logWarn(
+            getSecureChannelObservability(),
+            this.recordCleanupFailure({
+              cleanupError,
+              state: previous.kind,
+              phase,
+              operation,
+            })
+          );
+        }
         previous.lifecycle.cleanup();
         previous.lifecycle.reject(failure);
         break;
@@ -383,7 +503,21 @@ export class SecureSession {
         break;
       case SecureSessionStateKind.Ready:
         previous.cleanup();
-        previous.channel.destroy();
+        try {
+          previous.channel.destroy();
+        } catch (cleanupCause) {
+          const cleanupError = classifySecureChannelNativeError(cleanupCause);
+          logWarn(
+            getSecureChannelObservability(),
+            this.recordCleanupFailure({
+              cleanupError,
+              state: previous.kind,
+              phase,
+              operation,
+              skipCounter: failure.cleanupError !== undefined,
+            })
+          );
+        }
         break;
       case SecureSessionStateKind.Idle:
         break;
@@ -400,15 +534,79 @@ export class SecureSession {
   }
 
   private recordHandshakeOutcome(outcome: SecureChannelHandshakeOutcome): void {
-    recordDroidMetric(getSecureChannelObservability(), {
+    const observability = getSecureChannelObservability();
+    const attributes = {
+      outcome,
+      source: SecureChannelSide.Client,
+      machineConnectionType: this.options.context.transport,
+      protocolVersion: String(SECURE_CHANNEL_VERSION),
+      ...(this.options.attemptId ? { attemptId: this.options.attemptId } : {}),
+    };
+    recordDroidMetric(observability, {
       name: Metric.DAEMON_SECURE_CHANNEL_HANDSHAKE_OUTCOME_COUNT,
       kind: 'counter',
       value: 1,
       unit: '1',
+      attributes,
+    });
+    if (this.handshakeStartedAt !== undefined) {
+      const durationMs = Math.round(
+        Math.max(0, monotonicNowMs() - this.handshakeStartedAt)
+      );
+      this.handshakeStartedAt = undefined;
+      recordDroidMetric(observability, {
+        name: Metric.DAEMON_SECURE_CHANNEL_HANDSHAKE_DURATION_MS,
+        kind: 'histogram',
+        value: durationMs,
+        unit: 'ms',
+        attributes,
+      });
+    }
+  }
+
+  private recordPayloadSizes(params: {
+    direction: SecureChannelDirection;
+    messageBytes: number;
+    recordBytes: number;
+    method?: string;
+  }): void {
+    const sample = this.sizeSampler.shouldRecord({
+      direction: params.direction,
+      messageBytes: params.messageBytes,
+      recordBytes: params.recordBytes,
+    });
+    if (!sample) {
+      return;
+    }
+    const observability = getSecureChannelObservability();
+    const baseAttributes = {
+      direction: params.direction,
+      source: SecureChannelSide.Client,
+      machineConnectionType: this.options.context.transport,
+      protocolVersion: String(SECURE_CHANNEL_VERSION),
+      kind: sample.kind,
+      count: 1,
+      ...(this.options.attemptId ? { attemptId: this.options.attemptId } : {}),
+      ...(params.method ? { method: params.method } : {}),
+    };
+    recordDroidMetric(observability, {
+      name: Metric.DAEMON_SECURE_CHANNEL_MESSAGE_SIZE_BYTES,
+      kind: 'histogram',
+      value: params.messageBytes,
+      unit: '1',
       attributes: {
-        outcome,
-        source: SecureChannelSide.Client,
-        machineConnectionType: this.options.context.transport,
+        ...baseAttributes,
+        bucket: bucketSecureChannelSize(params.messageBytes),
+      },
+    });
+    recordDroidMetric(observability, {
+      name: Metric.DAEMON_SECURE_CHANNEL_RECORD_SIZE_BYTES,
+      kind: 'histogram',
+      value: params.recordBytes,
+      unit: '1',
+      attributes: {
+        ...baseAttributes,
+        bucket: bucketSecureChannelSize(params.recordBytes),
       },
     });
   }
@@ -419,16 +617,31 @@ export class SecureSession {
     operation: SecureChannelOperation,
     size?: number
   ): DroidLogInput {
-    const { context, connectionId } = this.options;
+    const { context, connectionId, attemptId } = this.options;
     const observability = getSecureChannelObservability();
+    const phase =
+      state === SecureSessionStateKind.Ready
+        ? SecureChannelPhase.Record
+        : SecureChannelPhase.Handshake;
+    // Prefer the full inbound wire-frame byte length when available so receive
+    // failures bucket identically to successful record histograms; retain
+    // outbound crypto size semantics on send.
+    const sizeBucket =
+      operation === SecureChannelOperation.Receive
+        ? size !== undefined
+          ? bucketSecureChannelSize(size)
+          : error.nativeError?.recordSizeBucket
+        : (error.nativeError?.recordSizeBucket ??
+          (size !== undefined ? bucketSecureChannelSize(size) : undefined));
     const labels = {
       failureReason: error.code,
-      phase:
-        state === SecureSessionStateKind.Ready
-          ? SecureChannelPhase.Record
-          : SecureChannelPhase.Handshake,
+      phase,
       source: SecureChannelSide.Client,
       machineConnectionType: context.transport,
+      protocolVersion: String(SECURE_CHANNEL_VERSION),
+      ...(attemptId ? { attemptId } : {}),
+      ...(error.nativeError ? { errorType: error.nativeError.errorClass } : {}),
+      ...(sizeBucket ? { bucket: sizeBucket } : {}),
     };
     recordDroidMetric(observability, {
       name: Metric.DAEMON_SECURE_CHANNEL_FAILURE_COUNT,
@@ -437,6 +650,17 @@ export class SecureSession {
       unit: '1',
       attributes: labels,
     });
+    if (error.cleanupError) {
+      logWarn(
+        observability,
+        this.recordCleanupFailure({
+          cleanupError: error.cleanupError,
+          state,
+          phase,
+          operation,
+        })
+      );
+    }
     return {
       level: 'warn',
       name: Metric.DAEMON_SECURE_CHANNEL_FAILURE_COUNT,
@@ -444,7 +668,7 @@ export class SecureSession {
       attributes: {
         ...labels,
         reason: error.failure,
-        errorName: error.name,
+        errorName: error.nativeError?.errorName ?? error.name,
         operation,
         state,
         connectionId,
@@ -454,6 +678,55 @@ export class SecureSession {
         processedCount: this.receivedRecords,
         count: this.sentRecords,
         size,
+        ...(error.nativeError?.heapBeforeBytes !== undefined
+          ? { originalSize: error.nativeError.heapBeforeBytes }
+          : {}),
+        ...(error.nativeError?.heapAfterBytes !== undefined
+          ? { finalSize: error.nativeError.heapAfterBytes }
+          : {}),
+      },
+    };
+  }
+
+  private recordCleanupFailure(params: {
+    cleanupError: SecureChannelCleanupErrorDetails;
+    state: SecureSessionStateKind;
+    phase: SecureChannelPhase;
+    operation: SecureChannelOperation;
+    skipCounter?: boolean;
+  }): DroidLogInput {
+    const { context, connectionId, attemptId } = this.options;
+    const labels = {
+      failureReason: SecureChannelFailureCode.CleanupFailed,
+      errorType: params.cleanupError.errorClass,
+      phase: params.phase,
+      source: SecureChannelSide.Client,
+      machineConnectionType: context.transport,
+      protocolVersion: String(SECURE_CHANNEL_VERSION),
+      ...(attemptId ? { attemptId } : {}),
+    };
+    if (!params.skipCounter) {
+      recordDroidMetric(getSecureChannelObservability(), {
+        name: Metric.DAEMON_SECURE_CHANNEL_FAILURE_COUNT,
+        kind: 'counter',
+        value: 1,
+        unit: '1',
+        attributes: labels,
+      });
+    }
+    return {
+      level: 'warn',
+      name: Metric.DAEMON_SECURE_CHANNEL_FAILURE_COUNT,
+      message: '[WebSocketDaemonTransport] Secure channel cleanup failed',
+      attributes: {
+        ...labels,
+        errorName: params.cleanupError.errorName,
+        operation: params.operation,
+        state: params.state,
+        connectionId,
+        ...(context.transport === SecureChannelTransport.Relay
+          ? { computerId: context.computerId, clientId: context.clientId }
+          : {}),
       },
     };
   }
@@ -494,10 +767,57 @@ export class SecureSession {
     handshake: Handshake,
     hello: ServerHello
   ): Promise<void> {
-    const keys = await completeClientHandshake({
-      state: handshake.state,
-      hello,
-    });
+    let keys: SessionKeys;
+    try {
+      keys = await completeClientHandshake({
+        state: handshake.state,
+        hello,
+      });
+    } catch (cause) {
+      if (cause instanceof SecureSessionError) {
+        throw cause;
+      }
+      const nativeError =
+        cause instanceof SecureChannelError && cause.nativeError
+          ? cause.nativeError
+          : buildNativeErrorDetails({ error: cause });
+      if (
+        isLocalResourceErrorClass(nativeError.errorClass) ||
+        (cause instanceof SecureChannelError &&
+          (cause.code === SecureChannelFailureCode.LocalResourceFailure ||
+            cause.code === SecureChannelFailureCode.InitializationFailed ||
+            (cause.code === SecureChannelFailureCode.InternalFailure &&
+              cause.nativeError !== undefined)))
+      ) {
+        const failureCode =
+          cause instanceof SecureChannelError &&
+          cause.code !== SecureChannelFailureCode.InternalFailure
+            ? cause.code
+            : isLocalResourceErrorClass(nativeError.errorClass)
+              ? SecureChannelFailureCode.LocalResourceFailure
+              : SecureChannelFailureCode.InternalFailure;
+        throw new SecureSessionError(
+          SecureSessionFailure.ProtocolViolation,
+          'Local resource failure during secure-channel handshake',
+          cause instanceof SecureChannelError
+            ? cause
+            : new SecureChannelError(
+                'Local resource failure during secure-channel handshake',
+                failureCode,
+                { cause, nativeError }
+              ),
+          failureCode,
+          SecureChannelPhase.Handshake
+        );
+      }
+      throw new SecureSessionError(
+        SecureSessionFailure.IdentityRejected,
+        'Could not verify the pinned daemon identity',
+        cause,
+        SecureChannelFailureCode.IdentityRejected,
+        SecureChannelPhase.Handshake
+      );
+    }
     if (!this.isCurrent(lifecycle)) {
       keys.receive.fill(0);
       keys.transmit.fill(0);
@@ -514,15 +834,41 @@ export class SecureSession {
     } catch (cause) {
       keys.receive.fill(0);
       keys.transmit.fill(0);
+      const nativeError =
+        cause instanceof SecureChannelError && cause.nativeError
+          ? cause.nativeError
+          : buildNativeErrorDetails({ error: cause });
+      const failureCode = isLocalResourceErrorClass(nativeError.errorClass)
+        ? SecureChannelFailureCode.LocalResourceFailure
+        : SecureChannelFailureCode.InitializationFailed;
       throw new SecureSessionError(
         SecureSessionFailure.ProtocolViolation,
         'Failed to initialize secure-channel records',
-        cause,
-        SecureChannelFailureCode.InitializationFailed
+        cause instanceof SecureChannelError
+          ? cause
+          : new SecureChannelError(
+              'Failed to initialize secure-channel records',
+              failureCode,
+              { cause, nativeError }
+            ),
+        failureCode,
+        SecureChannelPhase.Handshake
       );
     }
     if (!this.isCurrent(lifecycle)) {
-      channel.destroy();
+      try {
+        channel.destroy();
+      } catch (cleanupCause) {
+        logWarn(
+          getSecureChannelObservability(),
+          this.recordCleanupFailure({
+            cleanupError: classifySecureChannelNativeError(cleanupCause),
+            state: SecureSessionStateKind.CreatingChannel,
+            phase: SecureChannelPhase.Handshake,
+            operation: SecureChannelOperation.Negotiate,
+          })
+        );
+      }
       return;
     }
     this.state = {

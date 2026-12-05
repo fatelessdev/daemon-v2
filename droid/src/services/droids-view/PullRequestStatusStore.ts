@@ -1,6 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 
-import { PullRequestState } from '@factory/common/api/pull-requests';
+import {
+  PullRequestState,
+  type PullRequestFieldGroup,
+  PullRequestMetadataEntry,
+} from '@factory/common/api/pull-requests';
 import { logWarn } from '@factory/logging';
 import { getActedOnPullRequestState } from '@factory/utils/sessionArtifacts';
 
@@ -18,7 +22,6 @@ import { scopedToOwner } from '@/services/droids-view/droidState';
 import type { PullRequestStatus } from '@/services/droids-view/types';
 import { createChangeSignal } from '@/utils/changeSignal';
 
-import type { PullRequestMetadataEntry } from '@factory/common/api/pull-requests';
 import type { ActedOnPullRequest } from '@factory/utils/sessionArtifacts';
 
 /** A pull request a holder shows, and what its sessions last did to it. */
@@ -62,7 +65,8 @@ function withPullRequestsRead(
  * while something holds it: right away unless a read of them all is recent,
  * then every minute, and a request it has not asked about yet as soon as it
  * shows up. One no read reached is read unless a session merged or closed
- * it; one a read found open or closed is read until a read finds it merged,
+ * it, or once anyway for a holder that reads settled ones; one a read found
+ * open or closed is read until a read finds it merged,
  * whatever the sessions did, since anyone may reopen a closed one without a
  * session recording it.
  */
@@ -71,8 +75,14 @@ export class PullRequestStatusStore {
 
   private readonly changes = createChangeSignal('PullRequestStatusStore');
 
-  /** Each holder's pull requests. */
-  private readonly holders = new Set<() => readonly HeldPullRequest[]>();
+  /**
+   * Each holder's pull requests, the groups it reads besides the default
+   * ones, and whether it reads ones its sessions merged or closed.
+   */
+  private readonly holders = new Map<
+    () => readonly HeldPullRequest[],
+    { fields: readonly PullRequestFieldGroup[]; readSettled: boolean }
+  >();
 
   private timer: ReturnType<typeof setInterval> | null = null;
 
@@ -93,9 +103,20 @@ export class PullRequestStatusStore {
 
   readonly getSnapshot = (): PullRequestStatus => this.status;
 
-  /** Reads `getPullRequests()` until the returned release runs. */
-  hold(getPullRequests: () => readonly HeldPullRequest[]): () => void {
-    this.holders.add(getPullRequests);
+  /**
+   * Reads `getPullRequests()` until the returned release runs, with `fields`
+   * as well as the default groups. A group no holder read yet makes the next
+   * read a full one, so what is known gains it at once. With `readSettled`,
+   * one its sessions merged or closed is read too, until a read reaches it.
+   */
+  hold(
+    getPullRequests: () => readonly HeldPullRequest[],
+    fields: readonly PullRequestFieldGroup[] = [],
+    { readSettled = false }: { readSettled?: boolean } = {}
+  ): () => void {
+    const read = this.getFields();
+    if (fields.some((field) => !read.includes(field))) this.lastReadAt = 0;
+    this.holders.set(getPullRequests, { fields, readSettled });
     this.check(PULL_REQUEST_STATUS_FRESH_MS);
     this.timer ??= setInterval(
       () => this.check(PULL_REQUEST_STATUS_POLL_INTERVAL_MS),
@@ -133,16 +154,27 @@ export class PullRequestStatusStore {
     void this.read(due, full);
   }
 
+  /** The groups a read asks for: the default ones and every holder's. */
+  private getFields(): PullRequestFieldGroup[] {
+    return [
+      ...new Set([
+        ...PULL_REQUEST_STATUS_FIELDS,
+        ...[...this.holders.values()].flatMap(({ fields }) => fields),
+      ]),
+    ];
+  }
+
   /** The held URLs a read is due, as the class describes. */
   private getUrlsToRead(): string[] {
     const urls = new Set<string>();
-    for (const getPullRequests of this.holders) {
+    for (const [getPullRequests, { readSettled }] of this.holders) {
       for (const { url, lastAction } of getPullRequests()) {
         const state = this.status.metadataByUrl.get(url)?.state;
         const due =
           state === undefined
             ? getActedOnPullRequestState({ lastAction, state }) ===
-              PullRequestState.Open
+                PullRequestState.Open ||
+              (readSettled && !this.status.readUrls.has(url))
             : state !== PullRequestState.Merged;
         if (due) urls.add(url);
       }
@@ -157,7 +189,7 @@ export class PullRequestStatusStore {
       const result = await batchGetPullRequests({
         fetch: fetchAuthenticatedBackend,
         urls,
-        fields: PULL_REQUEST_STATUS_FIELDS,
+        fields: this.getFields(),
       });
       if (!this.disposed) {
         this.publish(withPullRequestsRead(this.status, { urls, full }, result));

@@ -24,7 +24,9 @@ import { SKILLS_CONTENT_HEIGHT } from '@/components/skills/constants';
 import { ImportSkillsTab } from '@/components/skills/ImportSkillsTab';
 import {
   disabledByLabel,
+  invalidReasonLabel,
   ledgerSourcesLabel,
+  skillDiagnosticText,
   SkillDetailView,
 } from '@/components/skills/SkillDetailView';
 import { KeypressLayer } from '@/contexts/enums';
@@ -320,11 +322,15 @@ export function SkillsMenu({
         return t('common:skills.notice.shadowed', {
           source: refusal.shadowedBy,
         });
+      case 'invalid':
+        return t('common:skills.notice.invalid', {
+          path: skillDiagnosticText(refusal.filePath),
+        });
       case 'no-project':
         return t('common:skills.noProjectScope');
       case 'frontmatter-disabled':
         return t('common:skills.notice.frontmatterDisabled', {
-          path: refusal.filePath,
+          path: skillDiagnosticText(refusal.filePath),
         });
       case 'disabled-elsewhere':
         return t('common:skills.notice.disabledElsewhere', {
@@ -551,7 +557,12 @@ export function SkillsMenu({
         })
       );
     } else if (record.status === SkillStatus.Invalid) {
-      suffixParts.push(t('common:skills.rowInvalid'));
+      const reason = invalidReasonLabel(record, t);
+      suffixParts.push(
+        reason
+          ? t('common:skills.rowInvalidWithReason', { reason })
+          : t('common:skills.rowInvalid')
+      );
     }
 
     return (

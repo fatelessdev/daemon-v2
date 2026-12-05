@@ -1,8 +1,9 @@
 import { createHash } from 'crypto';
-import { rmSync } from 'fs';
+import { existsSync, rmSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 
+import { MAX_CACHE_TTL_MS } from '@modelcontextprotocol/client';
 import { ToolSchema } from '@modelcontextprotocol/core';
 
 import { logWarn } from '@factory/logging';
@@ -11,6 +12,7 @@ import {
   isMissingFileError,
   saveJsonFileAtomic,
 } from '@factory/runtime/json-store';
+import { canonicalJsonStringify } from '@factory/utils/json';
 
 import { getRuntimeAuthConfig } from '@/environment';
 import {
@@ -18,14 +20,62 @@ import {
   MCP_CATALOG_STORE_DIRECTORY,
   MCP_CATALOG_VERSION,
 } from '@/mcp/constants';
+import {
+  McpCatalogWriteResult,
+  McpPersistedCacheScope,
+  McpPersistedProtocolEra,
+} from '@/mcp/enums';
 import { PersistedMcpCatalogSchema } from '@/mcp/schema';
-import type { McpCatalog, McpCatalogScope } from '@/mcp/types';
+import type {
+  McpCatalog,
+  McpCatalogScope,
+  McpCatalogFreshness,
+} from '@/mcp/types';
 import { getAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
 import { computeMcpServerIdentity } from '@/services/mcp/mcpServerIdentity';
 import { readBoundedRegularFile } from '@/utils/boundedFileRead';
 
 import type { McpServerConfig } from '@factory/common/settings';
 import type { Tool } from '@modelcontextprotocol/client';
+
+/** Legacy catalogs keep their connection lifetime; modern freshness is monotonic. */
+export function isMcpCatalogFresh(
+  freshness: McpCatalogFreshness | undefined
+): boolean {
+  return (
+    freshness === undefined ||
+    (freshness.cacheable && performance.now() < freshness.expiresAtMonotonicMs)
+  );
+}
+
+/**
+ * Whether a catalog may be written to disk, or a persisted one read back:
+ * public scope, cacheable, and a positive TTL within the SDK's
+ * {@link MAX_CACHE_TTL_MS} that wall-clock receipt age has not used up.
+ * Accepts the tolerant persisted shape, whose `cacheScope` may be absent.
+ *
+ * It does not check the process-local `expiresAtMonotonicMs`, so it does
+ * not say that a live catalog is still fresh: a caller that holds a live
+ * listing must also check {@link isMcpCatalogFresh}. Disk eligibility alone
+ * is never authority to call a tool.
+ */
+export function isPersistableMcpFreshness(
+  freshness: Pick<McpCatalogFreshness, 'cacheable' | 'receivedAt' | 'ttlMs'> & {
+    cacheScope?: string;
+  }
+): boolean {
+  const age = Date.now() - freshness.receivedAt;
+  return (
+    freshness.cacheable &&
+    freshness.cacheScope === McpPersistedCacheScope.Public &&
+    Number.isSafeInteger(freshness.receivedAt) &&
+    Number.isSafeInteger(freshness.ttlMs) &&
+    freshness.ttlMs > 0 &&
+    freshness.ttlMs <= MAX_CACHE_TTL_MS &&
+    age >= 0 &&
+    age < freshness.ttlMs
+  );
+}
 
 /**
  * Stable identity of what a session registers from a catalog, so a
@@ -43,7 +93,9 @@ export function digestMcpCatalog(tools: Tool[]): string {
       outputSchema,
       annotations,
     ]);
-  return createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+  return createHash('sha256')
+    .update(canonicalJsonStringify(entries))
+    .digest('hex');
 }
 
 /**
@@ -147,7 +199,10 @@ export function mcpProtocolEraKey(
 /**
  * The last settled tool catalog of each MCP server, one file per
  * {@link mcpCatalogKey}, so the next session can register a server's tools
- * before its live connection settles.
+ * before its live connection settles. Disk is a best-effort startup hint:
+ * a seed only decides which tools the model sees until the live list
+ * arrives, and never authorizes a call. Concurrent writers race to an
+ * atomic rename where either result is a valid hint.
  */
 export class McpCatalogStore {
   private readonly dir: string;
@@ -157,8 +212,8 @@ export class McpCatalogStore {
   }
 
   /**
-   * Undefined for a missing, unreadable, or outdated file, and for a path
-   * that is not a regular file or exceeds {@link MCP_CATALOG_MAX_BYTES};
+   * Undefined for a missing, unreadable, outdated, or expired file, and for
+   * a path that is not a regular file or exceeds {@link MCP_CATALOG_MAX_BYTES};
    * never throws.
    */
   async read(key: string): Promise<McpCatalog | undefined> {
@@ -174,10 +229,7 @@ export class McpCatalogStore {
         );
         return undefined;
       }
-      const { serverName, digest, tools } = PersistedMcpCatalogSchema.parse(
-        JSON.parse(content)
-      );
-      return { serverName, digest, tools: ToolSchema.array().parse(tools) };
+      return this.parseCatalog(content);
     } catch (error) {
       if (!isMissingFileError(error, filePath)) {
         logWarn(
@@ -191,35 +243,114 @@ export class McpCatalogStore {
     }
   }
 
-  /**
-   * A catalog past {@link MCP_CATALOG_MAX_BYTES} is not saved, since
-   * {@link read} would refuse it, and the key's older catalog and backup are
-   * removed so they no longer seed tools the server stopped listing. A save
-   * that fails for any other reason keeps the older catalog.
-   */
-  write(key: string, catalog: McpCatalog): void {
-    const filePath = this.pathFor(key);
-    const tooLarge = saveJsonFileAtomic(
-      filePath,
-      `${filePath}.bak`,
-      { version: MCP_CATALOG_VERSION, ...catalog, savedAt: Date.now() },
-      {
-        maxExistingBytes: MCP_CATALOG_MAX_BYTES,
-        maxBytes: MCP_CATALOG_MAX_BYTES,
-      }
-    );
-    if (!tooLarge) {
-      return;
+  private parseCatalog(content: string): McpCatalog | undefined {
+    const { serverName, digest, tools, freshness, protocolEra } =
+      PersistedMcpCatalogSchema.parse(JSON.parse(content));
+    const catalog = {
+      serverName,
+      digest,
+      tools: ToolSchema.array().parse(tools),
+    };
+    // A record without an era is read under legacy policy: a seed with no
+    // TTL that stands in only until the live connection lists its tools.
+    // The missing field does not say which era the server negotiated.
+    if (
+      protocolEra === undefined ||
+      protocolEra === McpPersistedProtocolEra.Legacy
+    ) {
+      return catalog;
     }
-    logWarn(
-      '[McpCatalogStore] Not persisting a tool catalog past the size cap',
-      { reason: 'catalog-too-large', size: tooLarge.size }
-    );
-    // Synchronous so a removal can never land after, and delete, a later
-    // write for the same key.
+    if (
+      protocolEra !== McpPersistedProtocolEra.Modern ||
+      !freshness ||
+      !isPersistableMcpFreshness(freshness)
+    ) {
+      return undefined;
+    }
+    const age = Date.now() - freshness.receivedAt;
+    return {
+      ...catalog,
+      freshness: {
+        ...freshness,
+        cacheScope: McpPersistedCacheScope.Public,
+        expiresAtMonotonicMs: performance.now() + freshness.ttlMs - age,
+      },
+    };
+  }
+
+  /**
+   * Persists a legacy catalog, or a modern one that is public, cacheable,
+   * and still within a positive TTL. Any other modern listing is not saved,
+   * and an older file for its key is removed so it no longer seeds tools.
+   * A catalog past {@link MCP_CATALOG_MAX_BYTES} is not saved either, since
+   * {@link read} would refuse it, and the older file is removed likewise. A
+   * save that fails for any other reason keeps the older file. Never throws.
+   */
+  write(key: string, catalog: McpCatalog): McpCatalogWriteResult {
+    const { freshness } = catalog;
+    if (
+      freshness &&
+      !(isPersistableMcpFreshness(freshness) && isMcpCatalogFresh(freshness))
+    ) {
+      this.removeExistingFiles(key);
+      return McpCatalogWriteResult.NotPersisted;
+    }
+    const filePath = this.pathFor(key);
+    try {
+      const tooLarge = saveJsonFileAtomic(
+        filePath,
+        `${filePath}.bak`,
+        {
+          version: MCP_CATALOG_VERSION,
+          serverName: catalog.serverName,
+          digest: catalog.digest,
+          tools: catalog.tools,
+          protocolEra: freshness
+            ? McpPersistedProtocolEra.Modern
+            : McpPersistedProtocolEra.Legacy,
+          ...(freshness
+            ? {
+                freshness: {
+                  cacheable: freshness.cacheable,
+                  cacheScope: freshness.cacheScope,
+                  receivedAt: freshness.receivedAt,
+                  ttlMs: freshness.ttlMs,
+                },
+              }
+            : {}),
+          savedAt: Date.now(),
+        },
+        {
+          throwOnError: true,
+          maxExistingBytes: MCP_CATALOG_MAX_BYTES,
+          maxBytes: MCP_CATALOG_MAX_BYTES,
+        }
+      );
+      if (!tooLarge) {
+        return McpCatalogWriteResult.Persisted;
+      }
+      logWarn(
+        '[McpCatalogStore] Not persisting a tool catalog past the size cap',
+        { reason: 'catalog-too-large', size: tooLarge.size }
+      );
+      this.removeExistingFiles(key);
+    } catch (error) {
+      logWarn('[McpCatalogStore] Failed to persist MCP tool catalog', {
+        cause: error,
+      });
+    }
+    return McpCatalogWriteResult.NotPersisted;
+  }
+
+  /**
+   * Synchronous so a removal can never land after, and delete, a later write
+   * for the same key from this process. Checks existence first: a private or
+   * zero-TTL server reaches this on every listing, almost always with no file.
+   */
+  private removeExistingFiles(key: string): void {
     for (const target of this.filesFor(key)) {
       try {
-        rmSync(target, { force: true });
+        if (existsSync(target)) rmSync(target, { force: true });
       } catch (error) {
         logWarn('[McpCatalogStore] Failed to remove a stale tool catalog', {
           cause: error,

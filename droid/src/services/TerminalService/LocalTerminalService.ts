@@ -1,8 +1,9 @@
-import { ChildProcess, execFile, spawn, spawnSync } from 'child_process';
+import { ChildProcess, spawn } from 'child_process';
 import { once } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
 import path from 'path';
+import { setTimeout as sleep } from 'timers/promises';
 
 import treeKill from 'tree-kill';
 
@@ -12,33 +13,50 @@ import { InvalidCwdReason } from '@factory/droid-sdk-core/protocol/shared';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getFactoryHome } from '@factory/runtime/cli';
-import { isZombieState, withWorkloadCgroup } from '@factory/runtime/shell';
+import { withWorkloadCgroup } from '@factory/runtime/shell';
 import { isAgentBrowserCommand } from '@factory/utils/agent-browser';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { formatShellCommand } from '@factory/utils/git';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 import { invokesBareRipgrep, NON_INTERACTIVE_ENV } from '@factory/utils/shell';
 
 import {
+  captureAgentLiveness,
   getAgentRuntimeScope,
   getAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { prepareShellChildProcessEnv, toolShellEnv } from '@/sandbox/env';
+import type {
+  PreparedSpawn,
+  SandboxLaunch,
+  SandboxLaunchRequest,
+} from '@/sandbox/types';
 import {
   OwnedFamilyReapOutcome,
   ProcessCleanupTrigger,
   ProcessSource,
 } from '@/services/enums';
-import { processTracker } from '@/services/ProcessTracker';
+import {
+  getProcessTracker,
+  type ProcessTracker,
+  startFamilyCleanupReport,
+} from '@/services/ProcessTracker';
+import { getSandboxService } from '@/services/SandboxService';
 import { applySelfKillGuard } from '@/services/TerminalService/selfKillGuard';
 import type {
   ITerminalService,
   TerminalCreateParams,
+  TerminalExitStatus,
+  TerminalOutput,
   TerminalOutputOptions,
   TerminalReleaseOptions,
 } from '@/services/TerminalService/types';
-import type { TrackedProcessRegistration } from '@/services/types';
+import type {
+  FamilyCleanupSurvivors,
+  TrackedProcessRegistration,
+} from '@/services/types';
 import {
   applyAgentBrowserDefaults,
   ensureAgentBrowserInstalled,
@@ -50,6 +68,11 @@ import {
 } from '@/utils/constants';
 import { ExitStage, WindowsFamilySweepOutcome } from '@/utils/enums';
 import { getRipgrepPath } from '@/utils/grep-utils';
+import {
+  groupMembersLeft,
+  isExitShown,
+  readChildStartToken,
+} from '@/utils/processTable';
 import { ensureRipgrepBinary } from '@/utils/ripgrepEmbedded';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import type {
@@ -65,11 +88,6 @@ import {
   sweepWindowsProcessFamily,
 } from '@/utils/windowsShell';
 
-import type {
-  TerminalOutputResponse,
-  WaitForTerminalExitResponse,
-} from '@agentclientprotocol/sdk';
-
 const PROCESS_KILL_GRACE_MS = 200;
 const PROCESS_DETACH_GRACE_MS = 250;
 /**
@@ -81,15 +99,6 @@ const PROCESS_KILL_POLL_FIRST_INTERVAL_MS = 1;
 const PROCESS_KILL_POLL_MAX_INTERVAL_MS = 25;
 /** How long a kill waits for 'exit' once the wrapper PID is seen dead. */
 const WRAPPER_EXIT_EVENT_WAIT_MS = 1_000;
-const PROCESS_INSPECTION_TIMEOUT_MS = 5_000;
-/**
- * Cleanup-metric reads only observe, and one runs before the cleanup signals,
- * so a slow `ps` must not hold cancellation for the full inspection timeout.
- */
-const PROCESS_OBSERVATION_TIMEOUT_MS = 1_000;
-// `ps` reports start times with one-second resolution, so a descendant started
-// in the same second as the wrapper can look marginally older than it.
-const PROCESS_START_TIME_SKEW_MS = 2_000;
 
 /**
  * How long a Windows command's waiters are held after it exits for its output
@@ -117,13 +126,18 @@ const UNIX_BASH_PATHS = ['/bin/bash', '/usr/bin/bash'] as const;
 const UNIX_OWNER_LIVENESS_SUPERVISOR = `
 ${WORKLOAD_CGROUP_JOIN}
 
-# ps pads the PID it prints; trim it explicitly instead of relying on IFS
-# holding a space.
+# kill -0 alone succeeds against an owner that died but is not yet reaped, so
+# the parent check is what notices that death. It is skipped where ps cannot
+# run at all: macOS forbids a sandboxed process from running a setuid binary
+# such as /bin/ps, and minimal images may not ship ps. ps pads the PID it
+# prints; trim it explicitly instead of relying on IFS holding a space.
 owner_is_alive() {
+  kill -0 "$owner_pid" 2>/dev/null || return 1
+  [[ -n $check_parent ]] || return 0
   ps -o ppid= -p "$$" 2>/dev/null | {
     IFS= read -r parent_pid &&
       [[ "\${parent_pid//[[:space:]]/}" == "$owner_pid" ]]
-  } && kill -0 "$owner_pid" 2>/dev/null
+  }
 }
 
 # The watcher reaps its own sleep when stopped, so a finished command's
@@ -133,6 +147,9 @@ owner_is_alive() {
 # running, and a job that has already been waited for names no process.
 watch_owner() {
   trap 'kill %% 2>/dev/null || :; wait; exit 0' TERM
+  # Probed once so a sandbox that refuses ps is not asked on every poll.
+  check_parent=
+  ps -o ppid= -p "$$" >/dev/null 2>&1 && check_parent=1
   while owner_is_alive; do
     sleep 2 &
     wait "$!"
@@ -141,16 +158,10 @@ watch_owner() {
 }
 
 owner_pid=$1
-command_shell=$2
-command=$3
-shift 3
+shift
 watch_owner &
 watcher_pid=$!
-quoted_args=
-if (( $# > 0 )); then
-  printf -v quoted_args ' %q' "$@"
-fi
-"$command_shell" -c "$command$quoted_args"
+"$@"
 status=$?
 kill "$watcher_pid" 2>/dev/null || true
 wait "$watcher_pid" 2>/dev/null || true
@@ -158,23 +169,13 @@ exit "$status"
 `.trim();
 
 /**
- * Outcome of a cleanup pass over the processes this terminal owns. Only
- * `terminated` and `no-survivors` mean the family is verifiably gone; the
- * remaining outcomes mean cleanup could not be completed or could not be
- * authorized, and must never be reported as a successful reap.
+ * Windows: outcome of a cleanup pass over the processes this terminal owns.
+ * Only `terminated` means the family is verifiably gone.
  */
 type OwnedFamilyCleanupOutcome =
   | 'terminated'
-  | 'no-survivors'
   | 'survivors-remain'
-  | 'ambiguous-ownership'
-  | 'inspection-failed'
-  | 'ownership-unsupported';
-
-interface ProcessGroupMember {
-  pid: number;
-  startedAtMs: number;
-}
+  | 'inspection-failed';
 
 /** Ownership identity carried by every cleanup log line for one terminal. */
 type TerminalCleanupContext = WindowsProcessCleanupContext & {
@@ -183,28 +184,39 @@ type TerminalCleanupContext = WindowsProcessCleanupContext & {
 };
 
 /**
- * Reduces a cleanup failure to a bounded category.
- *
- * `err.message` is deliberately dropped: tree-kill and the process-group
- * signal paths surface messages that embed the executed command line and the
- * child's stderr, which can carry user content.
+ * What killing a live wrapper settled. `owesExitedWrapperCleanup` means the
+ * wrapper's exit was observed in a way only the exited-wrapper cleanup can
+ * finish (see `killProcessTree`); otherwise the kill itself has the outcome.
  */
-function classifyCleanupError(error: unknown): {
-  errnoCode: string | undefined;
-  errorName: string;
-} {
-  return {
-    errnoCode: getErrorCode(error),
-    errorName: error instanceof Error ? error.name : 'unknown',
-  };
+type LiveKillResult =
+  | { owesExitedWrapperCleanup: true }
+  | { owesExitedWrapperCleanup: false; outcome: OwnedFamilyCleanupOutcome };
+
+function warnUnverifiedCleanup({
+  startedAt,
+  pid,
+  context,
+  ...details
+}: {
+  outcome: OwnedFamilyCleanupOutcome;
+  phase: 'live-wrapper' | 'exited-wrapper';
+  startedAt: number;
+  pid: number;
+  context: TerminalCleanupContext;
+} & FamilyCleanupSurvivors): void {
+  if (details.outcome === 'terminated') return;
+  logWarn(
+    '[LocalTerminalService] Could not verify cleanup of owned descendants',
+    {
+      pid,
+      ...details,
+      durationMs: Date.now() - startedAt,
+      ...context,
+    }
+  );
 }
 
-type WindowsReapCleanupOutcome = Extract<
-  OwnedFamilyCleanupOutcome,
-  'terminated' | 'survivors-remain' | 'inspection-failed'
->;
-
-const WINDOWS_REAP_SEVERITY: Record<WindowsReapCleanupOutcome, number> = {
+const WINDOWS_REAP_SEVERITY: Record<OwnedFamilyCleanupOutcome, number> = {
   terminated: 0,
   'inspection-failed': 1,
   'survivors-remain': 2,
@@ -212,7 +224,7 @@ const WINDOWS_REAP_SEVERITY: Record<WindowsReapCleanupOutcome, number> = {
 
 function windowsSweepCleanupOutcome(
   outcome: WindowsFamilySweepOutcome
-): WindowsReapCleanupOutcome {
+): OwnedFamilyCleanupOutcome {
   switch (outcome) {
     case WindowsFamilySweepOutcome.Verified:
       return 'terminated';
@@ -227,7 +239,7 @@ function windowsSweepCleanupOutcome(
 
 function recordedReapCleanupOutcome(
   outcome: OwnedFamilyReapOutcome
-): WindowsReapCleanupOutcome {
+): OwnedFamilyCleanupOutcome {
   switch (outcome) {
     case OwnedFamilyReapOutcome.None:
     case OwnedFamilyReapOutcome.Terminated:
@@ -235,29 +247,7 @@ function recordedReapCleanupOutcome(
     case OwnedFamilyReapOutcome.Survivors:
       return 'survivors-remain';
     case OwnedFamilyReapOutcome.InspectionFailed:
-    case OwnedFamilyReapOutcome.Ambiguous:
       return 'inspection-failed';
-    default:
-      return assertNever(outcome);
-  }
-}
-
-/** Maps a POSIX terminal cleanup onto the tracker's owned-family outcomes. */
-function posixCleanupMetricOutcome(
-  outcome: OwnedFamilyCleanupOutcome
-): OwnedFamilyReapOutcome {
-  switch (outcome) {
-    case 'terminated':
-      return OwnedFamilyReapOutcome.Terminated;
-    case 'no-survivors':
-      return OwnedFamilyReapOutcome.None;
-    case 'survivors-remain':
-      return OwnedFamilyReapOutcome.Survivors;
-    case 'ambiguous-ownership':
-      return OwnedFamilyReapOutcome.Ambiguous;
-    case 'inspection-failed':
-    case 'ownership-unsupported':
-      return OwnedFamilyReapOutcome.InspectionFailed;
     default:
       return assertNever(outcome);
   }
@@ -272,11 +262,10 @@ const liveWindowsWrappers = new Set<ChildProcess>();
 let windowsConsoleCloseHandlerInstalled = false;
 
 /**
- * Closing Droid's console window delivers SIGHUP, and `when-exit` (loaded via
- * `atomically`) answers it on Windows by terminating Droid synchronously from
- * its own listener, so the async shutdown hooks never run. Commands get their
- * own hidden console, so the window close does not reach them either. This
- * listener goes first and kills them synchronously.
+ * Closing Droid's console window delivers SIGHUP, and Windows ends Droid about
+ * five seconds later whether or not the async shutdown hooks are done.
+ * Commands get their own hidden console, so the window close does not reach
+ * them either. This listener goes first and kills them synchronously.
  */
 function killLiveWindowsWrappersOnConsoleClose(): void {
   for (const wrapper of liveWindowsWrappers) {
@@ -295,6 +284,12 @@ function trackLiveWindowsWrapper(wrapper: ChildProcess): void {
   }
 }
 
+interface TerminalOutputFile {
+  outputDirPath: string;
+  outputFilePath: string;
+  outputFileHandle: fs.promises.FileHandle;
+}
+
 interface LocalTerminalState {
   terminalId: string;
   process: ChildProcess;
@@ -304,8 +299,8 @@ interface LocalTerminalState {
    * after the wrapper itself has exited.
    */
   ownedPid: number | undefined;
-  exitPromise: Promise<WaitForTerminalExitResponse>;
-  exitResult?: WaitForTerminalExitResponse;
+  exitPromise: Promise<TerminalExitStatus>;
+  exitResult?: TerminalExitStatus;
   /**
    * Read in the 'exit' listener, which libuv runs right after closing the
    * wrapper's process handle; bounds which children can have been its own.
@@ -316,26 +311,42 @@ interface LocalTerminalState {
    * output pipes drain (or the drain grace passes), so output read after
    * seeing it is complete.
    */
-  reportedExit?: WaitForTerminalExitResponse;
+  reportedExit?: TerminalExitStatus;
   cwd: string;
   createdAt: number;
   usesDetachedProcessGroup: boolean;
   /**
-   * Windows only: records the wrapper's descendants while they are still
-   * linked to it, which is the only ownership evidence left once an
-   * intermediate parent exits. POSIX reasons from the process group instead.
+   * The tracker of the scope that creates the command, taken in the
+   * synchronous step that admits and spawns it: a scope that begins ending
+   * after that step may no longer resolve its tracker, and the command must
+   * still be recorded and released.
+   */
+  tracker: ProcessTracker;
+  /**
+   * Records the wrapper's descendants while they are still linked to it,
+   * which is the only ownership evidence left once an intermediate parent
+   * exits or a descendant leaves the wrapper's process group.
    */
   registration?: TrackedProcessRegistration;
   /**
-   * POSIX only: releases the attribution-only ownership record. Windows
-   * attributes through `registration` instead.
+   * The terminal's one release pass, which every release joins. Its end
+   * drops the registration, so a second pass ending first would leave the
+   * first nothing to reap by.
    */
-  releaseOwnership?: () => void;
+  releasePass?: Promise<void>;
   /**
-   * POSIX only: cleanup reasons already reported. Overlapping callers each
-   * run their own signalling pass, but each reason is counted once.
+   * POSIX only: set when a kill or a release began while the command was
+   * still running. Nothing such a command started was left behind on
+   * purpose, so its cleanup also ends the descendants recorded outside its
+   * process group. A command that exits on its own may leave a detached
+   * child running.
    */
-  reportedCleanups?: Set<'kill' | 'release'>;
+  stoppedWhileRunning?: true;
+  /**
+   * POSIX only: a kill was already reported. Overlapping callers each run
+   * their own signalling pass, but one cancelled command counts one kill.
+   */
+  killReported?: true;
   toolId?: string;
   sessionId?: string;
   outputDirPath: string;
@@ -359,7 +370,7 @@ interface LocalTerminalState {
   output: string;
   /**
    * Windows only: the cleanup pass in flight, which a concurrent caller joins.
-   * A detached process group runs one pass per caller instead.
+   * A detached process group runs one pass per kill instead.
    */
   cleanup?: Promise<void>;
 }
@@ -369,31 +380,101 @@ export class LocalTerminalService implements ITerminalService {
 
   private toolTerminals = new Map<string, Set<string>>();
 
+  /**
+   * Commands this service has spawned whose terminals are not registered
+   * yet, each settling once its terminal is registered or its spawn failed.
+   */
+  private readonly spawning = new Set<Promise<{ terminalId: string }>>();
+
+  /** Set by `releaseAll`. From then on no create spawns a command. */
+  private released = false;
+
+  /**
+   * Whether the agent scope this service was created in is still active,
+   * asked at each spawn beside the service's own release: a scope stops
+   * being active before it releases its services, and its shutdown hooks
+   * run in between. A service created outside any scope belongs to the
+   * process and is always active.
+   */
+  private readonly ownerStartsCommands = captureAgentLiveness();
+
   async create(params: TerminalCreateParams): Promise<{ terminalId: string }> {
     const terminalId = generateUUID();
 
-    const { outputDirPath, outputFilePath, outputFileHandle } =
+    const output =
       await LocalTerminalService.createTerminalOutputFile(terminalId);
 
     const createdAt = Date.now();
-    let subprocess: ChildProcess;
+    let registered: Promise<{ terminalId: string }>;
     try {
-      subprocess = await this.spawnProcess(params, {
-        outputFd: outputFileHandle.fd,
+      const { file, args, options, release } = await this.prepareSpawn(params, {
+        outputFd: output.outputFileHandle.fd,
       });
+      // From the check to the record is one synchronous step. An await
+      // inside it would let a release begin after the check and never learn
+      // of the command, or begin after the spawn and not find it recorded.
+      if (this.released || !this.ownerStartsCommands()) {
+        release?.();
+        throw new MetaError(
+          'Terminal service is no longer starting commands: its owner is closing'
+        );
+      }
+      const tracker = getProcessTracker();
+      const child = spawn(file, args, options);
+      if (release) {
+        child.once('exit', release);
+        child.once('error', release);
+      }
+      registered = this.registerSpawned(child, {
+        terminalId,
+        params,
+        createdAt,
+        tracker,
+        ...output,
+      });
+      this.spawning.add(registered);
     } catch (error) {
-      // Only close here on the spawn-failure path: there is no child holding
-      // the fd. On success the child (or, on Windows, the copy of its output
-      // pipes) writes to outputFileHandle for its whole lifetime, so the
-      // handle is intentionally left open and closed later in release(). A
-      // `finally` here would close the fd out from under a running process.
-      await outputFileHandle.close().catch(() => {});
-      await LocalTerminalService.removeOutputDir(outputDirPath);
+      await LocalTerminalService.discardOutput(output);
       throw error;
     }
+    try {
+      return await registered;
+    } finally {
+      this.spawning.delete(registered);
+    }
+  }
 
-    let resolveExit: (result: WaitForTerminalExitResponse) => void;
-    const exitPromise = new Promise<WaitForTerminalExitResponse>((resolve) => {
+  private async registerSpawned(
+    child: ChildProcess,
+    {
+      terminalId,
+      params,
+      createdAt,
+      tracker,
+      outputDirPath,
+      outputFilePath,
+      outputFileHandle,
+    }: TerminalOutputFile & {
+      terminalId: string;
+      params: TerminalCreateParams;
+      createdAt: number;
+      tracker: ProcessTracker;
+    }
+  ): Promise<{ terminalId: string }> {
+    let subprocess: ChildProcess;
+    try {
+      subprocess = await LocalTerminalService.waitForSpawn(child, params.cwd);
+    } catch (error) {
+      await LocalTerminalService.discardOutput({
+        outputDirPath,
+        outputFileHandle,
+      });
+      throw error;
+    }
+    const startToken = readChildStartToken(subprocess);
+
+    let resolveExit: (result: TerminalExitStatus) => void;
+    const exitPromise = new Promise<TerminalExitStatus>((resolve) => {
       resolveExit = resolve;
     });
 
@@ -407,30 +488,24 @@ export class LocalTerminalService implements ITerminalService {
       cwd,
       createdAt,
       usesDetachedProcessGroup: process.platform !== 'win32',
+      tracker,
       // Keyed by terminal rather than tool: tool cancellation already reaches
       // this terminal through killByToolId.
       registration:
-        process.platform === 'win32' && subprocess.pid !== undefined
-          ? processTracker.registerProcess(
-              `terminal:${terminalId}`,
-              subprocess.pid,
-              {
-                command: params.command,
-                cwd,
-                startTime: createdAt,
-                source: ProcessSource.Execute,
-                releasedByOwner: true,
-                sampleFamilyPromptly: true,
-              }
-            )
-          : undefined,
-      releaseOwnership:
-        process.platform !== 'win32' && subprocess.pid !== undefined
-          ? processTracker.recordOwnership(
-              ProcessSource.Execute,
-              subprocess.pid,
-              { processGroup: true }
-            )
+        subprocess.pid !== undefined
+          ? tracker.registerProcess(`terminal:${terminalId}`, subprocess.pid, {
+              command: params.commandAsWritten ?? params.command,
+              cwd,
+              startTime: createdAt,
+              startToken,
+              exitShown: () => isExitShown(subprocess),
+              source: ProcessSource.Execute,
+              detachedProcessGroup: process.platform !== 'win32',
+              releasedByOwner: true,
+              exitedOnItsOwn: () => LocalTerminalService.exitedOnItsOwn(state),
+              sampleFamilyPromptly: true,
+              keepsIntervalSample: process.platform === 'win32',
+            })
           : undefined,
       toolId: params.toolId,
       sessionId: getAgentRuntimeScope()?.sessionId,
@@ -455,15 +530,6 @@ export class LocalTerminalService implements ITerminalService {
     subprocess.on('exit', (code, signal) => {
       liveWindowsWrappers.delete(subprocess);
       state.exitedAtMs = Date.now();
-      // A group that outlives its wrapper is still this terminal's until
-      // release reaps it.
-      if (
-        state.releaseOwnership &&
-        state.ownedPid !== undefined &&
-        !LocalTerminalService.signalTargetExists(-state.ownedPid)
-      ) {
-        state.releaseOwnership();
-      }
       const exitResult = { exitCode: code, signal };
       state.exitResult = exitResult;
       const reportExit = () => {
@@ -499,20 +565,14 @@ export class LocalTerminalService implements ITerminalService {
   async getOutput(
     terminalId: string,
     options?: TerminalOutputOptions
-  ): Promise<TerminalOutputResponse> {
+  ): Promise<TerminalOutput> {
     const state = this.terminals.get(terminalId);
     if (!state) {
       throw new MetaError(`Unknown terminal: ${terminalId}`, { terminalId });
     }
 
-    const { output, truncated } = await this.readTerminalOutput(
-      state,
-      options?.tailBytes ?? 'whole'
-    );
-
     return {
-      output,
-      truncated,
+      ...(await this.readTerminalOutput(state, options?.tailBytes ?? 'whole')),
       exitStatus: state.reportedExit,
     };
   }
@@ -528,7 +588,7 @@ export class LocalTerminalService implements ITerminalService {
     return { path: state.outputFilePath, bytes: size };
   }
 
-  async waitForExit(terminalId: string): Promise<WaitForTerminalExitResponse> {
+  async waitForExit(terminalId: string): Promise<TerminalExitStatus> {
     const state = this.terminals.get(terminalId);
     if (!state) {
       throw new MetaError(`Unknown terminal: ${terminalId}`, { terminalId });
@@ -541,7 +601,7 @@ export class LocalTerminalService implements ITerminalService {
     if (state) {
       await LocalTerminalService.awaitCleanup(
         state,
-        LocalTerminalService.terminateOwnedFamily(state, 'kill')
+        this.terminateOwnedFamily(state, 'kill')
       );
     }
   }
@@ -557,9 +617,19 @@ export class LocalTerminalService implements ITerminalService {
     ) {
       return 0;
     }
-    const ownership =
-      await LocalTerminalService.inspectSurvivorsAfterDetachGrace(state, pid);
-    return ownership.status === 'owned' ? ownership.members.length : 0;
+    // A child it lists gets the rest of the detach grace before it counts.
+    let left = await LocalTerminalService.membersLeftInGroup(
+      state.tracker,
+      pid
+    );
+    const graceLeftMs = LocalTerminalService.detachGraceLeftMs(state);
+    if (typeof left !== 'string' && left.length > 0 && graceLeftMs > 0) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, graceLeftMs);
+      });
+      left = await LocalTerminalService.membersLeftInGroup(state.tracker, pid);
+    }
+    return typeof left === 'string' ? 0 : left.length;
   }
 
   async release(
@@ -568,42 +638,61 @@ export class LocalTerminalService implements ITerminalService {
   ): Promise<void> {
     const state = this.terminals.get(terminalId);
     if (state) {
-      // The registration outlives the cleanup so that an exit which stops
-      // waiting on it still hands the process to its courier.
-      await LocalTerminalService.awaitCleanup(
-        state,
-        LocalTerminalService.terminateOwnedFamily(state, 'release').finally(
-          () => {
-            state.registration?.unregister();
-            state.releaseOwnership?.();
-          }
-        )
-      );
-      if (state.outputCopied) {
-        state.process.stdout?.destroy();
-        state.process.stderr?.destroy();
-        await state.outputCopied;
-      }
-      await state.outputFileHandle.close().catch(() => {});
-      if (!options?.keepOutputFile) {
-        await LocalTerminalService.removeOutputDir(state.outputDirPath);
-      }
-      if (state.toolId) {
-        const toolTerminalIds = this.toolTerminals.get(state.toolId);
-        if (toolTerminalIds) {
-          toolTerminalIds.delete(terminalId);
-          if (toolTerminalIds.size === 0) {
-            this.toolTerminals.delete(state.toolId);
-          }
-        }
-      }
-      this.terminals.delete(terminalId);
+      state.releasePass ??= this.runReleasePass(state, options);
+      await state.releasePass;
     }
   }
 
-  async releaseAll(): Promise<void> {
-    const terminalIds = Array.from(this.terminals.keys());
-    await Promise.all(terminalIds.map((id) => this.release(id)));
+  private async runReleasePass(
+    state: LocalTerminalState,
+    options: TerminalReleaseOptions | undefined
+  ): Promise<void> {
+    // The registration outlives the cleanup so that an exit which stops
+    // waiting on it still hands the process to its courier.
+    await LocalTerminalService.awaitCleanup(
+      state,
+      this.terminateOwnedFamily(state, 'release').finally(() => {
+        state.registration?.unregister();
+      })
+    );
+    if (state.outputCopied) {
+      state.process.stdout?.destroy();
+      state.process.stderr?.destroy();
+      await state.outputCopied;
+    }
+    await state.outputFileHandle.close().catch(() => {});
+    if (!options?.keepOutputFile) {
+      await LocalTerminalService.removeOutputDir(state.outputDirPath);
+    }
+    if (state.toolId) {
+      const toolTerminalIds = this.toolTerminals.get(state.toolId);
+      if (toolTerminalIds) {
+        toolTerminalIds.delete(state.terminalId);
+        if (toolTerminalIds.size === 0) {
+          this.toolTerminals.delete(state.toolId);
+        }
+      }
+    }
+    this.terminals.delete(state.terminalId);
+  }
+
+  /**
+   * Ends the service. From this call on no create spawns a command, so every
+   * terminal this service will ever own is registered or was just spawned;
+   * each is released, a spawned one once it has registered. A create still
+   * preparing is not waited for: it fails when it reaches its spawn.
+   */
+  releaseAll(): Promise<void> {
+    this.released = true;
+    return Promise.all([
+      ...Array.from(this.terminals.keys(), (id) => this.release(id)),
+      ...Array.from(this.spawning, (registered) =>
+        registered.then(
+          ({ terminalId }) => this.release(terminalId),
+          () => {}
+        )
+      ),
+    ]).then(() => {});
   }
 
   async killByToolId(toolId: string): Promise<void> {
@@ -632,8 +721,18 @@ export class LocalTerminalService implements ITerminalService {
     cleanup: Promise<void>
   ): Promise<void | undefined> {
     return state.registration
-      ? getShutdownCoordinator().withinExitStage(ExitStage.Trigger, cleanup)
+      ? LocalTerminalService.unlessExiting(cleanup)
       : cleanup;
+  }
+
+  /**
+   * Waits on `work`, which a handed-off exit does not: it takes the result
+   * only if `work` has already settled. Such an exit ends the process within
+   * a few tens of milliseconds, so whatever a cleanup waits for there comes
+   * out of the time it has left to signal.
+   */
+  private static unlessExiting<T>(work: Promise<T>): Promise<T | undefined> {
+    return getShutdownCoordinator().withinExitStage(ExitStage.Trigger, work);
   }
 
   /**
@@ -646,32 +745,32 @@ export class LocalTerminalService implements ITerminalService {
    * would race taskkill over the same PID, and a pass started during a
    * release would reap through the registration that release unregisters
    * once its own pass settles. A detached process group runs a pass per
-   * caller instead: a release waits out the detach grace, which a kill must
-   * not inherit, and the group is each pass's own token, so signalling it
-   * twice is harmless.
+   * kill beside its one release pass: a release waits out the detach grace,
+   * which a kill must not inherit, and each pass sends a signal only to what
+   * shows as this terminal's in the run that sends it (`endTree`), so two
+   * passes are harmless.
    */
-  private static terminateOwnedFamily(
+  private terminateOwnedFamily(
     state: LocalTerminalState,
     reason: 'kill' | 'release'
   ): Promise<void> {
     if (state.usesDetachedProcessGroup) {
-      return LocalTerminalService.reportOwnedFamilyCleanup(state, reason);
+      return this.reportOwnedFamilyCleanup(state, reason);
     }
-    state.cleanup ??= LocalTerminalService.reportOwnedFamilyCleanup(
-      state,
-      reason
-    ).finally(() => {
-      state.cleanup = undefined;
-    });
+    state.cleanup ??= this.reportOwnedFamilyCleanup(state, reason).finally(
+      () => {
+        state.cleanup = undefined;
+      }
+    );
     return state.cleanup;
   }
 
   /**
-   * Reports one cleanup pass through the cleanup counters. Windows terminals
-   * already report through their tracker registration's owned-family reap;
-   * POSIX terminals have no registration to do so.
+   * Ends what this terminal owns and, on POSIX, reports the pass through the
+   * cleanup counters. Windows terminals already report through their
+   * tracker registration's owned-family reap.
    */
-  private static async reportOwnedFamilyCleanup(
+  private async reportOwnedFamilyCleanup(
     state: LocalTerminalState,
     reason: 'kill' | 'release'
   ): Promise<void> {
@@ -688,373 +787,146 @@ export class LocalTerminalService implements ITerminalService {
     };
 
     if (process.platform === 'win32') {
-      await LocalTerminalService.cleanUpOwnedFamily(state, pid, context);
+      await this.cleanUpWindowsFamily(state, pid, context);
       return;
     }
-    // Cancellation's killByToolId runs beside the abort kill, and both
-    // release: one cancelled command must count as one kill and one release.
-    state.reportedCleanups ??= new Set();
-    if (state.reportedCleanups.has(reason)) {
-      await LocalTerminalService.cleanUpOwnedFamily(state, pid, context);
-      return;
-    }
-    state.reportedCleanups.add(reason);
-
-    const report = processTracker.startFamilyCleanupReport({
-      processSource: ProcessSource.Execute,
-      context:
-        reason === 'kill'
-          ? ProcessCleanupTrigger.TerminalKill
-          : ProcessCleanupTrigger.TerminalRelease,
-    });
-    // Descendants that moved to another process group (`setsid`, `setpgid`)
-    // are outside the group kill and the group check. They are only
-    // identifiable while the live wrapper still links them, so this is read
-    // before cleanup and only observed afterwards, never signalled. An
-    // unreadable read leaves `escaped` undefined, which is not "none".
-    const wrapperRunningAtStart = !state.exitResult;
-    const escaped = wrapperRunningAtStart
-      ? await LocalTerminalService.readEscapedDescendants(pid)
-      : new Map<number, string>();
-    let outcome = await LocalTerminalService.cleanUpOwnedFamily(
-      state,
-      pid,
-      context
-    );
-    // A live kill whose wrapper exited mid-kill hands the group to the
-    // exited-wrapper reap; finding nothing left there means the kill
-    // emptied it, not that there was nothing to clean.
-    if (wrapperRunningAtStart && outcome === 'no-survivors') {
-      outcome = 'terminated';
-    }
-    let survivors: ProcessGroupMember[] | undefined;
-    if (outcome === 'survivors-remain') {
-      // Counted with the exited-wrapper reap's own re-inspection, so a group
-      // holding only zombies reads as terminated on both paths.
-      // Re-read, not the snapshot: a wrapper that exited during the kill
-      // must face the exited-leader identity check.
-      const group = LocalTerminalService.reconcileOwnedGroup(
-        pid,
-        state.createdAt,
-        PROCESS_OBSERVATION_TIMEOUT_MS,
-        !state.exitResult
-      );
-      if (Array.isArray(group)) survivors = group;
-      else outcome = group;
-    }
-    let metricOutcome = posixCleanupMetricOutcome(outcome);
-    // Running group members still owned after cleanup; zero when the group
-    // was gone or emptied.
-    const targeted =
-      survivors?.length ??
-      (outcome === 'terminated' || outcome === 'no-survivors' ? 0 : undefined);
-    const escapedSurvivors =
-      escaped === undefined
+    const registration = state.registration;
+    if (!registration) return;
+    if (!state.exitResult) state.stoppedWhileRunning = true;
+    const exitedOnItsOwn = LocalTerminalService.exitedOnItsOwn(state);
+    // Cancellation's killByToolId runs beside the abort kill: one cancelled
+    // command must count as one kill.
+    const report =
+      reason === 'kill' && state.killReported
         ? undefined
-        : escaped.size > 0
-          ? await LocalTerminalService.countLiveIdentities(escaped)
-          : 0;
-    if (escapedSurvivors === undefined) {
-      if (metricOutcome === OwnedFamilyReapOutcome.Terminated) {
-        metricOutcome = OwnedFamilyReapOutcome.InspectionFailed;
-      }
-    } else if (escapedSurvivors > 0) {
-      logWarn(
-        '[LocalTerminalService] Descendants outside the process group survived cleanup',
-        { pid, count: escapedSurvivors, phase: 'live-wrapper', ...context }
-      );
-      metricOutcome = OwnedFamilyReapOutcome.Survivors;
-    }
-    report.finish(metricOutcome, { targeted, escaped: escapedSurvivors });
-  }
-
-  /**
-   * Descendants of a live wrapper that left its process group, keyed by PID
-   * with their start time as identity. Undefined when the table cannot be
-   * read.
-   */
-  private static async readEscapedDescendants(
-    pid: number
-  ): Promise<Map<number, string> | undefined> {
-    const rows = await LocalTerminalService.readProcessFamilyTable();
-    if (!rows) return undefined;
-    const children = new Map<number, typeof rows>();
-    for (const row of rows) {
-      const siblings = children.get(row.ppid);
-      if (siblings) siblings.push(row);
-      else children.set(row.ppid, [row]);
-    }
-    const escaped = new Map<number, string>();
-    const pending = [pid];
-    const visited = new Set<number>(pending);
-    for (
-      let parent = pending.pop();
-      parent !== undefined;
-      parent = pending.pop()
-    ) {
-      for (const child of children.get(parent) ?? []) {
-        if (visited.has(child.pid)) continue;
-        visited.add(child.pid);
-        pending.push(child.pid);
-        if (child.pgid !== pid && child.live) {
-          escaped.set(child.pid, child.started);
-        }
-      }
-    }
-    return escaped;
-  }
-
-  /** How many of `identities` are still running; undefined if unreadable. */
-  private static async countLiveIdentities(
-    identities: ReadonlyMap<number, string>
-  ): Promise<number | undefined> {
-    const rows = await LocalTerminalService.readProcessFamilyTable();
-    if (!rows) return undefined;
-    return rows.filter(
-      (row) => row.live && identities.get(row.pid) === row.started
-    ).length;
-  }
-
-  /**
-   * Async because these reads only observe: a synchronous `ps` would stall
-   * every session the daemon serves while it runs.
-   */
-  private static async readProcessFamilyTable(): Promise<
-    | {
-        pid: number;
-        ppid: number;
-        pgid: number;
-        /** Not a zombie, by the same rule as group inspection. */
-        live: boolean;
-        started: string;
-      }[]
-    | undefined
-  > {
-    const stdout = await new Promise<string | undefined>((resolve) => {
-      // `lstart` is compared as text, never parsed, but the C locale keeps
-      // the two reads byte-identical for the same process.
-      execFile(
-        'ps',
-        ['-A', '-o', 'pid=,ppid=,pgid=,stat=,lstart='],
-        {
-          encoding: 'utf-8',
-          env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
-          timeout: PROCESS_OBSERVATION_TIMEOUT_MS,
-        },
-        (error, output) => resolve(error ? undefined : output)
-      );
+        : startFamilyCleanupReport({
+            processSource: ProcessSource.Execute,
+            context:
+              reason === 'kill'
+                ? ProcessCleanupTrigger.TerminalKill
+                : ProcessCleanupTrigger.TerminalRelease,
+          });
+    if (reason === 'kill') state.killReported = true;
+    const startedAt = Date.now();
+    const phase = state.exitResult ? 'exited-wrapper' : 'live-wrapper';
+    // A release gives the children of a command that exited on its own the
+    // rest of the detach grace to leave its group or finish; a kill gives
+    // them none. Only the group no longer answering ends the wait early: a
+    // listing can miss a child, or fail. What such a command moved out of
+    // its group is left running, so once its group is gone nothing is left
+    // to end, and the common clean release reads no table.
+    const groupGone =
+      exitedOnItsOwn &&
+      (await LocalTerminalService.waitForProcessExit(
+        -pid,
+        reason === 'release' ? LocalTerminalService.detachGraceLeftMs(state) : 0
+      ));
+    const { outcome, survivors } = groupGone
+      ? { outcome: OwnedFamilyReapOutcome.None, survivors: {} }
+      : await registration.end({ graceMs: PROCESS_KILL_GRACE_MS });
+    warnUnverifiedCleanup({
+      outcome: recordedReapCleanupOutcome(outcome),
+      phase,
+      ...survivors,
+      startedAt,
+      pid,
+      context,
     });
-    if (typeof stdout !== 'string') return undefined;
-    const rows = [];
-    for (const line of stdout.split('\n')) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S.*\S)\s*$/.exec(
-        line
-      );
-      if (!match) {
-        if (line.trim().length > 0) return undefined;
-        continue;
-      }
-      rows.push({
-        pid: Number(match[1]),
-        ppid: Number(match[2]),
-        pgid: Number(match[3]),
-        live: !isZombieState(match[4]!),
-        started: match[5]!,
-      });
-    }
-    return rows;
+    report?.finish(outcome, survivors);
   }
 
   /**
+   * Windows: ends a live wrapper and its family, or what an exited one left.
    * A cached `exitResult` only proves the wrapper is gone. Descendants it
    * spawned survive it, so the wrapper-exited path still has to sweep the
-   * owned family - but it must do so from retained ownership information
-   * rather than by signalling the wrapper PID, which the OS may have reused.
-   * A wrapper that exits while its group refuses the live kill joins that
-   * path for the same reason.
+   * owned family, from retained ownership information: `taskkill /T`
+   * against the dead wrapper PID is deliberately not retried, since that
+   * PID no longer identifies anything. A descendant whose parent exited
+   * before it was ever recorded is not reachable and is not reaped.
    */
-  private static async cleanUpOwnedFamily(
+  private async cleanUpWindowsFamily(
     state: LocalTerminalState,
     pid: number,
     context: TerminalCleanupContext
-  ): Promise<OwnedFamilyCleanupOutcome> {
-    // A Windows wrapper whose exit landed during the kill's sweep still owes
-    // the exited-wrapper sweep below.
-    if (
-      !state.exitResult &&
-      !(await LocalTerminalService.killProcessTree(pid, state, context))
-    ) {
-      // Only the POSIX caller reads this; there the group is the family.
-      return process.platform !== 'win32' &&
-        LocalTerminalService.signalTargetExists(-pid)
-        ? 'survivors-remain'
-        : 'terminated';
+  ): Promise<void> {
+    // A wrapper whose exit landed during the kill's sweep still owes the
+    // exited-wrapper sweep below.
+    if (!state.exitResult) {
+      const killStartedAt = Date.now();
+      const killed = await LocalTerminalService.killProcessTree(
+        pid,
+        state,
+        context
+      );
+      if (!killed.owesExitedWrapperCleanup) {
+        warnUnverifiedCleanup({
+          outcome: killed.outcome,
+          phase: 'live-wrapper',
+          startedAt: killStartedAt,
+          pid,
+          context,
+        });
+        return;
+      }
     }
     const startedAt = Date.now();
-    const outcome = await LocalTerminalService.reapOwnedSurvivors(
-      state,
+    const outcome = await LocalTerminalService.reapWindowsFamily(
       pid,
-      context
-    );
-    if (outcome !== 'terminated' && outcome !== 'no-survivors') {
-      logWarn(
-        '[LocalTerminalService] Could not verify cleanup of owned descendants',
-        {
-          pid,
-          outcome,
-          phase: 'exited-wrapper',
-          durationMs: Date.now() - startedAt,
-          ...context,
-        }
-      );
-    }
-    return outcome;
-  }
-
-  /**
-   * Cleans up descendants left behind by an exited wrapper.
-   *
-   * On POSIX the wrapper PID doubles as the process-group id of every
-   * descendant that did not call `setpgid`, so the group is the ownership
-   * token. On Windows there is no group, so this delegates to the identity-
-   * matched family sweep plus the descendants recorded while the wrapper ran;
-   * `taskkill /T` against the dead wrapper PID is deliberately not retried,
-   * since that PID no longer identifies anything. Both verify that their
-   * targets are gone, so success means no targeted survivor remains. A
-   * descendant whose parent exited before it was ever recorded is not
-   * reachable and is not reaped.
-   */
-  private static async reapOwnedSurvivors(
-    state: LocalTerminalState,
-    pid: number,
-    context: TerminalCleanupContext
-  ): Promise<OwnedFamilyCleanupOutcome> {
-    if (process.platform === 'win32') {
-      return LocalTerminalService.reapWindowsFamily(pid, state.registration, {
+      state.registration,
+      {
         startedAtMs: state.createdAt,
         rootExited: true,
         rootExitedAtMs: state.exitedAtMs,
         ...context,
-      });
-    }
-
-    // Without a detached group there is no ownership token to reason from
-    // once the wrapper is gone, so cleanup is inconclusive rather than clean.
-    if (!state.usesDetachedProcessGroup) {
-      return 'ownership-unsupported';
-    }
-    if (!LocalTerminalService.signalTargetExists(-pid)) {
-      return 'no-survivors';
-    }
-
-    const ownership =
-      context.reason === 'release'
-        ? await LocalTerminalService.inspectSurvivorsAfterDetachGrace(
-            state,
-            pid
-          )
-        : LocalTerminalService.inspectOwnedProcessGroup(pid, state.createdAt);
-    if (ownership.status !== 'owned') {
-      return ownership.status === 'ambiguous'
-        ? 'ambiguous-ownership'
-        : 'inspection-failed';
-    }
-    if (ownership.members.length === 0) {
-      return 'no-survivors';
-    }
-
-    // `kill(-pgid, 0)` keeps succeeding while the group holds only zombies,
-    // so a group the signal did not empty is re-inspected before the next
-    // step; only owned processes that are still running justify escalating.
-    const reconcile = () =>
-      LocalTerminalService.reconcileOwnedGroup(pid, state.createdAt);
-
-    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-      try {
-        process.kill(-pid, signal);
-      } catch (error) {
-        const errnoCode = getErrorCode(error);
-        if (errnoCode === 'ESRCH' || errnoCode === 'ENOENT') {
-          return 'terminated';
-        }
-        const survivors = reconcile();
-        if (!Array.isArray(survivors)) {
-          return survivors;
-        }
-        logWarn(
-          '[LocalTerminalService] Failed to signal owned process group after wrapper exit',
-          {
-            pid,
-            signal,
-            phase: 'exited-wrapper',
-            count: survivors.length,
-            ...context,
-            ...classifyCleanupError(error),
-          }
-        );
-        return 'survivors-remain';
       }
-      if (await LocalTerminalService.waitForProcessExit(-pid)) {
-        return 'terminated';
-      }
-      const survivors = reconcile();
-      if (!Array.isArray(survivors)) {
-        return survivors;
-      }
-    }
-    return 'survivors-remain';
+    );
+    warnUnverifiedCleanup({
+      outcome,
+      phase: 'exited-wrapper',
+      startedAt,
+      pid,
+      context,
+    });
   }
 
   /**
-   * Re-inspects a group that a signal did not empty: its running owned
-   * members, `terminated` when only zombies are left, or why ownership could
-   * not be established.
+   * What the tracker's next read shows in the group this terminal's wrapper
+   * led (`groupMembersLeft`), or that the table could not be read.
    */
-  private static reconcileOwnedGroup(
-    pgid: number,
-    createdAtMs: number,
-    timeoutMs = PROCESS_INSPECTION_TIMEOUT_MS,
-    leaderRunning = false
-  ): OwnedFamilyCleanupOutcome | ProcessGroupMember[] {
-    const fresh = LocalTerminalService.inspectOwnedProcessGroup(
-      pgid,
-      createdAtMs,
-      timeoutMs,
-      leaderRunning
-    );
-    if (fresh.status !== 'owned') {
-      return fresh.status === 'ambiguous'
-        ? 'ambiguous-ownership'
-        : 'inspection-failed';
-    }
-    return fresh.members.length === 0 ? 'terminated' : fresh.members;
+  private static async membersLeftInGroup(
+    tracker: ProcessTracker,
+    pid: number
+  ): Promise<ReturnType<typeof groupMembersLeft> | 'inspection-failed'> {
+    const table = await tracker.refreshOwnedFamilies();
+    return table ? groupMembersLeft(table.values(), pid) : 'inspection-failed';
   }
 
-  /** Give exiting commands' children time to detach, then verify ownership again. */
-  private static async inspectSurvivorsAfterDetachGrace(
-    state: LocalTerminalState,
-    pid: number
-  ): Promise<ReturnType<typeof LocalTerminalService.inspectOwnedProcessGroup>> {
-    const ownership = LocalTerminalService.inspectOwnedProcessGroup(
-      pid,
-      state.createdAt
+  /**
+   * What is left of the detach grace since the command exited: never more
+   * than the grace, whatever the wall clock was set to in between.
+   */
+  private static detachGraceLeftMs(state: LocalTerminalState): number {
+    return Math.min(
+      PROCESS_DETACH_GRACE_MS,
+      (state.exitedAtMs ?? Date.now()) + PROCESS_DETACH_GRACE_MS - Date.now()
     );
-    if (ownership.status !== 'owned' || ownership.members.length === 0)
-      return ownership;
-    const remaining =
-      (state.exitedAtMs ?? Date.now()) + PROCESS_DETACH_GRACE_MS - Date.now();
-    if (remaining > 0)
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, remaining);
-      });
-    return LocalTerminalService.inspectOwnedProcessGroup(pid, state.createdAt);
+  }
+
+  /**
+   * POSIX: the command exited before any kill or release of it began, so
+   * what it moved out of its group was left behind on purpose. Its
+   * registration carries this to every stop of the command, the exit
+   * courier's included.
+   */
+  private static exitedOnItsOwn(state: LocalTerminalState): boolean {
+    return state.exitResult !== undefined && !state.stoppedWhileRunning;
   }
 
   /**
    * Liveness probe for a PID or (negated) process-group id. ESRCH and ENOENT
    * mean the target is gone; success or any other error, EPERM included,
    * means it is present or its state is unknown. Cheap enough to keep the
-   * common already-clean release off the `ps` path.
+   * common already-clean release off the table read.
    */
   private static signalTargetExists(target: number): boolean {
     try {
@@ -1064,76 +936,6 @@ export class LocalTerminalService implements ITerminalService {
       const errnoCode = getErrorCode(error);
       return errnoCode !== 'ESRCH' && errnoCode !== 'ENOENT';
     }
-  }
-
-  /**
-   * Establishes whether the process group `pgid` still holds running
-   * processes this terminal owns.
-   *
-   * After the wrapper exits, a live process whose PID equals the group id is a
-   * new group leader on a recycled PID, not our descendant, and a member that
-   * predates the terminal cannot have descended from it. Either case is
-   * ambiguous identity and must not authorize a group kill. A `ps` invocation
-   * that cannot be run or parsed is reported as a failed inspection rather
-   * than as an empty group, which would otherwise read as a clean terminal.
-   *
-   * A zombie keeps its group id until its parent reaps it, which may never
-   * happen when that parent left the group or is an init that does not wait
-   * on adopted orphans. It has already exited and no signal can change that,
-   * so it is not a member; it still counts for the identity checks above.
-   *
-   * `leaderRunning` is for a wrapper whose exit Node has not yet observed:
-   * its PID cannot have been reused, so the leader is the wrapper itself and
-   * counts as a member while it is still running.
-   */
-  static inspectOwnedProcessGroup(
-    pgid: number,
-    createdAtMs: number,
-    timeoutMs = PROCESS_INSPECTION_TIMEOUT_MS,
-    leaderRunning = false
-  ):
-    | { status: 'owned'; members: ProcessGroupMember[] }
-    | { status: 'ambiguous' }
-    | { status: 'inspection-failed' } {
-    // `lstart` is localized, and Date.parse only understands English month
-    // names, so any other locale would fail every inspection.
-    const result = spawnSync('ps', ['-A', '-o', 'pid=,pgid=,stat=,lstart='], {
-      encoding: 'utf-8',
-      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
-      timeout: timeoutMs,
-    });
-    if (
-      !result ||
-      result.error ||
-      result.status !== 0 ||
-      typeof result.stdout !== 'string'
-    ) {
-      return { status: 'inspection-failed' };
-    }
-
-    const members: ProcessGroupMember[] = [];
-    for (const line of result.stdout.split('\n')) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S.*\S)\s*$/.exec(line);
-      if (!match) {
-        if (line.trim().length > 0) return { status: 'inspection-failed' };
-        continue;
-      }
-      if (Number(match[2]) !== pgid) continue;
-
-      const startedAtMs = Date.parse(match[4]);
-      if (!Number.isFinite(startedAtMs)) return { status: 'inspection-failed' };
-      const pid = Number(match[1]);
-      const ownLeader = leaderRunning && pid === pgid;
-      if (
-        !ownLeader &&
-        (pid === pgid || startedAtMs < createdAtMs - PROCESS_START_TIME_SKEW_MS)
-      ) {
-        return { status: 'ambiguous' };
-      }
-      if (isZombieState(match[3])) continue;
-      members.push({ pid, startedAtMs });
-    }
-    return { status: 'owned', members };
   }
 
   /**
@@ -1158,157 +960,106 @@ export class LocalTerminalService implements ITerminalService {
   }
 
   /**
-   * Kills a live wrapper and what it owns. Resolves `true` when the family
-   * still owes the exited-wrapper cleanup. On POSIX that is a failed group
-   * kill followed by the wrapper's observed exit, whenever it lands: the group
-   * is then the only ownership token, so no positive-PID signal follows the
-   * exit (the PID may already belong to another process) and the caller reaps
-   * the group from retained ownership. On Windows it is the wrapper's 'exit'
-   * landing only after the sweep had run without its timestamp: only the
-   * exited-wrapper sweep can then adopt the dead wrapper's children.
+   * Windows: kills a live wrapper and what it owns. The family still owes
+   * the exited-wrapper cleanup when the wrapper's 'exit' lands only after
+   * the sweep had run without its timestamp: only the exited-wrapper sweep
+   * can then adopt the dead wrapper's children. Otherwise the result
+   * carries the reap's outcome.
    */
   private static async killProcessTree(
     pid: number,
     state: LocalTerminalState,
     context: TerminalCleanupContext
-  ): Promise<boolean> {
-    const groupOwned =
-      state.usesDetachedProcessGroup && process.platform !== 'win32';
-    if (
-      groupOwned &&
-      (await LocalTerminalService.killUnixProcessGroup(pid, context))
-    ) {
-      return false;
-    }
-
+  ): Promise<LiveKillResult> {
     let wrapperExited = false;
     for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-      if (groupOwned && state.exitResult) {
-        return true;
-      }
-      await LocalTerminalService.killWithTreeKill(pid, signal, context);
+      await LocalTerminalService.killWithTreeKill(pid, signal);
       wrapperExited = await LocalTerminalService.waitForProcessExit(pid);
       if (wrapperExited) break;
     }
 
-    // The waits above only observe the wrapper, and on Windows `taskkill /T`
-    // walks parent links that are still live. A grandchild orphaned as the
-    // wrapper died is therefore invisible to both: cleanup reports success
-    // while the process keeps running. The sweep adopts the exited wrapper's
-    // remaining children, and descendants recorded while they were still
-    // linked are reaped through the registration.
+    // The waits above only observe the wrapper, and `taskkill /T` walks
+    // parent links that are still live. A grandchild orphaned as the wrapper
+    // died is therefore invisible to both: cleanup reports success while the
+    // process keeps running. The sweep adopts the exited wrapper's remaining
+    // children, and descendants recorded while they were still linked are
+    // reaped through the registration.
     //
     // Deliberately not gated on the wrapper surviving - the leak happens on
-    // the path where the wrapper exits cleanly. Unix needs none of this: a
-    // successful group kill above already swept every descendant and
-    // returned, and survivors of a failed one are handed back to the caller's
-    // ownership reap once the wrapper's exit is observed (the return below).
-    if (process.platform === 'win32') {
-      const rootExited = wrapperExited || state.exitResult !== undefined;
-      // Only the wrapper's own 'exit' bounds which children were its; without
-      // it the sweep adopts none of the dead wrapper's children.
-      if (rootExited && state.exitedAtMs === undefined) {
-        // The raw event rather than `exitPromise`, which on Windows also
-        // waits for the output pipes to drain.
-        await LocalTerminalService.settleWithin(
-          once(state.process, 'exit'),
-          WRAPPER_EXIT_EVENT_WAIT_MS
-        );
-      }
-      const rootExitedAtMs = rootExited ? state.exitedAtMs : undefined;
-      await LocalTerminalService.reapWindowsFamily(pid, state.registration, {
+    // the path where the wrapper exits cleanly.
+    const rootExited = wrapperExited || state.exitResult !== undefined;
+    // Only the wrapper's own 'exit' bounds which children were its; without
+    // it the sweep adopts none of the dead wrapper's children.
+    if (rootExited && state.exitedAtMs === undefined) {
+      // The raw event rather than `exitPromise`, which on Windows also
+      // waits for the output pipes to drain.
+      await LocalTerminalService.settleWithin(
+        once(state.process, 'exit'),
+        WRAPPER_EXIT_EVENT_WAIT_MS
+      );
+    }
+    const rootExitedAtMs = rootExited ? state.exitedAtMs : undefined;
+    const outcome = await LocalTerminalService.reapWindowsFamily(
+      pid,
+      state.registration,
+      {
         startedAtMs: state.createdAt,
         // Once the wrapper is gone its PID may be reused, so the sweep must
         // not treat whatever holds it now as the root of this family.
         rootExited,
         rootExitedAtMs,
         ...context,
-      });
-      // The 'exit' can land after the bounded wait gave up, while the sweep
-      // ran without its timestamp.
-      return rootExitedAtMs === undefined && state.exitedAtMs !== undefined;
-    }
-    return groupOwned && state.exitResult !== undefined;
-  }
-
-  private static async killUnixProcessGroup(
-    pid: number,
-    context: TerminalCleanupContext
-  ): Promise<boolean> {
-    const pgid = -pid;
-    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-      try {
-        process.kill(pgid, signal);
-      } catch (error) {
-        const errnoCode = getErrorCode(error);
-        if (errnoCode === 'ESRCH' || errnoCode === 'ENOENT') return true;
-        logWarn(
-          '[LocalTerminalService] Failed to signal owned process group of a live wrapper',
-          {
-            pid,
-            signal,
-            phase: 'live-wrapper',
-            ...context,
-            ...classifyCleanupError(error),
-          }
-        );
-        return false;
       }
-      if (await LocalTerminalService.waitForProcessExit(pgid)) return true;
-    }
-    return false;
+    );
+    // The 'exit' can land after the bounded wait gave up, while the sweep
+    // ran without its timestamp.
+    return rootExitedAtMs === undefined && state.exitedAtMs !== undefined
+      ? { owesExitedWrapperCleanup: true }
+      : { owesExitedWrapperCleanup: false, outcome };
   }
 
+  /**
+   * Windows: `taskkill /T /F` on the wrapper. tree-kill reports taskkill's
+   * numeric exit status, which cannot tell an already-exited member from a
+   * real failure; the family sweep that follows verifies and reports
+   * survivors.
+   */
   private static async killWithTreeKill(
     pid: number,
-    signal: NodeJS.Signals,
-    context: TerminalCleanupContext
+    signal: NodeJS.Signals
   ): Promise<void> {
     return new Promise<void>((resolve) => {
-      treeKill(pid, signal, (error) => {
-        // On Windows tree-kill reports taskkill /T /F's numeric exit status,
-        // which never matches the errno guard and cannot tell an already-
-        // exited member from a real failure; the family sweep that follows
-        // verifies and reports survivors.
-        if (error && process.platform !== 'win32') {
-          const errnoCode = getErrorCode(error);
-          if (errnoCode !== 'ESRCH' && errnoCode !== 'ENOENT') {
-            logWarn('[LocalTerminalService] Failed to kill process tree', {
-              pid,
-              signal,
-              phase: 'tree-kill',
-              ...context,
-              ...classifyCleanupError(error),
-            });
-          }
-        }
-        resolve();
-      });
+      treeKill(pid, signal, () => resolve());
     });
   }
 
+  /**
+   * Whether `target`, a PID or a negated group id, stops answering
+   * (`signalTargetExists`) within `timeoutMs`; a timeout of 0 asks once. The
+   * wait is measured on the monotonic clock, so setting the wall clock back
+   * cannot stretch it.
+   */
   private static async waitForProcessExit(
     target: number,
     timeoutMs = PROCESS_KILL_GRACE_MS
   ): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
+    const deadline = performance.now() + timeoutMs;
     for (
       let intervalMs = PROCESS_KILL_POLL_FIRST_INTERVAL_MS;
-      Date.now() < deadline;
+      ;
       intervalMs = Math.min(intervalMs * 2, PROCESS_KILL_POLL_MAX_INTERVAL_MS)
     ) {
       if (!LocalTerminalService.signalTargetExists(target)) return true;
-      await new Promise<void>((r) => {
-        setTimeout(r, intervalMs);
-      });
+      if (performance.now() >= deadline) return false;
+      await sleep(intervalMs);
     }
-    return !LocalTerminalService.signalTargetExists(target);
   }
 
-  private async spawnProcess(
+  /** Everything a command's spawn needs. The command is not started here. */
+  private async prepareSpawn(
     params: TerminalCreateParams,
     io: { outputFd: number }
-  ): Promise<ChildProcess> {
+  ): Promise<PreparedSpawn> {
     let childEnv: NodeJS.ProcessEnv = {
       ...process.env,
       PYTHONUNBUFFERED: '1',
@@ -1317,13 +1068,11 @@ export class LocalTerminalService implements ITerminalService {
       ...(process.platform === 'win32' ? WINDOWS_PYTHON_UTF8_ENV : {}),
     };
 
-    // Add custom env vars if provided
-    if (params.env) {
-      for (const { name, value } of params.env) {
-        childEnv[name] = value;
-      }
-    }
-    childEnv = prepareShellChildProcessEnv(childEnv, params.agentSessionId);
+    childEnv = prepareShellChildProcessEnv(
+      childEnv,
+      params.agentSessionId,
+      params.env ?? []
+    );
 
     // Ensure ~/.factory/bin is on PATH for embedded tools
     // Note: Windows uses 'Path' while Unix uses 'PATH' - find the key case-insensitively
@@ -1332,7 +1081,8 @@ export class LocalTerminalService implements ITerminalService {
       getFactoryDirName(),
       'bin'
     );
-    const rgPath = invokesBareRipgrep(params.command)
+    const commandAsWritten = params.commandAsWritten ?? params.command;
+    const rgPath = invokesBareRipgrep(commandAsWritten)
       ? (getRipgrepPath() ?? ensureRipgrepBinary())
       : undefined;
     const embeddedDirs = rgPath
@@ -1355,11 +1105,11 @@ export class LocalTerminalService implements ITerminalService {
     ].join(path.delimiter);
 
     // Lazily extract agent-browser when requested.
-    if (isAgentBrowserCommand(params.command)) {
+    if (isAgentBrowserCommand(commandAsWritten)) {
       await ensureAgentBrowserInstalled();
       childEnv.AGENT_BROWSER_SKILLS_DIR = getAgentBrowserSkillDataDir();
     }
-    await applyAgentBrowserDefaults(params.command, childEnv);
+    await applyAgentBrowserDefaults(commandAsWritten, childEnv);
 
     await applySelfKillGuard(childEnv);
 
@@ -1367,33 +1117,56 @@ export class LocalTerminalService implements ITerminalService {
       // PowerShell profiles may replace Path after process creation, so also
       // prepend the embedded tool directory in the command itself.
       const command = withRipgrepPathOnWindowsCommand(params.command, rgPath);
-      return await this.createWindowsProcess({ ...params, command }, childEnv);
+      return await LocalTerminalService.prepareWindowsSpawn(
+        { ...params, command },
+        childEnv
+      );
     }
-    return await this.createUnixProcess(params, childEnv, io.outputFd);
+    return await LocalTerminalService.prepareUnixSpawn(
+      params,
+      childEnv,
+      io.outputFd
+    );
   }
 
-  private createUnixProcess(
+  /** The command's launch, under a host supervisor that stops it if Droid dies. */
+  private static async prepareUnixSpawn(
     params: TerminalCreateParams,
     childEnv: NodeJS.ProcessEnv,
     outputFd: number
-  ): Promise<ChildProcess> {
+  ): Promise<PreparedSpawn> {
     const commandShell = LocalTerminalService.resolveUnixBashShell();
-    const child = spawn(
-      commandShell,
-      [
+    const request: SandboxLaunchRequest = {
+      file: commandShell,
+      args: [
+        '-c',
+        params.args?.length
+          ? `${params.command} ${formatShellCommand(params.args)}`
+          : params.command,
+      ],
+      cwd: params.cwd ?? getAgentWorkingDirectory(),
+      env: childEnv,
+      isShellScript: true,
+    };
+    const launch: SandboxLaunchRequest & Pick<SandboxLaunch, 'release'> =
+      params.sandboxed
+        ? await getSandboxService().prepareLaunch(request)
+        : request;
+    return {
+      file: commandShell,
+      args: [
         '-c',
         withWorkloadCgroup(UNIX_OWNER_LIVENESS_SUPERVISOR),
         'factory-execute-supervisor',
         String(process.pid),
-        commandShell,
-        params.command,
-        ...(params.args ?? []),
+        launch.file,
+        ...launch.args,
       ],
-      {
-        cwd: params.cwd ?? undefined,
+      options: {
+        cwd: launch.cwd,
         windowsHide: true,
         env: {
-          ...toolShellEnv(childEnv),
+          ...toolShellEnv(launch.env),
           TERM: 'dumb',
           PS1: '',
           DEBIAN_FRONTEND: 'noninteractive',
@@ -1401,9 +1174,9 @@ export class LocalTerminalService implements ITerminalService {
         stdio: ['ignore', outputFd, outputFd],
         shell: false,
         detached: true,
-      }
-    );
-    return LocalTerminalService.waitForSpawn(child, params.cwd);
+      },
+      release: launch.release,
+    };
   }
 
   /**
@@ -1473,7 +1246,7 @@ export class LocalTerminalService implements ITerminalService {
   }
 
   /**
-   * Starts the command's PowerShell with its output on pipes that
+   * The spawn of the command's PowerShell, with its output on pipes that
    * `copyChildOutputToFile` drains into the output file.
    *
    * Node and Bun give a Windows child a hidden console of its own only when
@@ -1489,10 +1262,10 @@ export class LocalTerminalService implements ITerminalService {
    * mode), and skipped for a command that must start with `using` or `param`,
    * which then keeps the OEM code page.
    */
-  private async createWindowsProcess(
+  private static async prepareWindowsSpawn(
     params: TerminalCreateParams,
     childEnv: NodeJS.ProcessEnv
-  ): Promise<ChildProcess> {
+  ): Promise<PreparedSpawn> {
     const powershellPath = await resolveWindowsPowerShellExecutable();
     const command = rewriteCommandForWindowsArgv(params.command);
     // Windows PowerShell quotes the failing line and its column in errors, so
@@ -1513,15 +1286,29 @@ export class LocalTerminalService implements ITerminalService {
         : `${WINDOWS_CONSOLE_UTF8_SWITCH}${separator}${command}`,
     ];
 
-    const child = spawn(powershellPath, powershellArgs, {
-      cwd: params.cwd ?? undefined,
-      windowsHide: true,
+    const request: SandboxLaunchRequest = {
+      file: powershellPath,
+      args: powershellArgs,
+      cwd: params.cwd ?? getAgentWorkingDirectory(),
       env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: false,
-      shell: false,
-    });
-    return LocalTerminalService.waitForSpawn(child, params.cwd);
+    };
+    const launch: SandboxLaunchRequest & Pick<SandboxLaunch, 'release'> =
+      params.sandboxed
+        ? await getSandboxService().prepareLaunch(request)
+        : request;
+    return {
+      file: launch.file,
+      args: [...launch.args],
+      options: {
+        cwd: launch.cwd,
+        windowsHide: true,
+        env: launch.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: false,
+        shell: false,
+      },
+      release: launch.release,
+    };
   }
 
   /**
@@ -1591,11 +1378,25 @@ export class LocalTerminalService implements ITerminalService {
       .catch(() => {});
   }
 
-  private static async createTerminalOutputFile(terminalId: string): Promise<{
-    outputDirPath: string;
-    outputFilePath: string;
-    outputFileHandle: fs.promises.FileHandle;
-  }> {
+  /**
+   * Only for a create that spawned nothing: no child holds the file. A
+   * running command (or, on Windows, the copy of its output pipes) writes to
+   * the handle for its whole lifetime, and `release` closes it.
+   */
+  private static async discardOutput({
+    outputDirPath,
+    outputFileHandle,
+  }: Pick<
+    TerminalOutputFile,
+    'outputDirPath' | 'outputFileHandle'
+  >): Promise<void> {
+    await outputFileHandle.close().catch(() => {});
+    await LocalTerminalService.removeOutputDir(outputDirPath);
+  }
+
+  private static async createTerminalOutputFile(
+    terminalId: string
+  ): Promise<TerminalOutputFile> {
     const outputDirPath = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'droid-terminal-')
     );
@@ -1621,10 +1422,12 @@ export class LocalTerminalService implements ITerminalService {
     return buf.slice(Math.max(0, buf.length - maxBytes)).toString('utf-8');
   }
 
+  // The output is read as the first `size` bytes, or the tail of them, so
+  // `bytes` is the capture the text came from even where it has grown since.
   private async readTerminalOutput(
     state: LocalTerminalState,
     tailBytes: number | 'whole'
-  ): Promise<{ output: string; truncated: boolean }> {
+  ): Promise<{ output: string; truncated: boolean; bytes: number }> {
     const stat = await state.outputFileHandle.stat().catch(() => null);
     const size = stat?.size ?? 0;
 
@@ -1634,7 +1437,11 @@ export class LocalTerminalService implements ITerminalService {
       state.cached.size === size
     ) {
       state.output = state.cached.output;
-      return { output: state.cached.output, truncated: state.cached.truncated };
+      return {
+        output: state.cached.output,
+        truncated: state.cached.truncated,
+        bytes: size,
+      };
     }
 
     const result =
@@ -1645,7 +1452,7 @@ export class LocalTerminalService implements ITerminalService {
     state.cached = { ...result, tailBytes, size };
     state.lastKnownSize = size;
     state.output = result.output;
-    return result;
+    return { ...result, bytes: size };
   }
 
   private async readTailOutput(

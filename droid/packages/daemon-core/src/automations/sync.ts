@@ -30,10 +30,10 @@ import {
 } from '@factory/utils/api';
 import { retry } from '@factory/utils/function';
 
+import { resolveRequestAuth } from '../services/ApiClient';
 import { MAX_SYNC_REQUEST_BYTES } from './constants';
 import { RunReportDelivery } from './enums';
 import { RawAutomationSyncResponseSchema } from './schemas';
-import { resolveRequestAuth } from '../services/ApiClient';
 
 import type { SyncResult } from './types';
 import type {
@@ -158,10 +158,10 @@ async function sendRunReportWithRetry(
 }
 
 /**
- * Resolve the API base URL for a write-back. A customer deployment serves
- * the automation sync and run reports itself, so its daemon writes back to
- * the deployment and never to a hosted host; airgap vetoes that egress too,
- * as `prepareApiRequest` does for the CLI. Otherwise the threaded
+ * Resolve the API base URL for a write-back. Airgap vetoes every write-back,
+ * as `prepareApiRequest` does for the CLI. A customer deployment serves the
+ * automation sync and run reports itself, so its daemon writes back to the
+ * deployment and never to a hosted host. Otherwise the threaded
  * `backendUrl` is the static global host, but the backend refuses writes for
  * region-pinned orgs before any automation logic runs
  * (`assertOrgRegionMatchesEnv` -> 451), so every call must route to the org's
@@ -174,12 +174,10 @@ async function resolveWriteBackBaseUrl(
   runtimeAuthConfig: RuntimeAuthConfig
 ): Promise<string> {
   const customerOrigin = getCustomerPremOrigin(runtimeAuthConfig);
-  if (customerOrigin) {
-    if (runtimeAuthConfig.airgapEnabled) {
-      throw new AirgapBlockedError(customerOrigin);
-    }
-    return customerOrigin;
+  if (runtimeAuthConfig.airgapEnabled) {
+    throw new AirgapBlockedError(customerOrigin ?? backendUrl);
   }
+  if (customerOrigin) return customerOrigin;
   try {
     const region = await getRegion(runtimeAuthConfig);
     return resolveCliApiBaseUrl(runtimeAuthConfig, region) || backendUrl;
@@ -338,6 +336,8 @@ export async function recordRunFailureToBackend(
      * creates the hosted run record, and nothing else can attribute it.
      */
     chainSource?: AutomationChainSource;
+    /** The dispatcher's reservation receipt a chain-started run carries. Only meaningful with `sessionId`. */
+    reservationId?: string;
     /**
      * The run's final assistant message, for the runs chained after this
      * one; only meaningful with `sessionId`, and sent only for automations
@@ -368,6 +368,9 @@ export async function recordRunFailureToBackend(
       : {}),
     ...(params.sessionId && params.recovered ? { recovered: true } : {}),
     ...(params.sessionId && params.chainSource ? params.chainSource : {}),
+    ...(params.sessionId && params.reservationId !== undefined
+      ? { reservationId: params.reservationId }
+      : {}),
     ...(params.sessionId && params.finalOutput !== undefined
       ? { finalOutput: params.finalOutput }
       : {}),
@@ -666,6 +669,8 @@ export async function recordRunVerdictToBackend(
     hadAssistantResponse: boolean;
     /** The source run that started this one, for a chain-started run. */
     chainSource?: AutomationChainSource;
+    /** The dispatcher's reservation receipt a chain-started run carries. */
+    reservationId?: string;
     /**
      * The run's final assistant message, for the runs chained after this
      * one; sent only for automations the backend named as chain sources
@@ -698,6 +703,9 @@ export async function recordRunVerdictToBackend(
           sessionId: params.sessionId,
           hadAssistantResponse: params.hadAssistantResponse,
           ...(params.chainSource ?? {}),
+          ...(params.reservationId !== undefined
+            ? { reservationId: params.reservationId }
+            : {}),
           ...(params.finalOutput !== undefined
             ? { finalOutput: params.finalOutput }
             : {}),
@@ -834,6 +842,11 @@ export async function syncAutomationsToBackend(
       // explicit array is a real statement about the file rather than a
       // pre-fix daemon's placeholder (AUT-2041).
       reportsFieldPresence: true,
+      // Set unconditionally: the sync service writes every `resumed` id back
+      // into its HEARTBEAT.md, so the server may hold a platform resume
+      // against this daemon's Paused report instead of reading it as the
+      // owner's pause.
+      appliesPlatformResumes: true,
       ...(options?.content &&
         Object.keys(options.content).length > 0 && {
           content: options.content,
@@ -928,6 +941,7 @@ export async function syncAutomationsToBackend(
       deleted: result.deleted ?? [],
       adopted: result.adopted ?? [],
       paused: result.paused ?? [],
+      resumed: result.resumed ?? [],
       organizationPauseEpochs:
         AutomationSyncOrganizationPauseEpochsSchema.parse(
           result.organizationPauseEpochs

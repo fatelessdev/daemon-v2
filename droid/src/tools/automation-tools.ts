@@ -8,31 +8,29 @@ import {
   AutomationCreationSource,
   AutomationPrivacyLevel,
 } from '@factory/common/automations';
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { SlackMessageSource } from '@factory/common/integrations';
+import { SlackTriggerEvent } from '@factory/common/integrations';
 import { ToolExecutionErrorType } from '@factory/common/session';
 import {
-  buildCreateAutomationCliTool,
-  buildEditAutomationCliTool,
-  deleteAutomationCliTool,
-  listAutomationsCliTool,
+  AUTOMATION_MANAGEMENT_CLI_TOOLS,
   listAutomationTemplatesCliTool,
   readAutomationCliTool,
-  runAutomationCliTool,
 } from '@factory/droid-core/tools/definitions';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
+import { modelResultBudget } from '@factory/droid-core/tools/utils/large-output';
 import { logWarn, Metrics } from '@factory/logging';
 import {
   isFetchError,
   MetaError,
   ToolAbortError,
 } from '@factory/logging/errors';
-import { getFlag } from '@factory/runtime/feature-flags';
 import {
   getAutomationRunTargetLabel,
+  isLocalAutomation,
+  resolveAutomationRunFailureCopy,
   resolveAutomationRunTarget,
 } from '@factory/utils/automations';
 import { assertNever } from '@factory/utils/errors';
+import { resolveSlackTriggerEvents } from '@factory/utils/integrations';
 
 import { getI18n } from '@/i18n';
 import {
@@ -50,6 +48,7 @@ import {
   listSlackChannelsForEdit,
   readAutomation,
   assertSessionTargetCompatible,
+  readRecentAutomationRuns,
   readWebhookDeliveries,
   resolveDeliveryTarget,
   resolveSessionReference,
@@ -57,20 +56,26 @@ import {
 } from '@/services/automations/automationService';
 import {
   AUTOMATION_TEMPLATE_PRESETS,
+  MACHINE_INTERRUPTION_REMINDER,
+  OWN_MACHINE_NOTE,
   SHARED_SESSION_MODEL_IGNORED_NOTE,
 } from '@/services/automations/constants';
 import { describeSlackChannel } from '@/services/automations/slackTriggerConfig';
 import type {
   AutomationTemplatePreset,
+  RecentAutomationRun,
+  RecentAutomationRuns,
   SlackChannelChoices,
 } from '@/services/automations/types';
 import { emitNotificationHook } from '@/services/hook-utils';
 import { withMissionAwaitingUserInput } from '@/services/mission/missionRunnerOperations';
+import { getToolAutomationRunContext } from '@/tools/executors/client/utils/protectedWritePath';
 import { getTUIToolRegistry } from '@/tools/registry';
 import type {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
 } from '@/tools/types';
+import { sanitizeInlineText } from '@/utils/sanitizeInlineText';
 import { canSessionAskUser } from '@/utils/toolAvailability';
 
 import type {
@@ -78,6 +83,7 @@ import type {
   AutomationWebhookCredentials,
   AutomationWebhookDelivery,
 } from '@factory/common/api/v0/automations';
+import type { AutomationRunFailureReason } from '@factory/common/automations';
 import type {
   AutomationCreateParams,
   AutomationDeleteParams,
@@ -100,47 +106,67 @@ import type {
 const AUTOMATION_TOOL_METRIC = 'automation_tool_invocation_count';
 
 // `partial` covers a call that did what it could: the edit landed but the
-// rotation behind it failed. Counting that as a plain success would hide
-// rotation failures from the metric entirely, since they no longer throw.
-// `choose_slack_channels` is the channel choice CreateAutomation and
-// EditAutomation answer when called with `chooseSlackChannels: true`; it is
-// counted apart from the mutation each tool is named for.
+// rotation behind it failed (or, for the memory tools, an outcome change
+// that landed locally but not on the backend). Counting that as a plain
+// success would hide those failures from the metric entirely, since they no
+// longer throw. `choose_slack_channels` is the channel choice
+// CreateAutomation and EditAutomation answer when called with
+// `chooseSlackChannels: true`; it is counted apart from the mutation each
+// tool is named for. The memory tools (`memory_read`, `memory_edit`,
+// `run_outcome`) add `conflict`, an edit the engine refused with the current
+// text (the caller is expected to redo it), and `refused`, a call the target
+// cannot serve (remote host, no memory directory, shared session, protected
+// path).
 type AutomationToolName =
   | 'create'
   | 'list'
   | 'read'
   | 'edit'
   | 'delete'
-  | 'choose_slack_channels';
+  | 'choose_slack_channels'
+  | 'files_read'
+  | 'files_edit'
+  | 'run_outcome';
+
+type AutomationToolOutcome =
+  | 'success'
+  | 'partial'
+  | 'failure'
+  | 'conflict'
+  | 'refused';
 
 // How a channel choice was answered: the user's picker selection, the list
 // (nobody at the terminal, or a call from inside Script), or the list after
 // the picker round trip failed.
 type SlackChannelChoiceMode = 'picker' | 'list' | 'picker_fallback';
 
-function logAutomationTool(
+/**
+ * `location` is where the automation's files live; the file tools learn
+ * it from the resolved target, so a call refused before one is resolved
+ * carries none.
+ */
+export function logAutomationTool(
   tool: AutomationToolName,
-  outcome: 'success' | 'partial' | 'failure',
-  location: 'local' | 'remote',
+  outcome: AutomationToolOutcome,
+  location?: 'local' | 'remote',
   mode?: SlackChannelChoiceMode
 ): void {
   Metrics.addToCounter(AUTOMATION_TOOL_METRIC, 1, {
     toolName: tool,
     status: outcome,
-    location,
+    ...(location ? { location } : {}),
     ...(mode ? { mode } : {}),
   });
 }
 
 type RunAutomationReason =
   | 'local_only'
-  | 'ci_slack'
   | 'not_found'
   | 'ambiguous_name'
-  | 'already_running'
   | 'computer_offline'
   | 'daemon_incompatible'
-  | 'stale_computer'
+  | 'not_runnable'
+  | 'self_start'
   | 'api_disabled'
   | 'invalid_input'
   | 'network'
@@ -171,10 +197,9 @@ interface RunAutomationFailure {
   detail: string;
 }
 
-// Every refusal steers the caller away from an immediate retry, since for
-// the "already running" answer that would loop for the whole run duration.
-// An ambiguous name is the one refusal a retry can fix, once the caller has
-// asked the user which automation they meant.
+// Every refusal steers the caller away from an immediate retry, which would
+// be refused the same way. An ambiguous name is the one refusal a retry can
+// fix, once the caller has asked the user which automation they meant.
 function describeRefusalNextStep(reason: RunAutomationReason): string {
   return reason === 'ambiguous_name'
     ? 'Ask the user which one to use, then retry with its automationId.'
@@ -197,7 +222,7 @@ const DAEMON_INCOMPATIBLE_DETAIL_PREFIX = 'Update droid on ';
 
 /**
  * Sort a run failure into the tool's outcome vocabulary. Refusals are the
- * answers a caller can act on (wrong target, already running, host offline);
+ * answers a caller can act on (wrong target, host offline);
  * everything else is a failure to get an answer at all. The reason is derived
  * from the HTTP status or the service's tagged `reason`, never from free text,
  * because it becomes a metric label.
@@ -211,8 +236,11 @@ function classifyRunAutomationError(
     const status = error.response.status;
     const detail = error.metadata?.errorMessage || error.message;
     switch (status) {
+      // The run endpoint's refusal of a target it will not start on demand
+      // (400) or as it stands now (409); its detail says why.
       case 400:
-        return { outcome: 'refused', reason: 'stale_computer', detail };
+      case 409:
+        return { outcome: 'refused', reason: 'not_runnable', detail };
       case 403:
         return { outcome: 'refused', reason: 'api_disabled', detail };
       case 404:
@@ -221,8 +249,6 @@ function classifyRunAutomationError(
           reason: 'not_found',
           detail: notFoundDetail,
         };
-      case 409:
-        return { outcome: 'refused', reason: 'already_running', detail };
       case 424:
         if (detail.includes(COMPUTER_OFFLINE_DETAIL_MARKER)) {
           return { outcome: 'refused', reason: 'computer_offline', detail };
@@ -251,18 +277,13 @@ function classifyRunAutomationError(
         };
       case 'remote_automation_run_invalid_input':
         return { outcome: 'failed', reason: 'invalid_input', detail: message };
-      case 'remote_automation_ci_not_runnable':
-      case 'remote_automation_slack_not_runnable':
-        return { outcome: 'refused', reason: 'ci_slack', detail: message };
       case 'remote_automation_local_only':
         return { outcome: 'refused', reason: 'local_only', detail: message };
+      case 'remote_automation_self_start':
+        return { outcome: 'refused', reason: 'self_start', detail: message };
       // Answers from this machine's own daemon, which hosts the target.
-      case 'local_automation_already_running':
-        return {
-          outcome: 'refused',
-          reason: 'already_running',
-          detail: message,
-        };
+      case 'local_automation_not_runnable':
+        return { outcome: 'refused', reason: 'not_runnable', detail: message };
       case 'local_automation_dispatch_failed':
         return {
           outcome: 'failed',
@@ -319,9 +340,9 @@ function formatModelSegments(
 }
 
 // Slack automations store no cron either; the slot carries the channel set and
-// the message filters. Keyword and sender lists are shown as counts to keep a
-// row short, and only non-default values appear: ReadAutomation prints the
-// lists in full.
+// the filters. Keyword, sender, and emoji lists are shown as counts to keep a
+// row short, and only non-default values appear (every message, from users
+// and bots, is the default): ReadAutomation prints the lists in full.
 function formatSlackTriggerSegments(
   config: AutomationTriggerConfig | undefined
 ): string {
@@ -332,14 +353,18 @@ function formatSlackTriggerSegments(
   const excluded =
     (config?.excludedKeywords?.length ?? 0) +
     (config?.excludedAuthors?.length ?? 0);
+  const events = resolveSlackTriggerEvents(config);
+  const reactsToEmoji = events.includes(SlackTriggerEvent.EmojiReactions);
+  const isDefaultEvents =
+    !reactsToEmoji &&
+    events.includes(SlackTriggerEvent.UserMessages) &&
+    events.includes(SlackTriggerEvent.BotMessages);
   return [
     'slack',
     ...(channels.length > 0 ? [`channels:${channels.join(',')}`] : []),
     ...(patterns.length > 0 ? [`patterns:${patterns.join(',')}`] : []),
-    ...(config?.messageSource &&
-    config.messageSource !== SlackMessageSource.Anyone
-      ? [`from:${config.messageSource}`]
-      : []),
+    ...(isDefaultEvents ? [] : [`on:${events.join(',')}`]),
+    ...(reactsToEmoji ? [`emojis:${config?.reactionEmojis?.length ?? 0}`] : []),
     ...(config?.keywords?.length ? [`keywords:${config.keywords.length}`] : []),
     ...(excluded > 0 ? [`excluded:${excluded}`] : []),
   ].join(' · ');
@@ -370,6 +395,8 @@ function formatTriggerSegments(automation: Automation): string {
     // it up.
     case AutomationTriggerType.Automation:
       return 'after another automation';
+    case AutomationTriggerType.Github:
+      return 'github';
     default:
       return assertNever(automation.triggerType);
   }
@@ -425,13 +452,22 @@ function formatChainSources(
   return `Triggered by: ${result.sources.map((source) => `${source.name} (${source.id})`).join(', ')}. ${upstreamContext}`;
 }
 
+const SLACK_TRIGGER_EVENT_LABELS: Record<SlackTriggerEvent, string> = {
+  [SlackTriggerEvent.UserMessages]: 'User messages',
+  [SlackTriggerEvent.BotMessages]: 'Bot messages',
+  [SlackTriggerEvent.EmojiReactions]: 'Emoji reactions',
+};
+
 // The full Slack trigger, one field per line, for the surfaces that show a
 // single automation (read, create, edit); the row above only carries counts.
-// Defaults are spelled out (anyone, any message) so the caller can tell
-// "unset" from "unknown" without consulting the backend's fallbacks. The
-// stored `autoRun` flag is deliberately not shown: the Slack runner never
-// reads it (every active automation runs on a match; status is the switch),
-// so reporting it would describe behavior that does not exist.
+// Defaults are spelled out (user and bot messages, any message) so the caller can tell
+// "unset" from "unknown" without consulting the backend's fallbacks. Settings
+// kept but not in effect (emoji while reactions are off, message filters
+// while no message event is on) are marked inactive, since an edit that turns
+// their event back on reactivates them. The stored `autoRun` flag is
+// deliberately not shown: the Slack runner never reads it (every active
+// automation runs on a match; status is the switch), so reporting it would
+// describe behavior that does not exist.
 function formatSlackTriggerDetails(
   config: AutomationTriggerConfig | undefined
 ): string {
@@ -442,18 +478,39 @@ function formatSlackTriggerDetails(
   const keywords = config?.keywords ?? [];
   const excludedKeywords = config?.excludedKeywords ?? [];
   const excludedAuthors = config?.excludedAuthors ?? [];
+  const emojis = (config?.reactionEmojis ?? []).map((emoji) => `:${emoji}:`);
+  const triggerEvents = resolveSlackTriggerEvents(config);
+  const reactsToEmoji = triggerEvents.includes(
+    SlackTriggerEvent.EmojiReactions
+  );
+  const filtersMessages = triggerEvents.some(
+    (event) => event !== SlackTriggerEvent.EmojiReactions
+  );
+  const messageFilter = filtersMessages ? '' : ' (inactive)';
+  const events = triggerEvents.map((event) =>
+    event === SlackTriggerEvent.EmojiReactions
+      ? `${SLACK_TRIGGER_EVENT_LABELS[event]} (${emojis.join(', ') || 'none'})`
+      : SLACK_TRIGGER_EVENT_LABELS[event]
+  );
   return [
     `Channels: ${channels.length > 0 ? channels.join(', ') : 'none'}`,
     ...(patterns.length > 0
       ? [`Channel patterns: ${patterns.join(', ')}`]
       : []),
-    `Messages from: ${config?.messageSource ?? SlackMessageSource.Anyone}`,
-    `Keywords: ${keywords.length > 0 ? keywords.join(', ') : 'any message'}`,
+    `Trigger on: ${events.join(', ')}`,
+    ...(!reactsToEmoji && emojis.length > 0
+      ? [`Reaction emojis (inactive): ${emojis.join(', ')}`]
+      : []),
+    ...(filtersMessages || keywords.length > 0
+      ? [
+          `Keywords${messageFilter}: ${keywords.length > 0 ? keywords.join(', ') : 'any message'}`,
+        ]
+      : []),
     ...(excludedKeywords.length > 0
-      ? [`Excluded keywords: ${excludedKeywords.join(', ')}`]
+      ? [`Excluded keywords${messageFilter}: ${excludedKeywords.join(', ')}`]
       : []),
     ...(excludedAuthors.length > 0
-      ? [`Excluded senders: ${excludedAuthors.join(', ')}`]
+      ? [`Excluded senders${messageFilter}: ${excludedAuthors.join(', ')}`]
       : []),
   ].join('\n');
 }
@@ -572,6 +629,152 @@ function formatWebhookDeliveries(
   return [header, ...rows].join('\n');
 }
 
+const MAX_RUN_ERROR_CHARS = 300;
+
+function formatRunStartedAt(startedAt: number): string {
+  // The hosted run history reports 0 for a session with no usable creation
+  // time, which is not a start time either.
+  return Number.isFinite(startedAt) && startedAt > 0
+    ? new Date(startedAt).toISOString()
+    : 'unknown start';
+}
+
+function formatRecentRun(run: RecentAutomationRun): string {
+  const trigger = run.triggerSource ? ` · ${run.triggerSource}` : '';
+  let line = `- ${formatRunStartedAt(run.startedAt)}${trigger} · ${run.status}`;
+  if (run.failureReason) {
+    const { label } = resolveAutomationRunFailureCopy(run.failureReason);
+    line += ` · ${run.failureReason} (${label})`;
+  }
+  if (run.sessionId) {
+    line += ` · session:${run.sessionId}`;
+  }
+  if (run.errorMessage) {
+    line += ` · error: ${sanitizeInlineText(
+      run.errorMessage.replace(/\s+/g, ' ').trim(),
+      MAX_RUN_ERROR_CHARS
+    )}`;
+  }
+  return line;
+}
+
+// Each reason is explained once, after the rows, so a streak of the same
+// failure does not repeat its explanation on every row.
+function formatFailureReasonLegend(runs: RecentAutomationRun[]): string[] {
+  const reasons = [...new Set(runs.flatMap((run) => run.failureReason ?? []))];
+  return reasons.flatMap((reason) => {
+    const { label, description } = resolveAutomationRunFailureCopy(reason);
+    return description ? [`- ${reason} (${label}): ${description}`] : [];
+  });
+}
+
+function formatRecentRuns(
+  history: RecentAutomationRuns,
+  location: 'local' | 'remote'
+): string {
+  if (history.runs.length === 0) {
+    return history.incomplete
+      ? 'Recent runs: none listed from the newest page of run history, though the automation does have history.'
+      : 'Recent runs: none yet.';
+  }
+  // The daemon records pre-session dispatch failures as runs; the cloud run
+  // history is built from sessions, so it cannot list them.
+  const header =
+    location === 'remote'
+      ? 'Recent runs (newest first; a run that failed before its session started is not listed):'
+      : 'Recent runs (newest first):';
+  const legend = formatFailureReasonLegend(history.runs);
+  return [
+    header,
+    ...history.runs.map(formatRecentRun),
+    ...(legend.length > 0 ? ['Failure reasons:', ...legend] : []),
+  ].join('\n');
+}
+
+const RECENT_RUNS_OMITTED =
+  'Recent runs: omitted so the prompt fits in this result.';
+
+/**
+ * The read's optional sections, in result order, that fit in the tool's
+ * model-facing budget beside its required text and prompt. Over budget, the
+ * result is cut in the middle, which would cut the prompt an edit has to
+ * quote exactly, so the optional sections are what gets dropped: the run
+ * history first (down to a short note that it was left out, then entirely),
+ * the machine note last.
+ */
+function fitOptionalReadSections(
+  head: string,
+  prompt: string | null,
+  recentRunsSection: string | undefined,
+  ownMachine: boolean
+): string[] {
+  const budget = modelResultBudget(readAutomationCliTool);
+  const fits = (sections: readonly (string | undefined)[]): boolean =>
+    Buffer.byteLength(
+      [head, ...sections, prompt].flatMap((part) => part ?? []).join('\n'),
+      'utf8'
+    ) <= budget;
+  const machineNote =
+    ownMachine && fits([OWN_MACHINE_NOTE]) ? OWN_MACHINE_NOTE : undefined;
+  const runs =
+    recentRunsSection === undefined
+      ? undefined
+      : [recentRunsSection, RECENT_RUNS_OMITTED].find((section) =>
+          fits([section, machineNote])
+        );
+  return [runs, machineNote].flatMap((section) => section ?? []);
+}
+
+const MACHINE_INTERRUPTION_REASONS: ReadonlySet<string> =
+  new Set<AutomationRunFailureReason>(['host_slept', 'daemon_restarted']);
+
+/**
+ * Whether the automation runs on the user's own machine: one on this machine,
+ * or a cloud record of one that runs on a desktop. `machineId` decides where
+ * runs execute; the display target would put a BYOM desktop's `computerId`
+ * first and miss it. A CI automation runs in GitHub Actions, though a record
+ * created without a target reads as local-class.
+ */
+function runsOnOwnMachine(
+  read: Awaited<ReturnType<typeof readAutomation>>
+): boolean {
+  if (!read.automation) return false;
+  if (read.location === 'local') return true;
+  return (
+    read.automation.triggerType !== AutomationTriggerType.CI &&
+    isLocalAutomation(read.automation)
+  );
+}
+
+/**
+ * A side lookup's result, or why it could not be read. The automation itself
+ * read fine, so failing the whole read would report it as unreadable over a
+ * side lookup; the read still counts as a success, and `logFailure`'s warning
+ * is the only signal that the lookup failed.
+ */
+async function settleSideLookup<T>(
+  load: () => Promise<T>,
+  logFailure: (cause: unknown) => void
+): Promise<{ value: T } | { unavailable: string }> {
+  try {
+    return { value: await load() };
+  } catch (error) {
+    logFailure(error);
+    return {
+      unavailable: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+function formatSideLookup<T>(
+  result: { value: T } | { unavailable: string },
+  label: string,
+  format: (value: T) => string
+): string {
+  return 'value' in result
+    ? format(result.value)
+    : `${label}: unavailable (${result.unavailable}).`;
+}
 function formatLocalAutomation(
   entry: AutomationEntry,
   knownModelIds?: ReadonlySet<string>,
@@ -582,7 +785,11 @@ function formatLocalAutomation(
     location: 'local',
     knownModelIds,
   });
-  return `${entry.id} · ${entry.name} · ${entry.status} · ${schedule}${segments}${formatDeliverySegment(entry.targetSessionId, currentSessionId)} · local`;
+  // The uuid is the address the file and run-outcome tools take; the
+  // directory name is shown for recognition and to open the folder.
+  const id =
+    entry.uuid === undefined ? entry.id : `${entry.uuid} (${entry.id})`;
+  return `${id} · ${entry.name} · ${entry.status} · ${schedule}${segments}${formatDeliverySegment(entry.targetSessionId, currentSessionId)} · local`;
 }
 
 // A Slack automation's row carries counts only; the single-automation
@@ -670,23 +877,6 @@ function emitError(
     userError: message,
     llmError: message,
   };
-}
-
-/**
- * The registered schema already hides deliverToSessionId while the flag is
- * off; this also stops a caller whose schema predates a flag change.
- */
-function assertSessionDeliveryAllowed(
-  deliverToSessionId: string | undefined
-): void {
-  if (
-    deliverToSessionId !== undefined &&
-    !getFlag(FactoryFeatureFlags.AutomationSharedSessionDelivery)
-  ) {
-    throw new MetaError(
-      'deliverToSessionId is not available for this organization.'
-    );
-  }
 }
 
 // Where the chosen channels go next: the create tool takes the whole set,
@@ -909,6 +1099,7 @@ async function* emitSlackChannelChoice(
       message: 'Factory CLI is asking the user to pick Slack channels',
       notificationType: 'elicitation_dialog',
       sessionId: dependencies.sessionId,
+      abortSignal: dependencies.abortSignal,
     });
     // Ctrl+R in the picker resolves with `refresh`: the choices are reloaded
     // and the picker reopened for the same tool call with the selection so
@@ -978,9 +1169,18 @@ function createCreateAutomationExecutor(): ClientToolExecutor<
         );
         return;
       }
+      if (parameters.workstreamId !== undefined) {
+        // Dispatchers skip workstream-linked automations, so a linked create
+        // would never run.
+        yield emitError(
+          'create',
+          parameters.executionLocation,
+          'workstreamId is not supported: an automation linked to a workstream never runs. Create it without workstreamId.'
+        );
+        return;
+      }
       let executionLocation = parameters.executionLocation;
       try {
-        assertSessionDeliveryAllowed(parameters.deliverToSessionId);
         let targetSessionId: string | undefined;
         if (parameters.deliverToSessionId !== undefined) {
           assertSessionTargetCompatible(parameters);
@@ -1006,11 +1206,7 @@ function createCreateAutomationExecutor(): ClientToolExecutor<
             executionLocation
           );
           if (resolution.outcome === 'no-match') {
-            yield emitError(
-              'create',
-              executionLocation,
-              new Error(resolution.message)
-            );
+            yield emitError('create', executionLocation, resolution.message);
             return;
           }
           model = resolution.modelId;
@@ -1027,6 +1223,8 @@ function createCreateAutomationExecutor(): ClientToolExecutor<
           maxRunsPerHour: parameters.maxRunsPerHour,
           slackChannels: parameters.slackChannels,
           slackChannelPatterns: parameters.slackChannelPatterns,
+          triggerOn: parameters.triggerOn,
+          reactionEmojis: parameters.reactionEmojis,
           messageSource: parameters.messageSource,
           keywords: parameters.keywords,
           excludedKeywords: parameters.excludedKeywords,
@@ -1054,6 +1252,7 @@ function createCreateAutomationExecutor(): ClientToolExecutor<
           workstreamId: parameters.workstreamId,
           tags: parameters.tags,
           creationSource: AutomationCreationSource.Cli,
+          creationSessionId: dependencies.sessionId,
           targetSessionId,
         });
         const { formatted, readError } = await describeMutatedAutomation(
@@ -1186,10 +1385,13 @@ function createReadAutomationExecutor(): ClientToolExecutor<
       if (dependencies.abortSignal?.aborted) {
         throw new ToolAbortError();
       }
+      // Tool inputs reach the executor unparsed, and a lookup matches the id
+      // exactly, so a stray space or newline around it would miss.
+      const automationId = parameters.automationId.trim();
       try {
         const read = await readAutomation(
           parameters.executionLocation,
-          parameters.automationId
+          automationId
         );
         const formatted = await formatReadAutomation(
           read,
@@ -1199,13 +1401,16 @@ function createReadAutomationExecutor(): ClientToolExecutor<
           parameters.executionLocation === 'remote'
             ? 'Cloud automation'
             : 'Local automation';
-        let value =
-          formatted ?? `${noun} ${parameters.automationId} was not found.`;
-        if (
-          read.location === 'remote' &&
-          read.automation &&
-          read.automation.triggerType !== AutomationTriggerType.CI
-        ) {
+        let value = formatted ?? `${noun} ${automationId} was not found.`;
+        const cloudAutomation =
+          read.location === 'remote' ? read.automation : null;
+        const lookupMetadata = (cause: unknown) => ({
+          automationId: read.automation?.id ?? automationId,
+          cause,
+        });
+        // The lookups are independent, so they run together; each one that
+        // fails reports itself as unavailable without failing the read.
+        const [chainSources, deliveries, recentRuns] = await Promise.all([
           // Every remote automation except a CI one can be started by others
           // (a scheduled, webhook, or Slack automation keeps its own trigger
           // and also runs after its sources), and EditAutomation replaces the
@@ -1215,56 +1420,82 @@ function createReadAutomationExecutor(): ClientToolExecutor<
           // directly; the only way to show them is scanning the caller's own
           // list for `nextAutomationIds` containing this id. One extra list
           // request per remote read is the cost of showing it.
-          try {
-            value += `\n${formatChainSources(
-              read.automation,
-              await findChainSources(read.automation)
-            )}`;
-          } catch (error) {
-            // Same stance as the delivery log below: a side lookup must not
-            // report a readable automation as unreadable.
-            logWarn(
-              '[Tool] Failed to resolve the automations that start this one',
-              {
-                automationId: read.automation.id,
-                cause: error,
-              }
-            );
-            const message =
-              error instanceof Error ? error.message : String(error);
-            value += `\nTriggered by: unavailable (${message}).`;
-          }
+          cloudAutomation &&
+          cloudAutomation.triggerType !== AutomationTriggerType.CI
+            ? settleSideLookup(
+                () => findChainSources(cloudAutomation),
+                (cause) =>
+                  logWarn(
+                    '[Tool] Failed to resolve the automations that start this one',
+                    lookupMetadata(cause)
+                  )
+              )
+            : undefined,
+          // Only the delivery log explains a webhook automation that received
+          // a delivery and did not run (filtered, deduped, capped, skipped).
+          cloudAutomation?.triggerType === AutomationTriggerType.Webhook
+            ? settleSideLookup(
+                () => readWebhookDeliveries(cloudAutomation),
+                (cause) =>
+                  logWarn(
+                    '[Tool] Failed to read webhook deliveries',
+                    lookupMetadata(cause)
+                  )
+              )
+            : undefined,
+          read.automation
+            ? settleSideLookup(
+                () => readRecentAutomationRuns(read),
+                (cause) =>
+                  logWarn(
+                    '[Tool] Failed to read automation run history',
+                    lookupMetadata(cause)
+                  )
+              )
+            : undefined,
+        ]);
+        if (cloudAutomation && chainSources) {
+          value += `\n${formatSideLookup(chainSources, 'Triggered by', (sources) => formatChainSources(cloudAutomation, sources))}`;
         }
-        // Only the delivery log explains a webhook automation that received a
-        // delivery and did not run (filtered, deduped, capped, skipped).
-        if (
-          read.location === 'remote' &&
-          read.automation?.triggerType === AutomationTriggerType.Webhook
-        ) {
-          value += `\n${WEBHOOK_URL_RECOVERY_NOTE}`;
-          try {
-            const deliveries = await readWebhookDeliveries(read.automation);
-            value += `\n${formatWebhookDeliveries(deliveries)}`;
-          } catch (error) {
-            // The automation itself read fine. Failing the whole read would
-            // report a healthy automation as unreadable over a side lookup.
-            // The read still counts as a success, so this warning is the only
-            // signal that the delivery endpoint is failing.
-            logWarn('[Tool] Failed to read webhook deliveries', {
-              automationId: read.automation.id,
-              cause: error,
-            });
-            const message =
-              error instanceof Error ? error.message : String(error);
-            value += `\nDeliveries: unavailable (${message}).`;
-          }
+        if (deliveries) {
+          value += `\n${WEBHOOK_URL_RECOVERY_NOTE}\n${formatSideLookup(deliveries, 'Deliveries', formatWebhookDeliveries)}`;
         }
+        const recentRunsSection = recentRuns
+          ? formatSideLookup(recentRuns, 'Recent runs', (history) =>
+              formatRecentRuns(history, read.location)
+            )
+          : undefined;
+        const ownMachine = runsOnOwnMachine(read);
         const prompt = formatAutomationPrompt(read);
+        for (const section of fitOptionalReadSections(
+          value,
+          prompt,
+          recentRunsSection,
+          ownMachine
+        )) {
+          value += `\n${section}`;
+        }
+        const machineReminder =
+          ownMachine &&
+          recentRuns &&
+          'value' in recentRuns &&
+          recentRuns.value.runs.some(
+            (run) =>
+              run.failureReason !== undefined &&
+              MACHINE_INTERRUPTION_REASONS.has(run.failureReason)
+          )
+            ? MACHINE_INTERRUPTION_REMINDER
+            : undefined;
         if (prompt) {
           value += `\n${prompt}`;
         }
         logAutomationTool('read', 'success', parameters.executionLocation);
-        yield { type: DraftToolFeedbackType.Result, isError: false, value };
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: false,
+          value,
+          ...(machineReminder ? { llmReminders: [machineReminder] } : {}),
+        };
       } catch (error) {
         yield emitError('read', parameters.executionLocation, error);
       }
@@ -1286,13 +1517,14 @@ function createEditAutomationExecutor(): ClientToolExecutor<
       if (dependencies.abortSignal?.aborted) {
         throw new ToolAbortError();
       }
+      const automationId = parameters.automationId.trim();
       if (parameters.chooseSlackChannels) {
         yield* emitSlackChannelChoice(
           dependencies,
           () =>
             listSlackChannelsForEdit({
               executionLocation: parameters.executionLocation,
-              automationId: parameters.automationId,
+              automationId,
             }),
           parameters.nameFilter,
           'edit'
@@ -1300,7 +1532,6 @@ function createEditAutomationExecutor(): ClientToolExecutor<
         return;
       }
       try {
-        assertSessionDeliveryAllowed(parameters.deliverToSessionId);
         // An explicit empty string clears the pin; only non-empty inputs
         // go through catalog resolution.
         let model = parameters.model;
@@ -1317,13 +1548,13 @@ function createEditAutomationExecutor(): ClientToolExecutor<
             // here would leave a model-only edit with no field to update.
             const existing = await readAutomation(
               parameters.executionLocation,
-              parameters.automationId
+              automationId
             );
             if (!existing.automation?.targetSessionId) {
               yield emitError(
                 'edit',
                 parameters.executionLocation,
-                new Error(resolution.message)
+                resolution.message
               );
               return;
             }
@@ -1334,7 +1565,7 @@ function createEditAutomationExecutor(): ClientToolExecutor<
         }
         const edit = await editAutomation({
           executionLocation: parameters.executionLocation,
-          automationId: parameters.automationId,
+          automationId,
           name: parameters.name,
           description: parameters.description,
           schedule: parameters.schedule,
@@ -1365,11 +1596,14 @@ function createEditAutomationExecutor(): ClientToolExecutor<
           removeExcludedKeywords: parameters.removeExcludedKeywords,
           addExcludedAuthors: parameters.addExcludedAuthors,
           removeExcludedAuthors: parameters.removeExcludedAuthors,
+          triggerOn: parameters.triggerOn,
+          addReactionEmojis: parameters.addReactionEmojis,
+          removeReactionEmojis: parameters.removeReactionEmojis,
           messageSource: parameters.messageSource,
         });
         const { formatted, readError } = await describeMutatedAutomation(
           parameters.executionLocation,
-          parameters.automationId,
+          automationId,
           dependencies.sessionId
         );
         const noun =
@@ -1380,7 +1614,7 @@ function createEditAutomationExecutor(): ClientToolExecutor<
             : 'Automation';
         let value = formatted
           ? `${noun} updated:\n${formatted}`
-          : `${noun} ${parameters.automationId} updated.`;
+          : `${noun} ${automationId} updated.`;
         if (readError) {
           value += `\nReading it back to confirm the details failed: ${readError}`;
         }
@@ -1428,15 +1662,13 @@ function createDeleteAutomationExecutor(): ClientToolExecutor<
       if (dependencies.abortSignal?.aborted) {
         throw new ToolAbortError();
       }
+      const automationId = parameters.automationId.trim();
       try {
-        await deleteAutomation(
-          parameters.executionLocation,
-          parameters.automationId
-        );
+        await deleteAutomation(parameters.executionLocation, automationId);
         const value =
           parameters.executionLocation === 'remote'
-            ? `Cloud automation ${parameters.automationId} deleted.`
-            : `Local automation ${parameters.automationId} deleted.`;
+            ? `Cloud automation ${automationId} deleted.`
+            : `Local automation ${automationId} deleted.`;
         logAutomationTool('delete', 'success', parameters.executionLocation);
         yield { type: DraftToolFeedbackType.Result, isError: false, value };
       } catch (error) {
@@ -1448,8 +1680,7 @@ function createDeleteAutomationExecutor(): ClientToolExecutor<
 
 // A refusal is a normal result, not an error: the caller (often another
 // automation's run) gets told why the target did not start and is steered
-// away from an immediate retry, which for the "already running" answer would
-// otherwise loop for the whole run duration.
+// away from an immediate retry.
 function createRunAutomationExecutor(): ClientToolExecutor<
   CliClientSpecificToolDependencies,
   string,
@@ -1465,7 +1696,10 @@ function createRunAutomationExecutor(): ClientToolExecutor<
         throw new ToolAbortError();
       }
       try {
-        const run = await runAutomation(parameters);
+        const run = await runAutomation(
+          parameters,
+          getToolAutomationRunContext(dependencies)
+        );
         // A name call gets the resolved id back so the caller can reuse it.
         const started =
           parameters.automationId !== undefined
@@ -1513,8 +1747,8 @@ function createRunAutomationExecutor(): ClientToolExecutor<
 // applies; the agent only needs to know it is preset so it does not write one.
 function formatAutomationTemplate(preset: AutomationTemplatePreset): string {
   const presets = ['name', 'prompt (built-in)'];
-  if (preset.messageSource) {
-    presets.push(`messageSource=${preset.messageSource}`);
+  if (preset.triggerOn) {
+    presets.push(`triggerOn=${JSON.stringify(preset.triggerOn)}`);
   }
   if (preset.sessionPrivacy) {
     presets.push(`sessionPrivacy=${preset.sessionPrivacy}`);
@@ -1570,35 +1804,36 @@ function createListAutomationTemplatesExecutor(): ClientToolExecutor<
 }
 
 export function registerAutomationTools(): void {
-  const sharedSessionDelivery = getFlag(
-    FactoryFeatureFlags.AutomationSharedSessionDelivery
-  );
   getTUIToolRegistry().register({
     tool: listAutomationTemplatesCliTool,
     executorFactory: createListAutomationTemplatesExecutor,
   });
+  // Destructured from the shared tuple so the tools registered here are the
+  // ones `/automations` enables, in the same order.
+  const [create, list, read, edit, remove, run] =
+    AUTOMATION_MANAGEMENT_CLI_TOOLS;
   getTUIToolRegistry().register({
-    tool: buildCreateAutomationCliTool({ sharedSessionDelivery }),
+    tool: create,
     executorFactory: createCreateAutomationExecutor,
   });
   getTUIToolRegistry().register({
-    tool: listAutomationsCliTool,
+    tool: list,
     executorFactory: createListAutomationsExecutor,
   });
   getTUIToolRegistry().register({
-    tool: readAutomationCliTool,
+    tool: read,
     executorFactory: createReadAutomationExecutor,
   });
   getTUIToolRegistry().register({
-    tool: buildEditAutomationCliTool({ sharedSessionDelivery }),
+    tool: edit,
     executorFactory: createEditAutomationExecutor,
   });
   getTUIToolRegistry().register({
-    tool: deleteAutomationCliTool,
+    tool: remove,
     executorFactory: createDeleteAutomationExecutor,
   });
   getTUIToolRegistry().register({
-    tool: runAutomationCliTool,
+    tool: run,
     executorFactory: createRunAutomationExecutor,
   });
 }

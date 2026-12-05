@@ -5,8 +5,8 @@
 export enum DecisionModelPath {
   Evaluate = '/api/llm/decision/v1/evaluate',
   /**
-   * TypeSafe-SDK alias of {@link DecisionModelPath.Evaluate}: the SDK appends
-   * `/v1/systemone` to its base URL, so `baseURL=<api>/api/llm/decision` works.
+   * Legacy alias of {@link DecisionModelPath.Evaluate}. It accepts only the
+   * registered OpenAI decision model, not retired Jev model IDs.
    */
   SystemOne = '/api/llm/decision/v1/systemone',
 }
@@ -18,12 +18,9 @@ export enum DecisionModelPath {
  */
 export enum DecisionModelId {
   Gpt6Luna = 'gpt-6-luna-decisions',
-  JevLatest = 'jev-latest',
-  JevPreview = 'jev-preview',
 }
 
 /** Upstream services that serve decision models. */
 export enum DecisionModelProvider {
   OpenAI = 'openai',
-  TypeSafe = 'typesafe',
 }

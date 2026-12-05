@@ -2,7 +2,7 @@ import { Box, Text } from 'ink';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { SkillTokenText } from '@/components/chat/skillTokenHighlight';
+import { PromptTokenText } from '@/components/chat/promptTokenHighlight';
 import { COLORS } from '@/components/chat/themedColors';
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
@@ -102,7 +102,7 @@ export function RewindMenu({
               {isSelected ? (
                 option.preview
               ) : (
-                <SkillTokenText text={option.preview} />
+                <PromptTokenText text={option.preview} />
               )}
             </Text>
           </Box>

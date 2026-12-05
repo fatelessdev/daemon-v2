@@ -8,12 +8,14 @@ import {
   ModelID,
   ModelProvider,
   ReasoningEffort,
+  ThinkingDisplay,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
   type BuiltInModelID,
   type ConcreteModelID,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
+  MissionMachineComputerSizeSchema,
   SessionArtifactsSchema,
   SessionTagSchema,
   SessionWorktreeMetadataSchema,
@@ -22,6 +24,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/session';
 import {
   AutonomyLevel,
+  readableListSchema,
   ToolExecutionModeSchema,
 } from '@factory/droid-sdk-core/protocol/shared';
 
@@ -120,8 +123,64 @@ export const StandardModelsToRestoreSchema = z.object({
     reasoningEffort: OptionalReasoningEffortSchema,
     specModeModel: z.string().optional(),
     specModeReasoningEffort: OptionalReasoningEffortSchema,
+    // A Workstreams orchestrator's agent model and effort, from its tag;
+    // null when agents inherited the orchestrator's model.
+    agentModel: z.string().nullable().optional(),
+    agentReasoningEffort: OptionalReasoningEffortSchema,
   }),
 });
+
+// New target kinds and removal modes must stay readable without changing a
+// resumed session's prompt. Every level keeps unknown fields, which only a
+// newer writer adds, so an older reader saving settings never drops them.
+const MissionPromptMachineTargetSchema = z
+  .object({
+    kind: z.string(),
+    computerId: z.string().optional(),
+    templateId: z.string().optional(),
+    size: MissionMachineComputerSizeSchema.optional().catch(undefined),
+  })
+  .passthrough();
+
+/**
+ * The machines an orchestrator's Machines prompt section was rendered from,
+ * persisted when captured so a resumed session renders the same section. It
+ * is captured again only at a new compaction summary, which drops the
+ * machines notices sent before it. Prompt data only, never an execution
+ * target: spawning and edits read the live mission tag. A capture copies only
+ * the fields the prompt reads.
+ */
+export const MissionMachinesPromptBaselineSchema = z
+  .object({
+    machines: readableListSchema(
+      z
+        .object({
+          label: z.string(),
+          target: MissionPromptMachineTargetSchema,
+          description: z.string().optional(),
+        })
+        .passthrough()
+    ),
+    defaultMachineLabel: z.string().optional(),
+    removedMachines: readableListSchema(
+      z
+        .object({
+          label: z.string(),
+          mode: z.string(),
+          deadline: z.number().optional(),
+          // Opaque like the tag's, so a kind or field this version doesn't
+          // know stays. Readers parse it again, including an environment's
+          // size, which tells which of its sizes was removed.
+          target: z.object({ kind: z.string() }).passthrough().optional(),
+        })
+        .passthrough()
+    ),
+    /** The compaction summary this was captured at; absent before the first. */
+    compactionSummaryId: z.string().optional(),
+    /** When this was captured, in epoch milliseconds. */
+    capturedAt: z.number().optional(),
+  })
+  .passthrough();
 
 /**
  * Settings that stay on the machine that wrote them: session-local routing state
@@ -134,11 +193,14 @@ export const StandardModelsToRestoreSchema = z.object({
 export const LOCAL_ONLY_SESSION_SETTINGS_KEYS = {
   codeChannelDiff: true,
   promptCacheKey: true,
-  stuckNudgeSeedMessageId: true,
+  byokUnmappedNoticeModelIds: true,
   cloudSyncBackfillPending: true,
   transcriptSyncPaused: true,
   refusalPin: true,
   standardModelsToRestoreWhenUsageIsAvailable: true,
+  btwSource: true,
+  notifiedUntrustedFolders: true,
+  fusion: true,
 } as const;
 
 /**
@@ -184,6 +246,38 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
     .object({ key: z.string(), source: z.enum(['fork', 'handoff']) })
     .optional()
     .catch(undefined),
+  /**
+   * Thinking display pinned at session creation, or at the first user turn of
+   * an older session once the progress updates flag is on. It sets the
+   * requested display and the AskUser description, so once set it stays fixed:
+   * changing tools mid-way can invalidate the session's earlier signed
+   * thinking. Task subagents and remotely viewed sessions never gain one later.
+   * Absent sessions keep the registry display and the unpinned AskUser
+   * description.
+   */
+  thinkingDisplay: z.nativeEnum(ThinkingDisplay).optional().catch(undefined),
+  /**
+   * Saved by older CLIs, which offered Anthropic sessions that have it AskUser's
+   * `questions` shape and the others the `questionnaire` string. Nothing
+   * reads it now: every model is offered `questions`. Declared so this CLI's
+   * load and save keep an older CLI's value, which that CLI still reads, and
+   * so the v0 API shapes can omit it by name; forks inherit it.
+   */
+  claudeAskUserQuestions: z.boolean().optional().catch(undefined),
+  /**
+   * Set when the session is created; forks inherit it. Anthropic sessions with
+   * it get the progress-update cadence prompt and the quiet-turn reminder.
+   * Fixed for the session's life so its system prompt, and the prompt cache,
+   * never change mid-session.
+   */
+  claudeProgressUpdateCadence: z.boolean().optional().catch(undefined),
+  /**
+   * Saved by older CLIs, which fixed workstream tasks per session. Nothing
+   * reads it now: task tools follow the live flag, and forks clear it.
+   * Declared so this CLI's load and save keep an older CLI's value instead of
+   * stripping it, and so the v0 API shapes can omit it by name.
+   */
+  workstreamTasks: z.boolean().optional().catch(undefined),
   assistantActiveTimeMs: z.number().optional(),
   tokenUsage: ProtocolTokenUsageSchema.optional(),
   inclusiveTokenUsage: ProtocolTokenUsageSchema.optional(),
@@ -204,6 +298,10 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
 
   /** Session tags for categorization */
   tags: z.array(SessionTagSchema).optional(),
+
+  /** Machines prompt data, kept until the next compaction; unreadable snapshots are captured again. */
+  missionMachinesPromptBaseline:
+    MissionMachinesPromptBaselineSchema.optional().catch(undefined),
 
   /**
    * Integration artifacts this session created (pull requests, issues,
@@ -240,9 +338,8 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
   toolExecutionMode: ToolExecutionModeSchema.optional(),
 
   /**
-   * Explicit mode requested at creation. It becomes `toolExecutionMode` only
-   * while the active model is in `script_tool_models`; unlisted models use
-   * direct tools regardless.
+   * Explicit mode requested at creation. It becomes `toolExecutionMode` for
+   * any model, taking precedence over the `script_tool_models` default.
    */
   toolExecutionModeOverride: ToolExecutionModeSchema.optional(),
 
@@ -260,6 +357,13 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
   /** Immutable Task-in-Script policy captured at session creation. */
   allowSubagentsInScripts: z.boolean().optional(),
 
+  /**
+   * Whether the user selected Fusion for this session. Absent means off. It
+   * takes effect only while the session is eligible; otherwise it stays
+   * dormant.
+   */
+  fusion: z.boolean().optional(),
+
   /** Custom system prompt configuration for this session. */
   systemPrompt: SystemPromptConfigSchema.optional(),
 
@@ -273,11 +377,11 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
     EffectiveFactoryRouterModelSchema.optional().catch(undefined),
 
   /**
-   * Id of the newest user message (turn anchor) for which the stuck-phrase
-   * router upgrade nudge already fired. Suppresses re-nudging within the
-   * same turn while letting a later user message re-arm it.
+   * Custom model ids this session already told the user have no built-in
+   * mapping. Kept here rather than read back from the transcript because
+   * compaction can leave the notice outside the history a resume hydrates.
    */
-  stuckNudgeSeedMessageId: z.string().optional(),
+  byokUnmappedNoticeModelIds: z.array(z.string()).optional().catch(undefined),
 
   /**
    * A mission session wrote messages while its contents did not sync, so the
@@ -306,4 +410,51 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
    */
   standardModelsToRestoreWhenUsageIsAvailable:
     StandardModelsToRestoreSchema.optional().catch(undefined),
+
+  /**
+   * Set on a /btw side chat fork by the main session's process when it forks.
+   * `prefix` is the main session's last request prefix (system message,
+   * resolved tools and the reminders its assembly re-attached) for `modelId`
+   * in `toolExecutionMode`; the side chat sends it unchanged, on that model
+   * and in that mode only, so it reads the main session's prompt cache.
+   * `disableBuiltinSkills` carries the main session's load option to
+   * whichever client loads the fork. Removed when the side chat is promoted
+   * to a regular session.
+   */
+  btwSource: z
+    .object({
+      sessionId: z.string(),
+      disableBuiltinSkills: z.boolean().optional(),
+      prefix: z
+        .object({
+          modelId: z.string(),
+          // A pin with no mode, or one this reader does not know, is never
+          // used: no request runs in that mode.
+          toolExecutionMode:
+            ToolExecutionModeSchema.optional().catch(undefined),
+          systemMessage: z.array(
+            z
+              .object({ type: z.literal('text'), text: z.string() })
+              .passthrough()
+          ),
+          // Checked where the pin is used (getRequestPrefixPin), never here:
+          // a shape an older reader rejects must cost only the pin.
+          tools: z.unknown(),
+          reattachedReminders: z.array(z.string()).optional().catch(undefined),
+          capturedAt: z.number(),
+        })
+        .optional()
+        .catch(undefined),
+      /** Bounded text of main's turn past the fork point, for the model only. */
+      inFlightTail: z.string().optional(),
+    })
+    .optional()
+    .catch(undefined),
+
+  /**
+   * Untrusted folders named in a skip notice in this session's transcript.
+   * Stored here because a resumed load hydrates only the transcript after the
+   * last compaction, which may not hold the notice.
+   */
+  notifiedUntrustedFolders: z.array(z.string()).optional().catch(undefined),
 });

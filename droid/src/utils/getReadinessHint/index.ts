@@ -5,10 +5,7 @@ import {
   READINESS_CRITERIA,
   ReadinessLevel,
 } from '@factory/common/agentReadiness';
-import {
-  fetchPreviousReadinessReportResult,
-  getLocalReadinessReportPath,
-} from '@factory/droid-core/api/readiness';
+import { getLocalReadinessReportPath } from '@factory/droid-core/api/readiness';
 import { logWarn } from '@factory/logging';
 import { findGitRoot } from '@factory/runtime/shell';
 import {
@@ -17,7 +14,7 @@ import {
   sanitizeGitRemoteUrl,
 } from '@factory/utils/agentReadiness';
 
-import { isAirgapEnabled } from '@/environment';
+import { fetchPreviousReadinessReportResult } from '@/api/readiness';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { L1_HINT_COPY } from '@/utils/getReadinessHint/constants';
 import {
@@ -83,7 +80,6 @@ export async function primeReadinessHint(): Promise<void> {
 
     const result = await fetchPreviousReadinessReportResult(repoUrl, {
       localReportPath: getLocalReadinessReportPath(gitRoot),
-      skipRemote: isAirgapEnabled(),
     });
     if (!result.ok) return;
 

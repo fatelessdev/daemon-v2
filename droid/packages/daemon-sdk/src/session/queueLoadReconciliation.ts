@@ -5,11 +5,9 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
   MessageContentBlockType,
-  MessageRole,
   DocumentSourceType,
-  type Base64ImageSource,
   type ContentBlock,
-  type DocumentSource,
+  type DocumentBlock,
   type FactoryDroidMessage,
   type ImageBlock,
   type TextBlock,
@@ -20,29 +18,33 @@ import { QueuedUserMessageKind } from './state/enums';
 import {
   getQueuedUserMessageKindForQueuePlacement,
   isDaemonQueuedMessageKind,
+  pickQueuedRequestFields,
 } from './state/queuedUserMessageHelpers';
+import { isSubmittedUserMessage } from './state/SessionStore';
 
 import type { IDaemonClient } from '../types';
 import type { SessionStateManager } from './state/SessionStateManager';
 import type { QueuedUserMessageState } from './state/types';
 
+const utf8Encoder = new TextEncoder();
+
 function getSendableContentFromBlocks(content: ContentBlock[]): {
   text: string;
-  images: Base64ImageSource[];
-  files: DocumentSource[];
+  images: ImageBlock[];
+  files: DocumentBlock[];
   orderedContent: Array<TextBlock | ImageBlock>;
 } {
-  const images: Base64ImageSource[] = [];
-  const files: DocumentSource[] = [];
+  const images: ImageBlock[] = [];
+  const files: DocumentBlock[] = [];
   const textBlocks: string[] = [];
   const orderedContent: Array<TextBlock | ImageBlock> = [];
 
   for (const block of content) {
     if (block.type === MessageContentBlockType.Image) {
-      images.push(block.source);
+      images.push(block);
       orderedContent.push(block);
     } else if (block.type === MessageContentBlockType.Document) {
-      files.push(block.source);
+      files.push(block);
     } else if (block.type === MessageContentBlockType.Text) {
       textBlocks.push(block.text);
       orderedContent.push(block);
@@ -65,42 +67,66 @@ function getQueuePlacementForQueuedMessageKind(
     : QueuePlacement.EndOfTurn;
 }
 
-function documentSourcesMatch(left: DocumentSource, right: DocumentSource) {
-  if (left.type !== right.type || left.mediaType !== right.mediaType) {
+function attachmentPayloadBytes(block: ImageBlock | DocumentBlock): number {
+  return (
+    block.elided?.bytes ?? utf8Encoder.encode(block.source.data).byteLength
+  );
+}
+
+/**
+ * A display-projected transcript empties large attachments and keeps only
+ * their payload size, so an elided side matches on size alone. The text,
+ * media type, and createdAt checks around it still have to agree.
+ */
+function attachmentDataMatches(
+  left: ImageBlock | DocumentBlock,
+  right: ImageBlock | DocumentBlock
+): boolean {
+  return left.elided || right.elided
+    ? attachmentPayloadBytes(left) === attachmentPayloadBytes(right)
+    : left.source.data === right.source.data;
+}
+
+function documentBlocksMatch(left: DocumentBlock, right: DocumentBlock) {
+  const leftSource = left.source;
+  const rightSource = right.source;
+  if (
+    leftSource.type !== rightSource.type ||
+    leftSource.mediaType !== rightSource.mediaType ||
+    !attachmentDataMatches(left, right)
+  ) {
     return false;
   }
 
   if (
-    left.type === DocumentSourceType.Base64 &&
-    right.type === DocumentSourceType.Base64
+    leftSource.type === DocumentSourceType.Base64 &&
+    rightSource.type === DocumentSourceType.Base64
   ) {
     return (
-      left.data === right.data &&
-      left.name === right.name &&
-      left.parsedData === right.parsedData &&
-      left.path === right.path
+      leftSource.name === rightSource.name &&
+      leftSource.parsedData === rightSource.parsedData &&
+      leftSource.path === rightSource.path
     );
   }
 
   if (
-    left.type === DocumentSourceType.Text &&
-    right.type === DocumentSourceType.Text
+    leftSource.type === DocumentSourceType.Text &&
+    rightSource.type === DocumentSourceType.Text
   ) {
     return (
-      left.data === right.data &&
-      left.name === right.name &&
-      left.mime === right.mime
+      leftSource.name === rightSource.name &&
+      leftSource.mime === rightSource.mime
     );
   }
 
   return false;
 }
 
-function imageSourcesMatch(left: Base64ImageSource, right: Base64ImageSource) {
+function imageBlocksMatch(left: ImageBlock, right: ImageBlock) {
   return (
-    left.type === right.type &&
-    left.data === right.data &&
-    left.mediaType === right.mediaType
+    left.source.type === right.source.type &&
+    left.source.mediaType === right.source.mediaType &&
+    attachmentDataMatches(left, right)
   );
 }
 
@@ -135,7 +161,7 @@ function orderedContentBlocksMatch(
       rightBlock.type === MessageContentBlockType.Image
     ) {
       return (
-        imageSourcesMatch(leftBlock.source, rightBlock.source) &&
+        imageBlocksMatch(leftBlock, rightBlock) &&
         leftBlock.generated === rightBlock.generated
       );
     }
@@ -147,9 +173,10 @@ function hasCanonicalFallbackOrder(
   content: ReturnType<typeof getSendableContentFromBlocks>
 ): boolean {
   const fallbackContent: Array<TextBlock | ImageBlock> = [
-    ...content.images.map((source): ImageBlock => ({
+    ...content.images.map(({ source, elided }): ImageBlock => ({
       type: MessageContentBlockType.Image,
       source,
+      ...(elided && { elided }),
     })),
   ];
   if (content.text) {
@@ -167,8 +194,8 @@ function sendableContentMatches(
 ) {
   const fallbackFieldsMatch =
     left.text === right.text &&
-    arrayItemsMatch(left.images, right.images, imageSourcesMatch) &&
-    arrayItemsMatch(left.files, right.files, documentSourcesMatch);
+    arrayItemsMatch(left.images, right.images, imageBlocksMatch) &&
+    arrayItemsMatch(left.files, right.files, documentBlocksMatch);
   if (!fallbackFieldsMatch) return false;
   if (left.files.length > 0 || right.files.length > 0) return true;
   return (
@@ -187,9 +214,14 @@ function buildStaleQueuedMessageResubmitParams(
     ...(content.files.length === 0 && !hasCanonicalFallbackOrder(content)
       ? { content: content.orderedContent }
       : {}),
-    ...(content.images.length > 0 ? { images: content.images } : {}),
-    ...(content.files.length > 0 ? { files: content.files } : {}),
+    ...(content.images.length > 0
+      ? { images: content.images.map((block) => block.source) }
+      : {}),
+    ...(content.files.length > 0
+      ? { files: content.files.map((block) => block.source) }
+      : {}),
     queuePlacement: getQueuePlacementForQueuedMessageKind(message.kind),
+    ...pickQueuedRequestFields(message),
   };
 }
 
@@ -209,7 +241,7 @@ function loadedTranscriptHasDeliveredQueuedMessage(params: {
   }
 
   return params.loadedMessages.some((message) => {
-    if (message.role !== MessageRole.User) {
+    if (!isSubmittedUserMessage(message)) {
       return false;
     }
 
@@ -238,6 +270,8 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
   // those entries.
   transportInterruptedRequestIds: ReadonlySet<string>;
   transportClosedSinceResult: boolean;
+  // The load's liveness check: no resubmit result or failure outlives its end.
+  live: <T>(value: T) => T;
 }): Promise<void> {
   const {
     daemonClient,
@@ -246,6 +280,7 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
     sessionManager,
     transportInterruptedRequestIds,
     transportClosedSinceResult,
+    live,
   } = params;
   if (!sessionManager) {
     return;
@@ -260,7 +295,7 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
     // queue is what stops it from being shown, re-sent, or cleared as the
     // user's.
     .filter((queuedMsg) => queuedMsg.sender === undefined)
-    .map((queuedMsg) => {
+    .map((queuedMsg): QueuedUserMessageState => {
       const content = buildUserMessageContentBlocks({
         text: queuedMsg.text,
         content: queuedMsg.content,
@@ -275,6 +310,8 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
           queuedMsg.queuePlacement
         ),
         createdAt: Date.now(),
+        ...pickQueuedRequestFields(queuedMsg),
+        loaded: queuedMsg.author ? { author: queuedMsg.author } : {},
       };
     });
   const restoredRequestIds = new Set(
@@ -289,6 +326,11 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
 
   for (const queuedMessage of previousDaemonQueuedMessages) {
     if (restoredRequestIds.has(queuedMessage.requestId)) {
+      continue;
+    }
+
+    // Another member's entry the daemon no longer holds is theirs to resend.
+    if (!sessionManager.isOwnQueuedMessage(queuedMessage)) {
       continue;
     }
 
@@ -346,20 +388,28 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
 
   const failedResubmits: QueuedUserMessageState[] = [];
 
-  for (const queuedMessage of messagesToResubmit) {
+  for (const { requestId } of messagesToResubmit) {
+    // A send awaits, and meanwhile a delete, a Stop or the stored prompt can
+    // end or pause a later entry, so each send takes what the queue holds now.
+    const queuedMessage = sessionManager.getQueuedMessage(requestId);
+    if (!queuedMessage || !isDaemonQueuedMessageKind(queuedMessage.kind)) {
+      continue;
+    }
     try {
-      await daemonClient.addUserMessageWithoutSessionLoadGuard(
+      const resubmit = daemonClient.addUserMessageWithoutSessionLoadGuard(
         {
           ...buildStaleQueuedMessageResubmitParams(queuedMessage),
           sessionId,
         },
         queuedMessage.requestId
       );
+      live(await resubmit);
       logInfo('[Daemon] Re-submitted stale queued message', {
         sessionId,
         requestId: queuedMessage.requestId,
       });
     } catch (error) {
+      live(undefined);
       failedResubmits.push({
         ...queuedMessage,
         kind: QueuedUserMessageKind.LocalPausedAfterEsc,

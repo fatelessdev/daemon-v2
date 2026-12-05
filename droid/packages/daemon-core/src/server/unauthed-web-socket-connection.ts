@@ -14,7 +14,7 @@ export class UnauthedWebSocketConnection extends UnauthedDaemonConnection {
 
   public constructor(ws: DaemonWebSocket) {
     const transport = new WebSocketServerTransport(ws);
-    super(transport);
+    super(transport, { isExternalClientConnection: true });
     this.ws = ws;
     this.transport = transport;
   }

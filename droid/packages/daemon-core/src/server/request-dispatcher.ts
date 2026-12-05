@@ -1,4 +1,6 @@
+import { PeerProtocolTooOldError } from '@factory/droid-sdk';
 import {
+  DaemonClientNotificationMethod,
   DaemonDroidEvent,
   DaemonRelayMethod,
 } from '@factory/droid-sdk-core/protocol/daemon';
@@ -17,13 +19,18 @@ import {
 import { logError, logException, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { OtelTracing, SpanName } from '@factory/logging/tracing';
+import { assertNever } from '@factory/utils/errors';
 
+import { debugLog } from '../utils/debug-log';
 import {
-  getConnectionAuthor,
+  admitSharedSessionRequest,
+  getConnectionResolver,
   getSharedSessionScope,
-  isMethodAllowedForSharedSession,
+  getSharedSessionTarget,
   isPermissionAnswerAllowedForSharedSession,
+  isSharedSessionViewer,
 } from './auth/shared-session';
+import { SharedSessionTarget } from './enums';
 import {
   createInternalErrorResponse,
   createMethodNotFoundResponse,
@@ -31,19 +38,38 @@ import {
   parseEnvelopeValue,
   serializeDaemonMessage,
 } from './envelope-helpers';
-import { debugLog } from '../utils/debug-log';
 
 import type { DaemonRequestMethod } from './core/types';
 import type { BaseRequestHandler } from './handlers/base-request-handler';
 import type { DroidRequestHandler } from './handlers/droid-request-handler';
 import type { BaseResponse } from './handlers/types';
-import type { DispatchResult, IAuthedDaemonConnection } from './types';
-import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
+import type {
+  DispatchResult,
+  IAuthedDaemonConnection,
+  SharedSessionAdmission,
+} from './types';
+import type {
+  BaseResponseFailure,
+  JsonRpcMessage,
+} from '@factory/droid-sdk-core/protocol/shared';
 import type { Context } from '@opentelemetry/api';
 
 const DAEMON_RELAY_METHODS: ReadonlySet<string> = new Set(
   Object.values(DaemonRelayMethod)
 );
+
+type PendingResponseHandler = Pick<
+  DroidRequestHandler,
+  | 'admitsPendingRequestAnswer'
+  | 'getPendingRequestMethod'
+  | 'getPendingRequestSessionId'
+  | 'getSessionTags'
+  | 'handleAskUserResponse'
+  | 'handlePermissionResponse'
+  | 'handlePickOptionsResponse'
+  | 'handleSessionPresenceReport'
+  | 'isPendingRequestRoutedToSession'
+>;
 
 export class RequestDispatcher {
   private readonly byMethod = new Map<
@@ -53,9 +79,9 @@ export class RequestDispatcher {
 
   private readonly debug: boolean;
 
-  private readonly pendingResponseHandler: DroidRequestHandler;
+  private readonly pendingResponseHandler: PendingResponseHandler;
 
-  constructor(debug: boolean, pendingResponseHandler: DroidRequestHandler) {
+  constructor(debug: boolean, pendingResponseHandler: PendingResponseHandler) {
     this.debug = debug;
     this.pendingResponseHandler = pendingResponseHandler;
   }
@@ -146,6 +172,17 @@ export class RequestDispatcher {
     }
 
     if (parsed.kind === 'notification') {
+      // Notifications get no response, so an unknown one is dropped silently:
+      // clients may send ones newer than this daemon.
+      if (
+        parsed.notification.method ===
+        DaemonClientNotificationMethod.REPORT_SESSION_PRESENCE
+      ) {
+        this.pendingResponseHandler.handleSessionPresenceReport(
+          connection,
+          parsed.notification
+        );
+      }
       return null;
     }
 
@@ -193,16 +230,15 @@ export class RequestDispatcher {
     const method =
       this.pendingResponseHandler.getPendingRequestMethod(requestId);
 
-    // A member may answer only requests that belong to its own session, never
-    // another session's by guessing an id, and only with one-time permission
-    // outcomes. A dropped answer leaves the request pending for a valid one.
+    // A member may answer only requests that belong to its own session or
+    // one of its side chats, never another session's by guessing an id, and
+    // only with one-time permission outcomes. A viewer may answer nothing.
+    // A dropped answer leaves the request pending for a valid one.
     const sharedSession = getSharedSessionScope(connection.user);
     if (
       sharedSession &&
-      (!this.pendingResponseHandler.isPendingRequestRoutedToSession(
-        String(requestId),
-        sharedSession.sessionId
-      ) ||
+      (isSharedSessionViewer(sharedSession) ||
+        !this.isAnswerInSharedSessionScope(connection, String(requestId)) ||
         (method === DaemonDroidEvent.REQUEST_PERMISSION &&
           !isPermissionAnswerAllowedForSharedSession(response)))
     ) {
@@ -213,7 +249,27 @@ export class RequestDispatcher {
       return;
     }
 
-    const respondedBy = getConnectionAuthor(connection, (sessionId) =>
+    // A caller the worker of a pending request is not known to serve answers
+    // nothing, whatever its response says. A response has no reply to carry
+    // the refusal: dropped like a shared session's, it leaves the request
+    // pending for a caller that worker serves.
+    const dropped =
+      "[Daemon] Dropping response from a caller the request's worker cannot serve";
+    try {
+      if (
+        method !== undefined &&
+        !this.pendingResponseHandler.admitsPendingRequestAnswer(response)
+      ) {
+        logWarn(dropped, { requestId, reason: 'No worker known to serve it' });
+        return;
+      }
+    } catch (error) {
+      if (!(error instanceof PeerProtocolTooOldError)) throw error;
+      logWarn(dropped, { requestId, reason: error.message });
+      return;
+    }
+
+    const resolver = getConnectionResolver(connection, (sessionId) =>
       this.pendingResponseHandler.isPendingRequestRoutedToSession(
         String(requestId),
         sessionId
@@ -224,14 +280,11 @@ export class RequestDispatcher {
       case DaemonDroidEvent.REQUEST_PERMISSION:
         this.pendingResponseHandler.handlePermissionResponse(
           response,
-          respondedBy
+          resolver
         );
         break;
       case DaemonDroidEvent.ASK_USER:
-        this.pendingResponseHandler.handleAskUserResponse(
-          response,
-          respondedBy
-        );
+        this.pendingResponseHandler.handleAskUserResponse(response, resolver);
         break;
       case DaemonDroidEvent.PICK_OPTIONS:
         this.pendingResponseHandler.handlePickOptionsResponse(response);
@@ -253,6 +306,104 @@ export class RequestDispatcher {
     }
   }
 
+  private isAnswerInSharedSessionScope(
+    connection: IAuthedDaemonConnection,
+    requestId: string
+  ): boolean {
+    const sharedSession = getSharedSessionScope(connection.user);
+    if (!sharedSession) return true;
+    if (
+      this.pendingResponseHandler.isPendingRequestRoutedToSession(
+        requestId,
+        sharedSession.sessionId
+      )
+    ) {
+      return true;
+    }
+    const sessionId =
+      this.pendingResponseHandler.getPendingRequestSessionId(requestId);
+    return (
+      sessionId !== undefined &&
+      getSharedSessionTarget(
+        connection.user,
+        sessionId,
+        this.pendingResponseHandler.getSessionTags(sessionId)
+      ) === SharedSessionTarget.SideChat
+    );
+  }
+
+  /**
+   * A member connection's request with only the fields it may set, or the
+   * response refusing it. Every member request is admitted here, before any
+   * handler runs; other connections pass through unchanged.
+   */
+  private admitRequest(
+    connection: IAuthedDaemonConnection,
+    request: JsonRpcBaseRequest
+  ): { request: JsonRpcBaseRequest } | { response: BaseResponse } {
+    const scope = getSharedSessionScope(connection.user);
+    if (!scope) return { request };
+    const admission = admitSharedSessionRequest({
+      scope,
+      user: connection.user,
+      method: request.method,
+      params: request.params,
+      getSessionTags: (sessionId) =>
+        this.pendingResponseHandler.getSessionTags(sessionId),
+    });
+    if (admission.admitted) {
+      return { request: { ...request, params: admission.params } };
+    }
+    return {
+      response: {
+        type: 'response',
+        id: request.id,
+        error: RequestDispatcher.admissionRefusalError(
+          admission.refusal,
+          request.method
+        ),
+      },
+    };
+  }
+
+  private static admissionRefusalError(
+    refusal: Extract<SharedSessionAdmission, { admitted: false }>['refusal'],
+    method: string
+  ): BaseResponseFailure['error'] {
+    switch (refusal) {
+      case 'method':
+        return {
+          code: JsonRpcErrorCode.INVALID_REQUEST,
+          message:
+            'This method is not available on a shared session connection',
+          data: { method },
+        };
+      case 'fields':
+        return {
+          code: JsonRpcErrorCode.INVALID_PARAMS,
+          message:
+            'These settings are not available on a shared session connection',
+          data: { method },
+        };
+      case 'viewer':
+        // No `data.method`: clients read that as a method this daemon is too
+        // old to offer a member.
+        return {
+          code: JsonRpcErrorCode.INVALID_REQUEST,
+          message:
+            'This method is not available to a viewer of a shared session',
+        };
+      case 'session':
+        // Out-of-scope sessions are refused as if they did not exist.
+        return {
+          code: JsonRpcErrorCode.ENTITY_NOT_FOUND,
+          message: 'Session not found',
+        };
+      default:
+        return assertNever(refusal);
+    }
+  }
+
   private async routeRequest(
     connection: IAuthedDaemonConnection,
     request: JsonRpcBaseRequest,
@@ -267,24 +418,13 @@ export class RequestDispatcher {
     let response: BaseResponse;
 
     const load = this.byMethod.get(method);
+    const admitted = this.admitRequest(connection, request);
 
-    if (
-      getSharedSessionScope(connection.user) &&
-      !isMethodAllowedForSharedSession(method)
-    ) {
-      response = {
-        type: 'response',
-        id: request.id,
-        error: {
-          code: JsonRpcErrorCode.INVALID_REQUEST,
-          message:
-            'This method is not available on a shared session connection',
-          data: { method },
-        },
-      };
+    if ('response' in admitted) {
+      response = admitted.response;
     } else if (load) {
       const handler = await load();
-      response = await handler.handleRequest(connection, request);
+      response = await handler.handleRequest(connection, admitted.request);
     } else if (DAEMON_RELAY_METHODS.has(method)) {
       response = {
         type: 'response',

@@ -1,13 +1,17 @@
 import { execFile } from 'child_process';
 import { readdir, stat } from 'fs/promises';
+// Bare `util` resolves to the npm polyfill under Vitest, whose promisify
+// resolves execFile to stdout alone rather than `{ stdout, stderr }`.
+import { promisify } from 'node:util';
 import path from 'path';
-import { promisify } from 'util';
 
 import picomatch from 'picomatch';
 
+import { GIT_GLOBAL_VALUE_OPTIONS } from '@factory/utils/git';
 import {
   dequoteShellWord,
   findCommandWordIndex,
+  maskHeredocBodies,
   normalizeExecutableToken,
   splitCommandsWithOperators,
   stripShellWrapper,
@@ -15,7 +19,10 @@ import {
   wordHasUnprovenSpelling,
 } from '@factory/utils/shell';
 
-import type { ScopedGitCommand } from '@/tools/executors/client/shell/types';
+import type {
+  ScopedGitCommand,
+  ScopedGitPush,
+} from '@/tools/executors/client/shell/types';
 
 import type {
   GitScanOperation,
@@ -24,15 +31,27 @@ import type {
 
 // Descriptor duplication changes only output routing, never Git's arguments.
 const SHELL_DESCRIPTOR_DUPLICATION = /^[0-9]+>&[0-9]+$/;
-// Git global options that take the next word as their value.
-const GIT_GLOBAL_VALUE_OPTIONS = new Set([
-  '-C',
-  '-c',
-  '--git-dir',
-  '--work-tree',
-  '--namespace',
-  '--config-env',
-]);
+
+// A POSIX shell deletes a backslash-newline outside single quotes before it
+// splits words or commands, so a continuation is neither an argument nor a
+// command boundary. The shared tokenizer keeps it as text, so join it here.
+// PowerShell has no such continuation: there the backslash is literal.
+function joinLineContinuations(script: string): string {
+  let joined = '';
+  let quote = '';
+  for (let index = 0; index < script.length; index++) {
+    const char = script[index];
+    if (char === '\\' && quote !== "'") {
+      const next = script[++index] ?? '';
+      if (next !== '\n') joined += char + next;
+      continue;
+    }
+    if ((char === "'" || char === '"') && (!quote || quote === char))
+      quote = quote ? '' : char;
+    joined += char;
+  }
+  return joined;
+}
 
 // Pushes the planner cannot resolve are scanned the way Git's default push
 // would publish them: HEAD's history not yet on any remote.
@@ -41,7 +60,8 @@ const HEAD_PUSH: GitScanOperation = { kind: 'push', sourceRef: 'HEAD' };
 const execFileAsync = promisify(execFile);
 type GitRepository = Pick<ScopedGitCommand, 'cwd' | 'gitArgs'>;
 
-async function git(
+/** Git's output in `repository`, or empty when it fails or exits non-zero. */
+export async function git(
   args: string[],
   { cwd, gitArgs = [] }: GitRepository
 ): Promise<string> {
@@ -64,7 +84,6 @@ interface GitInvocation {
 /**
  * Split one `git` argv into its global options, subcommand, and subcommand
  * arguments. Returns `undefined` for anything that is not a git invocation.
- * The only owner of which git global options consume a value.
  */
 export function parseGitInvocation(words: string[]): GitInvocation | undefined {
   let index = findCommandWordIndex(words);
@@ -183,13 +202,14 @@ async function stagedAddArgs(
   words: string[],
   cwd: string,
   changedVariables: ReadonlySet<string>
-): Promise<string[]> {
+): Promise<{ args: string[]; exact: boolean }> {
+  const approximate = { args: ['add', '-u'], exact: false };
   const args = await pathWords(
     words.filter((word) => !SHELL_DESCRIPTOR_DUPLICATION.test(word)),
     cwd,
     changedVariables
   );
-  if (!args) return ['add', '-u'];
+  if (!args) return approximate;
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') break;
@@ -202,27 +222,81 @@ async function stagedAddArgs(
           ? args[++index]
           : arg.slice('--pathspec-from-file='.length);
       // Preflight cannot consume the command's stdin.
-      if (!file || file === '-') return ['add', '-u'];
+      if (!file || file === '-') return approximate;
     } else if (arg.startsWith('-') && !GIT_ADD_OPTIONS.has(arg)) {
-      return ['add', '-u'];
+      return approximate;
     }
   }
-  return ['add', ...args];
+  return { args: ['add', ...args], exact: true };
 }
+
+// `git rm` options that leave which index entries it removes to its paths.
+const GIT_RM_OPTION = /^(?:-[rfq]+|--force|--quiet|--cached|--ignore-unmatch)$/;
+
+// Taking content out of the scan must never take out more than the command
+// removes. Literal pathspecs match a subset of what any pathspec mode
+// matches. `--force` assumes the removal succeeded, so the caller replays
+// this only for a commit that cannot run otherwise.
+function removedArgs(
+  words: string[],
+  changedVariables: ReadonlySet<string>
+): string[] | undefined {
+  const args = resolvedWords(
+    words.filter((word) => !SHELL_DESCRIPTOR_DUPLICATION.test(word)),
+    changedVariables
+  );
+  if (!args) return undefined;
+  const paths: string[] = [];
+  let recursive = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') {
+      paths.push(...args.slice(index + 1));
+      break;
+    }
+    if (!arg.startsWith('-')) paths.push(arg);
+    else if (!GIT_RM_OPTION.test(arg)) return undefined;
+    else if (/^-[a-z]*r/.test(arg)) recursive = true;
+  }
+  if (paths.length === 0) return undefined;
+  return [
+    '--literal-pathspecs',
+    'rm',
+    '--cached',
+    '--force',
+    '--quiet',
+    ...(recursive ? ['-r'] : []),
+    '--',
+    ...paths,
+  ];
+}
+
+// Subcommands that never change the index.
+const GIT_READ_ONLY_SUBCOMMANDS = new Set(['status', 'diff', 'log', 'show']);
+// Shell builtins agents chain around Git that never run Git themselves.
+const INDEX_INERT_COMMANDS = new Set(['true', 'false', ':', 'echo', 'pwd']);
 
 interface PendingStage {
   cwd: string;
   selectors: string[];
   args: string[];
+  /** Set when the step applies only to commits that depend on it. */
+  chain?: object;
+  /** Whether the step takes content out of the index. */
+  removes?: boolean;
 }
 
 // The replay copies the commit repository's index, so only earlier `git add`
 // steps that resolve to that repository apply to it.
 async function stageForCommit(
   scope: GitRepository,
-  pending: PendingStage[],
-  selection: { all: boolean; paths?: string[] }
+  allPending: PendingStage[],
+  selection: { all: boolean; paths?: string[] },
+  chain: object
 ): Promise<GitStageStep[]> {
+  const pending = allPending.filter(
+    (step) => !step.chain || step.chain === chain
+  );
   const gitDir = (cwd: string, selectors: string[]) =>
     git([...selectors, 'rev-parse', '--absolute-git-dir'], { cwd });
   const [target, ...gitDirs] =
@@ -640,34 +714,65 @@ async function repositoryScope(
   };
 }
 
+interface GitInvocationVisit {
+  invocation: GitInvocation;
+  /** The directory the shell is in when the invocation runs. */
+  cwd: string;
+  /** Variables the command changed before it, which are not resolved. */
+  changedVariables: ReadonlySet<string>;
+  /**
+   * Shared by invocations joined only by `&&`: a later one runs only after
+   * each earlier one succeeded, unless `||` precedes the earlier one.
+   */
+  chain: object;
+  /** The operator before the invocation, empty at the start of a script. */
+  separator: string;
+  /** Whether no `&&` or `||` decides if the invocation runs. */
+  unconditional: boolean;
+  /** Whether words such as assignments precede the executable. */
+  prefixed: boolean;
+}
+
 /**
- * Plans protected commit and push operations against their resolved
- * repositories. Permission normalization discards cwd changes, Git selectors
- * and repeated occurrences, so they are resolved from raw segments; this is
- * not a shell interpreter, and anything it cannot resolve is scanned
- * best-effort.
+ * Calls `onInvocation` with each git invocation a command runs, in order,
+ * following `cd`s and shell wrappers from raw segments. This is not a shell
+ * interpreter; a directory change it cannot resolve keeps the current one.
  */
-export async function scopeGitCommands(
+async function walkGitInvocations(
   command: string,
-  cwd: string
-): Promise<ScopedGitCommand[]> {
-  const scopes: ScopedGitCommand[] = [];
-  const pendingStages: PendingStage[] = [];
-  // Index changes survive a child shell; its working directory does not.
+  cwd: string,
+  onInvocation: (found: GitInvocationVisit) => Promise<void>,
+  /** Called for a command that is not Git and may still change the index. */
+  onOtherCommand: () => void = () => {}
+): Promise<void> {
+  // A child shell's working directory does not survive it.
   async function visit(
     script: string,
     initialCwd: string,
-    inheritedVariables: ReadonlySet<string>
+    inheritedVariables: ReadonlySet<string>,
+    inheritedChain: object,
+    conditional: boolean
   ): Promise<void> {
     let currentCwd = initialCwd;
+    let chain = inheritedChain;
     const changedVariables = new Set(inheritedVariables);
-    for (const { raw, separator } of splitCommandsWithOperators(script)) {
+    const posix = process.platform !== 'win32';
+    for (const { raw, separator } of splitCommandsWithOperators(
+      posix ? joinLineContinuations(maskHeredocBodies(script)) : script,
+      !posix
+    )) {
+      if (separator !== '&&' && separator !== '') chain = {};
+      const decided = separator === '&&' || separator === '||';
       const words = tokenizeRespectingQuotes(raw);
+      let assignsOnly = false;
       const executable = dequoteShellWord(words[0] ?? '').toLowerCase();
       if (process.platform === 'win32') {
         const assignment =
           /^\s*\$env:([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+?=)/i.exec(raw);
-        if (assignment) changedVariables.add(assignment[1].toUpperCase());
+        if (assignment) {
+          changedVariables.add(assignment[1].toUpperCase());
+          assignsOnly = true;
+        }
       } else {
         const assignments = words.filter((word) =>
           /^[A-Za-z_][A-Za-z0-9_]*=/.test(word)
@@ -678,9 +783,12 @@ export async function scopeGitCommands(
         ) {
           for (const word of assignments)
             changedVariables.add(word.slice(0, word.indexOf('=')));
+          assignsOnly = true;
         }
-        if (executable === 'unset')
+        if (executable === 'unset') {
           for (const word of words.slice(1)) changedVariables.add(word);
+          assignsOnly = true;
+        }
       }
       const changesDirectory =
         process.platform === 'win32'
@@ -700,29 +808,121 @@ export async function scopeGitCommands(
       }
       const wrapped = stripShellWrapper(raw);
       if (wrapped !== raw.trim()) {
-        await visit(wrapped, currentCwd, changedVariables);
+        await visit(
+          wrapped,
+          currentCwd,
+          changedVariables,
+          chain,
+          conditional || decided
+        );
+        // The wrapper's status says nothing about each command inside it.
+        chain = {};
         continue;
       }
       const invocation = parseGitInvocation(words);
-      if (!invocation) continue;
+      if (!invocation) {
+        if (!assignsOnly && !INDEX_INERT_COMMANDS.has(executable))
+          onOtherCommand();
+        continue;
+      }
+      await onInvocation({
+        invocation,
+        cwd: currentCwd,
+        changedVariables,
+        chain,
+        separator,
+        unconditional: !conditional && !decided,
+        prefixed: findCommandWordIndex(words) > 0,
+      });
+    }
+  }
+  await visit(command, cwd, new Set(), {}, false);
+}
+
+/**
+ * Plans protected commit and push operations against their resolved
+ * repositories. Permission normalization discards cwd changes, Git selectors
+ * and repeated occurrences, so they are resolved from raw segments; this is
+ * not a shell interpreter, and anything it cannot resolve is scanned
+ * best-effort.
+ */
+export async function scopeGitCommands(
+  command: string,
+  cwd: string
+): Promise<ScopedGitCommand[]> {
+  const scopes: ScopedGitCommand[] = [];
+  // Index changes survive a child shell.
+  let pendingStages: PendingStage[] = [];
+  // A replayed removal hides content from the scan, so it holds only while
+  // every later command is one whose effect on the index is replayed too.
+  // Anything else, such as `(git add x)` or `git update-index --add x`,
+  // may stage the removed content again.
+  const forgetRemovals = () => {
+    pendingStages = pendingStages.filter((step) => !step.removes);
+  };
+  await walkGitInvocations(
+    command,
+    cwd,
+    async ({
+      invocation,
+      cwd: currentCwd,
+      changedVariables,
+      chain,
+      separator,
+      unconditional,
+      prefixed,
+    }) => {
       const { subcommand, args } = invocation;
       const selectors = resolvedWords(invocation.selectors, changedVariables);
+      // After `||` the shell may skip the invocation and still reach a commit
+      // joined to it by `&&`.
+      const dependents = separator === '||' ? undefined : chain;
       if (subcommand === 'add') {
+        const added = await stagedAddArgs(args, currentCwd, changedVariables);
+        if (!added.exact) forgetRemovals();
         pendingStages.push({
           cwd: currentCwd,
           selectors: selectors ?? [],
-          args: await stagedAddArgs(args, currentCwd, changedVariables),
+          args: added.args,
         });
-        continue;
+        return;
+      }
+      // Replayed only for a commit that runs after the removal succeeded,
+      // and only when it provably targets the index that commit reads.
+      if (subcommand === 'rm') {
+        const removal =
+          prefixed || [...changedVariables].some((name) => /^GIT_/i.test(name))
+            ? undefined
+            : removedArgs(args, changedVariables);
+        if (removal && selectors && dependents) {
+          pendingStages.push({
+            cwd: currentCwd,
+            selectors,
+            args: removal,
+            chain: dependents,
+            removes: true,
+          });
+        }
+        return;
       }
       // Only the path form changes the index without moving HEAD or touching
       // the worktree. Translate it to an explicitly index-only Git operation.
       if (subcommand === 'reset') {
         const reset = resolvedWords(args, changedVariables);
-        if (reset?.[0] === 'HEAD' && reset[1] === '--' && reset.length > 2) {
+        // An unstaging the shell may skip must not take content out of the
+        // scan, nor one whose repository is unresolved.
+        if (
+          reset?.[0] === 'HEAD' &&
+          reset[1] === '--' &&
+          reset.length > 2 &&
+          selectors &&
+          (unconditional || dependents)
+        ) {
           pendingStages.push({
             cwd: currentCwd,
-            selectors: selectors ?? [],
+            selectors,
+            ...(unconditional ? {} : { chain: dependents }),
+            removes: true,
             args: [
               'restore',
               '--staged',
@@ -731,17 +931,21 @@ export async function scopeGitCommands(
               ...reset.slice(2),
             ],
           });
+        } else {
+          // Other forms can load index entries from another commit.
+          forgetRemovals();
         }
-        continue;
+        return;
       }
-      if (subcommand !== 'commit' && subcommand !== 'push') continue;
+      if (subcommand !== 'commit' && subcommand !== 'push') {
+        if (!GIT_READ_ONLY_SUBCOMMANDS.has(subcommand)) forgetRemovals();
+        return;
+      }
       // Git resolves repeated -C, relative selectors and symlink semantics.
       const scope = await repositoryScope(currentCwd, selectors);
       // Outside any repository there is nothing to scan; an unresolved target
       // elsewhere is left to Git rather than blocked.
-      if (!(await git(['rev-parse', '--git-dir'], scope))) {
-        continue;
-      }
+      if (!(await git(['rev-parse', '--git-dir'], scope))) return;
       const selection =
         subcommand === 'commit'
           ? await commitSelection(args, currentCwd, changedVariables)
@@ -750,7 +954,12 @@ export async function scopeGitCommands(
         ? [
             {
               kind: 'commit',
-              stage: await stageForCommit(scope, pendingStages, selection),
+              stage: await stageForCommit(
+                scope,
+                pendingStages,
+                selection,
+                chain
+              ),
               ...(selection.paths && !selection.include
                 ? { paths: selection.paths }
                 : {}),
@@ -758,8 +967,51 @@ export async function scopeGitCommands(
           ]
         : await pushOperations(args, scope);
       scopes.push(...operations.map((operation) => ({ ...scope, operation })));
-    }
-  }
-  await visit(command, cwd, new Set());
+    },
+    forgetRemovals
+  );
   return scopes;
+}
+
+async function scopeGitSubcommand(
+  subcommand: string,
+  command: string,
+  cwd: string
+): Promise<ScopedGitPush[]> {
+  const invocations: ScopedGitPush[] = [];
+  await walkGitInvocations(
+    command,
+    cwd,
+    async ({ invocation, cwd: currentCwd, changedVariables }) => {
+      if (invocation.subcommand !== subcommand) return;
+      const scope = await repositoryScope(
+        currentCwd,
+        resolvedWords(invocation.selectors, changedVariables)
+      );
+      invocations.push({ ...scope, args: invocation.args });
+    }
+  );
+  return invocations;
+}
+
+/**
+ * The `git push`es a command runs, in order, each where it runs and with its
+ * arguments as written.
+ */
+export function scopeGitPushes(
+  command: string,
+  cwd: string
+): Promise<ScopedGitPush[]> {
+  return scopeGitSubcommand('push', command, cwd);
+}
+
+/**
+ * The `git commit`s a command runs, in order, each where it runs and with its
+ * arguments as written.
+ */
+export function scopeGitCommits(
+  command: string,
+  cwd: string
+): Promise<ScopedGitPush[]> {
+  return scopeGitSubcommand('commit', command, cwd);
 }

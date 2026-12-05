@@ -3,12 +3,14 @@
  *
  * Owns the Converse SDK construction and the Converse event-union stream
  * processor. Transport-agnostic Bedrock plumbing lives in `./shared`;
- * provider-agnostic streaming state helpers live in `../chunk-processing`.
+ * provider-agnostic streaming state helpers live in `../chunk-processing`
+ * and `../tool-input-stream`.
  */
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
+import { toolCallId } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { approxTokensFromChars } from '@factory/utils/llm';
 
@@ -16,8 +18,6 @@ import { LanguageModelFinishReason } from '../../../streaming/enums';
 import { LLMInvalidRequestError } from '../../errors';
 import {
   completeContentBlock,
-  emitToolInputDeltaIfChanged,
-  parseOptimisticToolInput,
   startThinkingDuration,
 } from '../chunk-processing';
 import { AmbientBedrockAuthReason, StreamingContentBlockType } from '../enums';
@@ -25,6 +25,7 @@ import {
   isRedirectGuardFailureResponse,
   readRedirectGuardFailureMessage,
 } from '../redirectGuard';
+import { emitStreamedToolInputDelta } from '../tool-input-stream';
 import {
   createBedrockSdkFetch,
   headersToRecord,
@@ -34,17 +35,17 @@ import {
 } from './shared';
 
 import type {
-  BedrockClientConfig,
-  ResolveBedrockClientConfigParams,
-} from './types';
-import type {
   ChunkProcessingOptions,
-  FetchLike,
   StreamingCallbacks,
   StreamingContentBlock,
   StreamingState,
 } from '../types';
+import type {
+  BedrockClientConfig,
+  ResolveBedrockClientConfigParams,
+} from './types';
 import type { ConverseStreamOutput } from '@aws-sdk/client-bedrock-runtime';
+import type { FetchLike } from '@factory/utils/api/types';
 
 /**
  * Resolves everything needed to build a `BedrockRuntimeClient` without
@@ -360,7 +361,7 @@ export function processConverseChunk(
   event: ConverseStreamOutput,
   state: StreamingState,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   const e = event as ConverseEvent;
 
@@ -396,9 +397,10 @@ export function processConverseChunk(
     const index = cbs.contentBlockIndex ?? state.contentBlocks.length;
     const toolUse = cbs.start?.toolUse;
     if (toolUse?.toolUseId && toolUse.name) {
+      const toolUseId = toolCallId(options.assistantMessageId, index);
       while (state.toolUses.length <= index) state.toolUses.push(null);
       state.toolUses[index] = {
-        id: toolUse.toolUseId,
+        id: toolUseId,
         name: toolUse.name,
         input: {},
       };
@@ -406,13 +408,13 @@ export function processConverseChunk(
         type: StreamingContentBlockType.ToolUse,
         index,
         content: '',
-        toolUseId: toolUse.toolUseId,
+        toolUseId,
         toolName: toolUse.name,
         isComplete: false,
       };
       if (!state.toolInputBuffers[index]) state.toolInputBuffers[index] = '';
       callbacks.onToolUseDetected?.({
-        id: toolUse.toolUseId,
+        id: toolUseId,
         name: toolUse.name,
         input: {},
       });
@@ -448,24 +450,22 @@ export function processConverseChunk(
     }
 
     if (delta.toolUse && typeof delta.toolUse.input === 'string') {
-      if (!state.toolInputBuffers[index]) state.toolInputBuffers[index] = '';
-      state.toolInputBuffers[index] += delta.toolUse.input;
+      const previousInput = state.toolInputBuffers[index] ?? '';
+      const accumulatedInput = previousInput + delta.toolUse.input;
+      state.toolInputBuffers[index] = accumulatedInput;
       const toolUse = state.toolUses[index];
       if (callbacks.onToolInputDelta && toolUse?.id) {
-        const parsed = parseOptimisticToolInput(
-          state.toolInputBuffers[index],
-          toolUse.name
-        );
-        if (Object.keys(parsed.data).length > 0) {
-          emitToolInputDeltaIfChanged({
-            state,
-            index,
-            toolId: toolUse.id,
-            toolName: toolUse.name,
-            data: parsed.data,
-            callbacks,
-          });
-        }
+        emitStreamedToolInputDelta({
+          state,
+          index,
+          toolName: toolUse.name,
+          toolId: toolUse.id,
+          previous: previousInput,
+          delta: delta.toolUse.input,
+          input: accumulatedInput,
+          callbacks,
+          emitEmptyInput: false,
+        });
       }
       return;
     }
@@ -520,6 +520,7 @@ export function processConverseChunk(
   }
 
   if (e.messageStop) {
+    state.toolInputStreams = undefined;
     const ms = e.messageStop as { stopReason?: string };
     state.stopReason = mapConverseStopReason(ms.stopReason);
     if (ms.stopReason) {

@@ -4,8 +4,9 @@
  * cut can be committed to Ink's `<Static>` while only the remainder keeps
  * repainting in the live tail.
  *
- * Cuts are chosen so each committed prefix renders identically on its own: a
- * cut sits at the start of a top-level CommonMark block that follows a blank
+ * Cuts are chosen so each committed prefix renders identically on its own:
+ * `getMarkdownBlockCuts`, the rule the desktop transcript settles blocks by,
+ * puts them at the start of top-level CommonMark blocks that follow a blank
  * line, so loose lists, fenced code, display math, and multi-line HTML stay
  * whole. Constructs whose meaning can still change with later text (link
  * definitions and references, an unclosed display formula, an unclosed
@@ -13,6 +14,8 @@
  * Thinking renders through the same markdown pipeline, so it uses the same
  * rule.
  */
+
+import { getMarkdownBlockCuts } from '@factory/utils/text';
 
 import { MessageRole } from '@/hooks/enums';
 import { parseMarkdown, walkMarkdown } from '@/utils/markdown/parser';
@@ -30,17 +33,19 @@ function countOccurrences(value: string, needle: string): number {
   return count;
 }
 
-/** 1-based line on which an unclosed `<json-render` tag opens, if any. */
-function unclosedJsonRenderLine(lines: readonly string[]): number | undefined {
+/** Start of the line on which an unclosed `<json-render` tag opens, if any. */
+function unclosedJsonRenderOffset(text: string): number | undefined {
   let depth = 0;
   let openedAt: number | undefined;
-  lines.forEach((line, index) => {
+  let lineStart = 0;
+  for (const line of text.split('\n')) {
     const wasClosed = depth <= 0;
     depth += countOccurrences(line, JSON_RENDER_OPEN);
     depth -= countOccurrences(line, JSON_RENDER_CLOSE);
     if (depth <= 0) openedAt = undefined;
-    else if (wasClosed) openedAt = index + 1;
-  });
+    else if (wasClosed) openedAt = lineStart;
+    lineStart += line.length + 1;
+  }
   return depth > 0 ? openedAt : undefined;
 }
 
@@ -63,34 +68,14 @@ export function advanceStreamingCuts(
   // Every committed cut starts a fresh top-level block after a blank line, so
   // the uncommitted tail parses the same on its own as inside the full text.
   const tail = text.slice(lastCut);
-  const lines = tail.split('\n');
-  const lineStarts: number[] = [];
-  let offset = lastCut;
-  for (const line of lines) {
-    lineStarts.push(offset);
-    offset += line.length + 1;
-  }
-
-  const { root, unfinishedDisplayLine } = parseMarkdown(tail);
-  let holdFromLine = Math.min(
-    unclosedJsonRenderLine(lines) ?? Number.POSITIVE_INFINITY,
-    unfinishedDisplayLine ?? Number.POSITIVE_INFINITY
+  const { root, unfinishedDisplayOffset } = parseMarkdown(tail);
+  let heldFrom = Math.min(
+    unclosedJsonRenderOffset(tail) ?? Number.POSITIVE_INFINITY,
+    unfinishedDisplayOffset ?? Number.POSITIVE_INFINITY
   );
-  const lastBlock = root.children.at(-1);
-  const precedingBlock = root.children.at(-2);
-  if (
-    precedingBlock?.type === 'list' &&
-    precedingBlock.ordered &&
-    lastBlock?.position?.start.line === lines.length &&
-    /^\d{1,9}(?:[.)][ \t]*)?$/.test(lines[lines.length - 1]!)
-  ) {
-    // The next chunk can complete this line into another item of the list.
-    // A cut written at its start cannot be retracted from Ink's Static.
-    holdFromLine = Math.min(holdFromLine, lines.length - 1);
-  }
   walkMarkdown(root, (node) => {
-    const line = node.position?.start.line;
-    if (line === undefined || line >= holdFromLine) return;
+    const offset = node.position?.start.offset;
+    if (offset === undefined || offset >= heldFrom) return;
     // A literal `[` may open a reference label that a later `[label]: url`
     // definition rewires into a link; the label can span nodes and lines
     // (`[**docs**]`), so any text holding an opening bracket holds the cut.
@@ -101,31 +86,21 @@ export function advanceStreamingCuts(
       node.type === 'imageReference' ||
       node.type === 'footnoteReference' ||
       (node.type === 'text' && node.value.includes('['));
-    if (holds) holdFromLine = line;
+    if (holds) heldFrom = offset;
   });
 
-  const cuts = [...previousCuts];
-  root.children.forEach((block, index) => {
-    const previous = root.children[index - 1];
-    const startLine = block.position?.start.line;
-    const previousEndLine = previous?.position?.end.line;
-    if (
-      startLine === undefined ||
-      previousEndLine === undefined ||
-      startLine <= previousEndLine + 1 ||
-      startLine > holdFromLine
-    ) {
-      return;
-    }
-    const cutOffset = lineStarts[startLine - 1]!;
-    if (cutOffset > lastCut) cuts.push(cutOffset);
-  });
-  return cuts;
+  return [
+    ...previousCuts,
+    ...getMarkdownBlockCuts(tail, root, heldFrom).map((cut) => lastCut + cut),
+  ];
 }
 
-/** Every cut sits at a line start, so each must follow a newline in `text`. */
+/** Every cut sits at a line start, so each must follow a line ending. */
 function cutsFitText(cuts: readonly number[], text: string): boolean {
-  return cuts.every((cut) => cut <= text.length && text[cut - 1] === '\n');
+  return cuts.every(
+    (cut) =>
+      cut <= text.length && (text[cut - 1] === '\n' || text[cut - 1] === '\r')
+  );
 }
 
 interface StreamingCutSource {

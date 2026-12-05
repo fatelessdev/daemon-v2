@@ -3,6 +3,8 @@ import { EventEmitter } from 'node:events';
 import { z } from 'zod';
 
 import { SandboxSideEffect } from '@factory/droid-core/tools/enums';
+import { allocateScriptPathSegments } from '@factory/droid-core/tools/utils';
+import { CONNECTOR_SCRIPT_PATH_ROOT } from '@factory/droid-core/tools/utils/constants';
 import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo } from '@factory/logging';
 import {
@@ -14,7 +16,6 @@ import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import {
   connectorCatalogDigest,
-  connectorOf,
   friendlyToolName,
   parseConnectorToolName,
 } from '@/tools/executors/client/connectors/connector-name';
@@ -26,6 +27,11 @@ import {
   CONNECTOR_CATALOG_VISIBLE_MESSAGE,
   CONNECTOR_TOOLS_CHANGED,
 } from '@/tools/executors/client/connectors/constants';
+import {
+  connectorToolFileArguments,
+  setConnectorToolFileArguments,
+  withConnectorFilePathArguments,
+} from '@/tools/executors/client/connectors/file-arguments';
 import { isAuthenticateTool } from '@/tools/executors/client/connectors/format';
 import { getTUIToolRegistry } from '@/tools/registry';
 import { CliClientToolDependencies } from '@/tools/types';
@@ -34,15 +40,22 @@ import type { ConnectorTool } from '@factory/common/api/connectors';
 import type {
   FactoryTool,
   InputJSONSchema,
+  ScriptPath,
   ToolImplementation,
 } from '@factory/droid-core/tools/types';
 
 const CONNECTOR_TOOL_ID_PREFIX = 'connectors_';
 
+/** An admitted catalog entry with the definition compiled for its catalog. */
+interface CompiledConnectorTool {
+  entry: ConnectorTool;
+  tool: FactoryTool;
+}
+
 interface ConnectorRegistryState {
   events: EventEmitter;
   /** Connector tools currently registered, keyed by connector tool name. */
-  registered: ReadonlyMap<string, ConnectorTool>;
+  registered: ReadonlyMap<string, CompiledConnectorTool>;
   /** The visible catalog last announced for this registry, and to which session. */
   visible?: { sessionId: string | undefined; digest: string };
 }
@@ -132,7 +145,18 @@ export function mayReferenceConnectorTool(identifier: string): boolean {
 export function getRegisteredConnectorTool(
   name: string
 ): ConnectorTool | undefined {
-  return getConnectorRegistryState().registered.get(name);
+  return getConnectorRegistryState().registered.get(name)?.entry;
+}
+
+/**
+ * The connector tool metadata a registered tool was built from, found by the
+ * tool's id: a connector tool's name can be an MCP server's tool's too.
+ */
+export function getRegisteredConnectorToolOf(
+  tool: Pick<FactoryTool, 'id'>
+): ConnectorTool | undefined {
+  const name = connectorToolNameFromId(tool.id);
+  return name === null ? undefined : getRegisteredConnectorTool(name);
 }
 
 /**
@@ -188,30 +212,56 @@ function coerceInputSchema(
  * connector tools fit the id-based exec allowlist like MCP tools do. Connector
  * dispatch runs remotely, so the side-effect profile is ExternalService and the
  * sandbox pre-check routes it through the same argument checks as MCP tools.
+ * A tool with base64 file arguments also accepts a local path for each one
+ * (see {@link withConnectorFilePathArguments}); reading that file is a
+ * FilesystemRead the sandbox checks before the call runs.
+ * Script binds it at `tools.app.<app>.<capability>`, at the segments
+ * {@link compileConnectorCatalog} allocated across its catalog.
  */
-function createConnectorFactoryTool(tool: ConnectorTool): FactoryTool {
-  const slug = connectorOf(tool.name, tool.name);
-  return {
+function createConnectorFactoryTool(
+  tool: ConnectorTool,
+  app: string,
+  scriptPath: ScriptPath
+): FactoryTool {
+  const { schema, fileArguments } = withConnectorFilePathArguments(
+    tool.inputSchema ?? {}
+  );
+  const compiled: FactoryTool = {
     id: connectorToolId(tool.name),
     llmId: tool.name,
+    scriptPath,
     displayName: friendlyToolName(tool.name),
     description: tool.description ?? '',
-    inputSchema: coerceInputSchema(tool.inputSchema),
+    inputSchema: coerceInputSchema(schema),
     inputZodSchema: z.record(z.unknown()),
-    toolkit: `Connector:${slug}`,
+    toolkit: `Connector:${app}`,
     executionLocation: ToolExecutionLocation.Client,
     isMcpTool: false,
     source: 'connector',
     isVisibleToUser: true,
     isTopLevelTool: true,
     requiresConfirmation: true,
-    sideEffects: [SandboxSideEffect.ExternalService],
+    sideEffects:
+      fileArguments.length > 0
+        ? [SandboxSideEffect.ExternalService, SandboxSideEffect.FilesystemRead]
+        : [SandboxSideEffect.ExternalService],
     outputSchemas: {
       result: z.string(),
     },
     isToolEnabled: true,
     deferred: true,
   };
+  // Recorded rather than re-derived from the compiled schema, which also
+  // lists any path key the connector itself declared.
+  setConnectorToolFileArguments(compiled, fileArguments);
+  return compiled;
+}
+
+function sameScriptPath(left: ScriptPath, right: ScriptPath): boolean {
+  return (
+    left.length === right.length &&
+    left.every((segment, index) => segment === right[index])
+  );
 }
 
 /**
@@ -221,50 +271,63 @@ function createConnectorFactoryTool(tool: ConnectorTool): FactoryTool {
  * augmentation) serves every agent that registers the entry. The compiled
  * `FactoryTool` is immutable and carries no executor, so sharing it does not
  * share execution state: each registration wraps it in its own
- * implementation, and executors stay per registry.
+ * implementation, and executors stay per registry. The Script path is
+ * allocated across the catalog, so an entry reused in a catalog where it
+ * binds elsewhere is compiled again.
  */
 const compiledConnectorTools = new WeakMap<ConnectorTool, FactoryTool>();
 
-function compileConnectorTool(tool: ConnectorTool): FactoryTool {
+function compileConnectorTool(
+  tool: ConnectorTool,
+  app: string,
+  scriptPath: ScriptPath
+): FactoryTool {
   let compiled = compiledConnectorTools.get(tool);
-  if (compiled === undefined) {
-    compiled = createConnectorFactoryTool(tool);
+  if (
+    compiled === undefined ||
+    !sameScriptPath(compiled.scriptPath, scriptPath)
+  ) {
+    compiled = createConnectorFactoryTool(tool, app, scriptPath);
     compiledConnectorTools.set(tool, compiled);
   }
   return compiled;
 }
 
-function createConnectorToolImplementation(
-  tool: ConnectorTool
-): ToolImplementation<CliClientToolDependencies> {
+function createConnectorToolImplementation({
+  entry,
+  tool,
+}: CompiledConnectorTool): ToolImplementation<CliClientToolDependencies> {
   return {
-    tool: compileConnectorTool(tool),
-    executorFactory: () => new ConnectorToolExecutor(tool.name),
+    tool,
+    executorFactory: () =>
+      new ConnectorToolExecutor(entry.name, connectorToolFileArguments(tool)),
   };
 }
 
 /**
  * Whether the registered `FactoryTool` compiled from `previous` is still valid
  * for `next`. The compiled tool derives only from the name (equal here by
- * construction), description, and inputSchema; `readOnly` is read from the
- * connector tool itself at confirmation time. Catalog entries are parsed
- * JSON objects that are never mutated in place: a memory hit hands back the
- * same objects, and any changed backend catalog arrives as fresh objects, so
- * inputSchema reference identity is an exact "unchanged" signal.
+ * construction), description, inputSchema, and the Script path its catalog
+ * allocated; `readOnly` is read from the connector tool itself at
+ * confirmation time. Catalog entries are parsed JSON objects that are never
+ * mutated in place: a memory hit hands back the same objects, and any changed
+ * backend catalog arrives as fresh objects, so inputSchema reference identity
+ * is an exact "unchanged" signal.
  */
 function compiledToolIsCurrent(
-  previous: ConnectorTool,
-  next: ConnectorTool
+  previous: CompiledConnectorTool,
+  next: CompiledConnectorTool
 ): boolean {
   return (
-    previous.description === next.description &&
-    previous.inputSchema === next.inputSchema
+    previous.entry.description === next.entry.description &&
+    previous.entry.inputSchema === next.entry.inputSchema &&
+    sameScriptPath(previous.tool.scriptPath, next.tool.scriptPath)
   );
 }
 
 interface VisibleConnectorCatalog {
-  /** Admitted catalog entries keyed by connector tool name. */
-  tools: ReadonlyMap<string, ConnectorTool>;
+  /** Admitted catalog entries, compiled, keyed by connector tool name. */
+  tools: ReadonlyMap<string, CompiledConnectorTool>;
   digest: string;
 }
 
@@ -298,27 +361,60 @@ export function compileConnectorCatalog(
 ): VisibleConnectorCatalog {
   let visible = visibleConnectorCatalogs.get(tools);
   if (visible === undefined) {
-    const admitted = new Map<string, ConnectorTool>();
-    for (const tool of tools) {
-      if (
-        isAuthenticateTool(tool) ||
-        parseConnectorToolName(tool.name) === null
-      ) {
+    const admitted = new Map<
+      string,
+      { entry: ConnectorTool; app: string; capability: string }
+    >();
+    for (const entry of tools) {
+      if (isAuthenticateTool(entry)) {
         continue;
       }
-      admitted.set(tool.name, tool);
-      compileConnectorTool(tool);
+      const parsed = parseConnectorToolName(entry.name);
+      if (parsed === null) {
+        continue;
+      }
+      admitted.set(entry.name, { entry, ...parsed });
+    }
+    // Segments are allocated over the admitted catalog: apps whose slugs
+    // sanitize alike, and capabilities that do so within one app, must bind
+    // at distinct paths.
+    const capabilitiesByApp = new Map<string, string[]>();
+    for (const { app, capability } of admitted.values()) {
+      const capabilities = capabilitiesByApp.get(app);
+      if (capabilities) {
+        capabilities.push(capability);
+      } else {
+        capabilitiesByApp.set(app, [capability]);
+      }
+    }
+    const appSegments = allocateScriptPathSegments(capabilitiesByApp.keys());
+    const capabilitySegments = new Map(
+      [...capabilitiesByApp].map(([app, capabilities]) => [
+        app,
+        allocateScriptPathSegments(capabilities),
+      ])
+    );
+    const compiled = new Map<string, CompiledConnectorTool>();
+    for (const [name, { entry, app, capability }] of admitted) {
+      compiled.set(name, {
+        entry,
+        tool: compileConnectorTool(entry, app, [
+          CONNECTOR_SCRIPT_PATH_ROOT,
+          appSegments.get(app)!,
+          capabilitySegments.get(app)!.get(capability)!,
+        ]),
+      });
     }
     visible = {
-      tools: admitted,
-      digest: connectorCatalogDigest([...admitted.keys()].map(connectorToolId)),
+      tools: compiled,
+      digest: connectorCatalogDigest([...compiled.keys()].map(connectorToolId)),
     };
     visibleConnectorCatalogs.set(tools, visible);
     // Airgap mode reconciles a fresh `[]` on every request build; nothing was
     // compiled for it, so it earns no record.
-    if (admitted.size > 0) {
+    if (compiled.size > 0) {
       logInfo(CONNECTOR_CATALOG_COMPILED_MESSAGE, {
-        [CONNECTOR_CATALOG_VISIBLE_ATTRIBUTES.toolCount]: admitted.size,
+        [CONNECTOR_CATALOG_VISIBLE_ATTRIBUTES.toolCount]: compiled.size,
         [CONNECTOR_CATALOG_VISIBLE_ATTRIBUTES.catalogDigest]: visible.digest,
       });
     }
@@ -361,10 +457,10 @@ export function reconcileConnectorTools(
   }
 
   const newlyRegisteredIds: string[] = [];
-  for (const [name, tool] of desired) {
+  for (const [name, compiled] of desired) {
     const previous = state.registered.get(name);
-    if (previous === undefined || !compiledToolIsCurrent(previous, tool)) {
-      registry.register(createConnectorToolImplementation(tool));
+    if (previous === undefined || !compiledToolIsCurrent(previous, compiled)) {
+      registry.register(createConnectorToolImplementation(compiled));
     }
     if (previous === undefined) {
       newlyRegisteredIds.push(connectorToolId(name));

@@ -14,6 +14,13 @@ import type { Writable } from 'node:stream';
 
 type ProgressOutput = Writable & { isTTY?: boolean; columns?: number };
 
+/** Megabytes to one decimal, or to two significant digits below 1 MB, so a small download never reads as 0. */
+function toMegabytes(bytes: number): number {
+  return bytes >= 1_000_000
+    ? Math.round(bytes / 100_000) / 10
+    : Number((bytes / 1_000_000).toPrecision(2));
+}
+
 function createDownloadProgress(
   stdout: ProgressOutput,
   beginOutput: () => void
@@ -29,12 +36,12 @@ function createDownloadProgress(
   function renderProgress(): void {
     if (!latestProgress) return;
     const { downloadedBytes, totalBytes } = latestProgress;
-    const downloadedMB = Math.round(downloadedBytes / 100_000) / 10;
+    const downloadedMB = toMegabytes(downloadedBytes);
     const t = getI18n().t;
     const details = totalBytes
       ? t('commands:update.downloadProgress', {
           downloadedMB,
-          totalMB: Math.round(totalBytes / 100_000) / 10,
+          totalMB: toMegabytes(totalBytes),
           percentage: Math.min(
             100,
             Math.floor((downloadedBytes / totalBytes) * 100)
@@ -98,9 +105,12 @@ function createStateChangeHandler(
     let message: string;
     switch (state.type) {
       case UpdaterStateType.Downloading:
-        message = t('commands:update.downloading', {
-          version: versionRef.value,
-        });
+        message = t(
+          state.fallback
+            ? 'commands:update.downloadingFallback'
+            : 'commands:update.downloading',
+          { version: versionRef.value }
+        );
         break;
       case UpdaterStateType.Verifying:
         message = t('commands:update.verifying');

@@ -1,6 +1,5 @@
 import os from 'os';
 
-import { ComputerStatus } from '@factory/common/api/v0/computers';
 import { AuthenticationError, isFetchError } from '@factory/logging/errors';
 import { getAuthedUser } from '@factory/runtime/auth';
 import {
@@ -31,7 +30,6 @@ import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n';
 import { exitWithCode } from '@/utils/exitWithCode';
 import { promptForYesNo, promptLine } from '@/utils/prompt';
-import { formatTerminalTable } from '@/utils/terminalSegments';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -353,10 +351,11 @@ export async function runRemove(opts: { yes?: boolean }): Promise<void> {
 
 export async function runSsh(
   computerName: string,
-  opts: { debug?: boolean; proxy?: boolean; port?: string }
+  opts: { debug?: boolean; proxy?: boolean; port?: string },
+  command: string[]
 ): Promise<void> {
   const { runSshAction } = await import('@/entrypoints/computer/ssh');
-  await runSshAction(computerName, opts);
+  await runSshAction(computerName, opts, command);
 }
 
 export async function runPortForward(
@@ -373,55 +372,4 @@ export async function runTrustRepos(dirs: string[]): Promise<void> {
   const { runTrustReposAction } =
     await import('@/entrypoints/computer/trustRepos');
   await runTrustReposAction(dirs);
-}
-
-export async function runList(): Promise<void> {
-  const t = getI18n().t;
-  const statusLabels: Record<ComputerStatus | 'unknown', string> = {
-    [ComputerStatus.Active]: t('commands:computer.status.active'),
-    [ComputerStatus.Provisioning]: t('commands:computer.status.provisioning'),
-    [ComputerStatus.Error]: t('commands:computer.status.error'),
-    unknown: t('commands:computer.status.unknown'),
-  };
-
-  try {
-    const hostIdentity = getHostIdentityService();
-    const local = await hostIdentity.getComputerRegistration(
-      await getRequiredHostAuthContext()
-    );
-    const { computers } = await listComputers();
-
-    if (computers.length === 0) {
-      print(t('commands:computer.noComputers'));
-      return exitWithCode(0);
-    }
-
-    print(
-      formatTerminalTable({
-        columns: [
-          { title: t('commands:listTable.computer') },
-          { title: t('commands:listTable.status') },
-          { title: t('commands:listTable.provider') },
-          { title: t('commands:listTable.id') },
-        ],
-        rows: computers.map((computer) => [
-          computer.name +
-            (local?.computerId === computer.id
-              ? t('commands:computer.thisMachine')
-              : ''),
-          statusLabels[computer.status ?? 'unknown'],
-          computer.providerType,
-          computer.id,
-        ]),
-      })
-    );
-    return exitWithCode(0);
-  } catch (error) {
-    printError(
-      t('commands:computer.failedToList', {
-        message: extractErrorDetail(error),
-      })
-    );
-    return exitWithCode(1);
-  }
 }

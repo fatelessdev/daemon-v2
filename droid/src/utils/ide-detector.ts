@@ -1,9 +1,11 @@
-import { exec, spawn } from 'child_process';
+import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
+
+import parseCommand from 'cross-spawn/lib/parse';
 
 import { logInfo, logError, logException, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
@@ -11,10 +13,18 @@ import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
 
 import { getFactoryApiConfig } from '@/api/config';
 import { fetchBackend } from '@/api/fetchBackend';
-import { quoteCommand, parseStdoutLines } from '@/utils/command-utils';
+import { parseStdoutLines } from '@/utils/command-utils';
 import { IdeType } from '@/utils/enums';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
+
+/** Windows scripts Node can start only through cmd.exe. */
+const WINDOWS_SHELL_SCRIPT_PATTERN = /\.(?:cmd|bat)$/i;
+/**
+ * Characters cmd.exe expands even inside double quotes: `%VAR%` always, and
+ * `!VAR!` when delayed expansion is on.
+ */
+const CMD_EXPANDED_CHARS_PATTERN = /[%!]/;
 
 /**
  * Interface for IDE detector options
@@ -50,7 +60,11 @@ export class IdeDetector {
 
   private detectedIde: IdeInfo | null = null;
 
-  private tempDir: string = getFactoryHomeOperationalPath('temp', 'extensions');
+  // Resolved per use: the module-level singleton is built at import, before a
+  // standalone script's composition root has seeded the base environment.
+  private get tempDir(): string {
+    return getFactoryHomeOperationalPath('temp', 'extensions');
+  }
 
   // Cache for IDE CLI paths - one per IDE type
   private static cliPathCache: Partial<Record<IdeType, string | undefined>> =
@@ -272,7 +286,22 @@ export class IdeDetector {
   private static async isIdeCLI(command: string): Promise<boolean> {
     try {
       // Check if the command executes and returns version info
-      const { stdout } = await execAsync(`${quoteCommand(command)} --version`);
+      let stdout: string;
+      if (
+        process.platform === 'win32' &&
+        WINDOWS_SHELL_SCRIPT_PATTERN.test(command)
+      ) {
+        // cmd.exe would expand part of such a path and start another file.
+        if (CMD_EXPANDED_CHARS_PATTERN.test(command)) return false;
+        // Node starts a .cmd or .bat shim only through cmd.exe. cross-spawn
+        // builds that cmd.exe call with the path and every argument escaped.
+        const parsed = parseCommand(command, ['--version'], {});
+        ({ stdout } = await execFileAsync(parsed.command, parsed.args, {
+          windowsVerbatimArguments: parsed.options.windowsVerbatimArguments,
+        }));
+      } else {
+        ({ stdout } = await execFileAsync(command, ['--version']));
+      }
 
       // IDE CLIs return version in format: "1.85.1\n<commit-hash>\n<platform>"
       const hasVersionPattern = /^\d+\.\d+\.\d+/m.test(stdout);
@@ -311,9 +340,9 @@ export class IdeDetector {
 
           for (const bundleId of bundleIds) {
             try {
-              const { stdout } = await execAsync(
-                `mdfind "kMDItemCFBundleIdentifier == ${bundleId}"`
-              );
+              const { stdout } = await execFileAsync('mdfind', [
+                `kMDItemCFBundleIdentifier == ${bundleId}`,
+              ]);
               const apps = parseStdoutLines(stdout);
               for (const app of apps) {
                 const cliPath = path.join(
@@ -353,9 +382,13 @@ export class IdeDetector {
             searchName = 'Windsurf';
           }
 
-          const { stdout } = await execAsync(
-            `reg query "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall" /s /f "${searchName}"`
-          );
+          const { stdout } = await execFileAsync('reg', [
+            'query',
+            'HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+            '/s',
+            '/f',
+            searchName,
+          ]);
 
           const lines = parseStdoutLines(stdout);
           for (let i = 0; i < lines.length; i++) {
@@ -384,7 +417,7 @@ export class IdeDetector {
         // Also check using 'where' command on Windows
         try {
           const baseCommand = IdeDetector.getIdeInfo(ideType).cliCommand;
-          const { stdout } = await execAsync(`where ${baseCommand}`);
+          const { stdout } = await execFileAsync('where', [baseCommand]);
           const paths = parseStdoutLines(stdout);
 
           // On Windows, prefer .cmd files over shell scripts
@@ -414,7 +447,7 @@ export class IdeDetector {
         const cliCommand = IdeDetector.getIdeInfo(ideType).cliCommand;
 
         try {
-          const { stdout } = await execAsync(`which ${cliCommand}`);
+          const { stdout } = await execFileAsync('which', [cliCommand]);
           const idePath = stdout.trim();
           if (idePath) {
             const isValid = await IdeDetector.isIdeCLI(idePath);
@@ -431,7 +464,7 @@ export class IdeDetector {
         }
 
         try {
-          const { stdout } = await execAsync(`whereis ${cliCommand}`);
+          const { stdout } = await execFileAsync('whereis', [cliCommand]);
           const match = stdout.match(new RegExp(`^${cliCommand}:\\s+(.+)$`));
           if (match) {
             const paths = match[1].split(' ').filter(Boolean);

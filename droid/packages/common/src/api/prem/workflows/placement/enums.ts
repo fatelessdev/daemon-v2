@@ -2,6 +2,10 @@
 export enum PremWorkflowSurface {
   /** Synthetic, data-free surface that exercises placement, handoff, and re-arming. */
   Smoke = 'smoke',
+  /** The Signals Async sweep loop; its data is the Prem `signals` table. */
+  SignalsAsync = 'signals-async',
+  /** Profile Slack app setup, rename and delete; its data is Prem's profile app registry. */
+  SlackProfileApps = 'slack-profile-apps',
 }
 
 /**
@@ -20,6 +24,10 @@ export enum WorkflowRuntime {
 export enum PremWorkflowKey {
   SmokeRun = 'smoke.run',
   SmokeLoop = 'smoke.loop',
+  SignalsAsyncLoop = 'signals-async.loop',
+  SlackProfileAppSetup = 'slack-profile-apps.setup',
+  SlackProfileAppRename = 'slack-profile-apps.rename',
+  SlackProfileAppDelete = 'slack-profile-apps.delete',
 }
 
 /** The Workflow SDK's run statuses, so both systems report one vocabulary. */

@@ -4,8 +4,8 @@ import {
   ResponseError403Forbidden,
 } from '@factory/logging/errors';
 
-import type { PremAuthTargetConfig } from './types';
 import type { RuntimeAuthConfig } from '../common/types';
+import type { PremAuthTargetConfig } from './types';
 
 /** Deliberately a small development-host allowlist, not every loopback address. */
 function isLocalDevelopmentHost(hostname: string): boolean {

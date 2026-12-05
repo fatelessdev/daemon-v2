@@ -23,20 +23,24 @@ import {
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { ScriptFailureCategory } from '@factory/common/session';
+import { visibleMessageContent } from '@factory/daemon-sdk';
 import { scriptCliTool } from '@factory/droid-core/tools/definitions';
 import {
   AgentTurnCompletionReason,
   DroidWorkingState,
-  SYSTEM_REMINDER_START,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
   MessageContentBlockType,
+  MessageVisibility,
   type FactoryDroidMessage,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { logException } from '@factory/logging';
-import { OtelTracing } from '@factory/logging/tracing';
+import { MCP_TOOL_NAME_SEPARATOR } from '@factory/droid-sdk-core/protocol/tools';
+import { logException, Metrics } from '@factory/logging';
+import { Metric } from '@factory/logging/metrics/enums';
+import { OtelTracing, SpanAttribute, SpanName } from '@factory/logging/tracing';
 import { getStartupTraceRecorder } from '@factory/logging/tracing/startup';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { assertNever } from '@factory/utils/errors';
 import { isAbortError } from '@factory/utils/function';
 import { loggableModelRef } from '@factory/utils/llm';
 import {
@@ -75,6 +79,8 @@ import {
   type AgentTurnKind,
   AgentWaitKind,
   AgentWaitLifecycleOutcome,
+  type PreTurnStep,
+  PreTurnStepOutcome,
   ToolDecision,
   ToolSpanErrorType,
 } from '@/telemetry/agent/enums';
@@ -100,6 +106,7 @@ import type {
   LlmCallOutcome,
   LlmCallSpanHandle,
   LlmCallSpanOptions,
+  PreTurnStepOptions,
   ToolExecutionOutcome,
   ToolExecutionSpanHandle,
   ToolSpanOptions,
@@ -374,6 +381,18 @@ function runSafely<T>(reason: SpanFailure, operation: () => T, fallback: T): T {
 const recordSafely = (reason: SpanFailure, operation: () => void): void =>
   runSafely(reason, operation, undefined);
 
+/**
+ * The Factory process envelope (`cli.exec` in top-level exec, nothing in
+ * other modes) for Factory-only spans that open outside any request.
+ */
+function factoryTraceParentContext(): Context | undefined {
+  return runSafely(
+    'turn_parent_lookup',
+    () => factorySink?.getAgentTraceParentContext?.(),
+    undefined
+  );
+}
+
 const createSpanSafely = (
   reason: SpanFailure,
   create: () => MirroredSpan | null
@@ -621,6 +640,7 @@ function startToolSpan(
     sessionId,
     toolUseId,
     toolName,
+    tool,
     input,
     decisionSource,
     blockedMs,
@@ -640,9 +660,14 @@ function startToolSpan(
   // No buildSpanName here: a sanitized name always passes the subject gate,
   // placeholder included.
   const safeToolName = sanitizeToolName(toolName);
-  const factoryToolName = safeToolName.includes('___')
-    ? 'mcp_tool'
-    : safeToolName;
+  // An MCP server names itself and its tools, so a server's tool name never
+  // reaches Factory's span names. An admitted call is read by its
+  // registration, since a connector's tool can share a server tool's name; a
+  // call nothing was admitted for has only its name.
+  const namesServerTool = tool
+    ? tool.mcpIdentity !== undefined
+    : safeToolName.includes(MCP_TOOL_NAME_SEPARATOR);
+  const factoryToolName = namesServerTool ? 'mcp_tool' : safeToolName;
   const factoryParent =
     parentToolSpan?.factory ??
     turn.currentToolSequenceSpan?.factory ??
@@ -997,12 +1022,7 @@ export function ensureTurnStarted(
     const parentSessionId =
       callingSessionId ?? process.env.DROID_PARENT_SESSION_ID;
     const factoryParentContext =
-      options?.factoryParentContext ??
-      runSafely(
-        'turn_parent_lookup',
-        () => factorySink?.getAgentTraceParentContext?.(),
-        undefined
-      );
+      options?.factoryParentContext ?? factoryTraceParentContext();
 
     // ROOT_CONTEXT, not the ambient context: whatever span happens to be
     // active at the call site (CLI-startup tracing, instrumented libraries)
@@ -1058,11 +1078,24 @@ export function ensureTurnStarted(
   });
 }
 
+/**
+ * The public end options plus what only this module's pre-turn recorder
+ * supplies: the outcome-named `error.type` of a step that resolved short
+ * (timed out, degraded), which has no error to classify, and the endpoint its
+ * duration sample measured.
+ */
+interface PhaseEndOptions<
+  TOutcome extends string,
+> extends AgentSpanEndOptions<TOutcome> {
+  errorType?: PreTurnStepOutcome;
+  endTime?: number;
+}
+
 function createPhaseHandle<TOutcome extends string>(
   span: MirroredSpan | null,
   onEnd?: () => void,
   outcomeAttribute: AgentSpanAttribute = AgentSpanAttribute.PhaseOutcome
-): { end(options?: AgentSpanEndOptions<TOutcome>): void } {
+): { end(options?: PhaseEndOptions<TOutcome>): void } {
   if (!span) return { end: () => {} };
   let ended = false;
   return {
@@ -1077,16 +1110,18 @@ function createPhaseHandle<TOutcome extends string>(
           if (options?.outcome === AgentPhaseOutcome.Error) {
             span.setStatus({ code: SpanStatusCode.ERROR });
           }
-          if (options?.error !== undefined) {
+          const errorType =
+            options?.errorType ??
+            (options?.error !== undefined
+              ? classifyError(options.error)
+              : undefined);
+          if (errorType !== undefined) {
             span.setStatus({ code: SpanStatusCode.ERROR });
-            span.setAttribute(
-              AgentSpanAttribute.ErrorType,
-              classifyError(options.error)
-            );
+            span.setAttribute(AgentSpanAttribute.ErrorType, errorType);
           }
         } finally {
           try {
-            span.end();
+            span.end(options?.endTime);
           } finally {
             onEnd?.();
           }
@@ -1198,6 +1233,121 @@ export async function withTurnWrapUpStep<T>(
     })
   );
   return await runPhaseStep({ turn, span, run: options.run });
+}
+
+/**
+ * How a pre-turn wait's span ends for the outcome its step settled with: the
+ * one translation from the pre-turn outcome vocabulary into the phase
+ * vocabulary every Factory phase span shares. A step that fell short is an
+ * error naming its outcome on `error.type`; a cancellation is not an error.
+ */
+function preTurnWaitEnd(
+  outcome: PreTurnStepOutcome | undefined
+): PhaseEndOptions<AgentPhaseOutcome> {
+  switch (outcome) {
+    case undefined:
+    case PreTurnStepOutcome.Released:
+    case PreTurnStepOutcome.Cached:
+      return { outcome: AgentPhaseOutcome.Success };
+    case PreTurnStepOutcome.Cancelled:
+      return { outcome: AgentPhaseOutcome.Cancelled };
+    case PreTurnStepOutcome.TimedOut:
+    case PreTurnStepOutcome.Degraded:
+      return { outcome: AgentPhaseOutcome.Error, errorType: outcome };
+    default:
+      return assertNever(outcome);
+  }
+}
+
+/**
+ * Opens a step's `cli.pre_turn_wait` span on the process tracing client, the
+ * scope its sibling CLI spans export under. The wait precedes the turn, so it
+ * is never a turn child: it hangs under the active span when one is open (the
+ * JSON-RPC request serving the turn, or an enclosing wait) and otherwise under
+ * the Factory process envelope, so a renderless exec's waits sit in the
+ * `cli.exec` waterfall rather than opening traces of their own.
+ */
+function startPreTurnWaitSpan(
+  step: PreTurnStep,
+  startTime: number
+): MirroredSpan | null {
+  const active = otelContext.active();
+  const span = OtelTracing.startSpan(SpanName.CLI_PRE_TURN_WAIT, {
+    parentContext: otelTrace.getSpan(active)
+      ? active
+      : (factoryTraceParentContext() ?? active),
+    attributes: { [SpanAttribute.FACTORY_CLI_PRE_TURN_STEP]: step },
+    startTime,
+  });
+  const mirrored = new MirroredSpan(undefined, span ?? undefined);
+  return mirrored.isRecording ? mirrored : null;
+}
+
+/**
+ * Runs one step on a session's pre-turn path and records it once: the same
+ * two monotonic clock readings and the same outcome feed its
+ * `pre_turn_step_duration_ms` sample and its `cli.pre_turn_wait` span, so
+ * the two cannot disagree on how long it took or how it settled. The span's
+ * timestamps take the startup recorder's anchor so the worker campaign can
+ * place it against the turn.
+ *
+ * The sample is emitted, and `labelsOf` runs, when the step ends: the
+ * record's timestamp is the step's end, which is how the perf harness
+ * reconstructs the step's window from the record alone, and its keys name
+ * the session current at that moment. A cancelled step records its duration
+ * without an outcome. A step that throws records no sample: the turn never
+ * starts, and the caller's error path owns that signal. Its span records an
+ * abort as cancelled and any other throw as an error naming the error's
+ * class, never the error itself.
+ *
+ * Telemetry never changes the step: a span that fails to start leaves `run`
+ * to execute untraced, and one that fails to end is reported while the step
+ * keeps its own settlement. `run` executes once.
+ */
+export async function recordPreTurnStep<T>({
+  step,
+  run,
+  labelsOf,
+}: PreTurnStepOptions<T>): Promise<T> {
+  const recorder = getStartupTraceRecorder();
+  const startedAt = performance.now();
+  const span = createSpanSafely('phase_start', () =>
+    startPreTurnWaitSpan(step, recorder.monotonicToUnixMs(startedAt))
+  );
+  const wait = createPhaseHandle<AgentPhaseOutcome>(span);
+  let result: T;
+  try {
+    result = await (span?.factory
+      ? otelContext.with(
+          otelTrace.setSpan(otelContext.active(), span.factory),
+          run
+        )
+      : run());
+  } catch (error) {
+    wait.end(
+      isAbortError(error)
+        ? preTurnWaitEnd(PreTurnStepOutcome.Cancelled)
+        : { error, outcome: AgentPhaseOutcome.Error }
+    );
+    throw error;
+  }
+  const endedAt = performance.now();
+  const { outcome, ...keys } = labelsOf(result);
+  wait.end({
+    ...preTurnWaitEnd(outcome),
+    endTime: recorder.monotonicToUnixMs(endedAt),
+  });
+  Metrics.recordHistogram(
+    Metric.PRE_TURN_STEP_DURATION_MS,
+    Math.round(endedAt - startedAt),
+    {
+      phase: step,
+      ...keys,
+      ...(outcome !== undefined &&
+        outcome !== PreTurnStepOutcome.Cancelled && { outcome }),
+    }
+  );
+  return result;
 }
 
 /**
@@ -1694,16 +1844,17 @@ export function recordRejectedTool(options: ToolSpanOptions): void {
 }
 
 /**
- * Text the user actually typed. Reminder blocks ride inside the real user
- * message, and they are Factory-authored context rather than user content.
+ * Text the user actually typed. An LLM-only message, such as a background
+ * Execute completion, holds none, and its quoted command output can close the
+ * reminder around it early. Reminder and other hidden blocks ride inside the
+ * real user message, and they are Factory-authored context rather than user
+ * content.
  */
 function extractUserMessageText(message: FactoryDroidMessage): string {
-  return message.content
+  if (message.visibility === MessageVisibility.LLMOnly) return '';
+  return visibleMessageContent(message)
     .flatMap((block) =>
-      block.type === MessageContentBlockType.Text &&
-      !block.text.startsWith(SYSTEM_REMINDER_START)
-        ? [block.text]
-        : []
+      block.type === MessageContentBlockType.Text ? [block.text] : []
     )
     .join('\n')
     .trim();

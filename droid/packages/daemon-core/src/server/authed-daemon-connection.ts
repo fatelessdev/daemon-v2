@@ -1,3 +1,5 @@
+import { projectDroidMessageForPeer } from '@factory/droid-sdk-core/protocol/droid';
+
 import type {
   AuthedDaemonConnectionParams,
   DaemonConnectionTracingMetadata,
@@ -35,6 +37,8 @@ export class AuthedDaemonConnection implements IAuthedDaemonConnection {
 
   private authenticated = true;
 
+  public peerFactoryProtocolVersion: string | undefined;
+
   public constructor(
     params: AuthedDaemonConnectionParams & { transport: ServerTransport }
   ) {
@@ -49,8 +53,26 @@ export class AuthedDaemonConnection implements IAuthedDaemonConnection {
     this.transport = params.transport;
   }
 
+  get peerOnThisMachine(): boolean {
+    return this.transport.peerOnThisMachine === true;
+  }
+
   sendMessage(message: JsonRpcMessage, requestMethod?: string): void {
-    this.transport.send(message, requestMethod);
+    // A logout leaves the transport open, and another login may hold it now.
+    if (!this.authenticated) return;
+    const projected = projectDroidMessageForPeer(
+      message,
+      this.peerFactoryProtocolVersion
+    );
+    if (projected) this.transport.send(projected, requestMethod);
+  }
+
+  supportsPayloadCompression(): boolean {
+    return this.transport.enablePayloadCompression !== undefined;
+  }
+
+  enablePayloadCompression(): void {
+    this.transport.enablePayloadCompression?.();
   }
 
   isOpen(): boolean {

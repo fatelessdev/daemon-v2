@@ -3,10 +3,12 @@
  */
 
 import { stripShellWrapper } from './commandParsing';
+import { ENV_ASSIGNMENT } from './constants';
 import {
   dequoteShellWord,
   normalizeExecutableToken,
   stripWrappingQuotes,
+  wordHasUnprovenSpelling,
 } from './normalizeExecutableToken';
 import { splitCommands } from './splitCommands';
 import { CommandSegment } from './types';
@@ -288,7 +290,6 @@ export function splitGluedCaseArmPatterns(words: string[]): string[] {
   });
 }
 
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const ENV_VALUELESS_SHORT_FLAGS = new Set(['0', 'i', 'v']);
 // Valueless short flags of prefixes whose short options bundle (`timeout
 // -fv`, `exec -cla name`), so a cluster's trailing value flag consumes the
@@ -463,6 +464,8 @@ function commandUsesQueryMode(
 
 interface CommandWordScan {
   commandWordIndex: number;
+  /** The walk went through a `sudo` before it stopped. */
+  viaSudo: boolean;
   /**
    * The first ask-only prefix (`exec`, `xargs`, ...) unwrapped on the way to
    * the command word. A policy can list one by name, so conservative callers
@@ -487,12 +490,17 @@ export function scanCommandWords(
   let envSplitString: EnvSplitString | undefined;
   let askOnlyPrefixIndex: number | undefined;
   let commandPrefixIndex = -1;
+  let viaSudo = false;
+  const result = (commandWordIndex: number): CommandWordScan => ({
+    commandWordIndex,
+    askOnlyPrefixIndex,
+    envSplitString,
+    viaSudo,
+  });
 
   for (let idx = 0; idx < words.length; idx++) {
     const word = words[idx];
-    if (word === undefined) {
-      return { commandWordIndex: -1, askOnlyPrefixIndex, envSplitString };
-    }
+    if (word === undefined) return result(-1);
 
     if (conservative) {
       if (COMPOUND_COMMAND_KEYWORDS.has(word)) {
@@ -542,9 +550,10 @@ export function scanCommandWords(
       isCommandPrefix(prefix) &&
       (conservative || !ASK_ONLY_PREFIXES.has(prefix))
     ) {
+      viaSudo ||= prefix === 'sudo';
       // `command -v/-V` inspects a name instead of executing it.
       if (prefix === 'command' && commandUsesQueryMode(words, idx)) {
-        return { commandWordIndex: idx, askOnlyPrefixIndex, envSplitString };
+        return result(idx);
       }
       const askOnly = ASK_ONLY_PREFIXES.has(prefix);
       if (askOnly) askOnlyPrefixIndex ??= idx;
@@ -553,21 +562,17 @@ export function scanCommandWords(
       if (prefix === 'command' || askOnly) commandPrefixIndex = idx;
       const prefixScan = skipPrefixOptions(words, idx, prefix);
       if (!prefixScan.canUnwrap) {
-        return { commandWordIndex: idx, askOnlyPrefixIndex, envSplitString };
+        return result(idx);
       }
       idx = prefixScan.lastConsumedIndex;
       envSplitString ??= prefixScan.envSplitString;
       continue;
     }
 
-    return { commandWordIndex: idx, askOnlyPrefixIndex, envSplitString };
+    return result(idx);
   }
 
-  return {
-    commandWordIndex: commandPrefixIndex,
-    askOnlyPrefixIndex,
-    envSplitString,
-  };
+  return result(commandPrefixIndex);
 }
 
 /**
@@ -665,17 +670,12 @@ export function normalizeCommandExecutables(fullCommand: string): string {
 /**
  * Normalize a single command segment to the form used for allow/deny matching
  * ("git commit", "npm install", "ls", ...). Returns null when the segment has
- * no command word or is a `cd` (which callers treat as inert).
+ * no command word or is a `cd`. An unnamed segment is not necessarily inert.
  */
-function normalizeCommandSegment(segment: string): string | null {
-  // Parse the command while respecting quotes
-  const words = tokenizeCommandWords(segment);
-
-  if (words.length === 0) return null;
-
-  // Find the actual command, skipping env vars, prefixes, and redirections
-  const cmdIndex = findCommandWordIndex(words);
-
+function normalizeCommandSegment(
+  words: string[],
+  cmdIndex: number
+): string | null {
   if (cmdIndex === -1) return null;
 
   let cmd = words[cmdIndex];
@@ -771,53 +771,44 @@ function normalizeCommandSegment(segment: string): string | null {
   return subcommands.length > 0 ? `${cmd} ${subcommands.join(' ')}` : cmd;
 }
 
-/**
- * Split a full command into its individual segments, pairing the raw segment
- * text with its normalized command name. Callers that need per-segment context
- * (redirections, function definitions) use this; callers that only need the
- * command names use {@link extractNormalizedCommands}.
- */
-export function extractCommandSegments(fullCommand: string): CommandSegment[] {
-  const strippedCommand = stripShellWrapper(fullCommand);
+const SKIP_UNNAMED_FOR_GRANT = {
+  directory: true,
+  unclassified: false,
+} satisfies Record<
+  Extract<CommandSegment, { normalized: null }>['kind'],
+  boolean
+>;
 
-  // Use the quote-aware splitCommands function to split by shell operators
-  const segments: CommandSegment[] = [];
-
-  for (const segment of splitCommands(strippedCommand)) {
-    const trimmed = segment.trim();
-    if (!trimmed) continue;
-
-    segments.push({
-      raw: trimmed,
-      normalized: normalizeCommandSegment(trimmed),
-    });
+/** Only classified directories may disappear from a grant's coverage. */
+export function namedGrantSegments<T extends CommandSegment>(
+  segments: readonly T[]
+) {
+  if (
+    segments.length === 0 ||
+    segments.some(
+      (s) => s.normalized === null && SKIP_UNNAMED_FOR_GRANT[s.kind] !== true
+    )
+  ) {
+    return undefined;
   }
-
-  return segments;
+  return segments.filter(
+    (s): s is T & { normalized: string } => s.normalized !== null
+  );
 }
 
-/**
- * Extract normalized commands from a full command string.
- * Returns commands in format like "git commit", "npm install", etc.
- * Based on SessionConfigService.getExtractedCommands logic.
- */
-export function extractNormalizedCommands(fullCommand: string): string[] {
-  const commands: string[] = [];
-  const seen = new Set<string>();
+const CURRENT_SHELL_SUBSTITUTION = /\$\{[ \t\n|]/;
 
-  for (const { normalized } of extractCommandSegments(fullCommand)) {
-    if (normalized === null || seen.has(normalized)) continue;
-
-    commands.push(normalized);
-    seen.add(normalized);
-  }
-
-  return commands;
+/** Bash 5.3 runs `${ cmd; }` and `${| cmd; }` in the current shell. */
+export function hasCurrentShellSubstitution(command: string): boolean {
+  return CURRENT_SHELL_SUBSTITUTION.test(command);
 }
 
-// `$(`/backticks execute inside double quotes too, and `<(`/`>(` spawn a
-// subshell, so quoting cannot make any of them inert.
-const COMMAND_SUBSTITUTION = /\$\(|`|<\(|>\(/;
+// `$(`, backticks and `${ cmd; }` execute inside double quotes too, and
+// `<(`/`>(` spawn a subshell. The check reads the raw text, so a spelling
+// Bash leaves inert (single quotes, an escaped `$`) loses the grant too.
+const COMMAND_SUBSTITUTION = new RegExp(
+  `\\$\\(|\`|<\\(|>\\(|${CURRENT_SHELL_SUBSTITUTION.source}`
+);
 
 const SHELL_FUNCTION_DEFINITION = /^\s*[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\)\s*\{/;
 
@@ -903,7 +894,12 @@ export function segmentHasUnsafeOutputRedirect(rawSegment: string): boolean {
       const inlineTarget = word.slice(redirect.end);
       const target = inlineTarget || words[++i] || '';
 
-      if (stripWrappingQuotes(target) !== '/dev/null') {
+      // The shell removes quotes once, so `>"'/dev/null'"` writes to the
+      // relative path `'/dev/null'`, and an expanding target can name any file.
+      if (
+        wordHasUnprovenSpelling(target) ||
+        dequoteShellWord(target) !== '/dev/null'
+      ) {
         return true;
       }
       break;
@@ -911,4 +907,90 @@ export function segmentHasUnsafeOutputRedirect(rawSegment: string): boolean {
   }
 
   return false;
+}
+
+/**
+ * Split a full command into its individual segments, pairing the raw segment
+ * text with its normalized command name. Callers that need per-segment context
+ * (redirections, function definitions) use this; callers that only need the
+ * command names use {@link extractNormalizedCommands}.
+ */
+export function extractCommandSegments(fullCommand: string): CommandSegment[] {
+  const strippedCommand = stripShellWrapper(fullCommand);
+
+  // Use the quote-aware splitCommands function to split by shell operators
+  const segments: CommandSegment[] = [];
+
+  for (const segment of splitCommands(strippedCommand)) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+
+    const words = tokenizeCommandWords(trimmed);
+    const { commandWordIndex, viaSudo } = scanCommandWords(words, false);
+    const normalized = normalizeCommandSegment(words, commandWordIndex);
+    segments.push(
+      normalized === null
+        ? {
+            raw: trimmed,
+            normalized,
+            kind:
+              words[0] === 'cd' && !segmentHasUnsafeOutputRedirect(trimmed)
+                ? 'directory'
+                : 'unclassified',
+          }
+        : { raw: trimmed, normalized, viaSudo }
+    );
+  }
+
+  return segments;
+}
+
+/**
+ * Extract normalized commands from a full command string.
+ * Returns commands in format like "git commit", "npm install", etc.
+ * Based on SessionConfigService.getExtractedCommands logic.
+ */
+export function extractNormalizedCommands(fullCommand: string): string[] {
+  const commands: string[] = [];
+  const seen = new Set<string>();
+
+  for (const { normalized } of extractCommandSegments(fullCommand)) {
+    if (normalized === null || seen.has(normalized)) continue;
+
+    commands.push(normalized);
+    seen.add(normalized);
+  }
+
+  return commands;
+}
+
+/**
+ * Whether a `NAME=value` word up to a segment's command word may set a
+ * variable for it, which withholds the segment's legacy name-based grant:
+ * `PATH=…` decides what the command word resolves to and `LD_PRELOAD=…` what
+ * it loads, so the command's name no longer says what runs.
+ *
+ * The word needs a reader. The shell reads assignments until its first other
+ * word (`time` is its keyword), so not behind a leading `command`, `nice`,
+ * `nohup` or `timeout`. `env` and `sudo` read them, quoted or not (the walk
+ * takes sudo's quoted one for the command word), and a word of unproven
+ * spelling may become either. With a reader every such word counts, and one
+ * inside an option token (`env -SFOO=1`) is not seen: neither answer is proof.
+ */
+export function segmentAssignsVariables(segment: string): boolean {
+  const words = tokenizeCommandWords(segment);
+  const cmdIndex = findCommandWordIndex(words);
+  const prefixWords =
+    cmdIndex === -1 ? words : words.slice(0, cmdIndex > 0 ? cmdIndex + 1 : 0);
+  const hasReader =
+    !['command', 'nice', 'nohup', 'timeout'].includes(prefixWords[0] ?? '') ||
+    prefixWords.some(
+      (word) =>
+        wordHasUnprovenSpelling(word) ||
+        ['env', 'sudo'].includes(normalizeExecutableToken(word))
+    );
+  return (
+    hasReader &&
+    prefixWords.some((word) => ENV_ASSIGNMENT.test(dequoteShellWord(word)))
+  );
 }

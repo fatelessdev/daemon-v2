@@ -4,31 +4,10 @@ import { DroidEvent } from './enums';
 
 import type { DaemonConnectionManager } from './DaemonConnectionManager';
 import type { DaemonSessionController } from './DaemonSessionController';
-import type { FactoryDroidEvents } from './types';
-
-/**
- * The controller events a {@link ControllerEventAggregator} can multiplex:
- * every `DroidEvent` whose payload is meaningful independent of which
- * controller emitted it. Connection-lifecycle events (`disconnected`,
- * `connectionStatusChanged`, ...) are deliberately excluded — a remote
- * computer dropping is not the same signal as the local daemon dropping, so
- * consumers must subscribe to those per controller.
- */
-export type AggregatableDroidEvent = Extract<
-  keyof FactoryDroidEvents,
-  `${DroidEvent}`
->;
-
-/**
- * Re-emitted controller events, prefixed with the owning machine id (the
- * controller payloads themselves carry no controller identity).
- */
-export type AggregatedControllerEvents = {
-  [K in AggregatableDroidEvent]: (
-    machineId: string,
-    ...args: Parameters<FactoryDroidEvents[K]>
-  ) => void;
-};
+import type {
+  AggregatableDroidEvent,
+  AggregatedControllerEvents,
+} from './types';
 
 /**
  * Fans `DroidEvent` emissions from N {@link DaemonSessionController}s into
@@ -125,32 +104,25 @@ export class ControllerEventAggregator extends EventEmitter<AggregatedController
     };
   }
 
-  private bridge<K extends AggregatableDroidEvent>(
+  private bridge(
     machineId: string,
     controller: DaemonSessionController,
-    event: K
+    event: AggregatableDroidEvent
   ): () => void {
-    // eventemitter3's ArgumentMap cannot relate a generic K to its argument
-    // tuple, so the subscribe/emit trio is cast to an untyped passthrough;
-    // AggregatedControllerEvents guarantees the runtime shape (machineId
-    // prefix + the controller event's own args) to external subscribers.
-    type Passthrough = (eventName: K, ...args: unknown[]) => unknown;
-    const emitAggregated = this.emit.bind(this) as Passthrough;
-    const onControllerEvent = controller.on.bind(controller) as (
-      eventName: K,
-      listener: (...args: unknown[]) => void
-    ) => unknown;
-    const offControllerEvent = controller.off.bind(controller) as (
-      eventName: K,
-      listener: (...args: unknown[]) => void
-    ) => unknown;
+    // eventemitter3's ArgumentMap cannot relate an event name chosen at
+    // runtime to its argument tuple, so the passthrough runs on emitters
+    // without argument types; AggregatedControllerEvents guarantees the
+    // runtime shape (machineId prefix + the controller event's own args) to
+    // external subscribers.
+    const source: EventEmitter = controller;
+    const target: EventEmitter<AggregatableDroidEvent> = this;
 
     const handler = (...args: unknown[]): void => {
-      emitAggregated(event, machineId, ...args);
+      target.emit(event, machineId, ...args);
     };
-    onControllerEvent(event, handler);
+    source.on(event, handler);
     return () => {
-      offControllerEvent(event, handler);
+      source.off(event, handler);
     };
   }
 }

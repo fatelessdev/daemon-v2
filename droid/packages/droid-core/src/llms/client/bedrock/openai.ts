@@ -1,17 +1,17 @@
 import { Hash } from '@smithy/hash-node';
 import { SignatureV4 } from '@smithy/signature-v4';
 
+import { ExplicitHeadersOpenAI } from '../../provider/openai/client';
+import { mapOpenAIAPIErrorToLLMError } from '../../provider/openai/openai-error-mappers';
 import {
   createBedrockSdkFetch,
   credentialsForSigning,
   headersToRecord,
   mapBedrockStreamError,
 } from './shared';
-import { ExplicitHeadersOpenAI } from '../../provider/openai/client';
-import { mapOpenAIAPIErrorToLLMError } from '../../provider/openai/openai-error-mappers';
 
 import type { BedrockClientConfig } from './types';
-import type { FetchLike } from '../types';
+import type { FetchLike } from '@factory/utils/api/types';
 import type { ClientOptions } from 'openai';
 import type OpenAI from 'openai';
 

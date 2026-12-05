@@ -1,5 +1,5 @@
 /**
- * `OTEL_RESOURCE_ATTRIBUTES` support for the customer-bound exporters.
+ * Resource attributes for the customer-bound exporters.
  *
  * The variable is the operator's way of tagging their own telemetry (tenant,
  * cost centre, fleet), so it belongs on the organization's collector and
@@ -15,19 +15,22 @@ import {
   resourceFromAttributes,
 } from '@opentelemetry/resources';
 
+import { SpanAttribute } from '@factory/logging/tracing';
+
 import {
   isAggregateGranularity,
   stripAggregateModeAttributes,
 } from '@/telemetry/customer/granularity';
 
 import type { TelemetrySettings } from '@factory/common/settings';
+import type { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
 import type { Attributes } from '@opentelemetry/api';
 import type { Resource } from '@opentelemetry/resources';
 
 /**
- * Merge `OTEL_RESOURCE_ATTRIBUTES` under the CLI's own resource, or return
- * `undefined` when the variable is unset so callers can skip decorating the
- * customer exporters entirely.
+ * Add execution machine type and merge `OTEL_RESOURCE_ATTRIBUTES` under the
+ * CLI's own resource. Machine type belongs to the execution host, not the UI
+ * connected to it, and is present even when the operator set no attributes.
  *
  * Reading through the SDK's `envDetector` rather than a local parser keeps the
  * grammar the spec defines (percent-decoding, length limits, discard the whole
@@ -35,12 +38,16 @@ import type { Resource } from '@opentelemetry/resources';
  */
 export function buildCustomerResource(
   droidResource: Resource,
-  managedTelemetry: TelemetrySettings | undefined
-): Resource | undefined {
-  if (!process.env.OTEL_RESOURCE_ATTRIBUTES) return undefined;
-
-  const detected = detectResources({ detectors: [envDetector] });
-  const attributes: Attributes = { ...detected.attributes };
+  managedTelemetry: TelemetrySettings | undefined,
+  machineType: MachineType
+): Resource {
+  const detected = process.env.OTEL_RESOURCE_ATTRIBUTES
+    ? detectResources({ detectors: [envDetector] })
+    : undefined;
+  const attributes: Attributes = {
+    ...detected?.attributes,
+    [SpanAttribute.FACTORY_MACHINE_TYPE]: machineType,
+  };
 
   if (isAggregateGranularity(managedTelemetry)) {
     stripAggregateModeAttributes(attributes);

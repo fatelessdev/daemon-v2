@@ -1,8 +1,11 @@
 import { SessionSearchDocKind } from '@factory/droid-sdk-core/protocol/daemon';
-import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  isSystemNotice,
+  MessageRole,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 
-import { foldSessionSearchText } from './snippet';
 import { getSessionTitleMatchScore } from '../session/title';
+import { foldSessionSearchText } from './snippet';
 
 import type {
   SearchableString,
@@ -20,13 +23,15 @@ import type {
 
 /**
  * Whether a match in `source` is one a user wrote: message text in a user
- * message. Tool results persist as `user` but are their own kind, and the
- * summary's title and working directory are not message text.
+ * message. Tool results persist as `user` but are their own kind, harness
+ * notices persist as `user` but are the harness's, and the summary's title
+ * and working directory are not message text.
  */
 export function isSessionSearchUserMatch(source: SearchableString): boolean {
   return (
     source.kind === SessionSearchDocKind.MessageText &&
     source.role === MessageRole.User &&
+    !isSystemNotice(source) &&
     source.summaryField === undefined
   );
 }

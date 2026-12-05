@@ -32,6 +32,7 @@ function createSubscribe(
     const unsubscribeSessionEvents = ssm.subscribeToSessionEvents(
       [
         SessionStateEvent.SessionRegistered,
+        SessionStateEvent.LoadStateChanged,
         SessionStateEvent.SettingsUpdated,
         SessionStateEvent.SessionMetadataUpdated,
       ],
@@ -56,7 +57,9 @@ export function createSessionTagSnapshotsGetter(
     const key = sessionIds
       .map((sessionId) => {
         const manager = ssm.getSessionManager(sessionId);
-        return `${sessionId}:${manager?.getStore().getVersion() ?? 'missing'}`;
+        return manager
+          ? `${sessionId}:${manager.getStore().getVersion()}:${manager.getLoadState()}`
+          : `${sessionId}:missing`;
       })
       .join('|');
     const cache = cacheRef.current;
@@ -75,6 +78,7 @@ export function createSessionTagSnapshotsGetter(
       return [
         {
           cwd: store.getCwd(),
+          loadState: manager.getLoadState(),
           machineId: store.getMachineId(),
           sessionId,
           tags: [...tags],
@@ -84,7 +88,8 @@ export function createSessionTagSnapshotsGetter(
     });
 
     // Store versions advance with every streamed message, so keep the previous
-    // array while tags, titles, and paths hold still to spare subscribers.
+    // array while tags, titles, paths, and load states hold still to spare
+    // subscribers.
     const next =
       cache.ssm === ssm && equal(cache.snapshots, snapshots)
         ? cache.snapshots

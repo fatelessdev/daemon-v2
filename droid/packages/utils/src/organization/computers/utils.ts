@@ -1,26 +1,49 @@
+import dayjs from 'dayjs';
+import utc from 'dayjs/plugin/utc';
+
 import {
   AvailableComputerProvider,
   ComputerProviderType,
 } from '@factory/common/api/v0/computers';
 import {
   ExhaustiveSubscriptionStatus,
-  type FactoryTier,
+  FactoryTier,
+  type UsagePeriod,
+  WorkosMembershipRole,
 } from '@factory/common/organization';
-import { ManagedComputersDisabledReason } from '@factory/common/organization-computers';
+import {
+  COMPUTE_LOW_BALANCE_USED_RATIO,
+  MS_PER_HOUR,
+  ManagedComputersDisabledReason,
+} from '@factory/common/organization-computers';
 import { FactoryRegion } from '@factory/common/shared';
 
+import { hasAdequateRolePrivilege } from '../../auth';
 import { isOpenComputeProviderType } from '../../opencompute';
 import { isEmailInAllowlist } from '../../settings';
 import { isComplianceCapabilityBanned } from '../compliance/utils';
 import {
   getExhaustiveSubscriptionStatus,
   hasActiveOrbSubscription,
+  isActiveOrbSubscription,
+  isEnterpriseOrg,
   isEnterpriseTier,
   isOrgBlockedForOverdue,
+  isPaidPlanTier,
 } from '../subscription/utils';
 
-import type { Principal } from '@factory/common/api/service-accounts';
-import type { OrganizationForComputers } from '@factory/common/organization-computers';
+import type {
+  Principal,
+  PrincipalKind,
+} from '@factory/common/api/service-accounts';
+import type {
+  ComputeAllowanceBalance,
+  ComputeAllowancePart,
+  OrganizationForComputers,
+} from '@factory/common/organization-computers';
+import type { PaidPlanTier } from '@factory/common/organization-subscription';
+
+dayjs.extend(utc);
 
 const FACTORY_BILLED_COMPUTER_PROVIDER_TYPES: ReadonlySet<ComputerProviderType> =
   new Set([ComputerProviderType.E2B]);
@@ -108,6 +131,31 @@ export function getHumanComputerPolicyContext(
   };
 }
 
+/**
+ * The caller's email for computer policy: only a human caller has one.
+ * `readEmail` runs only for a human caller, so a service caller's email is
+ * never read.
+ */
+export function getPrincipalCallerHumanEmail<
+  Email extends string | null | undefined,
+>(principalKind: PrincipalKind, readEmail: () => Email): Email | undefined {
+  return principalKind === 'human' ? readEmail() : undefined;
+}
+
+/** Builds managed/BYOM policy context for an authenticated caller of either kind. */
+export function getPrincipalComputerPolicyContext(
+  principalKind: PrincipalKind,
+  user: { id: string; email?: string | null }
+) {
+  return {
+    callerPrincipal: { kind: principalKind, id: user.id },
+    callerHumanEmail: getPrincipalCallerHumanEmail(
+      principalKind,
+      () => user.email
+    ),
+  };
+}
+
 function isHumanCallerInAllowlist(
   allowlist: readonly string[] | undefined,
   computerPolicyContext: ComputerPolicyContext | undefined
@@ -126,6 +174,38 @@ export function isOwningServicePrincipal(
     computerPolicyContext.computerOwner?.kind === 'service' &&
     computerPolicyContext.callerPrincipal.id ===
       computerPolicyContext.computerOwner.id
+  );
+}
+
+/**
+ * Whether the caller is a human organization Owner. A service principal never
+ * is, whatever role it carries, and neither is a caller whose role is unknown.
+ */
+export function isHumanOrganizationOwner(
+  principalKind: PrincipalKind,
+  role: WorkosMembershipRole | undefined
+): boolean {
+  return (
+    principalKind === 'human' &&
+    role !== undefined &&
+    hasAdequateRolePrivilege(WorkosMembershipRole.Owner, role)
+  );
+}
+
+/**
+ * Whether the computer is the service-account computer running a resolved
+ * shared session. It reads `computer.core` when called, so callers call it
+ * only after the session resolves.
+ */
+export function runsSharedSessionComputer(
+  computer: { core: { owner: Principal; sourceId: string } },
+  session: { computerId: string; serviceAccountId: string }
+): boolean {
+  const { owner, sourceId } = computer.core;
+  return (
+    session.computerId === sourceId &&
+    owner.kind === 'service' &&
+    owner.id === session.serviceAccountId
   );
 }
 
@@ -172,14 +252,11 @@ function isOpenComputeAllowedForCaller({
   );
 }
 
-/** Region, organization opt-in, and caller policy shared by both OpenCompute providers. */
+/** Organization opt-in and caller policy shared by both OpenCompute providers. */
 export function getOpenComputeDisabledReason(
-  organization: Pick<OrganizationForComputers, 'region' | 'managedSettings'>,
+  organization: Pick<OrganizationForComputers, 'managedSettings'>,
   computerPolicyContext: ComputerPolicyContext | undefined
 ): ManagedComputersDisabledReason | null {
-  if (organization.region === FactoryRegion.Eu) {
-    return ManagedComputersDisabledReason.RegionUnsupported;
-  }
   return isOpenComputeEnabledForOrganization(organization) &&
     isOpenComputeAllowedForCaller({ organization, computerPolicyContext })
     ? null
@@ -240,6 +317,19 @@ function getSubscriptionDisabledReason(
 }
 
 /**
+ * Whether free compute is offered at all under `free_compute_policy`.
+ * `monthlyFreeHours: 0` turns it off at once, overriding month snapshots: no
+ * new grants or ledgers, existing balances unusable, free-only computers
+ * pause as under `pause_all`, and no `compute_upsell`. Paid plan compute is
+ * unaffected.
+ */
+export function isFreeComputeOffered(policy: {
+  monthlyFreeHours: number;
+}): boolean {
+  return policy.monthlyFreeHours > 0;
+}
+
+/**
  * Whether the org can only reach Factory-hosted compute through monthly free
  * hours: it lacks a paid plan (trial, ended, none, or no paid tier)
  * but is not blocked for billing reasons. Region and admin policy are checked
@@ -280,16 +370,54 @@ export function isOnFreeComputeAllowance({
 }
 
 /**
+ * Enforcement config for an org without a paid plan that runs on its
+ * members' monthly free hours, or undefined when the org is not on the free
+ * allowance (including while the rollout gate is off). The org has no plan
+ * hours of its own (`limitMs: 0`), so a launch or heartbeat is allowed only
+ * while the computer owner has free hours left (`freeRemainingMs` in
+ * `isComputeUsageAllowed`).
+ */
+export function getFreeComputeAllowanceEnforcementConfig({
+  org,
+  freeComputeAllowanceEnabled,
+}: {
+  org: OrganizationForComputers;
+  freeComputeAllowanceEnabled: boolean;
+}):
+  | {
+      limitMs: number;
+      overageAllowed: boolean;
+      usagePeriod: UsagePeriod;
+      isFreeAllowance: boolean;
+    }
+  | undefined {
+  if (
+    !isOnFreeComputeAllowance({
+      organization: org,
+      freeComputeAllowanceEnabled,
+    })
+  ) {
+    return undefined;
+  }
+  return {
+    limitMs: 0,
+    overageAllowed: false,
+    usagePeriod: { start: dayjs.utc().startOf('month'), end: null },
+    isFreeAllowance: true,
+  };
+}
+
+/**
  * Returns the specific reason why managed computers are disabled for the
  * organization, or `null` if they are enabled.
  *
- * OpenCompute computers run on customer infrastructure, so only the region,
- * the organization's managed-settings OpenCompute toggle, and the OpenCompute
+ * OpenCompute computers run on customer infrastructure, so only the
+ * organization's managed-settings OpenCompute toggle and the OpenCompute
  * member allowlist (`openComputeAllowedEmails`, applied while the toggle is
  * off) gate them.
- * The Managed Computers toggle, its allowlist, the managed-computers
- * compliance ban, and the subscription and plan checks apply only to
- * Factory-hosted providers.
+ * The EU region refusal, the Managed Computers toggle, its allowlist, the
+ * managed-computers compliance ban, and the subscription and plan checks
+ * apply only to Factory-hosted providers.
  *
  * For Factory-hosted providers, if the caller is human and their email is in
  * the per-user allowlist (`managedComputersAllowedEmails`), the admin-disabled
@@ -473,4 +601,139 @@ export function isComputerProviderEnabled({
     getManagedComputerProviderDisabledReason({ providerType, ...params }) ===
     null
   );
+}
+
+/**
+ * One balance over the parts of a compute allowance (plan hours, a person's
+ * monthly hours). Each part counts at most its own total, so overage on one
+ * never uses up hours another still has.
+ */
+export function getComputeAllowanceBalance(
+  parts: ReadonlyArray<ComputeAllowancePart | undefined>
+): ComputeAllowanceBalance {
+  return parts.reduce<ComputeAllowanceBalance>(
+    (balance, part) => {
+      if (!part) return balance;
+      const totalMs = Math.max(part.totalMs, 0);
+      const usedMs = Math.min(Math.max(part.usedMs, 0), totalMs);
+      return {
+        usedMs: balance.usedMs + usedMs,
+        totalMs: balance.totalMs + totalMs,
+        remainingMs: balance.remainingMs + totalMs - usedMs,
+      };
+    },
+    { usedMs: 0, totalMs: 0, remainingMs: 0 }
+  );
+}
+
+/** Whether hours are left but at least the low-balance share is used. */
+export function isComputeAllowanceLow(
+  balance: ComputeAllowanceBalance
+): boolean {
+  return (
+    balance.remainingMs > 0 &&
+    balance.usedMs >= balance.totalMs * COMPUTE_LOW_BALANCE_USED_RATIO
+  );
+}
+
+// Included monthly compute per self-serve tier. Compute usage is tracked at
+// the org level, so multi-seat tiers (Teams) share this pool across members.
+// Enterprise is unlimited by default; an explicit override via
+// `organization.computersConfig.monthlyComputeLimitMs` always wins for any tier.
+const MONTHLY_COMPUTE_LIMIT_HOURS_BY_TIER: Record<PaidPlanTier, number> = {
+  [FactoryTier.TEAM]: 20,
+  [FactoryTier.TEAM_ANNUAL]: 20,
+  [FactoryTier.PRO_PLUS]: 40,
+  [FactoryTier.MAX]: 80,
+  [FactoryTier.TEAMS]: 80,
+};
+
+// Non-enterprise orgs without a recognized paid tier are already rejected by
+// tier eligibility; this floor keeps the limit defined if one slips through.
+const FALLBACK_MONTHLY_COMPUTE_LIMIT_HOURS =
+  MONTHLY_COMPUTE_LIMIT_HOURS_BY_TIER[FactoryTier.TEAM];
+
+/** Cloud hours a self-serve tier includes each billing period. */
+export function getIncludedComputeHours(tier: PaidPlanTier): number {
+  return MONTHLY_COMPUTE_LIMIT_HOURS_BY_TIER[tier];
+}
+
+interface GetComputeLimitMsParams {
+  organization: OrganizationForComputers;
+}
+
+/**
+ * Gets the org-level monthly compute usage limit in milliseconds.
+ *
+ * Rules:
+ * - Explicit override via `computersConfig.monthlyComputeLimitMs` always wins.
+ * - Enterprise: unlimited (undefined) — all usage is billed, not capped.
+ * - Self-serve tiers: per-tier included hours from
+ *   `MONTHLY_COMPUTE_LIMIT_HOURS_BY_TIER`; overage is billed if allowed.
+ *
+ * Returns undefined when the limit is unlimited.
+ */
+export function getComputeLimitMs({
+  organization,
+}: GetComputeLimitMsParams): number | undefined {
+  const config = organization.computersConfig;
+  // Only treat a defined override as authoritative. An undefined value (e.g.
+  // the key exists because computersConfig carries other fields) falls
+  // through to the tier-based defaults — otherwise we'd accidentally make
+  // the org unlimited and the UI would render a 0h cap (the API coerces
+  // undefined → 0, which flips `orgUsageMs >= limitMs` to always true).
+  if (config?.monthlyComputeLimitMs !== undefined) {
+    return config.monthlyComputeLimitMs;
+  }
+
+  if (isEnterpriseOrg(organization)) {
+    return undefined;
+  }
+
+  const tier = organization.subscription.factoryTier;
+  const limitHours = isPaidPlanTier(tier)
+    ? MONTHLY_COMPUTE_LIMIT_HOURS_BY_TIER[tier]
+    : FALLBACK_MONTHLY_COMPUTE_LIMIT_HOURS;
+
+  return limitHours * MS_PER_HOUR;
+}
+
+/**
+ * Minimum Extra Usage balance (USD) required to allow compute overage.
+ * Roughly covers 10 minutes of compute at $0.50/hr.
+ */
+const MIN_EXTRA_USAGE_BALANCE_USD = 0.1;
+
+interface IsComputeOverageAllowedParams {
+  organization: OrganizationForComputers;
+  /** Current Extra Usage balance in USD. Only consulted for self-serve orgs. */
+  extraUsageBalanceUsd?: number;
+}
+
+/**
+ * Whether compute overage is allowed for this org.
+ *
+ * Rules:
+ * - Enterprise: true unless explicitly disabled via config
+ * - Self-service: true unless the org turned it off via config, and only
+ *   while it has enough Extra Usage credits to cover ~10 min of compute.
+ */
+export function isComputeOverageAllowed({
+  organization,
+  extraUsageBalanceUsd,
+}: IsComputeOverageAllowedParams): boolean {
+  if (organization.computersConfig?.overageAllowed === false) return false;
+
+  if (isEnterpriseOrg(organization)) return true;
+
+  if (!isActiveOrbSubscription(organization.subscription)) return false;
+
+  if (
+    extraUsageBalanceUsd !== undefined &&
+    extraUsageBalanceUsd < MIN_EXTRA_USAGE_BALANCE_USD
+  ) {
+    return false;
+  }
+
+  return true;
 }

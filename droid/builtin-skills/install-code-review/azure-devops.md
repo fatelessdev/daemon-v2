@@ -106,15 +106,7 @@ Only proceed when ALL pass.
 
 ## Step 3 (Azure DevOps): Determine Scope
 
-Use AskUser:
-
-```text
-1. [question] What scope do you want to set up Droid for?
-[topic] Scope
-[option] Single repository
-[option] Multiple repositories in one project
-[option] Multiple projects (organization-wide or collection-wide)
-```
+Use AskUser, header `Scope`: "What scope do you want to set up Droid for?" Context: the repository found in Step 0, or that there is none. Options: **Single repository**; **Multiple repositories in one project**; **Multiple projects (organization-wide or collection-wide)**.
 
 - If **Single repository**: from the repository located in Step 0, run `git remote get-url origin 2>/dev/null` and parse it:
   - `https://{org}@dev.azure.com/{org}/{project}/_git/{repo}` or `https://dev.azure.com/{org}/{project}/_git/{repo}`
@@ -141,36 +133,14 @@ List projects with the pager: `{list_url}` = `{collection}_apis/projects?api-ver
 For each project, list repositories (this list is not paged):
 `adocurl "{collection}{project}/_apis/git/repositories?api-version=6.0" | python3 -c "import sys,json; [print(r['name'], '|', r['id'], '|', r.get('defaultBranch'), '| disabled:', r.get('isDisabled', False), '| fork:', r.get('isFork', False)) for r in json.load(sys.stdin)['value']]"`
 
-Use AskUser:
+Use AskUser, header `Repos`: "Which repositories should Droid be enabled on?" Context: how many repositories the projects have. Options: **All repositories**; **Filter by pattern**; **Let me select manually**.
 
-```text
-1. [question] Which repositories should Droid be enabled on?
-[topic] Repo-selection
-[option] All repositories
-[option] Filter by pattern
-[option] Let me select manually
-```
-
-Do not ask about disabled repositories or empty ones (`defaultBranch` is `None`): they cannot take commits, so skip them and list them as skipped in the summary. If the selection includes forks, use AskUser:
-
-```text
-1. [question] Found Y forked repositories. Include them in Droid review?
-[topic] Forks
-[option] Yes, include forks
-[option] No, exclude forks
-```
+Do not ask about disabled repositories or empty ones (`defaultBranch` is `None`): they cannot take commits, so skip them and list them as skipped in the summary. If the selection includes forks, use AskUser, header `Forks`: "Include the Y forked repositories in Droid review?" Context: which repositories are forks. Options: **Yes, include forks**; **No, exclude forks**.
 
 Then check which repositories already have the review file:
 `adocurl -o /dev/null -w '%{http_code}\n' -G "{collection}{project}/_apis/git/repositories/{repo_id}/items" --data-urlencode 'path=/azure-pipelines/droid-review.yml' --data-urlencode 'versionDescriptor.version={default_branch_name}' --data-urlencode 'versionDescriptor.versionType=branch' --data-urlencode 'api-version=6.0'`
 
-`200` means it exists; `404` means it does not (curl also exits non-zero; read the status code). `{default_branch_name}` is `defaultBranch` without `refs/heads/`. Branch names can contain characters such as `#` or `&`, so pass them in query strings with `--data-urlencode`, as here; keep the raw ref in JSON bodies. If any exist, use AskUser:
-
-```text
-1. [question] X repositories already have azure-pipelines/droid-review.yml. What do you want to do?
-[topic] Existing-config
-[option] Skip repositories that already have it
-[option] Update the file, pipeline, and policy
-```
+`200` means it exists; `404` means it does not (curl also exits non-zero; read the status code). `{default_branch_name}` is `defaultBranch` without `refs/heads/`. Branch names can contain characters such as `#` or `&`, so pass them in query strings with `--data-urlencode`, as here; keep the raw ref in JSON bodies. If any exist, use AskUser, header `Existing`: "X repositories already have azure-pipelines/droid-review.yml. What do you want to do?" Context: which repositories. Options: **Skip repositories that already have it**; **Update the file, pipeline, and policy**.
 
 ## Step 5 (Azure DevOps): Check Permissions
 
@@ -188,53 +158,21 @@ Run these in parallel. Each prints `True` or `False`:
 
 Also check that the user can create pipelines: `adocurl "{collection}_apis/permissions/33344d9c-fc72-4d6f-aba5-fa317101a7e9/{build_bit}?tokens={project_id}&api-version=6.0" | python3 -c "import sys,json; print(json.load(sys.stdin)['value'][0])"`. On Services, `{build_bit}` is `32768` (Create build pipeline). Azure DevOps Server versions without that permission use `2048` (Edit build pipeline) for creating pipelines too; if `32768` returns `400` on Server, check `2048` instead.
 
-If any print `False`, tell the user which ones are missing, and where:
-
-> "You are missing {permissions} in {project} ({repositories}). You can still proceed, but a Project Administrator will need to finish the steps that fail (they are listed in the summary)."
-
-Use AskUser:
-
-```text
-1. [question] Continue without these permissions?
-[topic] Permissions
-[option] Yes, continue anyway
-[option] No, cancel
-```
+If any print `False`, use AskUser, header `Permissions`: "Continue without these permissions?" Context: which ones are missing, and where: "You are missing {permissions} in {project} ({repositories}). You can still proceed, but a Project Administrator will need to finish the steps that fail (they are listed in the summary)." Options: **Yes, continue anyway**; **No, cancel**.
 
 ## Step 6 (Azure DevOps): Review Options
 
-Use AskUser:
+Use AskUser with these questions, in one call. Each context says what the setting does:
 
-```text
-1. [question] Enable automatic code review on pull requests?
-[topic] Auto-review
-[option] Yes
-[option] No
-
-2. [question] Enable automatic security review on pull requests?
-[topic] Security-review
-[option] Yes
-[option] No
-
-3. [question] Review depth for automatic reviews?
-[topic] Review-depth
-[option] deep (thorough)
-[option] shallow (fast, cost-effective)
-
-```
+1. Header `Auto-review`: "Enable automatic code review on pull requests?" Options: **Yes**; **No**.
+2. Header `Security`: "Enable automatic security review on pull requests?" Options: **Yes**; **No**.
+3. Header `Review-depth`: "Review depth for automatic reviews?" Options: **deep** (thorough); **shallow** (fast, cost-effective).
 
 Automatic code review must be enabled, because it is what this setup installs. If the user answers No, tell them: "Automatic code review is what this setup installs on Azure DevOps. Choose Yes to continue, or cancel."
 
 ### 6a. Agent pool
 
-On **Azure DevOps Server**, Microsoft-hosted agents do not exist, so always use a self-hosted pool: skip the question below and ask for the pool name. On **Azure DevOps Services**, use AskUser:
-
-```text
-1. [question] Which agents should run the review? Microsoft-hosted agents need hosted parallel jobs in your organization.
-[topic] Agent-pool
-[option] Microsoft-hosted (ubuntu-latest)
-[option] A self-hosted agent pool
-```
+On **Azure DevOps Server**, Microsoft-hosted agents do not exist, so always use a self-hosted pool: skip the question below and ask for the pool name. On **Azure DevOps Services**, use AskUser, header `Agent-pool`: "Which agents should run the review?" Context: Microsoft-hosted agents need hosted parallel jobs in the organization. Options: **Microsoft-hosted** (ubuntu-latest); **A self-hosted agent pool**.
 
 For a self-hosted pool, ask for its name (`{agent_pool}`), then check it. Run these in parallel:
 
@@ -251,14 +189,7 @@ Then tell the user what the self-hosted agents need. This setup cannot check it 
 
 ### 6b. Where to clone droid-action from
 
-On Azure DevOps Server, and on self-hosted agents that cannot reach `github.com`, use AskUser:
-
-```text
-1. [question] Can the agents clone https://github.com/Factory-AI/droid-action.git?
-[topic] Droid-action-source
-[option] Yes, use GitHub
-[option] No, use an internal mirror
-```
+On Azure DevOps Server, and on self-hosted agents that cannot reach `github.com`, use AskUser, header `Action repo`: "Can the agents clone https://github.com/Factory-AI/droid-action.git?" Context: the job clones droid-action on every run. Options: **Yes, use GitHub**; **No, use an internal mirror**.
 
 For a mirror, ask for its clone URL (`{droid_action_repo}`). The mirror must keep droid-action's branches and tags, because the job clones `DROID_ACTION_REF` by name, and the agents must be able to clone it without credentials or with credentials already configured on the agent. Tell the user that `registry.npmjs.org`, `app.factory.ai`, `downloads.factory.ai`, and `api.factory.ai` are still needed; a fully air-gapped agent also needs `bun` and `droid` preinstalled and an npm registry mirror configured for `bun install`.
 
@@ -330,26 +261,14 @@ It prints one status per project; `200` means that project's group was created. 
 
 ## Step 8 (Azure DevOps): Choose Distribution Strategy and Policy
 
-For multiple repositories, explain the options in one short message, then use AskUser. For a single repository, skip this question and use Open PRs.
+For multiple repositories, use AskUser, header `Strategy`: "How should the pipeline file be added to these repositories?" Context: what each option does. Options: **Open PRs** (opens a pull request in each repository); **Direct commit** (commits to each repository's default branch). For a single repository, skip this question and use Open PRs.
 
-```text
-1. [question] How should the pipeline file be added to these repositories?
-[topic] Strategy
-[option] Open PRs (opens a pull request in each repository)
-[option] Direct commit (commits to each repository's default branch)
-```
-
-Then, for every scope, explain the policy choice and use AskUser:
+Then, for every scope, use AskUser, header `Policy`: "Should the Droid review policy be required for merging?" The context explains the choice:
 
 - **Optional (recommended):** the review runs on every pull request and posts its comments, but a failed run never blocks a merge, so a Factory outage or a missing key never stops work.
 - **Required:** a pull request cannot merge until the review run succeeds. It proves the review ran; it does not block on the review's findings. Pull requests from forks are never reviewed, because Azure Pipelines withholds secrets from fork builds, so with Required the run fails on them (`FORK_PULL_REQUESTS: fail`) and they cannot be completed while the policy is Required. Tell the user, so they can decide how fork pull requests get merged (for example, by an administrator bypassing the policy). This is the closest Azure DevOps equivalent to a required workflow. To stop repository contributors from removing it, keep "Edit policies" limited to administrators.
 
-```text
-1. [question] Should the Droid review policy be required for merging?
-[topic] Policy
-[option] Optional (recommended: reviews never block merges)
-[option] Required (pull requests need a successful review run to merge)
-```
+Options: **Optional (recommended)** (reviews never block merges); **Required** (pull requests need a successful review run to merge).
 
 ## Step 9 (Azure DevOps): Execute
 
@@ -379,14 +298,7 @@ Fix the plan until it prints `ok`, and describe it in the confirmation. While ex
 
 ### Confirm
 
-Before executing, use AskUser to confirm. Describe exactly what will be created or modified, in how many projects and repositories, the strategy, the agent pool, and whether the policy is optional or required:
-
-```text
-1. [question] Ready to proceed? Here is what will happen: [description]
-[topic] Confirm
-[option] Yes, go ahead
-[option] No, cancel
-```
+Before executing, tell the user exactly what will be created or modified, in how many projects and repositories, the strategy, the agent pool, and whether the policy is optional or required. Then use AskUser, header `Confirm`: "Ready to proceed with these changes?" Options: **Yes, go ahead**; **No, cancel**.
 
 Then:
 
@@ -554,15 +466,7 @@ Display a results table:
 | Skipped    | Z     | already configured (user chose to skip), disabled, or empty          |
 | Failed     | W     | repository names, the step that failed (9c to 9f), and error reasons |
 
-If any repositories failed, use AskUser:
-
-```text
-1. [question] {W} repositories failed. Retry with a different strategy?
-[topic] Retry
-[option] Retry failed repositories with direct commit
-[option] Retry failed repositories with PRs
-[option] Skip, I'll handle them manually
-```
+If any repositories failed, use AskUser, header `Retry`: "{W} repositories failed. Retry with a different strategy?" Context: which repositories failed, at which step, and why. Options: **Retry failed repositories with direct commit**; **Retry failed repositories with PRs**; **Skip, I'll handle them manually**.
 
 Remind the user of anything still missing: the `droid-review` variable group or its `FACTORY_API_KEY` secret, the **Contribute to pull requests** grant, policies to switch to Required after their pull requests merge, and agent pool setup. Without the key the job fails with `FACTORY_API_KEY is not set`; without the grant it fails with `TF401027`.
 

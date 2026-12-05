@@ -14,16 +14,16 @@ import {
 } from '@factory/utils/session-search';
 
 import {
+  readFirstJsonlLine,
+  SessionPathReadError,
+  sessionProjectKey,
+} from '../../session-paths/src';
+import {
   BTW_SESSION_PROJECT_KEY,
   DISCOVERY_CONCURRENCY,
   SESSION_TRANSCRIPT_MAX_LINE_BYTES,
 } from './constants';
 import { databaseFailureMetadata, loggableSessionId } from './driver';
-import {
-  readFirstJsonlLine,
-  SessionPathReadError,
-  sessionProjectKey,
-} from '../../session-paths/src';
 
 import type {
   DiscoveredSessionFile,

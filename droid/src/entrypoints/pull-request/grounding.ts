@@ -1,4 +1,5 @@
 import {
+  PULL_REQUEST_WALKTHROUGH_LIMITS,
   PullRequestArchitectureNodeChange,
   PullRequestArchitectureNodeKind,
   PullRequestDiffSide,
@@ -9,8 +10,10 @@ import {
 } from '@factory/utils/pull-requests';
 
 import { escapeRegex } from '@/commands/contextUtils';
+import type { PullRequestWalkthroughInsightIssue } from '@/entrypoints/pull-request/types';
 
 import type {
+  PullRequestArchitectureNode,
   PullRequestCodeRef,
   PullRequestDiffCoverage,
   PullRequestDiffCoverageFile,
@@ -28,14 +31,12 @@ import type {
 interface PullRequestCodeRefFile {
   path: string;
   side: PullRequestDiffSide;
-  /** Whether a ref cites lines or a symbol in it, so checking it reads it. */
-  citesLines: boolean;
-}
-
-/** An insight problem the agent can repair, addressed by its JSON field path. */
-interface PullRequestWalkthroughInsightIssue {
-  field: string;
-  message: string;
+  /**
+   * Whether checking the insights reads it: a ref cites lines or a symbol
+   * in it, or a node that lists members cites it, so their definitions can
+   * be found there.
+   */
+  read: boolean;
 }
 
 // ── Walkthrough insights ─────────────────────────────────────────────────────
@@ -103,23 +104,27 @@ function walkthroughRefs(
 
 /**
  * Unique files the insights cite, so callers can check that each exists and
- * read only those cited by line or symbol.
+ * read only those whose lines matter.
  */
 export function collectPullRequestCodeRefFiles(
   manifest: PullRequestWalkthroughInsights
 ): PullRequestCodeRefFile[] {
   const files = new Map<string, PullRequestCodeRefFile>();
-  for (const { ref } of walkthroughRefs(manifest)) {
+  const add = (ref: PullRequestCodeRef, read: boolean) => {
     const side = getPullRequestCodeRefSide(ref);
     const key = `${side}:${ref.path}`;
     files.set(key, {
       path: ref.path,
       side,
-      citesLines:
-        (files.get(key)?.citesLines ?? false) ||
-        ref.line !== undefined ||
-        ref.symbol !== undefined,
+      read: (files.get(key)?.read ?? false) || read,
     });
+  };
+  for (const { ref } of walkthroughRefs(manifest)) {
+    add(ref, ref.line !== undefined || ref.symbol !== undefined);
+  }
+  for (const node of manifest.architecture?.nodes ?? []) {
+    if (!node.members?.length) continue;
+    for (const ref of node.refs ?? []) add(ref, true);
   }
   return [...files.values()];
 }
@@ -155,24 +160,35 @@ const IDENTIFIER_PATTERN = /^[A-Za-z_$][\w$]*$/;
 const MAX_LISTED_SYMBOL_LINES = 8;
 
 /**
- * Whether a line names `symbol`. An identifier, the last part of a qualified
- * name such as `Store.restore`, a call such as `restore()`, or a JSX tag such
- * as `<Restore />` counts as a whole word; other text, such as a CLI flag,
- * counts as written.
+ * The name `symbol` gives: an identifier, the last part of a qualified name
+ * such as `Store.restore`, a call such as `restore()`, or a JSX tag such as
+ * `<Restore />`. Undefined for other text, such as a CLI flag.
  */
-function symbolMatcher(symbol: string): (line: string) => boolean {
-  const trimmed = symbol.trim();
-  const names = trimmed
+function symbolName(symbol: string): string | undefined {
+  const names = symbol
+    .trim()
     .replace(/^<|\/?>$/g, '')
     .trim()
     .replace(/\(\)$/, '')
     .split(/\.|::|#/)
     .filter((part) => part !== '');
   const name = names.at(-1);
-  if (name && names.every((part) => IDENTIFIER_PATTERN.test(part))) {
+  return name && names.every((part) => IDENTIFIER_PATTERN.test(part))
+    ? name
+    : undefined;
+}
+
+/**
+ * Whether a line names `symbol`: its name as a whole word, or other text,
+ * such as a CLI flag, as written.
+ */
+export function symbolMatcher(symbol: string): (line: string) => boolean {
+  const name = symbolName(symbol);
+  if (name !== undefined) {
     const word = new RegExp(`(?<![\\w$])${escapeRegex(name)}(?![\\w$])`);
     return (line) => word.test(line);
   }
+  const trimmed = symbol.trim();
   return (line) => line.includes(trimmed);
 }
 
@@ -366,6 +382,242 @@ export function validatePullRequestWalkthroughInsights({
         field: `architecture.nodes[${index}].refs`,
         message: `${node.change} node ${node.id} cites no file changed by this pull request; cite its changed file or mark it "context"`,
       });
+    }
+  }
+  return issues;
+}
+
+/** A file an architecture node cites, its lines, and the ranges it cites. */
+interface NodeCitedFile {
+  path: string;
+  side: PullRequestDiffSide;
+  lines: readonly string[];
+  ranges: Array<[number, number]>;
+}
+
+/** Modifiers that may come before a declared member's name. */
+const MEMBER_MODIFIERS =
+  '(?:(?:export|public|private|protected|static|readonly|override|abstract|declare|async|get|set)\\s+)*';
+
+/**
+ * Patterns for a line that declares `name`, most certain first: a keyword
+ * declaration, such as `export function retrySync(` or `class SyncClient`;
+ * a function-valued field or property, such as `retryLater = async (`; then
+ * a method, such as `async cancel(id) {`. A line ending in `;` is a call or
+ * a signature, not a method.
+ */
+function declarationPatterns(name: string): RegExp[] {
+  const escaped = escapeRegex(name);
+  return [
+    new RegExp(
+      `(?<![\\w$])(?:function\\*?|class|interface|type|enum|namespace|const|let|var|def|func|fn|struct|trait)\\s+(?:\\([^)]*\\)\\s*)?${escaped}(?![\\w$])`
+    ),
+    new RegExp(
+      `^\\s*${MEMBER_MODIFIERS}#?${escaped}\\s*\\??\\s*[:=]\\s*(?:async\\s*)?(?:\\(|function\\b)`
+    ),
+    new RegExp(
+      `^\\s*${MEMBER_MODIFIERS}\\*?#?${escaped}\\s*(?:<[^>]*>)?\\s*\\((?!.*;\\s*$)`
+    ),
+  ];
+}
+
+/**
+ * Where `member` is declared in `files`: within a cited range when a line
+ * there declares it, else the first line that does, trying each pattern of
+ * `declarationPatterns` in turn.
+ */
+function findMemberDeclaration(
+  member: string,
+  files: readonly NodeCitedFile[]
+): { path: string; side: PullRequestDiffSide; line: number } | undefined {
+  const name = symbolName(member);
+  if (name === undefined) return undefined;
+  for (const pattern of declarationPatterns(name)) {
+    let first:
+      | { path: string; side: PullRequestDiffSide; line: number }
+      | undefined;
+    for (const { path, side, lines, ranges } of files) {
+      for (const [index, text] of lines.entries()) {
+        if (!text.includes(name) || !pattern.test(text)) continue;
+        const found = { path, side, line: index + 1 };
+        if (
+          ranges.some(
+            ([start, end]) => start <= found.line && found.line <= end
+          )
+        ) {
+          return found;
+        }
+        first ??= found;
+      }
+    }
+    if (first) return first;
+  }
+  return undefined;
+}
+
+function citeNodeMembers(
+  node: PullRequestArchitectureNode,
+  fileLines: Record<
+    PullRequestDiffSide,
+    ReadonlyMap<string, readonly string[] | undefined>
+  >
+): PullRequestArchitectureNode {
+  if (!node.members?.length) return node;
+  const files = new Map<string, NodeCitedFile>();
+  for (const ref of node.refs ?? []) {
+    const side = getPullRequestCodeRefSide(ref);
+    const lines = fileLines[side].get(ref.path);
+    if (lines === undefined) continue;
+    const key = `${side}:${ref.path}`;
+    const file = files.get(key) ?? { path: ref.path, side, lines, ranges: [] };
+    if (ref.line !== undefined) {
+      file.ranges.push([ref.line, ref.endLine ?? ref.line]);
+    }
+    files.set(key, file);
+  }
+  const refs = [...(node.refs ?? [])];
+  for (const member of new Set(node.members)) {
+    if (refs.length >= PULL_REQUEST_WALKTHROUGH_LIMITS.refsPerItem) break;
+    if (refs.some((ref) => ref.symbol === member)) continue;
+    const found = findMemberDeclaration(member, [...files.values()]);
+    if (found === undefined) continue;
+    refs.push({
+      path: found.path,
+      ...(found.side === PullRequestDiffSide.Old ? { side: found.side } : {}),
+      line: found.line,
+      symbol: member,
+    });
+  }
+  return refs.length === (node.refs?.length ?? 0) ? node : { ...node, refs };
+}
+
+/**
+ * The insights with a ref added for each architecture member that no ref of
+ * its node names as `symbol`, at the line that declares the member in a file
+ * the node cites. The review page links a member only to the sections of
+ * refs that name it, and models often cite a member's file without naming
+ * it. A member that no cited file declares, one that is not a name, such as
+ * a route family's operation, and a node at its ref limit stay as they are.
+ */
+export function citeArchitectureMembers<
+  T extends PullRequestWalkthroughInsights,
+>({
+  manifest,
+  fileLines,
+}: {
+  manifest: T;
+  /** Cited files' lines per side, as `validatePullRequestWalkthroughInsights` takes them. */
+  fileLines: Record<
+    PullRequestDiffSide,
+    ReadonlyMap<string, readonly string[] | undefined>
+  >;
+}): T {
+  const { architecture } = manifest;
+  if (!architecture?.nodes.some((node) => node.members?.length)) {
+    return manifest;
+  }
+  return {
+    ...manifest,
+    architecture: {
+      ...architecture,
+      nodes: architecture.nodes.map((node) => citeNodeMembers(node, fileLines)),
+    },
+  };
+}
+
+const HTTP_METHOD = '(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|TRACE|CONNECT)';
+/** `METHOD /path`, several methods on one path, or a route family's bare path. */
+const HTTP_ROUTE_LABEL = new RegExp(
+  `^(?:${HTTP_METHOD}(?:\\s*[,/|]\\s*${HTTP_METHOD})*\\s+)?/\\S*$`
+);
+/**
+ * Methods joined to their path without a space, such as `POST/api/sessions`
+ * or `POST:/api/sessions`. Only an uppercase method before the slash marks
+ * one, so an RPC name with a slash, such as `tools/call`, still passes.
+ */
+const JOINED_ROUTE_LABEL = new RegExp(`^(?:${HTTP_METHOD}[^\\s\\w]*)+/`);
+/**
+ * A family node's label: its members' shared name, then two or more
+ * members in parentheses, such as "Session hooks (useSession, useSessions)".
+ */
+const FAMILY_LABEL =
+  /^[^()]*[^\s()]\s+\(\s*[^\s(),][^(),]*(?:,\s*[^\s(),][^(),]*)+\)$/;
+/** A label cut short at its length limit. */
+const CUT_LABEL = /(?:…|\.\.\.)$/;
+const PROMPT_LABEL =
+  /^(?:System prompt|System reminder|Tool description|Skill):\s*\S/;
+/**
+ * Kinds whose label is an exact name, so the kind as a word of its own in
+ * it describes the block, and the review page already shows the kind. A
+ * code block, such as a component or service, takes a teammate's name for
+ * it instead, which may name the kind.
+ */
+const EXACT_NAME_KINDS: ReadonlySet<PullRequestArchitectureNodeKind> = new Set([
+  PullRequestArchitectureNodeKind.Tool,
+  PullRequestArchitectureNodeKind.Migration,
+  PullRequestArchitectureNodeKind.Job,
+  PullRequestArchitectureNodeKind.Workflow,
+  PullRequestArchitectureNodeKind.Package,
+]);
+
+function describeLabelProblem({
+  id,
+  kind,
+  label,
+}: PullRequestArchitectureNode): string | undefined {
+  if (CUT_LABEL.test(label.trim())) {
+    return `${kind} node ${id}: the label is cut short. Use a whole name of at most ${PULL_REQUEST_WALKTHROUGH_LIMITS.architectureNodeLabel} characters, such as a code block's short name, with its declarations in \`members\``;
+  }
+  if (kind === PullRequestArchitectureNodeKind.Prompt) {
+    return PROMPT_LABEL.test(label)
+      ? undefined
+      : `prompt node ${id}: start the label with "System prompt:", "System reminder:", "Tool description:", or "Skill:", then the name the code gives it`;
+  }
+  const words = label
+    .toLowerCase()
+    .split(/\s+/)
+    .map((word) => word.replace(/[^a-z]/g, ''));
+  // A family node may describe its members: it names them in parentheses,
+  // or ends its shared name with their plural kind, such as "Deploy workflows".
+  if (
+    FAMILY_LABEL.test(label) ||
+    (words.length > 1 && words.at(-1) === `${kind}s`)
+  ) {
+    return undefined;
+  }
+  if (
+    kind === PullRequestArchitectureNodeKind.Route &&
+    (/\s/.test(label) || JOINED_ROUTE_LABEL.test(label)) &&
+    !HTTP_ROUTE_LABEL.test(label)
+  ) {
+    return `route node ${id}: use the method and path, such as "POST /api/sessions", a route family's path, such as "/api/sessions/*", or an RPC method's name as callers send it`;
+  }
+  if (
+    EXACT_NAME_KINDS.has(kind) &&
+    words.length > 1 &&
+    words.some((word) => word === kind || word === `${kind}s`)
+  ) {
+    return `${kind} node ${id}: the review page shows the kind beside the label, so use the exact name without "${kind}"`;
+  }
+  return undefined;
+}
+
+/**
+ * Architecture labels that break their kind's format in the skill manual,
+ * where code can tell: a prompt without its prefix, a route that is
+ * neither a method and path nor one RPC name, an exact name that repeats
+ * its kind, and a label cut short. A label is the model's wording with no
+ * deterministic repair, so these only warn and never make a manifest
+ * invalid.
+ */
+export function describeArchitectureLabelProblems(
+  architecture: PullRequestWalkthroughInsights['architecture']
+): PullRequestWalkthroughInsightIssue[] {
+  const issues: PullRequestWalkthroughInsightIssue[] = [];
+  for (const [index, node] of (architecture?.nodes ?? []).entries()) {
+    const message = describeLabelProblem(node);
+    if (message !== undefined) {
+      issues.push({ field: `architecture.nodes[${index}].label`, message });
     }
   }
   return issues;

@@ -1,6 +1,8 @@
 import { Box } from 'ink';
 
+import { CONTEXT_MAP_PANE_MAX_ROWS } from '@/components/context-map/constants';
 import { CustomModelsPane } from '@/components/custom-models/CustomModelsPane';
+import { getHelpPopupWidth } from '@/components/HelpPopup';
 import { MISSION_ROSTER_PANE_MAX_SHARE } from '@/components/mission-roster/constants';
 import { ArchiveConfirmPane } from '@/components/panes/ArchiveConfirmPane';
 import { AutomationsPane } from '@/components/panes/AutomationsPane';
@@ -14,7 +16,7 @@ import { CreateSkillPane } from '@/components/panes/CreateSkillPane';
 import { DiagnosticsPane } from '@/components/panes/DiagnosticsPane';
 import { DroidsPane } from '@/components/panes/DroidsPane';
 import { ExitConfirmPane } from '@/components/panes/ExitConfirmPane';
-import { ExperimentsPane } from '@/components/panes/ExperimentsPane';
+import { FolderTrustPane } from '@/components/panes/FolderTrustPane';
 import { HooksPane } from '@/components/panes/HooksPane';
 import { IdePane } from '@/components/panes/IdePane';
 import { INFO_PANES } from '@/components/panes/infoPanes';
@@ -36,8 +38,13 @@ import { ShortcutsPane } from '@/components/panes/ShortcutsPane';
 import { SkillsPane } from '@/components/panes/SkillsPane';
 import { StatsPane } from '@/components/panes/StatsPane';
 import { ThemeSelectorPane } from '@/components/panes/ThemeSelectorPane';
+import { TuiDisplayPane } from '@/components/panes/TuiDisplayPane';
+import { getI18n } from '@/i18n';
 import type { KeyboardMatchableChordId } from '@/keyboard/types';
-import { MANAGER_PANE_MAX_ROWS } from '@/panes/constants';
+import {
+  MANAGER_PANE_MAX_ROWS,
+  SHORTCUTS_MODAL_MAX_WIDTH,
+} from '@/panes/constants';
 import { PaneKind, PanePriority } from '@/panes/enums';
 import type { PaneRegistryEntry } from '@/panes/types';
 
@@ -90,9 +97,11 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
       ownsInput: true,
     },
     [PaneKind.FolderTrust]: {
-      Component: SkeletonPane,
-      sizing: { kind: 'fixed', rows: 8 },
+      Component: FolderTrustPane,
+      sizing: { kind: 'content', maxRows: MANAGER_PANE_MAX_ROWS },
       priority: PanePriority.Reserved,
+      ownsInput: true,
+      stateOutlivesPane: true,
     },
     [PaneKind.IdePrompt]: {
       Component: IdePane,
@@ -136,14 +145,11 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
     },
     [PaneKind.Context]: {
       Component: ContextPane,
-      // /context loads its body async (payload carries only a sessionId, never
-      // `lines`), so this fixed height is the loading/fallback height shown until
-      // the body lands. Once useAsyncPaneLines reports its settled line count via
-      // PaneContentReportContext, the content path takes over and the pane
-      // content-sizes (grows to fit its body up to the centralized ceiling) like
-      // /help — a one-time expand when the async body lands, not a fixed pane.
-      sizing: { kind: 'fixed', rows: 20 },
+      // The map lays itself out in whatever height it gets and refreshes live,
+      // so it takes the budget up to a cap rather than sizing to content.
+      sizing: { kind: 'flex', maxRows: CONTEXT_MAP_PANE_MAX_ROWS },
       priority: PanePriority.Command,
+      ownsInput: true,
     },
     [PaneKind.Stats]: {
       Component: StatsPane,
@@ -154,12 +160,6 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
       // PaneContentReportContext, the pane content-sizes (grows to fit its body
       // up to the centralized ceiling) — a one-time expand when the body lands.
       sizing: { kind: 'fixed', rows: 22 },
-      priority: PanePriority.Command,
-    },
-    [PaneKind.Experiments]: {
-      Component: ExperimentsPane,
-      // Loading/fallback height until useAsyncPaneLines reports the body size.
-      sizing: { kind: 'fixed', rows: 16 },
       priority: PanePriority.Command,
     },
     [PaneKind.SettingsDebug]: {
@@ -188,6 +188,11 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
       // fixed box that would clip most of the content.
       sizing: { kind: 'flex', maxRows: MANAGER_PANE_MAX_ROWS },
       priority: PanePriority.Command,
+      modal: {
+        maxWidth: SHORTCUTS_MODAL_MAX_WIDTH,
+        title: () => getI18n().t('common:helpPopup.title'),
+        fitWidth: getHelpPopupWidth,
+      },
     },
     [PaneKind.Model]: {
       Component: ModelSelectorPane,
@@ -222,6 +227,14 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
       // Content path governs (sized from the static SUPPORTED_LOCALES count);
       // fallback only.
       sizing: { kind: 'flex' },
+      priority: PanePriority.Command,
+      ownsInput: true,
+    },
+    [PaneKind.TuiDisplay]: {
+      Component: TuiDisplayPane,
+      // The menu frame (6 rows) around two options of a label and a
+      // one-line description each.
+      sizing: { kind: 'fixed', rows: 10 },
       priority: PanePriority.Command,
       ownsInput: true,
     },
@@ -267,9 +280,15 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
     },
     [PaneKind.Btw]: {
       Component: BtwPane,
-      sizing: { kind: 'flex', maxRows: MANAGER_PANE_MAX_ROWS },
+      sizing: {
+        kind: 'content',
+        maxRows: MANAGER_PANE_MAX_ROWS,
+        maxShare: { idle: 0.5, running: 0.5, minRows: 5 },
+      },
       priority: PanePriority.Command,
       ownsInput: true,
+      takesWheel: true,
+      stateOutlivesPane: true,
     },
     [PaneKind.Compress]: {
       Component: CompressPane,
@@ -303,8 +322,8 @@ export const PANE_REGISTRY: { readonly [K in PaneKind]: PaneRegistryEntry<K> } =
     },
     [PaneKind.Sessions]: {
       Component: SessionsPane,
-      // Sized by the content path (resolvePaneContentRows → the CURRENT-TAB,
-      // search-independent session count + SESSIONS_LIST_CHROME_ROWS) once the
+      // Sized by the content path (resolvePaneContentRows → the CURRENT-TAB
+      // row count + SESSIONS_LIST_CHROME_ROWS) once the
       // pane reports it. SessionList opens on "Current Folder", which filters the
       // raw sessions array; content-sizing to the raw count ballooned the pane
       // with blank filler on tall terminals, so SessionList lifts the tab-

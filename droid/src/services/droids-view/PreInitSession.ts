@@ -1,5 +1,4 @@
-import { JsonRpcRequestError } from '@factory/daemon-sdk';
-import { JsonRpcErrorCode } from '@factory/droid-sdk-core/protocol/shared';
+import { DaemonClient } from '@factory/daemon-sdk';
 import { logWarn } from '@factory/logging';
 
 import { DROIDS_VIEW_PRE_INIT_TTL_MS } from '@/services/droids-view/constants';
@@ -205,10 +204,7 @@ export class PreInitSession {
     try {
       return await this.deps.listCommands(sessionId);
     } catch (error) {
-      if (
-        !(error instanceof JsonRpcRequestError) ||
-        error.error.code !== JsonRpcErrorCode.METHOD_NOT_FOUND
-      ) {
+      if (!DaemonClient.isUnsupportedMethodFailure(error)) {
         throw error;
       }
       logWarn('[DroidsView] A machine cannot list its commands', {

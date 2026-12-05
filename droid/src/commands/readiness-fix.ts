@@ -1,20 +1,23 @@
-import {
-  fetchPreviousReadinessReport,
-  getLocalReadinessReportPath,
-} from '@factory/droid-core/api/readiness';
+import { getLocalReadinessReportPath } from '@factory/droid-core/api/readiness';
 import { buildReadinessFixPrompt } from '@factory/droid-core/prompts';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { raceWithAbort } from '@factory/utils/function';
 
+import {
+  fetchCustomReadinessCriteria,
+  fetchPreviousReadinessReportResult,
+  getReadinessAppBaseUrl,
+} from '@/api/readiness';
 import { resolveGitRepoUrlOrNotify } from '@/commands/_helpers/resolveGitRepoUrl';
 import { READINESS_FIX_COMMAND_NAME } from '@/commands/constants';
 import { getReadinessReportUploadNotice } from '@/commands/readiness-report';
-import { enableAndLoadReadinessToolsForCurrentSession } from '@/commands/readinessTools';
+import { loadReadinessToolsForCurrentSession } from '@/commands/readinessTools';
 import {
   SlashCommand,
   CommandResult,
   DeferredPromptResolveContext,
 } from '@/commands/types';
-import { getEnv, isAirgapEnabled } from '@/environment';
+import { isAirgapEnabled } from '@/environment';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
@@ -24,13 +27,15 @@ const resolveReadinessFixPrompt = async (
   context: DeferredPromptResolveContext,
   rawArgs?: string
 ): Promise<CommandResult> => {
-  const { addEphemeralSystemMessage } = context;
+  const { addEphemeralSystemMessage, signal } = context;
+  signal?.throwIfAborted();
 
   const repo = await resolveGitRepoUrlOrNotify(addEphemeralSystemMessage);
   if (!repo) {
     return { handled: true };
   }
   const { repoUrl, repoRoot } = repo;
+  signal?.throwIfAborted();
 
   const t = getI18n().t;
 
@@ -44,10 +49,15 @@ const resolveReadinessFixPrompt = async (
 
   const localReportPath = getLocalReadinessReportPath(repoRoot);
   const airgapEnabled = isAirgapEnabled();
-  const report = await fetchPreviousReadinessReport(repoUrl, {
-    localReportPath,
-    skipRemote: airgapEnabled,
-  });
+  const previous = await raceWithAbort(
+    fetchPreviousReadinessReportResult(repoUrl, { localReportPath, signal }),
+    signal
+  );
+  const report = previous.ok ? previous.report : null;
+  const customCriteria = report
+    ? []
+    : await raceWithAbort(fetchCustomReadinessCriteria(signal), signal);
+  signal?.throwIfAborted();
 
   if (report) {
     addEphemeralSystemMessage(
@@ -70,7 +80,7 @@ const resolveReadinessFixPrompt = async (
       visibility: MessageVisibility.UserOnly,
     });
     // The no-report branch embeds the full report-generation prompt, which
-    // ends in the same store_agent_readiness_report upload decision, so the
+    // ends in the same analytics readiness store upload decision, so the
     // user gets the same upfront upload notice as /readiness-report.
     addEphemeralSystemMessage(getReadinessReportUploadNotice(), {
       messageType: MessageType.SystemNotification,
@@ -78,18 +88,18 @@ const resolveReadinessFixPrompt = async (
     });
   }
 
-  enableAndLoadReadinessToolsForCurrentSession();
-
   const prompt = await buildReadinessFixPrompt({
     repoUrl,
-    appBaseUrl: getEnv().appBaseUrl,
+    appBaseUrl: airgapEnabled ? undefined : getReadinessAppBaseUrl(),
     report,
     userArgs: escapeUserMessageSystemTags(rawArgs ?? args.join(' ')),
     airgapEnabled,
     localReportPath,
+    customCriteria,
     ...(repo.isBelowWorkingDirectory ? { repoPath: repoRoot } : {}),
   });
 
+  loadReadinessToolsForCurrentSession();
   return {
     handled: true,
     shouldRunAgent: true,

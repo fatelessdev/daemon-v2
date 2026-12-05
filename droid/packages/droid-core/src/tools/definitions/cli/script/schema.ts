@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { parseScriptCall, ScriptCallError } from '@factory/utils/messages';
+import { isOneEditApart } from '@factory/utils/text';
 
 import type { ScriptCall } from '@factory/utils/messages';
 
@@ -9,17 +10,14 @@ import type { ScriptCall } from '@factory/utils/messages';
  * back `running` and a progress line. The run itself is not bounded: it ends
  * when the program ends, and its result then reaches the model as a message.
  */
-export const SCRIPT_OBSERVATION_WINDOW_MS = 300_000;
+export const SCRIPT_OBSERVATION_WINDOW_MS = 250_000;
 
 /**
  * The window as prose. Every description, notice, and reminder that names the
  * window renders it from here, so the constant is the only place it is set.
  */
 export function describeScriptObservationWindow(): string {
-  const minutes = SCRIPT_OBSERVATION_WINDOW_MS / 60_000;
-  return Number.isInteger(minutes)
-    ? `${minutes} minute${minutes === 1 ? '' : 's'}`
-    : `${SCRIPT_OBSERVATION_WINDOW_MS / 1000} seconds`;
+  return `${SCRIPT_OBSERVATION_WINDOW_MS / 1000} seconds`;
 }
 
 /** Maximum nested calls launched but not yet settled in one Script. */
@@ -31,6 +29,30 @@ export const REPL_MAX_OUTSTANDING_TOOL_INPUT_BYTES = 1024 * 1024;
 /** Maximum text(), image(), and notify() events in one Script. */
 export const REPL_OUTPUT_MAX_ITEMS = 1024;
 
+/** Aggregate decoded content one Script emits through text(), image(), and notify(). */
+export const REPL_OUTPUT_MAX_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Cap on the text of one nested tool result handed to a program: the string
+ * bytes it carries, which is a Read's file size and an Execute's output size.
+ * Program memory is bound by memory rather than tokens, so this sits far
+ * above the context-budget truncation threshold. The host owns the check.
+ */
+export const REPL_RESULT_MAX_BYTES = 32 * 1024 * 1024;
+
+/**
+ * A size to one decimal, rounded up: a size over a cap never prints as the
+ * cap (33,554,433 bytes is `32.1 MiB`, over the 32 MiB limit, not `32.0`).
+ */
+export function formatBytes(bytes: number): string {
+  const tenths = (unit: number) =>
+    (Math.ceil((bytes / unit) * 10) / 10).toFixed(1);
+  return bytes < 1024
+    ? `${bytes} B`
+    : bytes < 1024 * 1024
+      ? `${tenths(1024)} KiB`
+      : `${tenths(1024 * 1024)} MiB`;
+}
 /**
  * How to treat a Script that has not reported a terminal status, shared by the
  * Script tool description and the running-Script reminder after compaction.
@@ -123,21 +145,6 @@ export const scriptCliSchema = scriptCliLlmSchema.transform(
   }
 );
 
-/** Whether one insertion, deletion, substitution, or adjacent swap turns `a` into `b`. */
-export function isOneEditApart(a: string, b: string): boolean {
-  if (a === b || Math.abs(a.length - b.length) > 1) return false;
-  let i = 0;
-  while (i < a.length && i < b.length && a[i] === b[i]) i++;
-  const restMatches = (skipA: number, skipB: number) =>
-    a.slice(i + skipA) === b.slice(i + skipB);
-  if (a.length > b.length) return restMatches(1, 0);
-  if (a.length < b.length) return restMatches(0, 1);
-  return (
-    restMatches(1, 1) ||
-    (a[i] === b[i + 1] && a[i + 1] === b[i] && restMatches(2, 2))
-  );
-}
-
 /**
  * The Script run a WaitForScript `toolCallId` names: the id itself, or else
  * the only Script id one edit away, since models occasionally mistype one
@@ -147,12 +154,12 @@ export function isOneEditApart(a: string, b: string): boolean {
  */
 export function resolveWaitForScriptTarget(
   toolCallId: string,
-  scriptToolCallIds: Iterable<string>
+  scriptToolCallIds: ReadonlySet<string>
 ): string {
   const requested = toolCallId.trim();
+  if (scriptToolCallIds.has(requested)) return requested;
   const near: string[] = [];
   for (const id of scriptToolCallIds) {
-    if (id === requested) return requested;
     if (isOneEditApart(requested, id)) near.push(id);
   }
   const [only, ...others] = near;
@@ -174,7 +181,7 @@ export const waitForScriptCliSchema = z
       .enum(['wait', 'status', 'kill'])
       .optional()
       .describe(
-        `\`wait\` (the default) observes the run until it ends or ${describeScriptObservationWindow()} pass, then returns its terminal result or \`running\` with a progress line. \`status\` returns that answer at once, without waiting. \`kill\` permanently stops the run and every nested call it started, without replaying them; side effects already committed stay.`
+        `\`wait\` (the default) observes the run until it ends or ${describeScriptObservationWindow()} pass (sooner when a user message is waiting), then returns its terminal result or \`running\` with a progress line. \`status\` returns that answer at once, without waiting. \`kill\` permanently stops the run and every nested call it started, without replaying them; side effects already committed stay.`
       ),
   })
   .strict(

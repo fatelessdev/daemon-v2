@@ -6,6 +6,7 @@ import {
   type SupportedLocale,
 } from '@factory/i18n';
 
+import { COLORS } from '@/components/chat/themedColors';
 import {
   getBudgetedVisibleRowCount,
   getWindowedListSlice,
@@ -88,7 +89,7 @@ export function LanguageSelector({
             >
               {NATIVE_LOCALE_NAMES[locale]}
             </Text>
-            <Text dimColor> {locale}</Text>
+            <Text color={COLORS.text.muted}> {locale}</Text>
           </Box>
         );
       })}

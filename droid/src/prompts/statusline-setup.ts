@@ -1,9 +1,10 @@
 import * as path from 'path';
 
-import shellquote from 'shell-quote';
-
 import { FactoryEnv } from '@factory/environment';
-import { resolveDroidCommand } from '@factory/runtime/cli';
+import {
+  formatDroidCommandForShell,
+  resolveDroidCommand,
+} from '@factory/runtime/cli';
 
 import { getEnv } from '@/environment';
 
@@ -13,10 +14,9 @@ export function buildStatusLineSetupPrompt(settingsFilePath: string): string {
   // read a different settings directory and backend, so resolve the same way
   // sessions and the SSH proxy do rather than guessing from the build flavor.
   // The command can contain absolute paths, so quote it for the agent's shell.
-  const { execPath, prefixArgs } = resolveDroidCommand(
-    getEnv().env === FactoryEnv.Development
-  );
-  const probe = shellquote.quote([execPath, ...prefixArgs, 'statusline-probe']);
+  const probe = `${formatDroidCommandForShell(
+    resolveDroidCommand(getEnv().env === FactoryEnv.Development)
+  )} statusline-probe`;
 
   return `You are a status line setup agent for Factory Droid. Your job is to create or update the statusLine command in the user's Droid settings.
 
@@ -68,6 +68,10 @@ How to use the statusLine command:
        "display_name": "string",  // Display name (e.g., "Sonnet 4.5")
        "reasoning_effort": "string"
      },
+     "computer": {                // Omitted unless the session runs on a registered Droid Computer
+       "id": "string",
+       "name": "string"           // Its name in the computer list
+     },
      "context": null | {
        "last_call_compaction_tokens": number, // Latest provider usage used to trigger compaction
        "token_limit": number,                 // Raw configured compaction limit
@@ -86,6 +90,8 @@ How to use the statusLine command:
 
    Or store it in a variable first:
    - input=$(cat); echo "$(echo "$input" | jq -r '.model.display_name') in $(basename "$(echo "$input" | jq -r '.cwd')")"
+
+   The command always runs on this machine, in this machine's folder. For a session opened on another machine, cwd is a folder on that machine, and transcript_path and session_settings_path are empty. Git and file reads then describe this machine, not that session, even when a folder of the same path exists here, so skip them when transcript_path is empty.
 
    Keep the rendered status line short. Do not include every available field unless the user explicitly asks; prefer compact essentials like model, directory, and optionally context.display.
 
@@ -137,8 +143,13 @@ With git branch (${settingsDir}/statusline.sh):
 #!/bin/bash
 input=$(cat)
 MODEL=$(echo "$input" | jq -r '.model.display_name')
-DIR=$(basename "$(echo "$input" | jq -r '.cwd')")
-BRANCH=$(git branch --show-current 2>/dev/null)
+CWD=$(echo "$input" | jq -r '.cwd')
+DIR=$(basename "$CWD")
+# A session on another machine has no transcript path: read git only when stdin gives one.
+BRANCH=''
+if [ -n "$(echo "$input" | jq -r '.transcript_path')" ]; then
+  BRANCH=$(git -C "$CWD" branch --show-current 2>/dev/null)
+fi
 if [ -n "$BRANCH" ]; then
   echo "[$MODEL] $DIR | $BRANCH"
 else

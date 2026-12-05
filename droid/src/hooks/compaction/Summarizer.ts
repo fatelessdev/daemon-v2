@@ -1,5 +1,4 @@
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { CURRENT_COMPACTION_MODEL } from '@factory/common/settings';
 import { sendCompletion } from '@factory/droid-core/llms/client/sendMessage';
 import {
   LLMEmptyResponseError,
@@ -20,9 +19,13 @@ import {
   getCompactionModerationFallbackPreference,
   usesNeutralTranscriptSerialization,
 } from '@factory/utils/llm';
-import { findCustomModel } from '@factory/utils/models';
+import {
+  findCustomModel,
+  resolveEffectiveModelId,
+} from '@factory/utils/models';
 
 import { formatTodoForSummary } from '@/hooks/compaction/CompactionManager';
+import { stripLegacySkillsBlocks } from '@/hooks/compaction/retention';
 import {
   fitSummaryInputToLimit,
   SummaryInputLimits,
@@ -37,6 +40,37 @@ import { resolveTurnModelContext } from '@/utils/modelUtils';
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 4000;
 const CUSTOM_MODEL_MAX_OUTPUT_TOKENS_CAP = 8000;
+
+/**
+ * The model compaction summaries use: the user's compaction model setting,
+ * or the session's model when it is set to follow the session, with the
+ * output cap a custom model advertises.
+ */
+export function resolveSummaryModel(): {
+  requestedModelId: string;
+  requestedReasoningEffort: ReasoningEffort;
+  customModelMaxOutputTokens: number | undefined;
+} {
+  const settingsService = getSettingsService();
+  const sessionService = getSessionService();
+  const {
+    modelSetting: currentSessionModel,
+    reasoningEffort: requestedReasoningEffort,
+  } = resolveTurnModelContext(sessionService);
+  const requestedModelId =
+    settingsService.resolveSummaryModelId(currentSessionModel);
+  const customModel = findCustomModel(
+    requestedModelId,
+    settingsService.getCustomModels()
+  );
+  return {
+    requestedModelId,
+    requestedReasoningEffort,
+    customModelMaxOutputTokens: customModel
+      ? customModel.maxOutputTokens || CUSTOM_MODEL_MAX_OUTPUT_TOKENS_CAP
+      : undefined,
+  };
+}
 
 /**
  * Creates a summarizer function that generates summaries via the shared
@@ -132,6 +166,8 @@ Remember to wrap your final summary in <summary> tags.`;
     customInstructions,
     contextLimitFallbackModelId,
     onModelRequest,
+    onInputTokens,
+    onRefusalRethrown,
   }: Parameters<SummarizeFn>[0]): Promise<string> {
     logInfo('[Compaction] Summarizer start', {
       count: messages.length,
@@ -141,9 +177,10 @@ Remember to wrap your final summary in <summary> tags.`;
     // Early return behavior:
     // - If no new messages and we have a previous summary, return it (plus
     //   the current TODO block, which callers strip from the previous
-    //   summary) to avoid unnecessary API call
+    //   summary) to avoid unnecessary API call, unless new custom
+    //   instructions ask for the previous summary to be rewritten
     // - If no messages and no previous summary, return empty string
-    if (!messages.length) {
+    if (!messages.length && !(previousSummary && customInstructions?.trim())) {
       logInfo('[Compaction] Summarizer early return', {
         count: 0,
         usesConversationSummary: !!previousSummary,
@@ -163,31 +200,18 @@ Remember to wrap your final summary in <summary> tags.`;
 
     const settingsService = getSettingsService();
     const sessionService = getSessionService();
-    const configuredCompactionModel = settingsService.getCompactionModel();
     const {
-      modelSetting: currentSessionModel,
-      reasoningEffort: requestedReasoningEffort,
-    } = resolveTurnModelContext(sessionService);
-    const requestedModelId =
-      configuredCompactionModel === CURRENT_COMPACTION_MODEL
-        ? currentSessionModel
-        : configuredCompactionModel;
-    const customModel = findCustomModel(
       requestedModelId,
-      settingsService.getCustomModels()
-    );
+      requestedReasoningEffort,
+      customModelMaxOutputTokens,
+    } = resolveSummaryModel();
 
     // Resolve any custom-model max-output cap up-front so we don't blow past
     // the user's advertised ceiling. The droid-core engine still applies its
     // own caps — this only narrows the request.
     let maxOutputTokens = summaryReserve || DEFAULT_MAX_OUTPUT_TOKENS;
-    if (customModel?.maxOutputTokens) {
-      maxOutputTokens = Math.min(maxOutputTokens, customModel.maxOutputTokens);
-    } else if (customModel) {
-      maxOutputTokens = Math.min(
-        maxOutputTokens,
-        CUSTOM_MODEL_MAX_OUTPUT_TOKENS_CAP
-      );
+    if (customModelMaxOutputTokens !== undefined) {
+      maxOutputTokens = Math.min(maxOutputTokens, customModelMaxOutputTokens);
     }
 
     logInfo('[Compaction] Summarizer using model', {
@@ -203,7 +227,12 @@ Remember to wrap your final summary in <summary> tags.`;
     // Neutral labels keep the transcript prompt from tripping the requested
     // model's trajectory-format refusal classifier; harmless prose for any
     // fallback model the attempt may rotate to.
-    const neutralLabels = usesNeutralTranscriptSerialization(requestedModelId);
+    const neutralLabels = usesNeutralTranscriptSerialization(
+      resolveEffectiveModelId(
+        requestedModelId,
+        settingsService.getCustomModels()
+      )
+    );
 
     // Build the ordered attempt ladder once. Two failure modes share one
     // root class and feed the same escalation:
@@ -300,9 +329,12 @@ Remember to wrap your final summary in <summary> tags.`;
       return prepared;
     };
 
+    let summaryInputTokens: number | undefined;
     let hasRetriedDegeneratedOutput = false;
+    let lastRequestModelId = requestedModelId;
     const requestSummary = async (attempt: SummaryAttempt) => {
       const userContent = prepareInput(attempt).userContent;
+      lastRequestModelId = attempt.modelId;
       onModelRequest?.(attempt.modelId);
       return await sendCompletion(client, {
         providerRoutingOperation,
@@ -360,6 +392,13 @@ Remember to wrap your final summary in <summary> tags.`;
           usesConversationSummary: !!previousSummary,
         });
       }
+      // The last request to resolve is the one whose text becomes the summary.
+      const { inputTokens, cacheCreationInputTokens, cacheReadInputTokens } =
+        result.usage;
+      const total =
+        inputTokens + cacheCreationInputTokens + cacheReadInputTokens;
+      // Usage the provider did not report stays at its initialized zeros.
+      summaryInputTokens = total > 0 ? total : undefined;
       return result.content;
     };
 
@@ -520,6 +559,7 @@ Remember to wrap your final summary in <summary> tags.`;
       // a generic ladder. Run it once with reasoning-off so a reasoning
       // model that burned its budget doesn't return an empty refusal response.
       if (isContentModerationError(error)) {
+        const refusedModelId = lastRequestModelId;
         const moderationFallbackModelId =
           getCompactionModerationFallbackPreference(requestedModelId).find(
             (modelId) => modelId !== requestedModelId && isModelAllowed(modelId)
@@ -561,6 +601,7 @@ Remember to wrap your final summary in <summary> tags.`;
           }
           // The moderation fallback could not produce text; surface the
           // refusal so the agent loop sees the original classification.
+          onRefusalRethrown?.(refusedModelId);
           throw error;
         }
       }
@@ -579,17 +620,30 @@ Remember to wrap your final summary in <summary> tags.`;
       });
     }
 
-    // Extract summary section
-    let summary = extractSummary(fullText);
-
-    // Append TODO list if present
-    if (todoBlock) {
-      summary += `\n\n${todoBlock}`;
+    // Extract summary section, with the TODO list if present. A model can
+    // reproduce a legacy skills block it saw in the transcript; the retained
+    // skills list is the only copy, so the block is dropped here, the one
+    // place a summary is cleaned, and the empty check sees what saves.
+    const extracted = extractSummary(fullText);
+    const summary = stripLegacySkillsBlocks(
+      todoBlock ? `${extracted}\n\n${todoBlock}` : extracted
+    );
+    // An empty `<summary></summary>` would let the compaction return without
+    // saving anything, which every caller treats as nothing to compress.
+    if (!summary) {
+      throw new MetaError(
+        'Summarizer model response contained an empty summary',
+        {
+          contextId: 'summarizer_empty_summary',
+          modelId: lastRequestModelId,
+        }
+      );
     }
 
     logInfo('[Compaction] Summarizer response OK, extracted summary', {
       length: summary.length,
     });
+    onInputTokens?.(summaryInputTokens);
     return summary;
   };
 }

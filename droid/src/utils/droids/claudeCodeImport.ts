@@ -4,10 +4,10 @@ import * as path from 'path';
 
 import { DroidLocation } from '@factory/droid-sdk-core/protocol/settings';
 import { logException } from '@factory/logging';
+import { stringifyDroid } from '@factory/runtime/settings';
 import { promisePool } from '@factory/utils/promise';
 
 import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
-import { DroidParser } from '@/services/droids/DroidParser';
 import { DroidStorageService } from '@/services/droids/DroidStorageService';
 import { parseClaudeCodeSubagent } from '@/utils/droids/parseClaudeCodeSubagent';
 import type { ClaudeCodeSubagent, ImportResult } from '@/utils/droids/types';
@@ -161,10 +161,7 @@ export async function importClaudeCodeSubagents(
         }
       }
 
-      const content = DroidParser.stringify(
-        subagent.systemPrompt,
-        subagent.metadata
-      );
+      const content = stringifyDroid(subagent.systemPrompt, subagent.metadata);
       await storage.importDroid(content, subagent.location, options.overwrite);
 
       return {

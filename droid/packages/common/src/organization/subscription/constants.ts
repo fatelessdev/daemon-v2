@@ -15,7 +15,6 @@ export const NON_ENTERPRISE_PLAN_TIERS: readonly PaidPlanTier[] = [
   FactoryTier.TEAM_ANNUAL,
   FactoryTier.PRO_PLUS,
   FactoryTier.MAX,
-  FactoryTier.ULTRA,
   FactoryTier.TEAMS,
 ];
 
@@ -164,27 +163,10 @@ export const SUBSCRIPTION_PLAN_CONFIG: Record<
     extraUsageMonthlyPurchaseLimitDollars: 5_000,
     verificationAmountCents: 500, // $5.00
   },
-  [FactoryTier.ULTRA]: {
-    displayName: 'Ultra',
-    cadence: BillingCadence.MONTHLY,
-    basePriceDollars: 2000,
-    invoiceThresholdDollarsStr: '100.00',
-    additionalSeatPriceDollars: 5,
-    maxMembers: 1,
-    grandfatheredMaxMembers: 5,
-    maxRepositories: 25,
-    defaultAllocation: {
-      standardTokens: 2_000_000_000,
-      premiumTokens: 0,
-    },
-    maxStandardOverage: 2_000_000_000 * 10,
-    extraUsageMonthlyPurchaseLimitDollars: 5_000,
-    verificationAmountCents: 500, // $5.00
-  },
   // Four Teams values deviate from the scale-with-base-price pattern above:
   // - `invoiceThresholdDollarsStr` matches Plus to limit credit exposure with
   //   many members accruing usage.
-  // - `verificationAmountCents` matches Max/Ultra because the minimum first
+  // - `verificationAmountCents` matches Max because the minimum first
   //   invoice is $100 (fee + one seat), not the $60 base.
   // - `defaultAllocation` mirrors Pro (per-member rate limits are Pro's); feeds
   //   display only, not enforcement.

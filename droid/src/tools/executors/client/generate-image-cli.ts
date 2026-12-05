@@ -3,9 +3,11 @@ import path from 'path';
 
 import mime from 'mime';
 
+import { ImageOutputType } from '@factory/common/api/image-models';
 import { YOU_ARE_DROID_SYSTEM_PROMPT } from '@factory/common/cli';
 import { LLMMessageCallType } from '@factory/common/llm';
 import { ToolExecutionErrorType } from '@factory/common/session';
+import { SVG_MEDIA_TYPE } from '@factory/droid-core/llms/client/constants';
 import { RetryStrategy } from '@factory/droid-core/llms/client/enums';
 import { sendImageCompletion } from '@factory/droid-core/llms/client/sendMessage';
 import { isContentModerationError } from '@factory/droid-core/llms/errors';
@@ -22,20 +24,34 @@ import {
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
 import {
+  ApiProvider,
+  ModelProvider,
+  type ModelID,
+} from '@factory/droid-sdk-core/protocol/llm';
+import {
   ImageBlock,
   MessageContentBlockType,
   TextBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logWarn } from '@factory/logging';
 import { ToolAbortError } from '@factory/logging/errors';
+import { getCachedInferenceRegion } from '@factory/runtime/auth';
 import {
-  resolveGenerateImageInputImageConstraints,
-  type GenerateImageInputImageConstraints,
+  resolveGenerateImageReferenceConstraints,
+  supportsImageControls,
+  type GenerateImageReferenceConstraints,
 } from '@factory/utils/image-models';
-import { loggableModelRef } from '@factory/utils/llm';
+import {
+  getAvailableProvidersForConfig,
+  getModel,
+  loggableModelRef,
+  resolveLatestModelAlias,
+  SVG_AUTHOR_FALLBACK_MODEL,
+} from '@factory/utils/llm';
 
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import { isModelAllowed } from '@/models/availability';
 import { getImageStorage } from '@/services/imageStorage';
 import { createOneShotSendMessageClient } from '@/services/oneShotSendMessageClient';
 import { getSettingsService } from '@/services/SettingsService';
@@ -45,7 +61,11 @@ import {
 } from '@/tools/types';
 import { compressImageForLLM } from '@/utils/images/compressForLLM';
 import { MAX_LLM_IMAGE_SIZE_BYTES } from '@/utils/images/constants';
+import { isStaticSvg, renderSvgToPng } from '@/utils/images/svg';
 import { sanitizeInlineText } from '@/utils/sanitizeInlineText';
+
+import type { ImageControls } from '@factory/common/api/image-models';
+import type { GeneratedImage } from '@factory/droid-core/llms/client/types';
 
 // Both prompts must start with YOU_ARE_DROID_SYSTEM_PROMPT: the backend LLM
 // proxy rejects requests whose system prompt does not carry that prefix.
@@ -67,14 +87,14 @@ const EDIT_IMAGE_SYSTEM_PROMPT = `${YOU_ARE_DROID_SYSTEM_PROMPT} Produce a singl
  * invalid-parameter tool results: the model can then retry with a corrected
  * path or fewer images instead of losing the turn.
  */
-type LoadInputImagesResult =
+type LoadReferencesResult =
   | { images: ImageBlock[] }
   | { llmError: string; userError: string };
 
-async function loadInputImages(
-  inputImagePaths: string[],
-  constraints: GenerateImageInputImageConstraints
-): Promise<LoadInputImagesResult> {
+async function loadReferences(
+  referencePaths: string[],
+  constraints: GenerateImageReferenceConstraints
+): Promise<LoadReferencesResult> {
   const t = getI18n().t;
 
   // Every image is inlined in one request, so the total budget is shared:
@@ -82,20 +102,20 @@ async function loadInputImages(
   // split it rather than overrunning the request-size limit together.
   const perImageBudgetBytes = Math.min(
     MAX_GENERATE_IMAGE_INPUT_IMAGE_BYTES,
-    Math.floor(MAX_GENERATE_IMAGE_INPUT_BYTES / inputImagePaths.length)
+    Math.floor(MAX_GENERATE_IMAGE_INPUT_BYTES / referencePaths.length)
   );
 
   const images: ImageBlock[] = [];
-  for (const inputImagePath of inputImagePaths) {
-    if (!inputImagePath) {
+  for (const referencePath of referencePaths) {
+    if (!referencePath) {
       return {
-        llmError: 'Every input_image_paths entry must be a non-empty string',
+        llmError: 'Every references entry must be a non-empty string',
         userError: t('common:generateImage.invalidInputImagePath', {
           defaultValue: 'Invalid input image path',
         }),
       };
     }
-    if (sanitizeInlineText(inputImagePath) !== inputImagePath) {
+    if (sanitizeInlineText(referencePath) !== referencePath) {
       return {
         llmError: 'Input image paths must not contain control characters',
         userError: t('common:generateImage.invalidInputImagePath', {
@@ -103,18 +123,18 @@ async function loadInputImages(
         }),
       };
     }
-    if (!path.isAbsolute(inputImagePath)) {
+    if (!path.isAbsolute(referencePath)) {
       return {
-        llmError: `Input image path must be absolute, not relative: ${inputImagePath}`,
+        llmError: `Input image path must be absolute, not relative: ${referencePath}`,
         userError: t('common:generateImage.inputImagePathMustBeAbsolute', {
           defaultValue: 'Input image path must be absolute',
         }),
       };
     }
-    const mimeType = mime.getType(inputImagePath);
+    const mimeType = mime.getType(referencePath);
     if (!mimeType || !constraints.mediaTypes.includes(mimeType)) {
       return {
-        llmError: `Unsupported input image type for ${inputImagePath}: ${mimeType ?? 'unknown'}. Types supported by the enabled image models: ${constraints.mediaTypes.join(', ')}`,
+        llmError: `Unsupported input image type for ${referencePath}: ${mimeType ?? 'unknown'}. Types supported by the enabled image models: ${constraints.mediaTypes.join(', ')}`,
         userError: t('common:generateImage.unsupportedInputImageFormat', {
           defaultValue: 'Unsupported input image format',
         }),
@@ -123,10 +143,10 @@ async function loadInputImages(
 
     let fileStats: Awaited<ReturnType<typeof fs.stat>>;
     try {
-      fileStats = await fs.stat(inputImagePath);
+      fileStats = await fs.stat(referencePath);
     } catch (error) {
       return {
-        llmError: `Could not inspect input image ${inputImagePath}: ${error instanceof Error ? error.message : 'unknown error'}`,
+        llmError: `Could not inspect input image ${referencePath}: ${error instanceof Error ? error.message : 'unknown error'}`,
         userError: t('common:generateImage.couldNotReadInputImage', {
           defaultValue: 'Could not read input image',
         }),
@@ -136,7 +156,7 @@ async function loadInputImages(
     // reading one could block or never end.
     if (!fileStats.isFile()) {
       return {
-        llmError: `Input image must be a regular file: ${inputImagePath}`,
+        llmError: `Input image must be a regular file: ${referencePath}`,
         userError: t('common:generateImage.invalidInputImagePath', {
           defaultValue: 'Invalid input image path',
         }),
@@ -144,7 +164,7 @@ async function loadInputImages(
     }
     if (fileStats.size > constraints.maxImageBytes) {
       return {
-        llmError: `Input image ${inputImagePath} is ${(fileStats.size / (1024 * 1024)).toFixed(2)}MB, over the ${constraints.maxImageBytes / (1024 * 1024)}MB limit of the enabled image models`,
+        llmError: `Input image ${referencePath} is ${(fileStats.size / (1024 * 1024)).toFixed(2)}MB, over the ${constraints.maxImageBytes / (1024 * 1024)}MB limit of the enabled image models`,
         userError: t('common:generateImage.inputImageTooLarge', {
           defaultValue: 'Input image too large',
         }),
@@ -153,10 +173,10 @@ async function loadInputImages(
 
     let buffer: Buffer;
     try {
-      buffer = await fs.readFile(inputImagePath);
+      buffer = await fs.readFile(referencePath);
     } catch (error) {
       return {
-        llmError: `Could not read input image ${inputImagePath}: ${error instanceof Error ? error.message : 'unknown error'}`,
+        llmError: `Could not read input image ${referencePath}: ${error instanceof Error ? error.message : 'unknown error'}`,
         userError: t('common:generateImage.couldNotReadInputImage', {
           defaultValue: 'Could not read input image',
         }),
@@ -165,7 +185,7 @@ async function loadInputImages(
 
     if (buffer.length > constraints.maxImageBytes) {
       return {
-        llmError: `Input image ${inputImagePath} is ${(buffer.length / (1024 * 1024)).toFixed(2)}MB, over the ${constraints.maxImageBytes / (1024 * 1024)}MB limit of the enabled image models`,
+        llmError: `Input image ${referencePath} is ${(buffer.length / (1024 * 1024)).toFixed(2)}MB, over the ${constraints.maxImageBytes / (1024 * 1024)}MB limit of the enabled image models`,
         userError: t('common:generateImage.inputImageTooLarge', {
           defaultValue: 'Input image too large',
         }),
@@ -191,7 +211,7 @@ async function loadInputImages(
         errorMessage: error instanceof Error ? error.message : String(error),
       });
       return {
-        llmError: `Input image ${inputImagePath} could not be prepared for the image model (it may be corrupt or too detailed to compress under the size limit)`,
+        llmError: `Input image ${referencePath} could not be prepared for the image model (it may be corrupt or too detailed to compress under the size limit)`,
         userError: t('common:generateImage.couldNotPrepareInputImage', {
           defaultValue: 'Could not prepare input image',
         }),
@@ -210,6 +230,126 @@ function modelDisplayName(modelId: string): string {
   ).replace(/[\u2028\u2029]/g, ' ');
 }
 
+/**
+ * The first available, policy-allowed fast OpenAI author, independent of the
+ * session's chat model. The Images API runs this model itself.
+ */
+export function resolveSvgAuthorModelId(): ModelID | undefined {
+  const inferenceRegion = getCachedInferenceRegion();
+  const canAuthor = (modelId: ModelID): boolean => {
+    const config = getModel(modelId);
+    return (
+      config.provider === ModelProvider.OPENAI &&
+      getAvailableProvidersForConfig(config, inferenceRegion).includes(
+        ApiProvider.OPENAI
+      ) &&
+      isModelAllowed(modelId)
+    );
+  };
+  return resolveLatestModelAlias(SVG_AUTHOR_FALLBACK_MODEL, canAuthor);
+}
+
+type ImageGenerationModelRow = ReturnType<
+  ReturnType<typeof getSettingsService>['getImageGenerationModels']
+>[number];
+
+/** The tool parameter that sets each internal image control, for retry feedback. */
+const TOOL_PARAMETER_BY_CONTROL = new Map<string, string>([
+  ['svg', 'type "svg"'],
+  ['animation', 'type "gif"'],
+]);
+
+/** What a call drives, or why it cannot run, as invalid-parameter feedback. */
+type ImageRequestPlan =
+  | {
+      imageControls: ImageControls;
+      models: ImageGenerationModelRow[];
+    }
+  | { llmError: string; userError: string };
+
+/**
+ * The Images API options a call sends and the image-generation models it
+ * drives: the configured `imageGenerationModel` (user override, else org
+ * default) first, then the other models the org allowlist admits in registry
+ * preference order as fallbacks when an earlier one fails or refuses the
+ * prompt. The tool is only advertised when the org-managed
+ * `imageGenerationEnabled` setting allows it. A call that uses a
+ * model-specific control drops the models that would reject or ignore it.
+ */
+function planImageRequest(
+  parameters: GenerateImageToolInput
+): ImageRequestPlan {
+  const t = getI18n().t;
+  const { type, complexity, animation } = parameters;
+  // The Images edits operation returns raster images and GIFs, not SVG.
+  if (type === ImageOutputType.Svg && parameters.references?.length) {
+    return {
+      llmError:
+        'type "svg" only creates new images and cannot be combined with references. Omit type to edit an image, or omit references to generate a new SVG.',
+      userError: t('common:generateImage.outputFormatWithInputImages', {
+        defaultValue: 'SVG output cannot edit an existing image',
+      }),
+    };
+  }
+  if ((type === ImageOutputType.Gif) !== Boolean(animation)) {
+    return {
+      llmError: animation
+        ? 'animation sets the frames of a GIF and needs type "gif". Set type to "gif", or omit animation.'
+        : 'type "gif" needs animation { frames, frame_ms }.',
+      userError: t('common:generateImage.gifNeedsFrames', {
+        defaultValue: 'GIF output and frame settings must be set together',
+      }),
+    };
+  }
+  const svgAuthorModelId =
+    type === ImageOutputType.Svg ? resolveSvgAuthorModelId() : undefined;
+  if (type === ImageOutputType.Svg && !svgAuthorModelId) {
+    return {
+      llmError:
+        'SVG output is unavailable: it needs an allowed OpenAI chat model to write the SVG. Retry without type "svg".',
+      userError: t('common:generateImage.svgAuthorUnavailable', {
+        defaultValue: 'SVG output needs an allowed OpenAI model',
+      }),
+    };
+  }
+  const imageControls: ImageControls = {
+    complexity,
+    animation,
+    ...(svgAuthorModelId && { svg: { model: svgAuthorModelId } }),
+  };
+  const allowedModels = getSettingsService().getImageGenerationModels();
+  const models = allowedModels.filter((row) =>
+    supportsImageControls(row.config.id, imageControls)
+  );
+  if (allowedModels.length === 0) {
+    return {
+      llmError:
+        'No image-generation model is allowed by the organization for this session',
+      userError: 'No image-generation model is allowed by your organization',
+    };
+  }
+  if (models.length === 0) {
+    const unsupported = Object.entries(imageControls)
+      .filter(
+        ([control, value]) =>
+          value !== undefined &&
+          !allowedModels.some((row) =>
+            row.config.controls?.some((name) => name === control)
+          )
+      )
+      .map(([control]) => TOOL_PARAMETER_BY_CONTROL.get(control) ?? control)
+      .join(' and ');
+    return {
+      llmError: `No image model enabled for this session supports ${unsupported} (enabled: ${allowedModels
+        .map((row) => modelDisplayName(row.id))
+        .join(', ')}). Retry without ${unsupported}.`,
+      userError: t('common:generateImage.noModelSupportsOptions', {
+        defaultValue: 'No enabled image model supports these options',
+      }),
+    };
+  }
+  return { imageControls, models };
+}
 /**
  * Why one model in the chain produced no image. Content-policy refusals are
  * kept distinct because the final message tells the model to rephrase the
@@ -232,6 +372,45 @@ function describeImageModelFailure(failure: ImageModelFailure): string {
     failure.message,
     MAX_FAILURE_MESSAGE_LENGTH
   )}`;
+}
+
+/**
+ * The copy of a generated image the agent sees. Chat providers take only
+ * still raster images, so an SVG is rasterized and an animated GIF keeps its
+ * first frame; anything over the LLM image size limit is compressed. Returns
+ * `undefined` when an SVG cannot be drawn faithfully; throws when
+ * compression fails.
+ */
+async function buildContextImageSource(
+  image: GeneratedImage,
+  rawBuffer: Buffer
+): Promise<ImageBlock['source'] | undefined> {
+  let buffer = rawBuffer;
+  let mediaType: string = image.mediaType;
+  if (image.mediaType === SVG_MEDIA_TYPE) {
+    const png = await renderSvgToPng(rawBuffer.toString('utf8'));
+    if (!png) return undefined;
+    buffer = png;
+    mediaType = 'image/png';
+  }
+  const rasterMediaType = normalizeImageMediaType(mediaType);
+  if (
+    rasterMediaType &&
+    rasterMediaType !== 'image/gif' &&
+    buffer.length <= MAX_LLM_IMAGE_SIZE_BYTES
+  ) {
+    return {
+      type: 'base64',
+      mediaType: rasterMediaType,
+      data: buffer === rawBuffer ? image.data : buffer.toString('base64'),
+    };
+  }
+  const compressed = await compressImageForLLM(buffer, mediaType);
+  return {
+    type: 'base64',
+    mediaType: normalizeImageMediaType(compressed.contentType) ?? 'image/png',
+    data: compressed.buffer.toString('base64'),
+  };
 }
 
 /**
@@ -271,37 +450,29 @@ export class GenerateImageExecutor implements ClientToolExecutor<
       return;
     }
 
-    /**
-     * Resolve the image-generation models to drive: the configured
-     * `imageGenerationModel` (user override, else org default) first, then
-     * the other models the org allowlist admits in registry preference order
-     * as fallbacks when an earlier one fails or refuses the prompt. The tool
-     * is only advertised when the org-managed `imageGenerationEnabled`
-     * setting allows it.
-     */
-    const models = getSettingsService().getImageGenerationModels();
-    const modelIds = models.map((row) => row.id);
-    if (modelIds.length === 0) {
+    const t = getI18n().t;
+    const referencePaths = parameters.references ?? [];
+    const plan = planImageRequest(parameters);
+    if ('llmError' in plan) {
       yield {
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError:
-          'No image-generation model is allowed by the organization for this session',
-        userError: 'No image-generation model is allowed by your organization',
+        llmError: plan.llmError,
+        userError: plan.userError,
       };
       return;
     }
-
-    const inputImagePaths = parameters.input_image_paths ?? [];
-    let inputImages: ImageBlock[] | undefined;
-    if (inputImagePaths.length > 0) {
+    const { imageControls, models } = plan;
+    const modelIds = models.map((row) => row.id);
+    let references: ImageBlock[] | undefined;
+    if (referencePaths.length > 0) {
       // The strictest constraints across the whole fallback chain, so the
       // loaded images stay valid when a failure switches the call to the
       // next enabled model.
-      const loaded = await loadInputImages(
-        inputImagePaths,
-        resolveGenerateImageInputImageConstraints(
+      const loaded = await loadReferences(
+        referencePaths,
+        resolveGenerateImageReferenceConstraints(
           models.map((row) => row.config.id)
         )
       );
@@ -315,7 +486,7 @@ export class GenerateImageExecutor implements ClientToolExecutor<
         };
         return;
       }
-      inputImages = loaded.images;
+      references = loaded.images;
     }
 
     // Every model that produced no image, in chain order. The final result
@@ -339,11 +510,12 @@ export class GenerateImageExecutor implements ClientToolExecutor<
           {
             modelId,
             systemPrompt:
-              inputImages && inputImages.length > 0
+              references && references.length > 0
                 ? EDIT_IMAGE_SYSTEM_PROMPT
                 : GENERATE_IMAGE_SYSTEM_PROMPT,
             userContent: prompt,
-            inputImages,
+            inputImages: references,
+            imageControls,
             sessionId: dependencies.sessionId,
             abortSignal: dependencies.abortSignal,
           }
@@ -403,6 +575,19 @@ export class GenerateImageExecutor implements ClientToolExecutor<
       }
 
       const rawBuffer = Buffer.from(image.data, 'base64');
+      // The saved file is opened outside Droid, where a browser would run
+      // active SVG content.
+      if (image.mediaType === SVG_MEDIA_TYPE && !isStaticSvg(rawBuffer)) {
+        logWarn('[Tool] Image generation model returned an unsafe SVG', {
+          modelId: loggableModelRef(modelId),
+        });
+        failures.push({
+          modelId,
+          kind: 'error',
+          message: 'returned an SVG with active content or external references',
+        });
+        continue;
+      }
       let savedPath: string | undefined;
       try {
         savedPath = await getImageStorage().saveGeneratedImage(
@@ -431,54 +616,63 @@ export class GenerateImageExecutor implements ClientToolExecutor<
       // Echoing the references confirms which image the edit was applied to,
       // so a follow-up turn refines that image instead of a stale one.
       const referenceNote =
-        inputImagePaths.length > 0
+        referencePaths.length > 0
           ? `\n${getI18n().t('common:generateImage.editedFrom', {
               defaultValue: 'Edited from: {{paths}}',
-              paths: inputImagePaths.join(', '),
+              paths: referencePaths.join(', '),
             })}`
           : '';
+      const previewNote =
+        image.mediaType === SVG_MEDIA_TYPE
+          ? `\n${t('common:generateImage.svgPreviewNote', {
+              defaultValue:
+                'The saved file is an SVG; the inline image is a PNG preview of it.',
+            })}`
+          : image.mediaType === 'image/gif'
+            ? `\n${t('common:generateImage.gifPreviewNote', {
+                defaultValue:
+                  'The saved file is an animated GIF; the inline image is its first frame.',
+              })}`
+            : '';
       const text =
         (savedPath
           ? `Generated image for: "${promptForDisplay}"\nSaved to: ${savedPath}`
           : `Generated image for: "${promptForDisplay}"`) +
         referenceNote +
+        previewNote +
         fallbackNote;
 
-      let source: ImageBlock['source'] = {
-        type: 'base64',
-        mediaType: image.mediaType,
-        data: image.data,
-      };
-      if (rawBuffer.length > MAX_LLM_IMAGE_SIZE_BYTES) {
-        try {
-          const compressed = await compressImageForLLM(
-            rawBuffer,
-            image.mediaType
-          );
-          source = {
-            type: 'base64',
-            mediaType:
-              normalizeImageMediaType(compressed.contentType) ??
-              image.mediaType,
-            data: compressed.buffer.toString('base64'),
-          };
-        } catch (error) {
-          logWarn('[Tool] Failed to compress generated image result', {
-            errorMessage:
-              error instanceof Error ? error.message : String(error),
-          });
-          yield {
-            type: DraftToolFeedbackType.Result,
-            isError: false,
-            value: [
-              {
-                type: MessageContentBlockType.Text,
-                text: `${text}\n[Generated image omitted from context because it could not be compressed under the size limit]`,
-              },
-            ],
-          };
-          return;
-        }
+      let source: ImageBlock['source'] | undefined;
+      try {
+        source = await buildContextImageSource(image, rawBuffer);
+      } catch (error) {
+        logWarn('[Tool] Failed to compress generated image result', {
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: false,
+          value: [
+            {
+              type: MessageContentBlockType.Text,
+              text: `${text}\n[Generated image omitted from context because it could not be compressed under the size limit]`,
+            },
+          ],
+        };
+        return;
+      }
+      if (!source) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: false,
+          value: [
+            {
+              type: MessageContentBlockType.Text,
+              text: `${text}\n[SVG preview omitted from context because it could not be rendered faithfully]`,
+            },
+          ],
+        };
+        return;
       }
 
       const blocks: Array<TextBlock | ImageBlock> = [

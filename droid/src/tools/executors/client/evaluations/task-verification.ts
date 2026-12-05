@@ -1,13 +1,16 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createReadStream, existsSync } from 'node:fs';
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rename,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -20,10 +23,18 @@ import {
   DatasetTaskNameSchema,
   TaskVerificationUploadResponseSchema,
 } from '@factory/common/api/datasets';
-import { TaskVerificationStatusSchema } from '@factory/common/api/evaluations';
+import {
+  DEFAULT_EVAL_RUN_TASK_CONCURRENCY_LIMIT,
+  TaskVerificationStatusSchema,
+} from '@factory/common/api/evaluations';
+import { toError } from '@factory/utils/errors';
+import { parseTaskConfig } from '@factory/utils/evaluations';
 import { promisePool } from '@factory/utils/promise';
 import { sleep } from '@factory/utils/time';
 
+import { getHttpStatus, getRejectionReason } from '@/api/schemas';
+import { DroidCommandFailureCode } from '@/droid-commands/enums';
+import { DroidCommandError } from '@/droid-commands/errors';
 import { readGitBlobs } from '@/services/git-operations';
 import { TASK_MARKER } from '@/tools/executors/client/evaluations/constants';
 import { upload } from '@/tools/executors/client/evaluations/create-dataset';
@@ -33,21 +44,23 @@ import {
   gitOutput,
   gitText,
   listTree,
-  parseTaskConfig,
   requireBenchmarkWorkspace,
   verificationRecordPath,
 } from '@/tools/executors/client/evaluations/dataset-review';
-import { EvaluationToolError } from '@/tools/executors/client/evaluations/errors';
 import {
-  evaluationErrorMessage,
-  getHttpStatus,
-  getRejectionReason,
   isTransient,
   requestEvaluationsApi,
 } from '@/tools/executors/client/evaluations/shared';
-import type { FrozenArtifact } from '@/tools/executors/client/evaluations/types';
+import type {
+  FrozenArtifact,
+  SolutionScripts,
+  TaskSelection,
+} from '@/tools/executors/client/evaluations/types';
 
-import type { TaskVerificationUploadRequest } from '@factory/common/api/datasets';
+import type {
+  DatasetRepositorySources,
+  TaskVerificationUploadRequest,
+} from '@factory/common/api/datasets';
 import type { TaskVerificationStatus } from '@factory/common/api/evaluations';
 
 interface TaskCheck {
@@ -104,12 +117,15 @@ type VerificationTrace = z.infer<
 const POLL_MS = 2_000;
 const POLL_MAX_MS = 15_000;
 const POLL_FAILURES = 5;
+/** How long after its start a runner may be missing from E2B's listing. */
+const RUNNER_LISTING_GRACE_MS = 2 * 60 * 1000;
+/** Two full runners leave a third of a user's 90 eval task slots for their eval runs. */
+const PARALLEL_VERIFICATIONS = 2;
 const SLOT_WAIT_MS = 5_000;
 const SLOT_WAIT_MAX_MS = 30_000;
 const CHECK_CONCURRENCY = 8;
 /** An oracle run that uses more than this share of the agent timeout leaves too little room for agents. */
 const ORACLE_TIMEOUT_SHARE = 0.5;
-const VERIFIER_BUDGET_SECONDS = 300;
 const MAX_TEXT_BYTES = 1024 * 1024;
 const REQUIRED_FILES = [
   'instruction.md',
@@ -176,13 +192,15 @@ async function repositoryRoot(repo: string): Promise<string> {
   const root = path.resolve(repo);
   const prefix = await gitText(root, ['rev-parse', '--show-prefix'], undefined);
   if (prefix === undefined)
-    throw new EvaluationToolError({
-      llmError: `${root} is not a Git repository. Run git init -b main there first.`,
-    });
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      `${root} is not a Git repository. Run git init -b main there first.`
+    );
   if (prefix)
-    throw new EvaluationToolError({
-      llmError: `${root} is inside a Git repository but is not its root; pass the repository root.`,
-    });
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      `${root} is inside a Git repository but is not its root; pass the repository root.`
+    );
   return root;
 }
 
@@ -272,7 +290,7 @@ function checkTaskFiles(
   texts: Map<string, string>,
   problems: string[],
   warnings: string[]
-): number | undefined {
+): { agentTimeout?: number; repositories?: DatasetRepositorySources } {
   const present = (file: string) =>
     modes.has(file) && Boolean(texts.get(file)?.trim());
   const steps = new Set(
@@ -324,15 +342,95 @@ function checkTaskFiles(
       );
   }
   return parsed && !('problem' in parsed)
-    ? parsed.metadata?.limits?.agentTimeoutSeconds
-    : undefined;
+    ? {
+        agentTimeout: parsed.metadata?.limits?.agentTimeoutSeconds,
+        repositories: parsed.repositories,
+      }
+    : {};
+}
+
+type SharedFile =
+  | { size: number; sha256: string; blob: string }
+  | { problem: string };
+
+/** What a commit would publish at a dataset-relative path, read once per run however many tasks share it. */
+type SharedFileCache = Map<string, Promise<SharedFile>>;
+
+async function readSharedFile(root: string, file: string): Promise<SharedFile> {
+  const absolute = path.join(root, file);
+  const info = await lstat(absolute).catch(() => undefined);
+  if (!info)
+    return {
+      problem: `${file} does not exist; commit the repository pack there or fix its path in [metadata] repositories.`,
+    };
+  // A symlink would be committed as a link, not as the pack it points to.
+  if (!info.isFile()) return { problem: `${file} is not a regular file.` };
+  const relative = path.relative(
+    await realpath(root),
+    await realpath(absolute)
+  );
+  if (relative.startsWith('..') || path.isAbsolute(relative))
+    return { problem: `${file} resolves outside the repository.` };
+  if (
+    !(await gitOutput(root, ['ls-files', '--', file], undefined)) &&
+    (await gitText(root, ['check-ignore', '--', file], undefined)) !== undefined
+  )
+    return {
+      problem: `${file} is ignored by Git, so a commit would not publish it.`,
+    };
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(absolute)) hash.update(chunk);
+  return {
+    size: info.size,
+    sha256: hash.digest('hex'),
+    blob: await gitOutput(root, ['hash-object', '-w', '--', file], undefined),
+  };
+}
+
+/**
+ * The repository packs a task declares, by dataset-relative path to blob id,
+ * after checking each against its declaration as the hosted runner will.
+ */
+async function resolveSharedFiles(
+  root: string,
+  repositories: DatasetRepositorySources,
+  cache: SharedFileCache,
+  problems: string[]
+): Promise<Map<string, string>> {
+  const shared = new Map<string, string>();
+  for (const source of repositories) {
+    let read = cache.get(source.path);
+    if (!read) {
+      read = readSharedFile(root, source.path);
+      cache.set(source.path, read);
+    }
+    const file = await read;
+    const label = `Repository "${source.name}"`;
+    if ('problem' in file) problems.push(`${label}: ${file.problem}`);
+    else if (file.size !== source.bytes)
+      problems.push(
+        `${label}: ${source.path} is ${file.size} bytes, but task.toml declares ${source.bytes}.`
+      );
+    else if (file.sha256 !== source.sha256)
+      problems.push(
+        `${label}: ${source.path} has sha256 ${file.sha256}, but task.toml declares ${source.sha256}.`
+      );
+    else shared.set(source.path, file.blob);
+  }
+  return shared;
 }
 
 async function inspectTask(
   root: string,
   tasksDir: string,
-  task: string
-): Promise<{ check: TaskCheck; tree?: string; agentTimeout?: number }> {
+  task: string,
+  sharedFiles: SharedFileCache
+): Promise<{
+  check: TaskCheck;
+  tree?: string;
+  agentTimeout?: number;
+  shared?: Map<string, string>;
+}> {
   const check: TaskCheck = { task, problems: [], warnings: [] };
   const { problems, warnings } = check;
   const taskPath = path.posix.join(tasksDir, task);
@@ -352,8 +450,16 @@ async function inspectTask(
     readTexts(root, tree),
   ]);
   await checkTree(root, tree, modes, undefined, problems);
-  const agentTimeout = checkTaskFiles(modes, texts, problems, warnings);
-  return { check, tree, agentTimeout };
+  const { agentTimeout, repositories } = checkTaskFiles(
+    modes,
+    texts,
+    problems,
+    warnings
+  );
+  const shared = repositories
+    ? await resolveSharedFiles(root, repositories, sharedFiles, problems)
+    : undefined;
+  return { check, tree, agentTimeout, shared };
 }
 
 async function listTasks(tasksRoot: string): Promise<string[]> {
@@ -385,17 +491,19 @@ export async function checkTasks({
     ? tasks
     : await listTasks(path.join(root, tasksDir));
   if (!names.length)
-    throw new EvaluationToolError({
-      llmError: `No directory under ${path.join(root, tasksDir)} has a ${TASK_MARKER}.`,
-    });
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      `No directory under ${path.join(root, tasksDir)} has a ${TASK_MARKER}.`
+    );
+  const sharedFiles: SharedFileCache = new Map();
   const { results } = await promisePool(
     names.map(
       (task) => () =>
-        inspectTask(root, tasksDir, task).then(
+        inspectTask(root, tasksDir, task, sharedFiles).then(
           ({ check }) => check,
           (error: unknown): TaskCheck => ({
             task,
-            problems: [evaluationErrorMessage(error)],
+            problems: [toError(error).message],
             warnings: [],
           })
         )
@@ -405,25 +513,42 @@ export async function checkTasks({
   return results.filter((check) => check !== undefined);
 }
 
+/** A copy of a task in the verification snapshot; `solve` replaces its solve.sh. */
+interface TaskCopy {
+  tree: string;
+  solve?: string;
+}
+
 /**
- * Commits each copy of `tree` as its own task of a one-commit repository at
- * `dir`, so the copies share one environment template in the eval run. A
- * copy with a script runs that script as its solve.sh, in every step. The
- * repository borrows `repo`'s objects, which its bundle still includes.
+ * Commits each copy as its own task of a one-commit repository at `dir`, so
+ * copies of one task share its environment template in the eval run. A copy
+ * with a script runs that script as its solve.sh, in every step. `shared`
+ * blobs, the repository packs tasks declare, sit once at their own paths
+ * however many copies use them. The repository borrows `repo`'s objects,
+ * which its bundle still includes.
  */
 async function commitCopies(
   repo: string,
-  tree: string,
-  copies: Map<string, string | undefined>,
+  copies: Map<string, TaskCopy>,
+  shared: Map<string, string>,
   dir: string
 ): Promise<string> {
   await mkdir(dir, { recursive: true });
+  const trees = [...new Set([...copies.values()].map(({ tree }) => tree))];
   const scripts = [
-    ...new Set([...copies.values()].filter((solve) => solve !== undefined)),
+    ...new Set(
+      [...copies.values()].flatMap(({ solve }) =>
+        solve === undefined ? [] : [solve]
+      )
+    ),
   ];
-  const [objects, entries, blobs] = await Promise.all([
+  const [objects, listings, blobs] = await Promise.all([
     gitOutput(repo, ['rev-parse', '--git-path', 'objects'], undefined),
-    gitOutput(repo, ['ls-tree', '-r', '-z', tree], undefined),
+    Promise.all(
+      trees.map((tree) =>
+        gitOutput(repo, ['ls-tree', '-r', '-z', tree], undefined)
+      )
+    ),
     Promise.all(
       scripts.map((solve) =>
         gitOutput(repo, ['hash-object', '-w', '--stdin'], undefined, {
@@ -438,22 +563,24 @@ async function commitCopies(
     path.join(dir, '.git', 'objects', 'info', 'alternates'),
     path.resolve(repo, objects)
   );
-  const files = entries.split('\0').filter(Boolean);
-  const index = [...copies].flatMap(([name, solve]) =>
-    (solve === undefined
-      ? files
-      : [
-          // Harbor's oracle prefers a step's own solution over the task's.
-          ...files.filter(
-            (entry) =>
-              !/^(?:steps\/[^/]+\/)?solution\//.test(
-                entry.slice(entry.indexOf('\t') + 1)
-              )
-          ),
-          `100755 blob ${blobs[scripts.indexOf(solve)]}\tsolution/solve.sh`,
-        ]
-    ).map((entry) => entry.replace('\t', `\ttasks/${name}/`))
-  );
+  const index = [...copies].flatMap(([name, { tree, solve }]) => {
+    const files = listings[trees.indexOf(tree)].split('\0').filter(Boolean);
+    return (
+      solve === undefined
+        ? files
+        : [
+            // Harbor's oracle prefers a step's own solution over the task's.
+            ...files.filter(
+              (entry) =>
+                !/^(?:steps\/[^/]+\/)?solution\//.test(
+                  entry.slice(entry.indexOf('\t') + 1)
+                )
+            ),
+            `100755 blob ${blobs[scripts.indexOf(solve)]}\tsolution/solve.sh`,
+          ]
+    ).map((entry) => entry.replace('\t', `\ttasks/${name}/`));
+  });
+  for (const [file, blob] of shared) index.push(`100644 blob ${blob}\t${file}`);
   await gitOutput(dir, ['update-index', '-z', '--index-info'], undefined, {
     input: `${index.join('\0')}\0`,
   });
@@ -481,7 +608,7 @@ async function startVerification(
     VERIFICATIONS_PATH,
     TaskVerificationUploadResponseSchema,
     undefined,
-    request
+    { body: request }
   );
   await upload(
     'bundle',
@@ -501,7 +628,7 @@ async function startVerification(
         `${VERIFICATIONS_PATH}/${reservation.upload_id}`,
         TaskVerificationStatusSchema,
         undefined,
-        {}
+        { body: {} }
       );
       return reservation.upload_id;
     } catch (error) {
@@ -513,6 +640,7 @@ async function startVerification(
 
 /** Resolves with the verification's outputs once its runner exits. */
 async function waitForVerification(statusPath: string): Promise<string> {
+  const started = Date.now();
   let failures = 0;
   for (let delay = POLL_MS; ; delay = Math.min(delay * 2, POLL_MAX_MS)) {
     let status: TaskVerificationStatus | undefined;
@@ -524,8 +652,15 @@ async function waitForVerification(statusPath: string): Promise<string> {
       );
       failures = 0;
     } catch (error) {
+      const httpStatus = getHttpStatus(error);
+      // E2B lists a new runner only after a moment, so its status reads 404 until then.
+      const unlisted =
+        httpStatus === 404 && Date.now() - started < RUNNER_LISTING_GRACE_MS;
       // The runner keeps going whether or not one status read fails.
-      if (!isTransient(getHttpStatus(error)) || ++failures >= POLL_FAILURES)
+      if (
+        !unlisted &&
+        (!isTransient(httpStatus) || ++failures >= POLL_FAILURES)
+      )
         throw error;
     }
     if (status?.finished) return status.archive;
@@ -551,14 +686,14 @@ function traceOutcome(trace: VerificationTrace, trial: string): TrialOutcome {
 }
 
 /**
- * Unpacks the runner's outputs and judges each task from its verifiers
- * trace, moving the task's Harbor trial directory to `logs/<task>/`, where
- * builders and reviewers read it.
+ * Unpacks the runner's outputs and judges each copy from its verifiers
+ * trace, moving the copy's Harbor trial directory to `logs/<copies' value>`,
+ * where builders and reviewers read it.
  */
 async function unpackVerification(
   archive: string,
   scratch: string,
-  tasks: string[]
+  copies: Map<string, string>
 ): Promise<{ logs: string; outcomes: Map<string, TrialOutcome> }> {
   const run = path.join(scratch, 'run');
   const logs = path.join(scratch, 'trials');
@@ -576,12 +711,14 @@ async function unpackVerification(
     for (const trace of VerificationEpisodeSchema.parse(JSON.parse(line))
       .traces) {
       // `[task] name` is shared by every copy, so traces are matched by copy directory.
-      const task = path.basename(trace.task.data.task_dir);
-      if (!tasks.includes(task)) continue;
-      const trial = path.join(logs, task);
+      const copy = path.basename(trace.task.data.task_dir);
+      const target = copies.get(copy);
+      if (target === undefined) continue;
+      const trial = path.join(logs, target);
       const source = path.join(run, 'trials', path.basename(trace.id));
+      await mkdir(path.dirname(trial), { recursive: true });
       if (existsSync(source)) await rename(source, trial);
-      outcomes.set(task, traceOutcome(trace, trial));
+      outcomes.set(copy, traceOutcome(trace, trial));
     }
   }
   const runnerLog = path.join(run, RUNNER_LOG);
@@ -593,8 +730,8 @@ async function unpackVerification(
   return { logs, outcomes };
 }
 
-function startFailure(error: unknown): EvaluationToolError {
-  if (error instanceof EvaluationToolError) return error;
+function startFailure(error: unknown): DroidCommandError {
+  if (error instanceof DroidCommandError) return error;
   const status = getHttpStatus(error);
   const reason =
     status === 401
@@ -602,19 +739,20 @@ function startFailure(error: unknown): EvaluationToolError {
       : status === 403
         ? 'evaluations are not enabled for this organization'
         : status === undefined
-          ? evaluationErrorMessage(error)
+          ? toError(error).message
           : `HTTP ${status}`;
-  return new EvaluationToolError({
-    llmError: `Could not start the verification run: ${reason}. Nothing was verified.`,
-  });
+  return new DroidCommandError(
+    DroidCommandFailureCode.InvalidInput,
+    `Could not start the verification run: ${reason}. Nothing was verified.`
+  );
 }
 
 function judgeTrial(
-  label: 'oracle' | 'nop',
+  label: string,
   trial: TrialOutcome | undefined,
+  reward: number,
   problems: string[]
 ): TrialOutcome | undefined {
-  const reward = label === 'oracle' ? 1 : 0;
   if (!trial) problems.push(`The verification run reported no ${label} trial.`);
   else if (trial.error)
     problems.push(`${label} trial ${trial.trial} errored: ${trial.error}`);
@@ -629,55 +767,165 @@ function judgeTrial(
   return trial;
 }
 
-/**
- * Runs one hosted eval run, in the sandboxes eval runs use, on exactly the
- * content a commit would publish: the reference solution and an empty
- * attempt, unless that content already passed, plus each of `solutions` in
- * place of the reference. Records a pass under the content's tree id.
- */
-export async function verifyTask({
-  repo,
-  tasksDir,
-  task,
-  solutions,
-}: {
-  repo: string;
-  tasksDir: string;
-  task: string;
-  solutions: string[];
-}): Promise<TaskVerification> {
-  const root = await repositoryRoot(repo);
-  const workspace = requireBenchmarkWorkspace(root);
-  const scripts = await Promise.all(
-    solutions.map(async (file) => ({
-      file: path.resolve(file),
-      text: await readFile(file, 'utf8'),
-    }))
-  );
-  const { check, tree, agentTimeout } = await inspectTask(root, tasksDir, task);
-  const result: TaskVerification = { ...check, verified: false, solutions: [] };
-  const { problems, warnings } = result;
-  if (problems.length || !tree) return result;
-  const runReference = !existsSync(verificationRecordPath(workspace, tree));
-  if (!runReference && !scripts.length) {
-    result.verified = true;
-    return result;
-  }
+interface Script {
+  file: string;
+  text: string;
+  expected?: 0 | 1;
+}
 
-  // Every copy runs the oracle agent, so an empty solve.sh is the empty attempt.
-  // Copy names are fixed so they fit the task name limit whatever the task is called.
-  const copies = new Map<string, string | undefined>();
-  if (runReference) copies.set('oracle', undefined).set('nop', '');
-  scripts.forEach(({ text }, index) =>
-    copies.set(`solution-${index + 1}`, text)
+/** A script runs for every task; a directory runs its `<task>.sh` for each task that has one. */
+async function taskScripts(
+  { solutions, expectPass, expectFail }: SolutionScripts,
+  task: string
+): Promise<Script[]> {
+  const groups: [string[], 0 | 1 | undefined][] = [
+    [solutions, undefined],
+    [expectPass, 1],
+    [expectFail, 0],
+  ];
+  const scripts = await Promise.all(
+    groups.flatMap(([paths, expected]) =>
+      paths.map(async (entry): Promise<Script | undefined> => {
+        let file = path.resolve(entry);
+        if ((await stat(file)).isDirectory()) {
+          file = path.join(file, `${task}.sh`);
+          if (!existsSync(file)) return undefined;
+        }
+        return { file, text: await readFile(file, 'utf8'), expected };
+      })
+    )
   );
+  return scripts.filter((script) => script !== undefined);
+}
+
+/** `size` of `names`, chosen by `seed` alone, so the same seed picks the same tasks. */
+function sampleTasks(names: string[], size: number, seed: string): string[] {
+  const rank = (name: string) =>
+    createHash('sha256').update(`${seed}\0${name}`).digest('hex');
+  return names
+    .map((name) => ({ name, rank: rank(name) }))
+    .sort((a, b) => a.rank.localeCompare(b.rank))
+    .slice(0, size)
+    .map(({ name }) => name)
+    .sort();
+}
+
+async function selectTasks(
+  root: string,
+  tasksDir: string,
+  { tasks, all, sample, seed = '0' }: TaskSelection
+): Promise<string[]> {
+  if (all && tasks.length)
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      'Pass --task or --all, not both.'
+    );
+  if (!tasks.length && !all && sample === undefined)
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      'Name the tasks to verify with --task, or pass --all or --sample.'
+    );
+  const names = tasks.length
+    ? [...new Set(tasks)]
+    : await listTasks(path.join(root, tasksDir));
+  if (!names.length)
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      `No directory under ${path.join(root, tasksDir)} has a ${TASK_MARKER}.`
+    );
+  return sample === undefined ? names : sampleTasks(names, sample, seed);
+}
+
+/** One task's part of a verification: its copies, named as uploaded, and where each trial lands. */
+interface TaskPlan {
+  result: TaskVerification;
+  tree: string;
+  agentTimeout?: number;
+  runReference: boolean;
+  scripts: Script[];
+  copies: Map<string, TaskCopy & { kind: string }>;
+  shared: Map<string, string>;
+}
+
+/**
+ * Groups plans into runs of at most `DEFAULT_EVAL_RUN_TASK_CONCURRENCY_LIMIT`
+ * copies, the most one runner starts at once unless the org changed its
+ * per-run limit, keeping each task's copies together.
+ */
+function chunkPlans(plans: TaskPlan[]): TaskPlan[][] {
+  const chunks: TaskPlan[][] = [];
+  let size = Infinity;
+  for (const plan of plans) {
+    if (size + plan.copies.size > DEFAULT_EVAL_RUN_TASK_CONCURRENCY_LIMIT) {
+      chunks.push([]);
+      size = 0;
+    }
+    chunks[chunks.length - 1].push(plan);
+    size += plan.copies.size;
+  }
+  return chunks;
+}
+
+function judgePlan(
+  { result, runReference, scripts, copies, agentTimeout }: TaskPlan,
+  outcomes: Map<string, TrialOutcome>,
+  logs: string
+): void {
+  const { problems, warnings } = result;
+  const outcome = (kind: string) =>
+    outcomes.get(
+      [...copies].find(([, copy]) => copy.kind === kind)?.[0] ?? kind
+    );
+  const ran = [...copies.keys()].some((name) => outcomes.has(name));
+  if (!ran)
+    problems.push(
+      `The verification ended before any trial ran; read ${path.join(logs, RUNNER_LOG)}.`
+    );
+  else if (runReference) {
+    result.oracle = judgeTrial('oracle', outcome('oracle'), 1, problems);
+    result.nop = judgeTrial('nop', outcome('nop'), 0, problems);
+  }
+  result.solutions = scripts.map(({ file, expected }, index) => {
+    const label = `solution-${index + 1}`;
+    const trial = outcome(label);
+    if (expected !== undefined && ran)
+      judgeTrial(label, trial, expected, problems);
+    return {
+      solution: file,
+      ...(expected !== undefined && { expected }),
+      ...trial,
+    };
+  });
+
+  const { oracle } = result;
+  const { seconds: agentSeconds = 0 } = oracle ?? {};
+  if (oracle && !oracle.ctrf)
+    warnings.push(
+      'The verifier wrote no /logs/verifier/ctrf.json, so eval runs cannot show how many checks each trial passed.'
+    );
+  if (agentTimeout && agentSeconds > agentTimeout * ORACLE_TIMEOUT_SHARE)
+    warnings.push(
+      `The reference solution took ${Math.round(agentSeconds)}s of the ${agentTimeout}s agent timeout; raise [agent].timeout_sec or the resources so a valid agent solution has room.`
+    );
+  result.logs = logs;
+}
+
+/** Runs one chunk in one hosted eval run, filling in each task's outcomes. */
+async function runChunk(
+  root: string,
+  workspace: string,
+  plans: TaskPlan[],
+  label: string
+): Promise<void> {
+  const copies = new Map(plans.flatMap((plan) => [...plan.copies]));
+  const shared = new Map(plans.flatMap((plan) => [...plan.shared]));
   const staging = await mkdtemp(
     path.join(os.tmpdir(), 'factory-dataset-verify-')
   );
   let verificationId: string;
   try {
     const snapshotRepo = path.join(staging, 'snapshot');
-    const commit = await commitCopies(root, tree, copies, snapshotRepo);
+    const commit = await commitCopies(root, copies, shared, snapshotRepo);
     const bundle = await createBundle(snapshotRepo, staging, undefined);
     verificationId = await startVerification(
       {
@@ -692,61 +940,137 @@ export async function verifyTask({
       bundle
     );
   } catch (error) {
-    if (getHttpStatus(error) !== 400) throw startFailure(error);
-    problems.push(
-      `Eval runs cannot run this task: ${getRejectionReason(error) ?? 'the upload was rejected'}`
-    );
-    return result;
+    const problem =
+      getHttpStatus(error) === 400
+        ? `Eval runs cannot run this task: ${getRejectionReason(error) ?? 'the upload was rejected'}`
+        : toError(startFailure(error)).message;
+    for (const { result } of plans) result.problems.push(problem);
+    return;
   } finally {
     await rm(staging, { recursive: true, force: true });
   }
 
-  const archive = await waitForVerification(
-    `${VERIFICATIONS_PATH}/${verificationId}`
-  );
+  let archive: string;
+  try {
+    archive = await waitForVerification(
+      `${VERIFICATIONS_PATH}/${verificationId}`
+    );
+  } catch (error) {
+    const problem = `Could not read the verification run's result: ${toError(error).message}`;
+    for (const { result } of plans) result.problems.push(problem);
+    return;
+  }
   await mkdir(path.join(workspace, 'verify'), { recursive: true });
-  const scratch = await mkdtemp(path.join(workspace, 'verify', `${task}-`));
-  const { logs, outcomes } = await unpackVerification(archive, scratch, [
-    ...copies.keys(),
-  ]);
+  const scratch = await mkdtemp(path.join(workspace, 'verify', `${label}-`));
+  const { logs, outcomes } = await unpackVerification(
+    archive,
+    scratch,
+    new Map(
+      plans.flatMap(({ result, copies: own }) =>
+        [...own].map(([name, { kind }]): [string, string] => [
+          name,
+          plans.length === 1 ? kind : path.join(result.task, kind),
+        ])
+      )
+    )
+  );
+  for (const plan of plans) judgePlan(plan, outcomes, logs);
+}
 
-  if (!outcomes.size)
-    problems.push(
-      `The verification ended before any trial ran; read ${path.join(logs, RUNNER_LOG)}.`
-    );
-  else if (runReference) {
-    result.oracle = judgeTrial('oracle', outcomes.get('oracle'), problems);
-    result.nop = judgeTrial('nop', outcomes.get('nop'), problems);
+/**
+ * Runs the selected tasks, in the sandboxes eval runs use, on exactly the
+ * content a commit would publish: each task's reference solution and an
+ * empty attempt, unless that content already passed, plus each solution
+ * script in place of the reference. Tasks share hosted eval runs of at most
+ * `DEFAULT_EVAL_RUN_TASK_CONCURRENCY_LIMIT` copies each. Records each pass under the
+ * task's tree id.
+ */
+export async function verifyTasks({
+  repo,
+  tasksDir,
+  selection,
+  scripts,
+}: {
+  repo: string;
+  tasksDir: string;
+  selection: TaskSelection;
+  scripts: SolutionScripts;
+}): Promise<TaskVerification[]> {
+  const root = await repositoryRoot(repo);
+  const workspace = requireBenchmarkWorkspace(root);
+  const names = await selectTasks(root, tasksDir, selection);
+  const single = names.length === 1;
+  const planned: (TaskPlan | undefined)[] = [];
+  const sharedFiles: SharedFileCache = new Map();
+  const { results } = await promisePool(
+    names.map((task, index) => async (): Promise<TaskVerification> => {
+      const [{ check, tree, agentTimeout, shared }, own] = await Promise.all([
+        inspectTask(root, tasksDir, task, sharedFiles),
+        taskScripts(scripts, task),
+      ]);
+      const result: TaskVerification = {
+        ...check,
+        verified: false,
+        solutions: [],
+      };
+      if (result.problems.length || !tree) return result;
+      const runReference = !existsSync(verificationRecordPath(workspace, tree));
+      if (!runReference && !own.length) {
+        result.verified = true;
+        return result;
+      }
+      // Every copy runs the oracle agent, so an empty solve.sh is the empty attempt.
+      // Copy names are fixed so they fit the task name limit whatever the task is called.
+      const prefix = single ? '' : `t${index + 1}-`;
+      const copies: TaskPlan['copies'] = new Map();
+      const add = (kind: string, solve?: string) =>
+        copies.set(`${prefix}${kind}`, { tree, solve, kind });
+      if (runReference) {
+        add('oracle');
+        add('nop', '');
+      }
+      own.forEach(({ text }, at) => add(`solution-${at + 1}`, text));
+      planned[index] = {
+        result,
+        tree,
+        agentTimeout,
+        runReference,
+        scripts: own,
+        copies,
+        shared: shared ?? new Map(),
+      };
+      return result;
+    }),
+    CHECK_CONCURRENCY
+  );
+  const plans = planned.filter((plan) => plan !== undefined);
+
+  await promisePool(
+    chunkPlans(plans).map(
+      (chunk) => () =>
+        runChunk(
+          root,
+          workspace,
+          chunk,
+          chunk.length === 1 ? chunk[0].result.task : 'batch'
+        )
+    ),
+    PARALLEL_VERIFICATIONS
+  );
+
+  for (const { result, tree, runReference } of plans) {
+    result.verified = !result.problems.length;
+    if (result.verified && runReference) {
+      const record = verificationRecordPath(workspace, tree);
+      await mkdir(path.dirname(record), { recursive: true });
+      await writeFile(
+        record,
+        JSON.stringify({
+          task: result.task,
+          verifiedAt: new Date().toISOString(),
+        })
+      );
+    }
   }
-  result.solutions = scripts.map(({ file }, index) => ({
-    solution: file,
-    ...outcomes.get(`solution-${index + 1}`),
-  }));
-
-  const { oracle } = result;
-  const { seconds: agentSeconds = 0, verifierSeconds = 0 } = oracle ?? {};
-  if (oracle && !oracle.ctrf)
-    warnings.push(
-      'The verifier wrote no /logs/verifier/ctrf.json, so eval runs cannot show how many checks each trial passed.'
-    );
-  if (verifierSeconds > VERIFIER_BUDGET_SECONDS)
-    problems.push(
-      `The reference solution's verifier took ${Math.round(verifierSeconds)}s, over the ${VERIFIER_BUDGET_SECONDS}s budget that every eval trial and pilot run pays; make it cheaper as the Check and verify section of dataset-create describes.`
-    );
-  if (agentTimeout && agentSeconds > agentTimeout * ORACLE_TIMEOUT_SHARE)
-    warnings.push(
-      `The reference solution took ${Math.round(agentSeconds)}s of the ${agentTimeout}s agent timeout; raise [agent].timeout_sec or the resources so a valid agent solution has room.`
-    );
-
-  result.verified = !problems.length;
-  if (result.verified && runReference) {
-    const record = verificationRecordPath(workspace, tree);
-    await mkdir(path.dirname(record), { recursive: true });
-    await writeFile(
-      record,
-      JSON.stringify({ task, verifiedAt: new Date().toISOString() })
-    );
-  }
-  result.logs = logs;
-  return result;
+  return results.filter((result) => result !== undefined);
 }

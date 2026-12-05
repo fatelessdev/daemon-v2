@@ -12,6 +12,7 @@ import {
 import { approxTokensFromChars } from '@factory/utils/llm';
 import { cleanMessage, toolResultText } from '@factory/utils/messages';
 import { sanitizeSkillName } from '@factory/utils/skills';
+import { decodeHtmlEntities } from '@factory/utils/text';
 
 import type { AttachedImagePath } from '@/core/types';
 import { parseAttachedImagePathReminder } from '@/core/userMessageInjection';
@@ -19,8 +20,13 @@ import type {
   PreviousRetention,
   RetainedImage,
   RetainedLists,
+  RetainedSpec,
 } from '@/hooks/compaction/types';
 import type { getSessionService } from '@/services/SessionService';
+import {
+  getSpecApprovalComment,
+  parseExitSpecModeResult,
+} from '@/utils/specApprovalMessage';
 
 const MAX_RETAINED_SKILLS = 50;
 const MAX_RETAINED_IMAGES = 20;
@@ -87,6 +93,7 @@ async function loadPreviousRetention(
         createdAt: latest.timestamp,
         retainedSkills: latest.retainedSkills,
         retainedImages: latest.retainedImages,
+        retainedSpec: latest.retainedSpec,
       }
     : fallback;
 }
@@ -148,7 +155,7 @@ export function extractLegacySkillNames(text: string): string[] {
   return dedupeSkillNames(names);
 }
 
-const SKILL_NAME_ATTRIBUTE = /<skill\s[^>]*\bname="([^"]+)"/;
+const SKILL_HEADER = /<skill\s([^>]*)>\s*(?:<name>([^<]+)<\/name>)?/;
 const SKILL_BLOCK = /<skill\s[^>]*>[\s\S]*?<\/skill>/;
 const SKILL_BLOCKS = new RegExp(SKILL_BLOCK.source, 'g');
 const SYSTEM_NOTIFICATION = new RegExp(
@@ -156,47 +163,58 @@ const SYSTEM_NOTIFICATION = new RegExp(
   'g'
 );
 
+type SkillHeader = Omit<SkillLoad, 'at'>;
+
 /**
- * The name a `<skill>` block's own header gives: the opening tag's `name`
- * attribute (Skill tool and `/review` format), else the `<name>` element right
- * after it (slash command format). Anything further in is the skill's body.
+ * What the first `<skill>` header in `text` gives: the name from the opening
+ * tag's `name` attribute (Skill tool and `/review` format), else from the
+ * `<name>` element right after it (slash command format). Anything further
+ * in is the skill's body.
  */
-function skillBlockName(block: string): string | undefined {
-  const header = /^<skill\s([^>]*)>\s*(?:<name>([^<]+)<\/name>)?/.exec(block);
+function skillHeader(text: string): SkillHeader | undefined {
+  const header = SKILL_HEADER.exec(text);
   if (!header) return undefined;
-  return /(?:^|\s)name="([^"]+)"/.exec(header[1])?.[1] ?? header[2];
+  const attribute = (key: string): string | undefined => {
+    const value = new RegExp(`(?:^|\\s)${key}="([^"]+)"`).exec(header[1])?.[1];
+    return value && decodeHtmlEntities(value);
+  };
+  const name = attribute('name') ?? header[2];
+  return name ? { name } : undefined;
 }
 
 /**
- * Names from the `<skill>` blocks in a user message's text, in order. Droid
- * adds each block in a system notification of its own, as the first block
- * there; later blocks in it are examples quoted in the skill's instructions,
- * which are not escaped. Outside notifications every block counts.
+ * Headers of the named `<skill>` blocks in a user message's text, in order.
+ * Droid adds each block in a system notification of its own, as the first
+ * block there; later blocks in it are examples quoted in the skill's
+ * instructions, which are not escaped. Outside notifications every block
+ * counts.
  */
-function skillBlockNames(text: string): string[] {
-  const namesIn = (segment: string): string[] =>
+function skillBlockHeaders(text: string): SkillHeader[] {
+  const headersIn = (segment: string): SkillHeader[] =>
     [...segment.matchAll(SKILL_BLOCKS)].flatMap((match) => {
-      const name = skillBlockName(match[0]);
-      return name ? [name] : [];
+      const header = skillHeader(match[0]);
+      return header ? [header] : [];
     });
-  const names: string[] = [];
+  const headers: SkillHeader[] = [];
   let outsideStart = 0;
   for (const notification of text.matchAll(SYSTEM_NOTIFICATION)) {
-    names.push(...namesIn(text.slice(outsideStart, notification.index)));
+    headers.push(...headersIn(text.slice(outsideStart, notification.index)));
     const block = SKILL_BLOCK.exec(notification[0]);
-    const name = block ? skillBlockName(block[0]) : undefined;
-    if (name) names.push(name);
+    const header = block ? skillHeader(block[0]) : undefined;
+    if (header) headers.push(header);
     outsideStart = notification.index + notification[0].length;
   }
-  names.push(...namesIn(text.slice(outsideStart)));
-  return names;
+  headers.push(...headersIn(text.slice(outsideStart)));
+  return headers;
 }
 
 /**
  * Successful skill loads in message history, in message order: Skill tool
  * calls with a non-error result (including ones nested in a Script, which
  * only the unfiltered history holds) and `<skill>` blocks in user messages,
- * which skill slash commands and `/review` add. A Skill
+ * which skill slash commands and `/review` add. Neither ever sends a
+ * message marked `literalText`, whose sender wrote all of its text, so a
+ * block in one is no load. A Skill
  * tool load takes the skill's own name from its result's block, so a name
  * the model typed differently is listed as the skill is named.
  */
@@ -217,24 +235,24 @@ function collectSkillLoadsFromMessages(
           skillToolUses.set(block.id, skill);
         }
       }
-      // No role check: history rebuilt from stored events (the `/model`
-      // switch) keeps the stored `user` role on tool results.
       if (block.type === MessageContentBlockType.ToolResult && !block.isError) {
         const typedName = skillToolUses.get(block.toolUseId);
-        const result = toolResultText(block.content);
+        const result = typedName && toolResultText(block.content);
         if (typedName && result) {
           loads.push({
-            name: result.match(SKILL_NAME_ATTRIBUTE)?.[1] ?? typedName,
+            name: typedName,
+            ...skillHeader(result),
             at: message.createdAt,
           });
         }
       }
       if (
         message.role === MessageRole.User &&
+        !message.literalText &&
         block.type === MessageContentBlockType.Text
       ) {
-        for (const name of skillBlockNames(block.text)) {
-          loads.push({ name, at: message.createdAt });
+        for (const header of skillBlockHeaders(block.text)) {
+          loads.push({ ...header, at: message.createdAt });
         }
       }
     }
@@ -311,7 +329,8 @@ function userTextExcerpt(message: FactoryDroidMessage): string {
 /**
  * Images the user attached, most recent message first and in note order
  * within a message. Only user messages carry the attachment note, so images
- * that tools or Scripts returned are not included.
+ * that tools or Scripts returned are not included. A message marked
+ * `literalText` carries none: a note in it is its sender's text.
  */
 function collectAttachedImages(
   messages: readonly FactoryDroidMessage[]
@@ -319,7 +338,7 @@ function collectAttachedImages(
   const images: RetainedImage[] = [];
   for (let index = messages.length - 1; index >= 0; index--) {
     const message = messages[index];
-    if (message.role !== MessageRole.User) continue;
+    if (message.role !== MessageRole.User || message.literalText) continue;
     const attached = attachedImagePaths(message);
     if (attached.length === 0) continue;
     const excerpt = userTextExcerpt(message);
@@ -368,6 +387,71 @@ export function buildRetainedImages(params: {
   return result;
 }
 
+/**
+ * The spec an approved ExitSpecMode result carries: its saved file, or the
+ * approved text when the save failed, with any comment the user approved it
+ * with. Undefined for anything else, including a handoff to a new session,
+ * which implements the spec there instead.
+ */
+function approvedSpecFromResult(
+  input: Record<string, unknown>,
+  resultText: string
+): RetainedSpec | undefined {
+  const result = parseExitSpecModeResult(resultText);
+  if (!result?.approved || result.handoff?.isNewSession) return undefined;
+  const title =
+    typeof input.title === 'string' && input.title.trim()
+      ? input.title.trim()
+      : undefined;
+  const comment = getSpecApprovalComment(result);
+  const fields = {
+    ...(title ? { title } : {}),
+    ...(comment ? { comment } : {}),
+  };
+  if (typeof result.filePath === 'string' && result.filePath.trim()) {
+    return { path: result.filePath.trim(), ...fields };
+  }
+  const plan =
+    typeof result.unsavedEditedSpecContent === 'string'
+      ? result.unsavedEditedSpecContent
+      : input.plan;
+  return typeof plan === 'string' && plan.trim()
+    ? { plan, ...fields }
+    : undefined;
+}
+
+/**
+ * The latest spec the user approved to implement in this session: the last
+ * approved ExitSpecMode call in history, else the previous boundary's, since
+ * the approval may be older than the history loaded.
+ */
+export function buildRetainedSpec(params: {
+  previous: PreviousRetention | undefined;
+  messages: readonly FactoryDroidMessage[];
+}): RetainedSpec | null {
+  const calls = new Map<string, Record<string, unknown>>();
+  let latest: RetainedSpec | undefined;
+  for (const message of params.messages) {
+    for (const block of blocksOf(message)) {
+      if (
+        message.role === MessageRole.Assistant &&
+        block.type === MessageContentBlockType.ToolUse &&
+        block.name === 'ExitSpecMode'
+      ) {
+        calls.set(block.id, block.input);
+      }
+      if (block.type === MessageContentBlockType.ToolResult && !block.isError) {
+        const input = calls.get(block.toolUseId);
+        const spec = input
+          ? approvedSpecFromResult(input, toolResultText(block.content))
+          : undefined;
+        if (spec) latest = spec;
+      }
+    }
+  }
+  return latest ?? params.previous?.retainedSpec ?? null;
+}
+
 export function buildRetainedLists(params: {
   /** The latest compaction boundary, if any. */
   previous: PreviousRetention | undefined;
@@ -378,6 +462,7 @@ export function buildRetainedLists(params: {
   return {
     retainedSkills: buildRetainedSkills(params),
     retainedImages: buildRetainedImages(params),
+    retainedSpec: buildRetainedSpec(params),
   };
 }
 
@@ -425,6 +510,20 @@ function renderImage(image: RetainedImage): string {
   return `${singleLine(image.path)}${position}, ${sentWith}`;
 }
 
+function renderSpecLine(spec: RetainedSpec): string | undefined {
+  if (spec.path) {
+    return `The user approved this specification earlier in this session: \`${singleLine(spec.path)}\`. It is the authoritative plan. Re-read it before continuing implementation.`;
+  }
+  if (!spec.plan) return undefined;
+  return `The user approved this specification earlier in this session:\n\n<approved-specification>\n${spec.plan}\n</approved-specification>\n\nIt is the authoritative plan. Re-read it before continuing implementation.`;
+}
+
+function renderSpec(spec: RetainedSpec): string | undefined {
+  const line = renderSpecLine(spec);
+  if (!line || !spec.comment) return line;
+  return `${line}\n\nThe user has left a required comment to address in the plan.\n\nUser comment: ${spec.comment}`;
+}
+
 /**
  * The code-built lists as they follow a summary, or '' when there are none
  * or the boundary predates stored lists. A pure function of the stored
@@ -433,6 +532,8 @@ function renderImage(image: RetainedImage): string {
 export function renderRetainedLists(lists: RetainedLists | undefined): string {
   const skills = lists?.retainedSkills ?? [];
   const blocks: string[] = [];
+  const spec = lists?.retainedSpec ? renderSpec(lists.retainedSpec) : undefined;
+  if (spec) blocks.push(spec);
   if (skills.length > 0) {
     blocks.push(
       `Skills loaded earlier in this session, most recent first: ${quotedSkillNames(skills)}.\n${SKILL_RELOAD_INSTRUCTION}`

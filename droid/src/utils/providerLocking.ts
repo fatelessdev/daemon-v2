@@ -61,6 +61,7 @@ export function resolveProviders(
     registryFallback,
     providerFilter: (provider) =>
       registryProviders.includes(provider) && !blocked.includes(provider),
+    modelId,
   });
 }
 

@@ -1,21 +1,8 @@
-import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { AutonomyMode } from '@factory/droid-sdk-core/protocol/shared';
 
 export const CONFIG_OPTION_REASONING_EFFORT = 'reasoning_effort';
 export const CONFIG_OPTION_AUTONOMY_LEVEL = 'autonomy_level';
 export const CONFIG_OPTION_MODEL = 'model';
-
-export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {
-  [ReasoningEffort.None]: 'None',
-  [ReasoningEffort.Dynamic]: 'Dynamic',
-  [ReasoningEffort.Off]: 'Off',
-  [ReasoningEffort.Minimal]: 'Minimal',
-  [ReasoningEffort.Low]: 'Low',
-  [ReasoningEffort.Medium]: 'Medium',
-  [ReasoningEffort.High]: 'High',
-  [ReasoningEffort.ExtraHigh]: 'Extra High',
-  [ReasoningEffort.Max]: 'Maximum',
-};
 
 export const AUTONOMY_LEVEL_LABELS: Record<AutonomyMode, string> = {
   [AutonomyMode.Normal]: 'Auto (Off)',
@@ -31,11 +18,4 @@ export const AUTONOMY_MODE_ORDER: AutonomyMode[] = [
   AutonomyMode.AutoLow,
   AutonomyMode.AutoMedium,
   AutonomyMode.AutoHigh,
-];
-
-export const DEFAULT_REASONING_EFFORTS: ReasoningEffort[] = [
-  ReasoningEffort.Off,
-  ReasoningEffort.Low,
-  ReasoningEffort.Medium,
-  ReasoningEffort.High,
 ];

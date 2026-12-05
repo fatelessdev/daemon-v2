@@ -4,7 +4,10 @@ import { useMemo } from 'react';
 import { renderMarkdown } from '@/components/renderMarkdown';
 import { getThemeEngine } from '@/theme/ThemeEngine';
 import { parseMarkdown } from '@/utils/markdown/parser';
-import { getThemedMarkdownConfig } from '@/utils/markdown/themedConfig';
+import {
+  getCurrentDocsRoot,
+  getThemedMarkdownConfig,
+} from '@/utils/markdown/themedConfig';
 import type { MarkdownConfig } from '@/utils/markdown/types';
 import {
   createStaticRenderFingerprint,
@@ -28,13 +31,14 @@ export function MarkdownText({
   const staticCacheScope = useStaticRenderCacheScope();
   const content = children || '';
   const activeThemeName = getThemeEngine().getActiveThemeName();
+  const docsRoot = getCurrentDocsRoot();
   const fullConfig = useMemo(
     () => ({
       ...getThemedMarkdownConfig(),
       ...config,
       ...(maxWidth !== undefined && { maxWidth }),
     }),
-    [activeThemeName, config, maxWidth]
+    [activeThemeName, docsRoot, config, maxWidth]
   );
 
   const contentFingerprint = useMemo(
@@ -47,27 +51,27 @@ export function MarkdownText({
   );
   const staticScopeKey = staticCacheScope?.scopeKey;
 
-  const blocks = useMemo(() => {
+  const parsed = useMemo(() => {
     if (!staticScopeKey) {
-      return parseMarkdown(content).root.children;
+      return parseMarkdown(content);
     }
     return getOrComputeStaticRenderCache(
       `${staticScopeKey}|markdown:tree|${contentFingerprint}`,
       content.length,
-      () => parseMarkdown(content).root.children
+      () => parseMarkdown(content)
     );
   }, [content, contentFingerprint, staticScopeKey]);
   const renderedElements = useMemo(() => {
     if (!staticScopeKey) {
-      return renderMarkdown(blocks, fullConfig, color);
+      return renderMarkdown(parsed, fullConfig, color);
     }
     return getOrComputeStaticRenderCache(
       `${staticScopeKey}|markdown:render|${contentFingerprint}|${configFingerprint}`,
       content.length,
-      () => renderMarkdown(blocks, fullConfig, color)
+      () => renderMarkdown(parsed, fullConfig, color)
     );
   }, [
-    blocks,
+    parsed,
     color,
     configFingerprint,
     content.length,

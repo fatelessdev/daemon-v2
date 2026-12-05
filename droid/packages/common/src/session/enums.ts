@@ -1,7 +1,3 @@
-export enum DroidStatus {
-  InProgress = 'inProgress',
-  Complete = 'complete',
-}
 export enum SessionStatus {
   Online = 'online',
   Offline = 'offline',
@@ -17,6 +13,11 @@ export enum SessionNotificationPolicy {
   Silent = 'silent',
 }
 
+/** `metadata.mode` of the `ambient-mode` session tag. */
+export enum SessionAmbientMode {
+  Off = 'off',
+}
+
 /**
  * Enum representing the possible execution states of a Droid
  */
@@ -26,10 +27,43 @@ export enum DroidExecutionStatus {
   Running = 'running',
 }
 
+/** Where a workstream task stands, as stored in its `task.json`. */
+export enum WorkstreamTaskStatus {
+  Todo = 'todo',
+  InProgress = 'in_progress',
+  InReview = 'in_review',
+  Done = 'done',
+  Canceled = 'canceled',
+}
+
+/** Where an experiment of an autoresearch run stands. */
+export enum WorkstreamExperimentStatus {
+  Queued = 'queued',
+  Running = 'running',
+  Kept = 'kept',
+  Discarded = 'discarded',
+  /** The unchanged code the run measures every experiment against. */
+  Baseline = 'baseline',
+}
+
+/** Which way an experiment's metric improves. */
+export enum WorkstreamExperimentDirection {
+  Min = 'min',
+  Max = 'max',
+}
+
 /** What a running mission agent is blocked on until a human acts. */
 export enum MissionAgentAttentionKind {
   Permission = 'permission',
   AskUser = 'ask-user',
+}
+
+/** Why an archived mission agent no longer runs; it takes no more messages. */
+export enum MissionAgentArchive {
+  /** Its computer was deleted, as idle cleanup reclaims one, which archives it. */
+  ComputerDeleted = 'computer-deleted',
+  /** Its session was archived while the machine it ran on remained. */
+  ComputerKept = 'computer-kept',
 }
 
 export enum DroidType {
@@ -64,12 +98,6 @@ export enum MachineConnectionType {
   WorkspaceLegacy = 'workspace-legacy',
 }
 
-export enum WorkspaceConnectionStatus {
-  Connected = 'Connected',
-  Connecting = 'Connecting',
-  Disconnected = 'Disconnected',
-}
-
 export enum BacklinkSource {
   LinearIssueAttachment = 'Linear - Issue Attachment',
   JiraRemoteIssueLink = 'Jira - Remote Issue Link',
@@ -83,6 +111,7 @@ export enum DelegationSource {
   LinearAgentDelegation = 'Linear Agent Delegation',
   MicrosoftTeamsDelegation = 'Microsoft Teams Delegation',
   GoogleChatDelegation = 'Google Chat Delegation',
+  IMessageDelegation = 'iMessage Delegation',
 }
 
 export enum DelegationStatus {
@@ -92,11 +121,6 @@ export enum DelegationStatus {
   // between serverless invocations.
   Working = 'working',
   Stopped = 'stopped',
-}
-
-export enum ReadinessSessionType {
-  Evaluation = 'evaluation',
-  Remediation = 'remediation',
 }
 
 export enum SessionCreatedLocation {
@@ -117,6 +141,7 @@ export enum SessionCreatedLocation {
   LinearAgentDelegation = DelegationSource.LinearAgentDelegation,
   MicrosoftTeamsDelegation = DelegationSource.MicrosoftTeamsDelegation,
   GoogleChatDelegation = DelegationSource.GoogleChatDelegation,
+  IMessageDelegation = DelegationSource.IMessageDelegation,
   AgentReadinessDelegation = 'Agent Readiness - Delegation',
   ReadinessRemediationDelegation = 'Readiness Remediation - Delegation',
   WikiDelegation = 'Wiki - Delegation',

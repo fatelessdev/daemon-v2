@@ -1,9 +1,26 @@
 import { BackendTargetType } from '@factory/common/api/backend';
-import { getPremBaseHost } from '@factory/runtime/auth';
+import {
+  getActiveOrganizationId,
+  getAuthedUser,
+  getPremBaseHost,
+} from '@factory/runtime/auth';
 
 import type { RuntimeAuthConfig } from '@factory/runtime/auth';
 
 const MAX_CAUSE_DEPTH = 4;
+
+/**
+ * The organization the daemon's credentials act for: the one selected in the
+ * app, else the one the identity itself names; `undefined` without either.
+ */
+export async function resolveActiveOrganizationId(
+  runtimeAuthConfig: RuntimeAuthConfig
+): Promise<string | undefined> {
+  return (
+    (await getActiveOrganizationId(runtimeAuthConfig)) ??
+    (await getAuthedUser(runtimeAuthConfig))?.orgId
+  );
+}
 
 /**
  * Picks the backend that owns the recipient's inbox. Direct Prem routing is

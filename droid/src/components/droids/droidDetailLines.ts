@@ -57,20 +57,20 @@ export function buildDroidDetailLines(
   lines.push({ text: '' });
 
   lines.push({ text: t('common:droids.toolsLabel') });
-  if (droid.metadata.tools === 'all' || !droid.metadata.tools) {
+  const { tools } = droid.metadata;
+  if (tools === undefined) {
     lines.push({
       text: t('common:droids.allTools'),
       color: COLORS.text.muted,
     });
-  } else if (Array.isArray(droid.metadata.tools)) {
-    for (const toolName of droid.metadata.tools) {
+  } else if (tools.length === 0) {
+    lines.push({ text: '—', color: COLORS.text.muted });
+  } else if (Array.isArray(tools)) {
+    for (const toolName of tools) {
       lines.push({ text: `• ${toolName}`, color: COLORS.text.muted });
     }
   } else {
-    lines.push({
-      text: String(droid.metadata.tools),
-      color: COLORS.text.muted,
-    });
+    lines.push({ text: tools, color: COLORS.text.muted });
   }
   lines.push({ text: '' });
 

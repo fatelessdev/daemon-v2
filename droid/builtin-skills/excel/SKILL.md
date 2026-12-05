@@ -1,6 +1,6 @@
 ---
 name: excel
-description: Produce polished Excel spreadsheets (reports, budgets, data exports, any "export to Excel" deliverable). Use whenever the user asks for an Excel file, a spreadsheet, or an .xlsx deliverable.
+description: Create or change Excel workbooks (.xlsx), such as reports, budgets or any "export to Excel" deliverable. Use when the user asks for a spreadsheet, or to change or fill in an existing .xlsx.
 ---
 
 # Authoring Excel spreadsheets
@@ -12,6 +12,27 @@ the internal JSON source.
 The spec is pure data (no scripts, no remote resources), which keeps
 generation safe. Factory validates it and shows it inline as a spreadsheet
 grid with sheet tabs while you iterate.
+
+## Changing an existing file
+
+When the user asks to change or fill in an existing `.xlsx`, skip the spec
+and conversion steps below and work on the user's file.
+
+{{EDIT_EXISTING_FILE}}
+
+For a workbook:
+
+- Edit it with openpyxl or ExcelJS. Both drop parts they do not model. A
+  `.xlsx` is a zip, so list its entries first. If it has `xl/drawings/`,
+  `xl/charts/` or `xl/pivotTables/`, save the result next to the original as
+  `<name>-edited.xlsx` instead, and tell the user what the library would drop.
+- Set the workbook to recalculate when it is opened (openpyxl:
+  `wb.calculation.fullCalcOnLoad = True`; ExcelJS:
+  `workbook.calcProperties.fullCalcOnLoad = true`).
+- After saving, reopen the file and check the cells and formulas you changed:
+  each formula refers to the right cells. Neither library computes formulas
+  (openpyxl saves them without results, and ExcelJS keeps the old ones), so
+  tell the user the values recompute when the file is opened.
 
 ## How to produce the workbook
 
@@ -38,8 +59,9 @@ grid with sheet tabs while you iterate.
 
 ## What to tell the user
 
-Talk about it as an **Excel file** and link the finished `outputs/*.xlsx` path.
-Never mention JSON, the conversion script, or the spec format.
+Talk about it as an **Excel file**. For a new workbook, link the finished
+`outputs/*.xlsx` path; for a changed one, link the path you saved it to. Never
+mention JSON, the conversion script, or the spec format.
 
 ## Workbook schema (these rules are enforced — stay within them)
 

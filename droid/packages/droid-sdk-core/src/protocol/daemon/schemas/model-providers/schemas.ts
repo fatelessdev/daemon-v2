@@ -68,6 +68,9 @@ const [
   BedrockProviderSchema,
   ChatGptProviderSchema,
   OpenRouterAccountProviderSchema,
+  GitHubCopilotProviderSchema,
+  AzureProviderSchema,
+  VercelAiGatewayAccountProviderSchema,
 ] = ModelProviderConfigurationSchema.options;
 export const DaemonListModelProvidersResultSchema = z.object({
   invalidProviders: z
@@ -97,6 +100,9 @@ export const DaemonListModelProvidersResultSchema = z.object({
         }),
         ChatGptProviderSchema,
         OpenRouterAccountProviderSchema,
+        GitHubCopilotProviderSchema,
+        AzureProviderSchema,
+        VercelAiGatewayAccountProviderSchema,
       ])
       .and(
         z.object({

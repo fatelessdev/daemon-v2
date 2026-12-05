@@ -7,6 +7,7 @@ import type {
   MenuListSelectionResult,
 } from '@/components/common/types';
 import { KeypressLayer } from '@/contexts/enums';
+import { useKeypressProvider } from '@/contexts/KeypressProvider';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey, plainChar } from '@/keyboard/keyEventMatcher';
@@ -221,7 +222,10 @@ export function useMenuListSelection<Row>({
     selectedKey: state.selectedKey ?? anchorKey,
   });
 
-  const transitionSelection = (direction: 1 | -1): void => {
+  const transitionSelection = (
+    direction: 1 | -1,
+    wrap: boolean = wrapAround
+  ): void => {
     setState((prev) => {
       const currentIndex = resolveMenuSelectedIndex({
         rows,
@@ -235,7 +239,7 @@ export function useMenuListSelection<Row>({
         selectedIndex: currentIndex,
         focusedRegion: prev.focusedRegion,
         direction,
-        wrapAround,
+        wrapAround: wrap,
         hasSearchRegion,
       });
       // Pin the selection to a concrete row only when it actually moved. A
@@ -264,34 +268,67 @@ export function useMenuListSelection<Row>({
   // it would move the selection or cross a focus region, so boundary arrows
   // fall through to lower layers exactly like the retired useMenuNavigation.
   // onIndexChange, by contrast, must report the COMMITTED transition: one
-  // input chunk can carry several arrow events that React batches into a
-  // single render, and every event after the first still sees the pre-chunk
-  // selection here. Flagging the move and notifying from the effect below
-  // coalesces a batch into one notification with the net committed delta.
-  const arrowNavPendingRef = useRef(false);
+  // input chunk can carry several arrow or pointer events that React batches
+  // into a single render, and every event after the first still sees the
+  // pre-chunk selection here. Flagging the move and notifying from the effect
+  // below coalesces a batch into one notification with the net committed delta.
+  const selectionMovePendingRef = useRef(false);
   const onIndexChangeRef = useRef(onIndexChange);
   const committedIndexRef = useRef(selectedIndex);
 
+  const keypress = useKeypressProvider();
   const applyArrow = (direction: 1 | -1): boolean => {
+    // A wheel step stops at an end, and is taken there so that nothing
+    // behind the list moves either.
+    const wheel = keypress.getArrival?.().wheel === true;
+    const wrap = wrapAround && !wheel;
     const next = reduceMenuListArrow({
       rows,
       isSelectable,
       selectedIndex,
       focusedRegion: state.focusedRegion,
       direction,
-      wrapAround,
+      wrapAround: wrap,
       hasSearchRegion,
     });
     const moved = next.selectedIndex !== selectedIndex;
     if (!moved && next.focusedRegion === state.focusedRegion) {
-      return false;
+      return wheel;
     }
     if (moved) {
-      arrowNavPendingRef.current = true;
+      selectionMovePendingRef.current = true;
     }
-    transitionSelection(direction);
+    transitionSelection(direction, wrap);
     return true;
   };
+
+  // A pointer picks its row directly, and only while the menu takes keys.
+  const hoverRow = (index: number): void => {
+    const row = rows[index];
+    if (!isActive || row === undefined || !isSelectable(row)) return;
+    if (index !== selectedIndex) selectionMovePendingRef.current = true;
+    const selectedKey = rowKey(row);
+    setState((prev) =>
+      prev.selectedKey === selectedKey &&
+      prev.focusedRegion === MenuListRegion.List
+        ? prev
+        : { selectedKey, focusedRegion: MenuListRegion.List }
+    );
+  };
+  // What Enter does on a row, and a click after it moves the selection there.
+  const activateRow = (index: number): boolean => {
+    const row = rows[index];
+    if (!onSelect || row === undefined || !isSelectable(row)) return false;
+    onSelect(row, index);
+    return true;
+  };
+  const pressRow =
+    isActive && onSelect
+      ? (index: number): void => {
+          hoverRow(index);
+          activateRow(index);
+        }
+      : undefined;
 
   useEffect(() => {
     onIndexChangeRef.current = onIndexChange;
@@ -299,10 +336,10 @@ export function useMenuListSelection<Row>({
   useEffect(() => {
     const previousIndex = committedIndexRef.current;
     committedIndexRef.current = selectedIndex;
-    if (arrowNavPendingRef.current && selectedIndex !== previousIndex) {
+    if (selectionMovePendingRef.current && selectedIndex !== previousIndex) {
       onIndexChangeRef.current?.(selectedIndex, previousIndex);
     }
-    arrowNavPendingRef.current = false;
+    selectionMovePendingRef.current = false;
   });
 
   // The built-in keybinding layer is active only when the caller hands the
@@ -325,15 +362,7 @@ export function useMenuListSelection<Row>({
       }
 
       if (isKey(event, NamedKey.Return)) {
-        if (!onSelect) {
-          return false;
-        }
-        const row = rows[selectedIndex];
-        if (row === undefined || !isSelectable(row)) {
-          return false;
-        }
-        onSelect(row, selectedIndex);
-        return true;
+        return activateRow(selectedIndex);
       }
 
       if (isKey(event, NamedKey.UpArrow) || (enableCharKeys && char === 'k')) {
@@ -355,8 +384,9 @@ export function useMenuListSelection<Row>({
   return {
     selectedIndex,
     selectedRow: rows[selectedIndex] ?? null,
+    selectedKey: state.selectedKey,
     focusedRegion: state.focusedRegion,
-    handleArrow: transitionSelection,
+    handleArrow: (direction) => transitionSelection(direction),
     focusSearch: () => {
       if (!hasSearchRegion) {
         return;
@@ -368,5 +398,7 @@ export function useMenuListSelection<Row>({
       );
     },
     selectKey: (key) => setState((prev) => ({ ...prev, selectedKey: key })),
+    hoverRow,
+    pressRow,
   };
 }

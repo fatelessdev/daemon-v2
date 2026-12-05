@@ -1,10 +1,14 @@
 /**
  * Pending-only in-memory index for nested calls owned by one lifecycle run.
  *
- * Admission and result writes are serialized independently. A failed write is
- * observed immediately but does not poison later writes, and a call is evicted
- * only after its result write succeeds. Durable recovery remains responsible
- * for reconstructing unresolved calls after a process restart.
+ * Admission and result writes are serialized independently, and a failed write
+ * is observed immediately. A failed admission write fails every later
+ * admission, so durable call rows stay an issue-order prefix and the retry in
+ * `persistPending` appends the rest in issue order; Script projection reads
+ * issue order from call-row order. A failed result write does not poison later
+ * result writes, and a call is evicted only after its result write succeeds.
+ * Durable recovery remains responsible for reconstructing unresolved calls
+ * after a process restart.
  */
 export class PendingCallJournal<TPersistedCall> {
   /** `recorded` once the call's durable ToolUse write has succeeded. */
@@ -52,7 +56,6 @@ export class PendingCallJournal<TPersistedCall> {
     this.pendingById.set(callId, pending);
 
     const admission = this.admissionQueue
-      .catch(() => {})
       .then(params.persist)
       .then(() => {
         pending.recorded = true;

@@ -1,9 +1,24 @@
+import * as path from 'path';
+
 import { getFactoryDirName } from '@factory/utils/environment';
 
 import { getFactoryHome } from '../../../cli/src';
 import { discoverDotFolderPathsSync } from '../../../shell/src/dot-folder-paths';
 
 import type { SettingsPathsResult } from '../types';
+
+/**
+ * Whether Windows reads `value` from the current drive though Node calls
+ * it absolute: its parsed root is one separator, which names no drive and
+ * no share (`\policy.json`, and `\\policy.json`, which is no UNC path
+ * without a share). It is another file from another drive.
+ */
+export function isRootedWithoutDrive(
+  value: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return platform === 'win32' && path.win32.parse(value).root.length === 1;
+}
 
 /**
  * The settings folders the resolver loads for `cwd`: the user folder under

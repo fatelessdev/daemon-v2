@@ -4,7 +4,6 @@ import {
 } from '@modelcontextprotocol/client';
 import { CallToolResultSchema } from '@modelcontextprotocol/core';
 import _ from 'lodash';
-import treeKill from 'tree-kill';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { McpAuthOutcome } from '@factory/droid-sdk-core/protocol/droid';
@@ -16,6 +15,7 @@ import { Metrics } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { ensurePluginDataDir } from '@factory/runtime/plugins/PluginRegistry';
 import { assertNever, toError } from '@factory/utils/errors';
 import {
   canonicalizeMcpServerNameMap,
@@ -24,6 +24,7 @@ import {
 
 import { initializeHttpClient } from '@/mcp/clients/http';
 import { McpRemoteTransport } from '@/mcp/clients/http/enums';
+import { type McpClient, supportsCoreTaskCalls } from '@/mcp/clients/McpClient';
 import { mcpProtocolProbeTimeoutMs } from '@/mcp/clients/shared';
 import { initializeStdioClient } from '@/mcp/clients/stdio';
 import {
@@ -31,7 +32,6 @@ import {
   MCP_HEADER_MISMATCH_ERROR_CODE,
   MCP_LIST_TOOLS_TIMEOUT_MS,
   MCP_SERVER_CONNECT_TIMEOUT_MS,
-  MCP_SERVER_KILL_GRACE_MS,
   MCP_SERVER_TEARDOWN_BOUND_MS,
   MCP_STDIO_SERVER_CONNECT_TIMEOUT_MS,
   MCP_TOOLS_LIST_FAILURE_TTL_MS,
@@ -39,6 +39,7 @@ import {
 import {
   CallToolCaller,
   ClosedStdioTransportPhase,
+  McpCatalogWriteResult,
   McpProbeTransport,
   MCPNotificationMethods,
   McpServerStartType,
@@ -46,6 +47,7 @@ import {
 import { McpStdioTransportClosedError } from '@/mcp/errors';
 import {
   digestMcpCatalog,
+  isMcpCatalogFresh,
   mcpCatalogKey,
   mcpProtocolEraKey,
 } from '@/mcp/McpCatalogStore';
@@ -61,25 +63,28 @@ import { MCPServerNotification, ResourceChange } from '@/mcp/schema';
 import {
   GetOAuthDriver,
   ILogger,
+  LostMcpSession,
   McpCatalog,
   McpHubCatalogOptions,
   McpReloadResult,
   McpReloadServerSettleCallback,
+  McpRemoteToolCallSucceededCallback,
   McpSubserver,
   McpToolCallAuthFailureCallback,
   McpToolListing,
   McpToolsListChangedCallback,
   type McpDeadlineRequestOptions,
   type McpProtocolEraContext,
-  type McpStdioProcessStartedCallback,
   type McpToolList,
+  type McpPreparedInvocation,
 } from '@/mcp/types';
 import {
-  buildServerToolLlmIdResolver,
+  allocateServerToolNames,
   classifyClosedStdioTransport,
   isLikelyMcpToolCallAuthFailure,
   isTextResourceContents,
   mcpCommandBasename,
+  mcpToolDispatchGuard,
   redactMcpUrlForTelemetry,
   settleUnlessAborted,
   toMcpInputRequiredError,
@@ -87,12 +92,8 @@ import {
 } from '@/mcp/utils';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { prepareToolChildProcessEnv } from '@/sandbox/env';
-import { ProcessSource } from '@/services/enums';
-import { ExitEnvelopeKind } from '@/services/exitCourier/enums';
-import { ExitSpool } from '@/services/exitCourier/ExitSpool';
 import { computeMcpServerIdentity } from '@/services/mcp/mcpServerIdentity';
 import type { McpAuthCompletedInfo } from '@/services/mcp/types';
-import { processTracker } from '@/services/ProcessTracker';
 
 import type { McpServerConfig } from '@factory/common/settings';
 import type {
@@ -135,33 +136,6 @@ interface PendingConnection {
   resolvers: PromiseWithResolvers<void>;
   eraNegotiation: boolean;
 }
-
-const isProcessRunning = (pid: number): boolean => {
-  try {
-    // Signal 0 checks whether a PID is reachable without actually terminating it.
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const code =
-      typeof error === 'object' && error !== null && 'code' in error
-        ? String(error.code)
-        : undefined;
-    return code === 'EPERM';
-  }
-};
-
-const getTransportPid = (transport: Transport): number | null => {
-  if (!('pid' in transport)) {
-    return null;
-  }
-
-  const pidValue = transport.pid;
-  if (typeof pidValue !== 'number' || pidValue <= 0) {
-    return null;
-  }
-
-  return pidValue;
-};
 
 const MAX_SKIPPED_TOOL_SAMPLES = 5;
 
@@ -255,6 +229,10 @@ export class McpHub {
 
   private onToolCallAuthFailure?: McpToolCallAuthFailureCallback;
 
+  private onRemoteToolCallSucceeded?: McpRemoteToolCallSucceededCallback;
+
+  private onServerSessionChanged?: (serverName: string) => void;
+
   /** Default MCP servers independent of the user config, such as our own CLI MCP server. */
   private systemMcpConfigs: Record<string, McpServerConfig> =
     createNullPrototypeRecord();
@@ -265,23 +243,6 @@ export class McpHub {
 
   /** Track the clients and transports for running servers. */
   private servers: Record<string, McpSubserver> = createNullPrototypeRecord();
-
-  /**
-   * An exit on schedule may stop waiting before `closeAllServers` ends every
-   * server; the courier ends the ones still running once this process is
-   * gone, with the grace `killServerProcessTree` gives.
-   */
-  private readonly removeExitSpoolSource = ExitSpool.addSource((spool) => {
-    for (const { pid } of Object.values(this.servers)) {
-      if (pid === null || !isProcessRunning(pid)) continue;
-      spool.append({
-        kind: ExitEnvelopeKind.Reap,
-        pid,
-        processGroup: false,
-        graceMs: MCP_SERVER_KILL_GRACE_MS,
-      });
-    }
-  });
 
   /**
    * Connections a tool call may join instead of failing on a server missing
@@ -324,7 +285,7 @@ export class McpHub {
   >();
 
   /**
-   * Cache raw tool catalogs for the lifetime of each server connection.
+   * Cache modern catalogs until their TTL, and legacy catalogs for the connection.
    * Each entry has one explicit state: an in-flight request, a ready catalog,
    * or a failure cached until retryAt. A wedged server therefore costs one
    * bounded request per TTL instead of one per caller; entries clear on
@@ -333,11 +294,16 @@ export class McpHub {
    */
   private toolsListCache = new Map<string, ToolsListCacheEntry>();
 
+  private readonly toolListEpochs = new Map<string, object>();
+
+  /** Bind a returned list before an asynchronous registry/admission consumer resumes. */
+  private readonly settledListEpochs = new WeakMap<McpToolList, object>();
+
   /**
    * The last list each connected server settled, kept while a list change,
    * a reload, or a failed reload leaves {@link toolsListCache} without a
-   * ready list, so calls made meanwhile validate against the definitions
-   * the hub last served.
+   * ready list. Legacy calls retain this fallback; modern calls use it only
+   * to detect definition changes, never as execution authority.
    */
   private settledTools = new Map<string, McpToolList>();
 
@@ -352,13 +318,6 @@ export class McpHub {
 
   /** Where servers' protocol era verdicts are cached; unset means always probe. */
   private readonly protocolEras: McpProtocolEraStore | undefined;
-
-  private readonly onStdioProcessStarted:
-    | McpStdioProcessStartedCallback
-    | undefined;
-
-  /** Releases each connected stdio server's attribution-only ownership. */
-  private readonly ownershipReleases = new Map<string, () => void>();
 
   /**
    * Aborted by {@link beginShutdown}, so a stdio connect in flight stops
@@ -406,9 +365,10 @@ export class McpHub {
     onAuthFlowCompleted,
     onToolsListChanged,
     onToolCallAuthFailure,
+    onRemoteToolCallSucceeded,
+    onServerSessionChanged,
     cwd,
     catalog,
-    onStdioProcessStarted,
     protocolEras,
     connectSignal,
     connectDeadline,
@@ -421,10 +381,12 @@ export class McpHub {
     onAuthFlowCompleted?: (params: McpAuthCompletedInfo) => void;
     onToolsListChanged?: McpToolsListChangedCallback;
     onToolCallAuthFailure?: McpToolCallAuthFailureCallback;
+    onRemoteToolCallSucceeded?: McpRemoteToolCallSucceededCallback;
+    /** A server's connection lost its session or renewed it (see {@link McpSubserver.lostSession}). */
+    onServerSessionChanged?: (serverName: string) => void;
     cwd?: string;
     /** Omitted when the session has no resolved principal: nothing is seeded or persisted. */
     catalog?: McpHubCatalogOptions;
-    onStdioProcessStarted?: McpStdioProcessStartedCallback;
     protocolEras?: McpProtocolEraStore;
     /** Abandons every stdio connect in flight, alongside hub shutdown. */
     connectSignal?: AbortSignal;
@@ -443,8 +405,9 @@ export class McpHub {
     this.onAuthFlowCompleted = onAuthFlowCompleted;
     this.onToolsListChanged = onToolsListChanged;
     this.onToolCallAuthFailure = onToolCallAuthFailure;
+    this.onRemoteToolCallSucceeded = onRemoteToolCallSucceeded;
+    this.onServerSessionChanged = onServerSessionChanged;
     this.cwd = cwd;
-    this.onStdioProcessStarted = onStdioProcessStarted;
     this.protocolEras = protocolEras;
     this.connectSignal = connectSignal
       ? AbortSignal.any([this.shutdownController.signal, connectSignal])
@@ -475,7 +438,7 @@ export class McpHub {
   async setUserMcpConfigs(
     newConfigs: Record<string, McpServerConfig>
   ): Promise<McpReloadResult> {
-    this.userMcpConfigs = canonicalizeMcpServerNameMap(newConfigs);
+    this.setUserMcpConfigsWithoutReload(newConfigs);
     return await this.reloadServers();
   }
 
@@ -538,7 +501,18 @@ export class McpHub {
   setUserMcpConfigsWithoutReload(
     newConfigs: Record<string, McpServerConfig>
   ): void {
-    this.userMcpConfigs = canonicalizeMcpServerNameMap(newConfigs);
+    const canonical = canonicalizeMcpServerNameMap(newConfigs);
+    for (const [name, config] of Object.entries(canonical)) {
+      // Settings hydration replaces sibling objects too. Preserve authority
+      // only for the exact configuration the restart owner considers unchanged.
+      if (_.isEqual(config, this.userMcpConfigs[name])) {
+        canonical[name] = this.userMcpConfigs[name];
+      } else {
+        // A caller reusing an old input object must not revive an old approval.
+        canonical[name] = structuredClone(config);
+      }
+    }
+    this.userMcpConfigs = canonical;
   }
 
   /**
@@ -755,17 +729,22 @@ export class McpHub {
 
     try {
       const listings = await this.listAllTools();
-      const prefixedTools = Object.entries(listings).flatMap(
-        ([serverName, { tools: serverTools }]) => {
-          const llmIdFor = buildServerToolLlmIdResolver(
+      // Provider ids are allocated across the whole catalog, so this broadcast
+      // names the tools exactly the way McpService registered them.
+      const llmIds = allocateServerToolNames(
+        Object.entries(listings).map(
+          ([serverName, { tools: serverTools }]) => ({
             serverName,
-            serverTools.map((tool) => tool.name)
-          );
-          return serverTools.map((tool) => ({
+            toolNames: serverTools.map((tool) => tool.name),
+          })
+        )
+      );
+      const prefixedTools = Object.entries(listings).flatMap(
+        ([serverName, { tools: serverTools }]) =>
+          serverTools.map((tool) => ({
             ...tool,
-            name: llmIdFor(tool.name),
-          }));
-        }
+            name: llmIds.get(serverName)!.get(tool.name)!,
+          }))
       );
 
       this.logger?.info('Sending toolsChange notification to all clients', {
@@ -907,12 +886,12 @@ export class McpHub {
   }
 
   /**
-   * Registers a previous run's catalog for every configured server that is
-   * not running yet, so their tools are listed (and callable, joined to the
+   * Holds a previous run's catalog for every configured server that is not
+   * running yet, so their tools are listed (and callable, joined to the
    * connection) before the reload that follows settles their connections.
-   * Each seed is announced through the tools-list-changed path: it is simply
-   * the first catalog this hub knows for the server. Returns which servers
-   * were seeded and which had nothing persisted.
+   * Returns which servers were seeded and which had nothing persisted; the
+   * owner lists the seeded ones and registers them together, since a seed is
+   * simply what listing its server returns until it connects.
    */
   async seedServers(): Promise<{ seeded: string[]; unseeded: string[] }> {
     const pending = Object.entries({
@@ -942,6 +921,9 @@ export class McpHub {
     const seed = await this.catalog.store.read(key);
     if (
       !seed ||
+      !isMcpCatalogFresh(seed.freshness) ||
+      (this.userMcpConfigs[serverName] ?? this.systemMcpConfigs[serverName]) !==
+        config ||
       this.shutdownController.signal.aborted ||
       serverName in this.servers
     ) {
@@ -954,7 +936,6 @@ export class McpHub {
       name: serverName,
       count: seed.tools.length,
     });
-    await this.handleToolsListChanged(serverName);
     return true;
   }
 
@@ -1032,22 +1013,33 @@ export class McpHub {
       : undefined;
   }
 
-  /** Records a settled live list for the next start; rewritten only on change. */
+  /** Records a live list; modern TTL renewal writes even when content is unchanged. */
   private persistCatalog(
     serverName: string,
     config: McpServerConfig,
-    tools: Tool[]
+    list: McpToolList
   ): void {
     const key = this.catalogKeyFor(serverName, config);
     if (!key || !this.catalog) {
       return;
     }
+    const { tools, freshness } = list;
     const digest = digestMcpCatalog(tools);
-    if (this.storedDigests.get(key) === digest) {
+    if (!freshness && this.storedDigests.get(key) === digest) {
       return;
     }
-    this.catalog.store.write(key, { serverName, digest, tools });
-    this.storedDigests.set(key, digest);
+    if (
+      this.catalog.store.write(key, {
+        serverName,
+        digest,
+        tools,
+        freshness,
+      }) === McpCatalogWriteResult.Persisted
+    ) {
+      this.storedDigests.set(key, digest);
+    } else {
+      this.storedDigests.delete(key);
+    }
   }
 
   /**
@@ -1122,7 +1114,6 @@ export class McpHub {
           'MCP server already exists in hub state; removing stale entry before re-adding',
           {
             name,
-            pid: existingServer.pid,
             type: existingServer.config.type,
           }
         );
@@ -1143,20 +1134,26 @@ export class McpHub {
       }
 
       // Initialize client based on transport type
-      let client: Client;
+      let client: McpClient;
       let transport: Transport;
 
       if (config.type !== 'http' && config.type !== 'sse') {
+        if (config.plugin?.data) await ensurePluginDataDir(config.plugin.data);
         const configuredEnv = resolveMcpSecretReferences({
           serverName: name,
           values: config.env,
+          plugin: config.plugin,
         });
 
-        // Merge process and configured server env.
-        const mergedEnv = prepareToolChildProcessEnv({
-          ...process.env,
-          ...(configuredEnv ?? {}),
-        });
+        // The server's configured env goes over the agent's, its scoped
+        // variables and a SessionStart hook's exports included.
+        const mergedEnv = prepareToolChildProcessEnv(
+          process.env,
+          Object.entries(configuredEnv ?? {}).map(([key, value]) => ({
+            name: key,
+            value,
+          }))
+        );
 
         // Filter out undefined values and ensure all env values are strings
         const sanitizedEnv = mergedEnv
@@ -1166,29 +1163,36 @@ export class McpHub {
                 .map(([k, v]) => [k, String(v)])
             )
           : undefined;
-        const sandboxedServerArgs = await prepareSandboxedMcpStdioServerArgs({
-          name,
-          command: config.command,
-          args: config.args ?? [],
-          env: sanitizedEnv,
-          configuredEnvKeys: Object.keys(configuredEnv ?? {}),
-        });
+        const { release, ...sandboxedServerArgs } =
+          await prepareSandboxedMcpStdioServerArgs({
+            name,
+            command: config.command,
+            args: config.args ?? [],
+            env: sanitizedEnv,
+            configuredEnvKeys: Object.keys(configuredEnv ?? {}),
+            cwd: this.cwd,
+          });
 
-        ({ client, transport } = await initializeStdioClient({
-          serverArgs: {
-            ...sandboxedServerArgs,
-            ...(this.cwd ? { cwd: this.cwd } : {}),
-            serverIdentity: computeMcpServerIdentity(config),
-            connectTimeoutMs: config.connectTimeout,
-            onProcessStarted: this.onStdioProcessStarted,
-          },
-          logger: this.logger?.child({ name }),
-          clientInfo: this.clientInfo,
-          protocolEra: this.protocolEraFor(name, config),
-          eraNegotiation,
-          signal: this.connectSignal,
-          deadline: this.connectDeadline,
-        }));
+        // Every child this connect starts (probe, session, retry) has either
+        // answered or been torn down once it settles, and each read its
+        // launch files as it started.
+        try {
+          ({ client, transport } = await initializeStdioClient({
+            serverArgs: {
+              ...sandboxedServerArgs,
+              serverIdentity: computeMcpServerIdentity(config),
+              connectTimeoutMs: config.connectTimeout,
+            },
+            logger: this.logger?.child({ name }),
+            clientInfo: this.clientInfo,
+            protocolEra: this.protocolEraFor(name, config),
+            eraNegotiation,
+            signal: this.connectSignal,
+            deadline: this.connectDeadline,
+          }));
+        } finally {
+          release?.();
+        }
       } else {
         // config.type === 'http' || config.type === 'sse'
         assertMcpNetworkAccess({
@@ -1215,6 +1219,7 @@ export class McpHub {
             headers: resolveMcpSecretReferences({
               serverName: name,
               values: config.headers,
+              plugin: config.plugin,
             }),
             connectTimeoutMs: config.connectTimeout,
           },
@@ -1234,6 +1239,9 @@ export class McpHub {
           }) => {
             this.onAuthFlowCompleted?.({ serverName: name, ...result });
           },
+          onSessionRenewalSettled: (lostSession) => {
+            this.settleSessionRenewal(name, client, lostSession);
+          },
         }));
       }
 
@@ -1243,15 +1251,7 @@ export class McpHub {
         client,
         transport,
         eraNegotiation,
-        pid: getTransportPid(transport),
       };
-      const serverPid = this.servers[name].pid;
-      if (serverPid !== null) {
-        this.ownershipReleases.set(
-          name,
-          processTracker.recordOwnership(ProcessSource.Mcp, serverPid)
-        );
-      }
 
       // closeAllServers may already have run while this server was connecting;
       // registering it now would leave a live connection nobody closes.
@@ -1386,6 +1386,7 @@ export class McpHub {
   }
 
   private async handleToolsListChanged(serverName: string): Promise<void> {
+    this.toolListEpochs.set(serverName, {});
     this.toolsListCache.delete(serverName);
     const inFlightRefresh = this.toolsListChangeRefreshes.get(serverName);
     if (inFlightRefresh) {
@@ -1393,12 +1394,14 @@ export class McpHub {
       return await inFlightRefresh;
     }
 
-    const refreshWork = (async () => {
+    // A response-stream notification can inherit its tools/call context.
+    // Its independent refresh must not reuse the authority it just invalidated.
+    const refreshWork = mcpToolDispatchGuard.exit(async () => {
       do {
         this.toolsListChangePendingRefreshes.delete(serverName);
         await this.onToolsListChanged?.(serverName);
       } while (this.toolsListChangePendingRefreshes.has(serverName));
-    })();
+    });
     const trackedRefresh = refreshWork.finally(() => {
       this.toolsListChangePendingRefreshes.delete(serverName);
       if (this.toolsListChangeRefreshes.get(serverName) === trackedRefresh) {
@@ -1420,7 +1423,6 @@ export class McpHub {
 
     const server = this.servers[name];
     const transport = server.transport;
-    const transportPid = server.pid;
     const transportErrors: unknown[] = [];
     let cleanupError: unknown;
 
@@ -1433,14 +1435,6 @@ export class McpHub {
         } catch (error) {
           transportErrors.push(error);
         }
-
-        if (transportPid !== null) {
-          const shouldKill =
-            transportErrors.length > 0 || isProcessRunning(transportPid);
-          if (shouldKill) {
-            await this.killServerProcessTree(transportPid, name);
-          }
-        }
       } else {
         this.logger?.warn(
           `Cannot stop MCP server ${name}: transport not available or missing close method`
@@ -1452,11 +1446,10 @@ export class McpHub {
       // Always remove the server entry first to prevent "Server already exists" errors
       // during subsequent addServer/reload calls, even if subscription cleanup fails.
       delete this.servers[name];
-      this.ownershipReleases.get(name)?.();
-      this.ownershipReleases.delete(name);
       delete this.availableResources[name];
       this.invalidToolsFingerprints.delete(name);
       this.toolsListCache.delete(name);
+      this.toolListEpochs.delete(name);
       this.settledTools.delete(name);
 
       try {
@@ -1492,74 +1485,6 @@ export class McpHub {
     }
   }
 
-  private async killServerProcessTree(
-    pid: number,
-    serverName: string
-  ): Promise<void> {
-    const sendSignal = async (
-      signal: NodeJS.Signals
-    ): Promise<NodeJS.ErrnoException | null> =>
-      new Promise((resolve) => {
-        treeKill(pid, signal, (error) => {
-          resolve((error ?? null) as NodeJS.ErrnoException | null);
-        });
-      });
-
-    const termError = await sendSignal('SIGTERM');
-    if (termError) {
-      if (termError.code === 'ESRCH' || termError.code === 'ENOENT') {
-        this.logger?.debug('MCP server process already exited', {
-          name: serverName,
-          pid,
-        });
-        return;
-      }
-
-      this.logger?.warn('Failed to send SIGTERM to MCP server process', {
-        name: serverName,
-        pid,
-        signal: 'SIGTERM',
-        error: termError.message,
-      });
-    }
-
-    const killGraceMs = MCP_SERVER_KILL_GRACE_MS;
-    await new Promise((resolve) => {
-      setTimeout(resolve, killGraceMs);
-    });
-
-    if (!isProcessRunning(pid)) {
-      return;
-    }
-
-    this.logger?.warn(
-      'MCP server still running after SIGTERM; sending SIGKILL',
-      {
-        name: serverName,
-        pid,
-        signal: 'SIGKILL',
-        timeout: killGraceMs,
-      }
-    );
-
-    const killError = await sendSignal('SIGKILL');
-    if (killError) {
-      if (killError.code === 'ESRCH' || killError.code === 'ENOENT') {
-        this.logger?.debug('MCP server process already exited', {
-          name: serverName,
-          pid,
-        });
-      } else {
-        this.logger?.warn('Failed to send SIGKILL to MCP server process', {
-          name: serverName,
-          pid,
-          signal: 'SIGKILL',
-          error: killError.message,
-        });
-      }
-    }
-  }
-
   /**
    * Stop starting servers. A reload in flight skips servers it has not started
    * yet and closes any that finish connecting afterwards. Terminal: the hub
@@ -1583,35 +1508,29 @@ export class McpHub {
    */
   async closeAllServers(): Promise<void> {
     this.beginShutdown();
-    // The exit spool's static registry holds this hub, and through it the
-    // owning agent's scope, until the source is removed.
-    try {
-      const serverNames = Object.keys(this.servers);
-      if (serverNames.length === 0) {
-        return;
-      }
-
-      this.logger?.info(`Closing all MCP servers...`, {
-        count: serverNames.length,
-      });
-
-      await Promise.all(
-        serverNames.map(async (serverName) => {
-          try {
-            await this.removeServer(serverName);
-          } catch (error) {
-            this.logger?.error(`Error closing MCP server`, {
-              error,
-              name: serverName,
-            });
-          }
-        })
-      );
-
-      this.logger?.info(`All MCP servers closed`);
-    } finally {
-      this.removeExitSpoolSource();
+    const serverNames = Object.keys(this.servers);
+    if (serverNames.length === 0) {
+      return;
     }
+
+    this.logger?.info(`Closing all MCP servers...`, {
+      count: serverNames.length,
+    });
+
+    await Promise.all(
+      serverNames.map(async (serverName) => {
+        try {
+          await this.removeServer(serverName);
+        } catch (error) {
+          this.logger?.error(`Error closing MCP server`, {
+            error,
+            name: serverName,
+          });
+        }
+      })
+    );
+
+    this.logger?.info(`All MCP servers closed`);
   }
 
   /**
@@ -1727,7 +1646,7 @@ export class McpHub {
   ): Promise<McpToolListing> {
     if (!this.servers[serverName]) {
       const seed = this.seeds.get(serverName);
-      if (!seed) {
+      if (!seed || !isMcpCatalogFresh(seed.freshness)) {
         throw new MetaError('Server does not exist', { name: serverName });
       }
       return {
@@ -1737,7 +1656,10 @@ export class McpHub {
     }
 
     let entry = this.toolsListCache.get(serverName);
-    if (entry?.state === 'failed' && Date.now() >= entry.retryAt) {
+    if (
+      (entry?.state === 'failed' && performance.now() >= entry.retryAt) ||
+      (entry?.state === 'ready' && !isMcpCatalogFresh(entry.list.freshness))
+    ) {
       this.toolsListCache.delete(serverName);
       entry = undefined;
     }
@@ -1757,20 +1679,48 @@ export class McpHub {
       void loadingEntry.promise.then(
         (list) => {
           if (this.toolsListCache.get(serverName) === loadingEntry) {
+            const previous = this.settledTools.get(serverName);
+            // A fresh response renews authority, not the identity of unchanged
+            // definitions. Keep those objects so schema compiles survive TTL 0.
+            if (previous) {
+              const byName = new Map(
+                previous.tools.map((tool) => [tool.name, tool])
+              );
+              list.tools = list.tools.map((tool) => {
+                const prior = byName.get(tool.name);
+                return prior && _.isEqual(prior, tool) ? prior : tool;
+              });
+            }
+            if (
+              list.freshness?.cacheable === false ||
+              !this.toolListEpochs.has(serverName) ||
+              (previous &&
+                digestMcpCatalog(previous.tools) !==
+                  digestMcpCatalog(list.tools))
+            ) {
+              this.toolListEpochs.set(serverName, {});
+            }
+            this.settledListEpochs.set(
+              list,
+              this.toolListEpochs.get(serverName)!
+            );
             this.toolsListCache.set(serverName, {
               state: 'ready',
               list,
             });
+            // Modern calls never reuse this fallback as authority. Retain the
+            // latest accepted snapshot, including continuations, for invalidation.
             this.settledTools.set(serverName, list);
-            this.persistCatalog(serverName, config, list.tools);
+            this.persistCatalog(serverName, config, list);
           }
         },
         (error: unknown) => {
           if (this.toolsListCache.get(serverName) === loadingEntry) {
+            this.toolListEpochs.set(serverName, {});
             this.toolsListCache.set(serverName, {
               state: 'failed',
               error,
-              retryAt: Date.now() + MCP_TOOLS_LIST_FAILURE_TTL_MS,
+              retryAt: performance.now() + MCP_TOOLS_LIST_FAILURE_TTL_MS,
             });
             this.discardCatalog(serverName, config);
           }
@@ -1779,12 +1729,12 @@ export class McpHub {
       entry = loadingEntry;
     }
 
-    let tools: Tool[];
+    let list: McpToolList;
     switch (entry.state) {
       case 'loading': {
         const loadingEntry = entry;
         const outcome = loadingEntry.promise.then(
-          (list) => ({ list }),
+          (settledList) => ({ list: settledList }),
           (error: unknown) => ({ error })
         );
         const settled = following
@@ -1817,17 +1767,17 @@ export class McpHub {
               { name: serverName }
             );
           }
-          tools = newest.tools;
+          list = newest;
           break;
         }
         if ('error' in settled) {
           throw settled.error;
         }
-        tools = settled.list.tools;
+        list = settled.list;
         break;
       }
       case 'ready':
-        tools = entry.list.tools;
+        list = entry.list;
         break;
       case 'failed':
         throw entry.error;
@@ -1836,8 +1786,9 @@ export class McpHub {
     }
 
     return {
-      tools: this.applyToolConfig(serverName, tools, opts),
+      tools: this.applyToolConfig(serverName, list.tools, opts),
       seeded: false,
+      list,
     };
   }
 
@@ -1955,35 +1906,114 @@ export class McpHub {
   }
 
   /**
-   * The definition a call to `toolName` on `client` carries. A 2026-07-28
-   * call never goes out without the hub's: the SDK would otherwise mirror
-   * headers and recover from `HeaderMismatch` by re-sending the call from its
-   * own listing, which can repeat work. When the connection has listed
-   * nothing yet (a seeded server's first call, or one right after a
-   * reconnect) the call first joins the listing under its own deadline, and
-   * it fails before anything is sent when that listing fails or leaves no
-   * definition for the tool on this connection.
+   * Whether admission binds a call to a fresh listing. Only 2026-07-28
+   * connections do; a 2025-era call keeps resolving its definition at call
+   * time, with the last good listing as fallback. A connection that cannot
+   * negotiate 2026-07-28 is never waited for here.
    */
-  private async awaitCallDefinition(
+  async bindsInvocationAtAdmission(
     serverName: string,
-    client: Client,
-    toolName: string,
-    signal: AbortSignal
-  ): Promise<Tool | undefined> {
-    if (client.getProtocolEra() !== 'modern') {
-      return this.callDefinitionFor(serverName, client, toolName);
-    }
-    if (this.settledTools.get(serverName)?.client !== client) {
-      await settleUnlessAborted(this.listToolsForServer(serverName), signal);
-    }
-    const definition = this.callDefinitionFor(serverName, client, toolName);
-    if (!definition) {
-      throw new MetaError(
-        'The MCP server has not listed this tool on its current connection',
-        { name: serverName, toolName }
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    if (!this.servers[serverName]) {
+      const pending = this.pendingConnections.get(serverName);
+      if (!pending?.eraNegotiation) return false;
+      // A failed connect is reported by the call path, as for 2025-era calls.
+      await settleUnlessAborted(pending.resolvers.promise, signal).catch(
+        (error: unknown) => {
+          if (signal?.aborted) throw error;
+        }
       );
     }
-    return definition;
+    return this.servers[serverName]?.client.getProtocolEra() === 'modern';
+  }
+
+  /**
+   * Resolve once before confirmation; expiry never loops within this invocation.
+   * `priorElapsedMs` is budget an earlier attempt of the same invocation spent.
+   */
+  async prepareToolInvocation(
+    serverName: string,
+    toolName: string,
+    signal?: AbortSignal,
+    onListing?: (listing: McpToolListing) => void,
+    priorElapsedMs = 0
+  ): Promise<McpPreparedInvocation> {
+    const pending = this.pendingConnections.get(serverName);
+    if (!this.servers[serverName] && pending) {
+      await settleUnlessAborted(pending.resolvers.promise, signal);
+    }
+    const config =
+      this.userMcpConfigs[serverName] ?? this.systemMcpConfigs[serverName];
+    signal?.throwIfAborted();
+    const startedAt = performance.now();
+    const listing = await withMcpRequestDeadline(
+      {
+        timeoutMs:
+          (config?.timeout ?? MCP_CALL_TOOL_TIMEOUT_MS) - priorElapsedMs,
+        signal,
+      },
+      (request) =>
+        settleUnlessAborted(this.listToolsForServer(serverName), request.signal)
+    );
+    // Publish removals too: an invocation can discover a fresh positive-TTL
+    // catalog that no longer contains the requested tool.
+    onListing?.(listing);
+    const { list } = listing;
+    const tool = listing.tools.find((candidate) => candidate.name === toolName);
+    const callDefinition = list?.callDefinitions.get(toolName);
+    if (!list || !tool || !callDefinition) {
+      throw new MetaError(
+        'The MCP server has not listed this tool on its current connection',
+        {
+          name: serverName,
+          toolName,
+        }
+      );
+    }
+    const epoch = this.settledListEpochs.get(list);
+    const { client } = list;
+    return {
+      serverName,
+      tool,
+      callDefinition,
+      client,
+      preparationElapsedMs: priorElapsedMs + (performance.now() - startedAt),
+      isCurrent: () =>
+        epoch !== undefined &&
+        this.servers[serverName]?.client === client &&
+        this.toolListEpochs.get(serverName) === epoch &&
+        (this.userMcpConfigs[serverName] ??
+          this.systemMcpConfigs[serverName]) === config &&
+        config?.disabled !== true &&
+        this.applyToolConfig(serverName, [tool]).length === 1,
+    };
+  }
+
+  /**
+   * Whether `listing` is still what the hub serves for the server, so its
+   * registry consumer can drop one superseded in between: a live list stays
+   * current until a newer listing or a reconnect replaces it, and a seed
+   * until its server connects or the hub withdraws it.
+   */
+  isToolListingCurrent(serverName: string, listing: McpToolListing): boolean {
+    if (!listing.list) return this.seeds.has(serverName);
+    return (
+      this.servers[serverName]?.client === listing.list.client &&
+      this.settledListEpochs.get(listing.list) ===
+        this.toolListEpochs.get(serverName)
+    );
+  }
+
+  /** Connected catalogs that the next turn should refresh without polling. */
+  getExpiredToolCatalogServers(): string[] {
+    return [...this.toolsListCache].flatMap(([name, entry]) =>
+      this.servers[name]?.client.getProtocolEra() === 'modern' &&
+      ((entry.state === 'ready' && !isMcpCatalogFresh(entry.list.freshness)) ||
+        (entry.state === 'failed' && performance.now() >= entry.retryAt))
+        ? [name]
+        : []
+    );
   }
 
   /**
@@ -2232,7 +2262,10 @@ export class McpHub {
     args: Record<string, unknown>,
     assemblySessionId: string = 'unknown-session',
     caller: CallToolCaller = CallToolCaller.AGENT,
-    signal: AbortSignal | undefined = undefined
+    signal: AbortSignal | undefined = undefined,
+    prepared: McpPreparedInvocation | undefined = undefined,
+    onDispatched: (() => void) | undefined = undefined,
+    onStatus: ((text: string) => void) | undefined = undefined
   ): Promise<CallToolResult> {
     let server = this.servers[serverName];
     if (!server) {
@@ -2250,26 +2283,76 @@ export class McpHub {
       }
     }
 
+    const { client } = server;
+    // The first live list, not the seed, decides core Tasks opt-in. It has
+    // its own timeout outside the call budget; if it fails, call directly.
+    if (
+      !prepared &&
+      this.settledTools.get(serverName)?.client !== client &&
+      supportsCoreTaskCalls(client)
+    ) {
+      await settleUnlessAborted(
+        this.listToolsForServer(serverName).catch(() => {}),
+        signal
+      );
+    }
     const isRemoteServer =
       server.config.type === 'http' || server.config.type === 'sse';
+    // Admission has already spent part of this invocation's active budget.
+    // Time waiting for a user's approval is deliberately not charged.
     const timeout = server.config.timeout ?? MCP_CALL_TOOL_TIMEOUT_MS;
-    const { client } = server;
+    const remaining = Math.max(
+      0,
+      timeout - (prepared?.preparationElapsedMs ?? 0)
+    );
     let dispatched = false;
     let sentWhileAttached = false;
     let budget: AbortSignal | undefined;
+    let reportedSent = false;
+    // The SDK runs `beforeSend` synchronously right before each tools/call
+    // leg goes out, so the first one that passes its checks is the moment the
+    // server could start acting on the call.
+    const reportSent = () => {
+      if (reportedSent || !onDispatched) return;
+      reportedSent = true;
+      try {
+        onDispatched();
+      } catch (error) {
+        this.logger?.warn('MCP tool dispatch listener threw', {
+          name: serverName,
+          error,
+        });
+      }
+    };
     const callWith = (
       toolDefinition: Tool | undefined,
-      request: McpDeadlineRequestOptions
+      request: McpDeadlineRequestOptions,
+      assertDispatch?: () => void
     ) => {
       dispatched = true;
       sentWhileAttached ||= client.transport !== undefined;
-      return client.callTool(
-        {
-          name: toolName,
-          arguments: args,
-          _meta: { assemblySessionId, caller },
-        },
-        { ...request, ...(toolDefinition ? { toolDefinition } : {}) }
+      const beforeSend =
+        assertDispatch || onDispatched
+          ? () => {
+              assertDispatch?.();
+              reportSent();
+            }
+          : undefined;
+      return mcpToolDispatchGuard.run(assertDispatch, () =>
+        client.callTool(
+          {
+            name: toolName,
+            arguments: args,
+            _meta: { assemblySessionId, caller },
+          },
+          {
+            ...request,
+            timeout,
+            ...(beforeSend ? { beforeSend } : {}),
+            ...(toolDefinition ? { toolDefinition } : {}),
+            ...(onStatus ? { onStatus } : {}),
+          }
+        )
       );
     };
     const toCallError = (error: unknown): unknown => {
@@ -2299,7 +2382,7 @@ export class McpHub {
         // tools/call never went out, so a call whose connection is gone was
         // not sent, whichever error its listing failed with first. One out
         // of time keeps its own error, so it is not re-issued.
-        return budget?.aborted
+        return budget?.aborted || (prepared !== undefined && remaining === 0)
           ? error
           : new McpStdioTransportClosedError(
               serverName,
@@ -2317,19 +2400,50 @@ export class McpHub {
     };
     // `input_required` continuations each get `timeout`; the whole call
     // keeps the single budget it always had, which also covers the listing
-    // a call joins and the tools/list refresh after a `HeaderMismatch`.
+    // a modern call joins and the tools/list refresh after a `HeaderMismatch`. A
+    // call the server runs as a task has no budget once its handle arrives
+    // (`McpClient`); each poll still gets `timeout`.
     const result = await withMcpRequestDeadline(
-      { timeoutMs: timeout, signal, mapError: toCallError },
+      { timeoutMs: remaining, signal, mapError: toCallError },
       async (request) => {
         budget = request.signal;
-        const toolDefinition = await this.awaitCallDefinition(
-          serverName,
-          client,
-          toolName,
-          request.signal
-        );
+        const invocation =
+          prepared ??
+          (client.getProtocolEra() === 'modern'
+            ? await this.prepareToolInvocation(
+                serverName,
+                toolName,
+                request.signal
+              )
+            : undefined);
+        const assertCurrent = () => {
+          if (
+            invocation &&
+            (invocation.client !== client ||
+              invocation.serverName !== serverName ||
+              invocation.tool.name !== toolName ||
+              !invocation.isCurrent())
+          ) {
+            throw new MetaError(
+              'The MCP tool catalog changed before execution; retry the tool call',
+              { name: serverName }
+            );
+          }
+        };
+        assertCurrent();
+        // Modern calls always carry the prepared definition. Otherwise the SDK
+        // could discover its own schema and replay a HeaderMismatch business call.
+        const toolDefinition =
+          invocation?.callDefinition ??
+          this.callDefinitionFor(serverName, client, toolName);
         try {
-          return await callWith(toolDefinition, request);
+          // SDK header preflight yields before Protocol.request. Recheck there
+          // too, including each continuation leg, without a second authority.
+          return await callWith(
+            toolDefinition,
+            request,
+            invocation ? assertCurrent : undefined
+          );
         } catch (error) {
           // The spec says a client SHOULD list tools again and retry the
           // original request. The SDK runs `input_required` legs inside this
@@ -2370,12 +2484,55 @@ export class McpHub {
       )
     ) {
       this.notifyToolCallAuthFailureInBackground(serverName);
+    } else if (isRemoteServer && parseResult.data.isError !== true) {
+      try {
+        this.onRemoteToolCallSucceeded?.(serverName);
+      } catch (error) {
+        this.logger?.warn('MCP remote tool-call success handler threw', {
+          name: serverName,
+          error,
+        });
+      }
     }
 
     return parseResult.data;
   }
 
+  /**
+   * Records whether the server's connection still has a session. A renewal
+   * on a connection that is not the server's published one says nothing
+   * about the server.
+   */
+  private settleSessionRenewal(
+    name: string,
+    client: Client,
+    lostSession: LostMcpSession | undefined
+  ): void {
+    const server = this.servers[name];
+    if (
+      !server ||
+      server.client !== client ||
+      (server.lostSession === undefined && lostSession === undefined)
+    ) {
+      return;
+    }
+    if (lostSession) {
+      this.logger?.warn('MCP session renewal failed', {
+        name,
+        statusCode: lostSession.status,
+      });
+    }
+    server.lostSession = lostSession;
+    this.onServerSessionChanged?.(name);
+  }
+
   private notifyToolCallAuthFailureInBackground(serverName: string): void {
+    const server = this.servers[serverName];
+    if (server?.client.getProtocolEra() === 'modern') {
+      this.toolListEpochs.set(serverName, {});
+      this.toolsListCache.delete(serverName);
+      this.discardCatalog(serverName, server.config);
+    }
     if (!this.onToolCallAuthFailure) {
       return;
     }

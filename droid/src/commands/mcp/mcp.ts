@@ -1,8 +1,11 @@
-import { McpServerStatus } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  canMemberToggleMcpServer,
+  McpServerStatus,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException } from '@factory/logging';
 
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { runMenuCommand } from '@/commands/_helpers/menuCommand';
 import { defineCommand } from '@/commands/defineCommand';
 import type {
@@ -13,7 +16,6 @@ import type {
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { getSessionService } from '@/services/SessionService';
 
 function addMcpMessage(context: CommandContext, content: string): void {
   context.addEphemeralSystemMessage(content, {
@@ -25,7 +27,7 @@ function addMcpMessage(context: CommandContext, content: string): void {
 async function disableConfigurableServers(
   context: CommandContext
 ): Promise<void> {
-  const sessionId = getSessionService().getCurrentSessionId();
+  const sessionId = getCommandSessionId(context);
   if (!sessionId) {
     addMcpMessage(
       context,
@@ -39,7 +41,7 @@ async function disableConfigurableServers(
     const { servers } = await adapter.listMcpServers(sessionId);
     const enabledConfigurableServers = servers.filter(
       (server) =>
-        server.source !== SettingsLevel.Org &&
+        canMemberToggleMcpServer(server) &&
         server.status !== McpServerStatus.Disabled
     );
 

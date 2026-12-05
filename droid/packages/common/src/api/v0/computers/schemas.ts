@@ -3,13 +3,22 @@ import { z } from 'zod';
 import {
   ComputerSchema,
   ComputerIdentityUpdateSchema,
+  ComputerResourcesRequestSchema,
 } from '@factory/droid-sdk-core/computers';
+import { SandboxEnvironmentRepositorySchema } from '@factory/droid-sdk-core/environments';
+import { COMPUTER_LOOP_LIFETIME_MS } from '@factory/droid-sdk-core/protocol/daemon';
 import { HostIdSchema } from '@factory/droid-sdk-core/protocol/host';
+import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
 
+import { IntegrationType } from '../../../integrations/enums';
+import { SingleDocumentIdSchema } from '../../../shared/schemas';
+import { SandboxEnvironmentTargetSelectorConstraintSchema } from '../environments/schemas';
 import {
   MAX_BULK_CREATE_COMPUTER_NAME_PREFIX_LENGTH,
   MAX_BULK_CREATE_COMPUTER_QUANTITY,
+  MAX_BULK_DELETE_COMPUTER_COUNT,
   MAX_COMPUTER_CLONE_REPOS,
+  MAX_COMPUTER_LIST_HOST_IDS,
   MAX_COMPUTER_SECRETS,
   MAX_COMPUTER_SECRET_KEY_LENGTH,
   MAX_COMPUTER_SECRET_VALUE_LENGTH,
@@ -18,21 +27,51 @@ import {
 } from './constants';
 import {
   AvailableComputerProvider,
+  BulkDeleteComputerStatus,
   ComputerRestartMode,
+  ComputerSecretUsage,
   ComputerScmAuthentication,
   ComputerScmCredentialReadiness,
   ComputerScmCredentialStatus,
   ComputerSource,
 } from './enums';
-import { IntegrationType } from '../../../integrations/enums';
-import { SandboxEnvironmentTargetSelectorConstraintSchema } from '../environments/schemas';
 
 export {
   ComputerSchema,
   ComputerIdentitySchema,
   ComputerIdentityUpdateSchema,
+  ComputerResourcesRequestSchema,
+  DiskReportSchema,
   ProvisioningStepSchema,
 } from '@factory/droid-sdk-core/computers';
+
+/** Persisted path assignment, not a claim that cloning succeeded. */
+export const ComputerRepositoryCheckoutSchema = wireRole(
+  z
+    .object({
+      repoUrl: z.string(),
+      path: z.string(),
+      /** Writers use template/addition; readers retain future provenance values. */
+      source: z.string(),
+    })
+    .passthrough(),
+  'read'
+);
+
+/** Only the exact string `true` performs cleanup; other values are a dry run. */
+export const ComputerCleanupSweepQuerySchema = z.object({
+  liveRun: z.string().optional(),
+});
+
+/** Native cleanup worker summary; pending tasks retain their durable retry. */
+export const ComputerCleanupSweepResponseSchema = z
+  .object({
+    liveRun: z.boolean(),
+    selected: z.number().int().nonnegative().optional(),
+    completed: z.number().int().nonnegative().optional(),
+    pending: z.number().int().nonnegative().optional(),
+  })
+  .passthrough();
 
 /**
  * Raw query strings for the failed-provisioning GC cron. Values stay strings:
@@ -96,9 +135,11 @@ export type ComputerProvisioning = z.infer<typeof ComputerProvisioningSchema>;
 
 export const ComputerIdSchema = z
   .object({
-    computerId: z.string().describe('Computer ID'),
+    computerId: SingleDocumentIdSchema.describe(
+      'Computer ID. Must not contain "/" and must not be "." or "..".'
+    ),
   })
-  .strict();
+  .strip();
 
 /** Query accepted by the computer read and activity endpoints. */
 export const ComputerAccessQuerySchema = z.object({
@@ -107,7 +148,7 @@ export const ComputerAccessQuerySchema = z.object({
     .uuid()
     .optional()
     .describe(
-      'A shared session the caller is a member of. Grants access to the service-account computer that runs it.'
+      'A shared session the caller is a member of. On a Factory-hosted deployment, grants access to the service-account computer that runs it.'
     ),
 });
 
@@ -168,6 +209,24 @@ export const FreeComputeAllowanceBlockedReasonSchema = z.enum([
 ]);
 
 /**
+ * Upsell treatment from the `compute_upsell` experiment. Strings stay open
+ * so a new experiment group never fails parsing; clients treat unknown
+ * values as control.
+ */
+const ComputeUpsellSchema = z.object({
+  copyVariant: z.string(),
+  ctaLabel: z.string(),
+  showSessionNotice80: z.boolean(),
+  /** What the upgrade plan adds, so clients never hardcode it. */
+  upgradePlan: z
+    .object({
+      includedCloudHours: z.number(),
+      overageUsdPerHour: z.number(),
+    })
+    .optional(),
+});
+
+/**
  * The caller's monthly free managed compute hours. Every plan except
  * Enterprise gets them; on a paid plan they are used before plan hours.
  */
@@ -184,6 +243,12 @@ export const FreeComputeAllowanceResponseSchema = z.object({
   admitted: z.boolean().optional(),
   /** Epoch ms of the admission, present only when `admitted` is true. */
   admittedAt: z.number().optional(),
+  /**
+   * Whether Factory offers free compute right now. False is the kill switch:
+   * no free hours for anyone and no `upsell`, so clients hide free compute
+   * and upgrade prompts. Absent from older servers; treat absent as true.
+   */
+  offered: z.boolean().optional(),
   totalHours: z.number(),
   usedHours: z.number(),
   remainingHours: z.number(),
@@ -201,11 +266,27 @@ export const FreeComputeAllowanceResponseSchema = z.object({
   /** Present only when `eligible` is false. */
   blockedReason:
     FreeComputeAllowanceBlockedReasonSchema.optional().catch(undefined),
+  /** Present for a person whose plan has no compute of its own. */
+  upsell: ComputeUpsellSchema.optional().catch(undefined),
 });
+
+const ENVIRONMENT_VARIABLE_NAME_REGEX = /^[A-Z_][A-Z0-9_]*$/;
+
+// Reserved names are refused by each write's handler, not here: a schema
+// refusal answers without the `detail` that clients show the user.
+export const EnvironmentVariableKeySchema = z
+  .string()
+  .regex(ENVIRONMENT_VARIABLE_NAME_REGEX, {
+    message:
+      'Environment variable names start with an uppercase letter or underscore and contain only uppercase letters, digits, and underscores.',
+  })
+  .describe(
+    'Uppercase POSIX environment variable name. A name the managed computer runtime reserves is rejected with 400.'
+  );
 
 const ComputerSecretNameSchema = z
   .string()
-  .regex(/^[A-Z_][A-Z0-9_]*$/)
+  .regex(ENVIRONMENT_VARIABLE_NAME_REGEX)
   .max(MAX_COMPUTER_SECRET_KEY_LENGTH);
 
 export const ComputerSecretKeySchema = ComputerSecretNameSchema.refine(
@@ -215,8 +296,9 @@ export const ComputerSecretKeySchema = ComputerSecretNameSchema.refine(
   }
 ).describe('Uppercase POSIX environment variable name.');
 
-export const ComputerSecretSchema = z.object({
+const ComputerSecretSchema = z.object({
   key: z.string(),
+  usages: z.array(z.string()).optional(),
 });
 
 /**
@@ -225,8 +307,63 @@ export const ComputerSecretSchema = z.object({
  * their plaintext values.
  */
 export const ComputerSecretsResponseSchema = z.object({
+  supportsUsages: z
+    .boolean()
+    .optional()
+    .describe(
+      'True when the organization endpoint supports usage-only updates. Clients must confirm support before sending usages.'
+    ),
   secrets: z.array(ComputerSecretSchema),
 });
+
+function validateComputerSecretsRequest(
+  value: { upsert: Array<{ key: string; value?: string }>; delete: string[] },
+  ctx: z.RefinementCtx
+): void {
+  if (value.upsert.length === 0 && value.delete.length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'At least one secret must be updated or deleted.',
+    });
+  }
+
+  const upsertKeys = new Set(value.upsert.map(({ key }) => key));
+  if (upsertKeys.size !== value.upsert.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['upsert'],
+      message: 'Secret keys must be unique.',
+    });
+  }
+
+  const deleteKeys = new Set(value.delete);
+  if (deleteKeys.size !== value.delete.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['delete'],
+      message: 'Secret keys must be unique.',
+    });
+  }
+
+  if (value.upsert.some(({ key }) => deleteKeys.has(key))) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'A secret cannot be updated and deleted in the same request.',
+    });
+  }
+
+  const totalLength = value.upsert.reduce(
+    (sum, secret) => sum + (secret.value?.length ?? 0),
+    0
+  );
+  if (totalLength > MAX_COMPUTER_SECRETS_TOTAL_LENGTH) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['upsert'],
+      message: 'Combined secret values are too large.',
+    });
+  }
+}
 
 export const UpdateComputerSecretsRequestSchema = z
   .object({
@@ -247,60 +384,55 @@ export const UpdateComputerSecretsRequestSchema = z
       .max(MAX_COMPUTER_SECRETS),
     delete: z.array(ComputerSecretNameSchema).max(MAX_COMPUTER_SECRETS),
   })
-  .superRefine((value, ctx) => {
-    if (value.upsert.length === 0 && value.delete.length === 0) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'At least one secret must be updated or deleted.',
-      });
-    }
+  .superRefine(validateComputerSecretsRequest);
 
-    const upsertKeys = new Set(value.upsert.map(({ key }) => key));
-    if (upsertKeys.size !== value.upsert.length) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['upsert'],
-        message: 'Secret keys must be unique.',
-      });
-    }
-
-    const deleteKeys = new Set(value.delete);
-    if (deleteKeys.size !== value.delete.length) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['delete'],
-        message: 'Secret keys must be unique.',
-      });
-    }
-
-    if (value.upsert.some(({ key }) => deleteKeys.has(key))) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'A secret cannot be updated and deleted in the same request.',
-      });
-    }
-
-    const totalLength = value.upsert.reduce(
-      (sum, secret) => sum + secret.value.length,
-      0
-    );
-    if (totalLength > MAX_COMPUTER_SECRETS_TOTAL_LENGTH) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['upsert'],
-        message: 'Combined secret values are too large.',
-      });
-    }
-  });
+/** Organization-only usage policy. Missing values update an existing key only. */
+export const UpdateOrganizationComputerSecretsRequestSchema =
+  UpdateComputerSecretsRequestSchema.innerType()
+    .extend({
+      upsert: z
+        .array(
+          UpdateComputerSecretsRequestSchema.innerType().shape.upsert.element.extend(
+            {
+              value:
+                UpdateComputerSecretsRequestSchema.innerType().shape.upsert.element.shape.value.optional(),
+              usages: z
+                .array(z.nativeEnum(ComputerSecretUsage))
+                .min(1)
+                .refine((usages) => new Set(usages).size === usages.length, {
+                  message: 'Secret usages must be unique.',
+                })
+                .transform((usages) => usages.sort())
+                .optional(),
+            }
+          )
+        )
+        .max(MAX_COMPUTER_SECRETS),
+    })
+    .superRefine(validateComputerSecretsRequest);
 
 export const ListComputersQuerySchema = z.object({
-  hostId: HostIdSchema.optional(),
+  // One value, returned as sent: next-rest-framework rebuilds the handler's
+  // URL from a query validator's output.
+  hostId: z
+    .string()
+    .refine((value) => {
+      const hostIds = value.split(',');
+      return (
+        hostIds.length <= MAX_COMPUTER_LIST_HOST_IDS &&
+        hostIds.every((hostId) => HostIdSchema.safeParse(hostId).success)
+      );
+    }, `Must be 1 to ${MAX_COMPUTER_LIST_HOST_IDS} comma-separated host UUIDs`)
+    .optional()
+    .describe(
+      `Only Computers bound to one of these hosts: one host UUID, or up to ${MAX_COMPUTER_LIST_HOST_IDS} separated by commas.`
+    ),
   serviceAccountId: z
     .string()
     .min(1)
     .optional()
     .describe(
-      'Look up a service account’s Computers (requires human Manager+).'
+      'Look up a service account’s Computers (requires a human who may use the account).'
     ),
   // next-rest-framework models query params as strings (its `BaseQuery` is
   // `Record<string, string | string[]>`), so this is validated as a string
@@ -565,7 +697,14 @@ export const CreateComputerRequestSchema = z
      * `factory-user` and a caller-supplied value would be ignored —
      * see `superRefine` below.
      */
-    remoteUser: z.string().min(1).max(63).optional(),
+    remoteUser: z
+      .string()
+      .min(1)
+      .max(63)
+      .describe(
+        'OS account the daemon connects as. Required when `source` is omitted (scratch creation); not allowed with any `source`.'
+      )
+      .optional(),
     /**
      * Optional list of git clone URLs to clone onto the computer as part of
      * provisioning. Only honored by managed providers (e.g. E2B).
@@ -578,14 +717,19 @@ export const CreateComputerRequestSchema = z
      * frontend Setup Configuration step in the create-computer wizard.
      */
     autoInstallDeps: z.boolean().optional(),
-    /** Omitted → caller-as-owner. Set → create on behalf of the named SA (requires human Manager+). */
+    /** Omitted → caller-as-owner. Set → create on behalf of the named SA (requires a human who may use it; a locked SA also requires one who may edit it). */
     serviceAccountId: z.string().min(1).optional(),
     /**
      * Non-scratch provisioning source discriminator. Omitted means create
      * from scratch. Template creation remains on this Computer endpoint; the
      * preview live-Computer fork source is the only other supported source.
      */
-    source: CreateComputerSourceSchema.optional(),
+    source: CreateComputerSourceSchema.optional().describe(
+      'Provisioning source. Omit to create from scratch, which requires `remoteUser`.'
+    ),
+    computerResources: ComputerResourcesRequestSchema.optional().describe(
+      "Computer size. Only allowed with an environment source; omit to use the environment's or provider's default."
+    ),
   })
   .superRefine((val, ctx) => {
     if (val.source === undefined) {
@@ -598,12 +742,26 @@ export const CreateComputerRequestSchema = z
           message: 'remoteUser is required when source is omitted.',
         });
       }
+      if (val.computerResources !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['computerResources'],
+          message: 'computerResources requires an environment source.',
+        });
+      }
       return;
     }
     const isTemplateSource = val.source.kind === 'environment';
     const forbiddenFields: readonly (keyof typeof val)[] = isTemplateSource
       ? ['hostId', 'remoteUser']
-      : ['provider', 'hostId', 'remoteUser', 'repos', 'autoInstallDeps'];
+      : [
+          'provider',
+          'hostId',
+          'remoteUser',
+          'repos',
+          'autoInstallDeps',
+          'computerResources',
+        ];
     for (const field of forbiddenFields) {
       if (val[field] !== undefined) {
         ctx.addIssue({
@@ -614,6 +772,11 @@ export const CreateComputerRequestSchema = z
       }
     }
   });
+
+/** Apply the Environment contract after normalizing a standard Azure DevOps clone URL. */
+export const SetupRepositoryUrlSchema = CloneUrlSchema.pipe(
+  SandboxEnvironmentRepositorySchema.shape.url
+);
 
 /**
  * Bulk create is intentionally narrower than single create: managed-scratch
@@ -649,7 +812,7 @@ export const BulkCreateComputersRequestSchema = z
     /** Clone URLs applied to every computer in the batch. */
     repos: z.array(CloneUrlSchema).max(MAX_COMPUTER_CLONE_REPOS).optional(),
     autoInstallDeps: z.boolean().optional(),
-    /** Omitted → caller-as-owner. Set → create on behalf of the named SA (requires human Manager+). */
+    /** Omitted → caller-as-owner. Set → create on behalf of the named SA (requires a human who may use it; a locked SA also requires one who may edit it). */
     serviceAccountId: z.string().min(1).optional(),
   })
   .strict();
@@ -668,6 +831,44 @@ export const BulkCreateComputersResponseSchema = z
   })
   .strict();
 
+export const BulkDeleteComputersRequestSchema = z.object({
+  computerIds: z
+    .array(ComputerIdSchema.shape.computerId)
+    .min(1)
+    .max(MAX_BULK_DELETE_COMPUTER_COUNT)
+    .refine((ids) => new Set(ids).size === ids.length, {
+      message: 'computerIds must not contain duplicates.',
+    })
+    .describe(
+      `IDs of the computers to delete, at most ${MAX_BULK_DELETE_COMPUTER_COUNT}, without duplicates.`
+    ),
+});
+
+const BulkDeleteComputerResultSchema = z.object({
+  computerId: z.string(),
+  // A plain string keeps an older client parsing a status added later; it
+  // must treat a value it does not know as unknown, never as success.
+  status: z
+    .union([z.nativeEnum(BulkDeleteComputerStatus), z.string()])
+    .describe(
+      'deleting: the computer is removed and its cleanup finishes in the background. not_found: no such computer. forbidden: the caller may not delete it. failed: nothing was changed; retry it. unsupported: this deployment cannot delete the computer, so retrying will not help. deleted: cleanup finished; current servers report deleting instead. More values may be added; treat a value you do not know as unknown.'
+    ),
+  error: z
+    .object({ message: z.string() })
+    .optional()
+    .describe(
+      'Why the computer was not deleted; present for forbidden, failed and unsupported.'
+    ),
+});
+
+/**
+ * One result per requested ID, in request order. A computer that fails does
+ * not fail the batch, so the response is 200 whatever the per-ID outcomes.
+ */
+export const BulkDeleteComputersResponseSchema = z.object({
+  results: z.array(BulkDeleteComputerResultSchema),
+});
+
 const AvailableComputerScmCredentialSchema = z.object({
   status: z.literal(ComputerScmCredentialStatus.Available),
   integration: z.nativeEnum(IntegrationType),
@@ -681,7 +882,7 @@ const AvailableComputerScmCredentialSchema = z.object({
   authenticationScope: z.string().optional(),
   /**
    * GitLab token kind for `glab`, owned by GitlabAuthMode in
-   * apps/backend/src/features/workspace/utils/enums.ts (an upward dependency).
+   * packages/server/src/computers/git/enums.ts (an upward dependency).
    */
   gitlabAuthMode: z.enum(['oauth2', 'pat']).optional().catch(undefined),
   /**
@@ -807,10 +1008,33 @@ export const RefreshComputerResponseSchema = z
   })
   .strict();
 
+/** A daemon observation, not a request to reset activity to the retry time. */
+export const RecordComputerActivityRequestSchema = z.object({
+  observedAt: z.number().int().nonnegative().finite(),
+  /**
+   * The daemon's earliest loop boundary, in ms from when the server receives
+   * the report; `null` clears the alarm. Only a daemon that reports alarms
+   * sends the field, so its presence also marks the report as daemon
+   * liveness. Omitted means no alarm information (an older daemon, or a
+   * client that is not the daemon): the stored alarm stays.
+   */
+  wakeInMs: z
+    .number()
+    .int()
+    .nonnegative()
+    // A loop lives no longer; a daemon clamps a later boundary to this.
+    .max(COMPUTER_LOOP_LIFETIME_MS)
+    .nullable()
+    .optional(),
+});
+
 export const RecordComputerActivityResponseSchema = z
   .object({
-    /** Monotonic backend activity clock after applying this observation. */
-    lastActiveAt: z.number(),
+    lastActiveAt: z
+      .number()
+      .describe(
+        'Unix timestamp, in milliseconds, of the latest recorded activity. It never moves backwards.'
+      ),
   })
   .strict();
 

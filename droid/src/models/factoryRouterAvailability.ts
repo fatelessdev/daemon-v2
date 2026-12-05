@@ -13,12 +13,18 @@ import { logWarn } from '@factory/logging';
 import { getFlag, readDynamicConfig } from '@factory/runtime/feature-flags';
 import {
   getLLMConfig,
-  isCustomModelID,
   isFastModel,
   isRouterModel,
   loggableModelRef,
   parseBuiltInModelID,
+  resolveModelCapabilities,
+  resolveRouterModelFallback,
+  withEndpointMediaLimits,
 } from '@factory/utils/llm';
+import {
+  createOrganizationCustomModelLookup,
+  findCustomModel,
+} from '@factory/utils/models';
 import { resolveAutoModelCandidates } from '@factory/utils/settings';
 
 import {
@@ -27,7 +33,6 @@ import {
   isModelAllowed,
 } from '@/models/availability';
 import {
-  getAllowedRouterByokModelId,
   getAdditionalFactoryRouterCandidates,
   getFactoryRouterServing,
   isFactoryRouterCandidateAllowed,
@@ -35,10 +40,8 @@ import {
 } from '@/models/factoryRouterByok';
 import { getSettingsService } from '@/services/SettingsService';
 
-import type {
-  CandidateModel,
-  ClassifierTelemetrySource,
-} from '@factory/droid-core/model-router';
+import type { CustomModel } from '@factory/common/settings';
+import type { CandidateModel } from '@factory/droid-core/model-router';
 import type {
   ReasoningEffort,
   RouterID,
@@ -70,6 +73,37 @@ function withInputTokenCost(candidate: CandidateModel): CandidateModel {
 }
 
 /**
+ * A pool slot as the custom model it dispatches to (`servedModel`; absent
+ * for an unmapped slot) can serve it. The request path keeps a custom
+ * model's images only when its `noImageSupport` is `false`, whatever its
+ * built-in reads, so the slot's image support and its card's image claims
+ * follow that endpoint: otherwise an image turn routes to an endpoint that
+ * strips the image, or never to one that reads it. The card's PDF claims
+ * are left as written.
+ */
+function withServedMediaSupport<T extends CandidateModel>(
+  candidate: T,
+  servedModel: CustomModel | undefined
+): T {
+  if (servedModel === undefined) return candidate;
+  const { supportsImages } = resolveModelCapabilities({
+    config: undefined,
+    customModel: servedModel,
+  });
+  const shortDescription = withEndpointMediaLimits(candidate.shortDescription, {
+    supportsImages,
+    supportsPDFs: true,
+  });
+  if (
+    supportsImages === candidate.supportsImages &&
+    shortDescription === candidate.shortDescription
+  ) {
+    return candidate;
+  }
+  return { ...candidate, supportsImages, shortDescription };
+}
+
+/**
  * Resolved candidate pool for the configured router id: Factory's pool with
  * the organization's candidate overrides applied (on/off, plus card context
  * for the classifier). `auto-fast` maps the customized base pool through
@@ -84,50 +118,66 @@ function withInputTokenCost(candidate: CandidateModel): CandidateModel {
  * endpoint twice would give the classifier two cards for it and let a
  * fallback retry the endpoint that just failed. The admitted slots price a
  * custom model that resolves to no built-in (see
- * {@link getAdditionalFactoryRouterCandidates}). With the task-cost weights
- * flag off, every candidate is weighed by {@link withInputTokenCost} instead.
+ * {@link getAdditionalFactoryRouterCandidates}). A slot mapped to a custom
+ * model reads images as that endpoint does (see
+ * {@link withServedMediaSupport}). With the task-cost weights flag off,
+ * every candidate is weighed by {@link withInputTokenCost} instead.
  */
 export function getFactoryRouterCandidates(
   routerModelId: RouterID
 ): readonly CandidateModel[] {
   const pool = resolveRouterCandidates(getConfiguredRouterModelIds());
-  const serving = getFactoryRouterServing();
+  const settings = getSettingsService();
+  const customModels = settings.getCustomModels();
+  const findOrganizationModel = createOrganizationCustomModelLookup(
+    customModels,
+    () => settings.getOrganizationOnlyCustomModelIds()
+  );
+  const serving = getFactoryRouterServing(customModels);
   const resolved = resolveAutoModelCandidates({
     poolModelIds: pool.map((candidate) => candidate.modelId),
-    organizationCandidates:
-      getSettingsService().getAutoModelCandidateOverrides(),
+    organizationCandidates: settings.getAutoModelCandidateOverrides(),
     // Built-in policy is applied per slot member below, so a blocked
     // candidate can degrade to an older generation; a custom model has no
     // slot and is judged by its own id here.
     isModelAllowed: serving.isPoolEntryAllowed,
+    findCustomModel: findOrganizationModel,
   });
   const candidates = applyRouterCandidateOverrides(pool, resolved);
   const fast = isFastModel(routerModelId);
   const availableModelIds = getAvailableModelIds();
-  const slots = resolveRouterCandidateSlots(
+  const servedSlots = resolveRouterCandidateSlots(
     fast ? toFastRouterCandidates(candidates) : candidates,
     {
       fast,
       hasByokMapping: (modelId) =>
-        getAllowedRouterByokModelId(modelId) !== undefined,
+        serving.getMappedModelId(modelId) !== undefined,
       isAllowed: isFactoryRouterCandidateAllowed,
       isAvailable: (modelId) => availableModelIds.has(modelId),
     }
-  );
-  const admittedSlots = slots.filter((candidate) =>
+  ).map((slot) => {
+    const endpointId = serving.getMappedModelId(slot.modelId);
+    return {
+      candidate: withServedMediaSupport(
+        slot,
+        endpointId === undefined
+          ? undefined
+          : (findCustomModel(endpointId, customModels) ?? undefined)
+      ),
+      endpointId,
+    };
+  });
+  const slots = servedSlots.map(({ candidate }) => candidate);
+  const admittedSlots = servedSlots.filter(({ candidate }) =>
     isFactoryRouterCandidateAllowed(candidate.modelId)
-  );
-  const servedBySlot = new Set<string | undefined>(
-    admittedSlots.map((candidate) =>
-      getAllowedRouterByokModelId(candidate.modelId)
-    )
   );
   const routerCandidates = [
     ...slots,
     ...getAdditionalFactoryRouterCandidates(
       resolved,
-      admittedSlots,
-      (modelId) => servedBySlot.has(modelId)
+      admittedSlots.map(({ candidate }) => candidate),
+      admittedSlots.map(({ endpointId }) => endpointId),
+      findOrganizationModel
     ),
   ];
   return getFlag(FactoryFeatureFlags.FactoryRouterTaskCostWeights)
@@ -191,8 +241,6 @@ export function isFactoryRouterSelectable(
 
 interface ResolvedUnprimedFactoryRouterModel {
   modelId: string;
-  /** Built-in id (`:byok`-suffixed for custom dispatch, `custom` for a custom model candidate); safe for logs and metrics. */
-  telemetrySource: ClassifierTelemetrySource;
   /** Candidate's routed effort; absent on the policy-blind default fallback. */
   reasoningEffort?: ReasoningEffort;
 }
@@ -208,19 +256,12 @@ interface ResolvedUnprimedFactoryRouterModel {
 export function resolveUnprimedFactoryRouterModel(): ResolvedUnprimedFactoryRouterModel {
   const candidate = getAllowedFactoryRouterCandidates()[0];
   if (candidate) {
-    const modelId = resolveFactoryRouterGenerationModel(candidate.modelId);
     return {
-      modelId,
-      telemetrySource: isCustomModelID(candidate.modelId)
-        ? 'custom'
-        : modelId === candidate.modelId
-          ? candidate.modelId
-          : `${candidate.modelId}:byok`,
+      modelId: resolveFactoryRouterGenerationModel(candidate.modelId),
       reasoningEffort: candidate.reasoningEffort,
     };
   }
-  const modelId = getDefaultModelId();
-  return { modelId, telemetrySource: modelId };
+  return { modelId: getDefaultModelId() };
 }
 
 /**
@@ -251,12 +292,11 @@ export function resolveIfFactoryRouterOrFallback(
   model: string,
   options: { slotLabel: string; sessionId?: string }
 ): string {
-  if (!isRouterModel(model)) return model;
-  if (isFactoryRouterSelectable(model)) return model;
-  const fallback =
-    model !== FACTORY_ROUTER_MODEL_ID && isFactoryRouterSelectable()
-      ? FACTORY_ROUTER_MODEL_ID
-      : getFactoryRouterFallbackModel();
+  const fallback = resolveRouterModelFallback(model, {
+    isRouterSelectable: isFactoryRouterSelectable,
+    resolveConcreteFallback: getFactoryRouterFallbackModel,
+  });
+  if (fallback === model) return model;
   logWarn(
     '[Model-Router] Router is not selectable; coercing setter to fallback',
     {

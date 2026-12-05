@@ -7,40 +7,68 @@ import {
   SessionArtifactProvider,
   SessionArtifactSource,
 } from '@factory/droid-sdk-core/protocol/session';
-import { logWarn } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { normalizeConnectorSlug } from '@factory/utils/connectors';
+import {
+  getKnownHostProvider,
+  getRemoteHost,
+  parsePullRequestRemote,
+} from '@factory/utils/git';
+import { isRecord } from '@factory/utils/json';
 import { toolResultText } from '@factory/utils/messages';
 import {
   createSessionArtifact,
   findUrlsInText,
-  isStrongerSessionArtifactAction,
+  parseSessionArtifactPullRequest,
   parseSessionArtifactUrl,
+  SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS,
 } from '@factory/utils/sessionArtifacts';
-import { dequoteShellWord } from '@factory/utils/shell';
+import {
+  dequoteShellWord,
+  getExecuteExitCode,
+  splitCommandsWithOperators,
+} from '@factory/utils/shell';
 
+import { getConfiguredRemoteUrl } from '@/services/git-operations';
+import { detectConnectorRecordArtifacts } from '@/services/session-artifacts/connector-records';
+import {
+  INPUT_URL_FIELD_NAMES,
+  TOOL_VERB_ACTIONS,
+  TOOL_VERB_PATTERN,
+} from '@/services/session-artifacts/constants';
+import { ConnectorCallArtifactOutcome } from '@/services/session-artifacts/enums';
+import {
+  detectFileArtifacts,
+  getFileWrites,
+} from '@/services/session-artifacts/file-writes';
+import { recordGitPushes } from '@/services/session-artifacts/git-push';
+import type {
+  OutputCandidate,
+  RecordLink,
+} from '@/services/session-artifacts/types';
+import {
+  closesTarget,
+  collectJsonCandidates,
+  firstString,
+  firstUrlField,
+  isErrorResult,
+  parseJsonDocuments,
+  reportsFailure,
+  shallowestCandidates,
+  splitJsonOutput,
+  strongestPerId,
+} from '@/services/session-artifacts/utils';
 import { getSessionService } from '@/services/SessionService';
 import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
-import { connectorToolNameFromId } from '@/tools/executors/client/connectors/connector-tool-registry';
+import {
+  connectorToolNameFromId,
+  getRegisteredConnectorTool,
+} from '@/tools/executors/client/connectors/connector-tool-registry';
 
+import type { FactoryTool } from '@factory/droid-core/tools/types';
 import type { SessionArtifact } from '@factory/droid-sdk-core/protocol/session';
 
-/**
- * Upper bound on artifacts a single tool call may contribute. A creation call
- * yields one artifact; anything beyond a handful is a listing or an echo of
- * the input, not something the session made.
- */
-const SESSION_ARTIFACTS_PER_TOOL_CALL_MAX = 5;
-
-// MCP registry ids are built inline as `mcp_<server>_<tool>` (McpService).
-const MCP_TOOL_ID_PREFIX = 'mcp_';
-/**
- * Verbs that say what a connector or MCP tool does to its target. MCP servers
- * are third-party and name tools in snake_case, camelCase, or kebab-case
- * (`create_pull_request`, `createJiraIssue`, `notion-create-pages`), so the
- * verb is matched at a word boundary in any of those spellings.
- */
-const TOOL_VERB_PATTERN =
-  /(?:^|[_-])(create|add|update|edit|patch|reopen|approve|assign|comment|close|merge|delete|archive|trash|get|read|fetch|view|retrieve)(?=[A-Z_-]|$)/g;
 /**
  * The artifact (or part of one) a tool name ends with. A read-only facet
  * after the noun (`get_pull_request_diff`, `get_pull_request_files`) still
@@ -56,31 +84,6 @@ const TOOL_NOUN_PATTERN =
  */
 const NOUN_FIRST_TOOL_PATTERN =
   /(?:^|[_-])(pull[_-]?request|issue|page)(?:[_-](review|comment))?[_-](read|write)$/i;
-// Verbs and subcommands map to actions by the lifecycle-state rule on
-// `SessionArtifactAction`: only close, merge, and delete change the state;
-// reopen, ready, approve, lock, and the like leave the artifact open and so
-// count as updates.
-const TOOL_VERB_ACTIONS: Readonly<Record<string, SessionArtifactAction>> = {
-  create: SessionArtifactAction.Create,
-  add: SessionArtifactAction.Update,
-  update: SessionArtifactAction.Update,
-  edit: SessionArtifactAction.Update,
-  patch: SessionArtifactAction.Update,
-  reopen: SessionArtifactAction.Update,
-  approve: SessionArtifactAction.Update,
-  assign: SessionArtifactAction.Update,
-  comment: SessionArtifactAction.Update,
-  close: SessionArtifactAction.Close,
-  merge: SessionArtifactAction.Merge,
-  delete: SessionArtifactAction.Delete,
-  archive: SessionArtifactAction.Delete,
-  trash: SessionArtifactAction.Delete,
-  get: SessionArtifactAction.View,
-  read: SessionArtifactAction.View,
-  fetch: SessionArtifactAction.View,
-  view: SessionArtifactAction.View,
-  retrieve: SessionArtifactAction.View,
-};
 // Comments, reviews, and notes belong to an artifact; creating or deleting
 // one changes that artifact rather than making a new one.
 const SUB_RESOURCE_NOUN_PATTERN = /^(comment|review|note)$/i;
@@ -91,7 +94,11 @@ const GH_COMMAND_PATTERN =
   /(?:^|[\s;&|(/])gh\s+(pr|issue)\s+([a-z-]+)((?:[ \t]+(?:\\\r?\n[ \t]*)?[^\s;&|)]+)*)/g;
 const GLAB_COMMAND_PATTERN =
   /(?:^|[\s;&|(/])glab\s+(mr|issue)\s+([a-z-]+)((?:[ \t]+(?:\\\r?\n[ \t]*)?[^\s;&|)]+)*)/g;
-const EXIT_CODE_PATTERN = /\[Process exited with code (\d+)\]/;
+// Stream duplications (`2>&1`, `>&2`, `&>file`) are redirections, not the
+// `&` and `&&` operators that end a command.
+const STREAM_DUPLICATION_PATTERN = /\d*[<>]&(?:\d+|-)?|&>>?/g;
+// A trailing `&` backgrounds the command, so the shell exits 0 at once.
+const TRAILING_BACKGROUND_PATTERN = /(?<!&)&\s*$/;
 const GH_SUBCOMMAND_ACTIONS: Readonly<Record<string, SessionArtifactAction>> = {
   create: SessionArtifactAction.Create,
   edit: SessionArtifactAction.Update,
@@ -134,7 +141,9 @@ const GH_REFERENCE_PATTERN =
   /(?:pull request|issue) ([\w.-]+\/[\w.-]+)#(\d+)\b/gi;
 // `glab` confirms with the bare iid: `✓ Merge request !42 closed`.
 const GLAB_REFERENCE_PATTERN = /(?:^|[\s(])!(\d+)\b/g;
-const REPO_FLAG_PATTERN = /(?:^|\s)(?:-R|--repo)(?:\s+|=)([^\s]+)/;
+// A value with a quoted part (left as `''`) or a shell expansion is unknown
+// until the shell runs, so it names no repository.
+const REPO_FLAG_PATTERN = /(?:^|\s)(?:-R|--repo)(?:\s+|=)([^\s'"$`]+)(?=\s|$)/;
 const NUMBER_TARGET_PATTERN = /^#?(\d+)$/;
 // Heredoc bodies and quoted strings are data, not commands: a script piped
 // through `node - <<'EOF'` or an `rg "gh pr create"` search must not count.
@@ -160,36 +169,15 @@ const QUOTED_STRING_OR_SHELL_SCRIPT_PATTERN = new RegExp(
   'g'
 );
 // So are the words `echo` and `printf` print, up to the next command or a
-// command substitution (`echo $(gh pr create)` still runs gh).
+// command substitution (`echo $(gh pr create)` still runs gh). The no-op `:`
+// stands in for the command, which still sets the exit code.
 const PRINTED_TEXT_PATTERN =
   /(^|[;&|(\n])[ \t]*(?:echo|printf)(?=[ \t]|$)[^;&|(\n]*/g;
 // Only the header's title line: a page without a title can still have a
 // `Title:` line in its body.
 const FETCH_URL_TITLE_PATTERN = /^URL Content from: .*\nTitle: (.+)$/m;
-const ERROR_TEXT_PATTERN = /^\s*(?:error|failed)\b/i;
 const JIRA_ISSUE_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
 const JIRA_REST_HOST_SUFFIX = '.atlassian.net';
-const URL_FIELD_NAMES = [
-  'url',
-  'html_url',
-  'htmlUrl',
-  'web_url',
-  'webUrl',
-  'permalink',
-  'link',
-] as const;
-const TITLE_FIELD_NAMES = ['title', 'name', 'summary'] as const;
-// Input fields that name the target of a connector or MCP mutation or read.
-const INPUT_URL_FIELD_NAMES = [
-  'url',
-  'pull_request_url',
-  'pullRequestUrl',
-  'issue_url',
-  'issueUrl',
-  'page_url',
-  'pageUrl',
-  'link',
-] as const;
 const INPUT_OWNER_FIELD_NAMES = ['owner', 'org', 'organization'] as const;
 const INPUT_REPO_FIELD_NAMES = ['repo', 'repository'] as const;
 const INPUT_PULL_NUMBER_FIELD_NAMES = [
@@ -218,18 +206,13 @@ const INPUT_IDENTIFIER_FIELD_NAMES = [
   'page_id',
   'pageId',
 ] as const;
-// GitHub closes through `update_*` with `state: "closed"`; GitLab through
-// `state_event: "close"`. Both are closes, not edits.
-const INPUT_STATE_FIELD_NAMES = ['state', 'state_event', 'stateEvent'] as const;
-const CLOSING_STATE_PATTERN = /^close[d]?$/i;
 // Linear's connector nests the tool's own arguments under `input`.
 const NESTED_INPUT_FIELD_NAME = 'input';
 const NOUN_FIRST_WRITE_METHOD_FIELD_NAME = 'method';
 // `gh pr checks` exits 8 when a check is failing or pending; the read itself
 // succeeded.
 const GH_CHECKS_SUBCOMMAND = 'checks';
-const GH_CHECKS_STATUS_EXIT_CODE = '8';
-const JSON_WALK_MAX_DEPTH = 4;
+const GH_CHECKS_STATUS_EXIT_CODE = 8;
 const CONNECTOR_APP_TO_PROVIDER: Readonly<
   Record<string, SessionArtifactProvider>
 > = {
@@ -239,6 +222,15 @@ const CONNECTOR_APP_TO_PROVIDER: Readonly<
   jira: SessionArtifactProvider.Jira,
   notion: SessionArtifactProvider.Notion,
 };
+// Notion's block-children tools answer with the blocks alone, each naming
+// the page or block it sits in as its parent.
+const NOTION_BLOCK_CHILDREN_CAPABILITY_PATTERN =
+  /^(get|append)_block_children$/;
+const NOTION_PAGE_PARENT_TYPE = 'page_id';
+// A Notion page's title lives in whichever of its properties has this type.
+const NOTION_TITLE_PROPERTY_TYPE = 'title';
+const NOTION_PAGE_URL_PREFIX = 'https://www.notion.so/';
+const CONNECTOR_CALL_ARTIFACTS_MESSAGE = 'Connector call session artifacts';
 const GITHUB_HOST = 'github.com';
 const GITLAB_HOST = 'gitlab.com';
 const PROVIDER_DEFAULT_HOST: Readonly<
@@ -249,8 +241,13 @@ const PROVIDER_DEFAULT_HOST: Readonly<
 };
 
 interface DetectSessionArtifactsParams {
-  /** Registry tool id (`execute-cli`, `fetch_url`, `connectors_*`, `mcp_*`). */
+  /** Registry tool id (`execute-cli`, `fetch_url`, `connectors_*`). */
   toolId: string;
+  /** The server and tool an MCP tool call reached. */
+  mcpIdentity?: Pick<
+    NonNullable<FactoryTool['mcpIdentity']>,
+    'serverName' | 'toolName'
+  >;
   toolInput: Record<string, unknown>;
   /** Resolved successful tool result: a string or content blocks. */
   result: unknown;
@@ -261,17 +258,23 @@ interface DetectSessionArtifactsParams {
    */
   knownArtifacts?: readonly SessionArtifact[];
   /**
-   * Whether FetchUrl records a page outside the supported integrations as a
-   * `link`. Readers released before links existed reject a list holding one.
+   * The session repository's `origin` remote. A `glab` invocation names a
+   * merge request off gitlab.com only on the self-hosted instance this
+   * names, since nothing else says a host runs GitLab.
    */
-  includeWebLinks?: boolean;
-}
-
-interface OutputCandidate {
-  url: string;
-  title?: string;
-  /** Nesting depth within a JSON result; absent for URLs found in plain text. */
-  depth?: number;
+  repositoryRemoteUrl?: string;
+  /**
+   * Whether to record what readers released before the outputs panel cannot
+   * parse: pages FetchUrl read as `link`s, documents and images the session
+   * wrote as `file`s, and other connected apps' `record`s. Those readers
+   * validate the whole artifact list, so one such entry would drop it.
+   */
+  includeOutputsPanelArtifacts?: boolean;
+  /**
+   * The connector catalog's `readOnly` for a connector tool, when the catalog
+   * says. A read-only tool can only have viewed the record it names.
+   */
+  connectorReadOnly?: boolean;
 }
 
 interface ArtifactFilter {
@@ -288,6 +291,23 @@ interface CliInvocation {
   target?: string;
   /** `[HOST/]OWNER/REPO` from `-R`/`--repo`, when given. */
   repository?: string;
+  /** Whether the command's exit code shows this invocation failing; see {@link failureSetsExitCode}. */
+  ownsExitCode: boolean;
+  /**
+   * The session repository's remote, when it names a self-hosted instance
+   * this invocation's CLI serves; see {@link getSelfHostedRemoteUrl}.
+   */
+  selfHostedRemoteUrl?: string;
+}
+
+/**
+ * Where a pull request invocation's output and arguments can name a request
+ * off github.com and gitlab.com: on the self-hosted instance the session
+ * repository is served from, under the provider of the CLI that reached it.
+ */
+interface SelfHostedInstance {
+  provider: SessionArtifactProvider;
+  remoteUrl: string;
 }
 
 interface CliTool {
@@ -311,31 +331,6 @@ const CLI_TOOLS: readonly CliTool[] = [
     actions: GLAB_SUBCOMMAND_ACTIONS,
   },
 ];
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function parseJson(text: string): unknown {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return undefined;
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    return undefined;
-  }
-}
-
-function firstString(
-  record: Record<string, unknown>,
-  keys: readonly string[]
-): string | undefined {
-  for (const key of keys) {
-    const value = record[key];
-    if (typeof value === 'string' && value.trim()) return value;
-  }
-  return undefined;
-}
 
 function firstNumber(
   record: Record<string, unknown>,
@@ -374,91 +369,187 @@ function jiraBrowseUrlFromRecord(
 }
 
 /**
- * The record's own web URL. GitHub's REST payloads put the API endpoint in
- * `url` and the page in `html_url`, so every URL field is tried rather than
- * just the first one present.
+ * Whether `url` is on the instance a repository's remote names. An HTTPS
+ * remote names its web port too; any other names only the host.
  */
-function artifactUrlOfRecord(
+function isOnRepositoryRemote(url: URL, remoteUrl: string): boolean {
+  if (getRemoteHost(remoteUrl) !== url.hostname) return false;
+  return (
+    !/^https:\/\//i.test(remoteUrl) ||
+    (URL.canParse(remoteUrl) && new URL(remoteUrl).host === url.host)
+  );
+}
+
+/**
+ * The session repository's remote when it names a self-hosted instance of
+ * a provider whose CLI also serves one, which that CLI then reaches unless
+ * its `--repo` names another.
+ */
+function getSelfHostedRemoteUrl(
+  provider: SessionArtifactProvider,
+  remoteUrl: string | undefined
+): string | undefined {
+  const gitProvider = SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS.get(provider);
+  const remote =
+    gitProvider === undefined || remoteUrl === undefined
+      ? null
+      : parsePullRequestRemote(remoteUrl, gitProvider);
+  return remote && getKnownHostProvider(remote.host) === null
+    ? remoteUrl
+    : undefined;
+}
+
+function getSelfHostedInstance({
+  filter,
+  selfHostedRemoteUrl,
+}: Pick<CliInvocation, 'filter' | 'selfHostedRemoteUrl'>):
+  | SelfHostedInstance
+  | undefined {
+  return filter.kind === SessionArtifactKind.PullRequest &&
+    selfHostedRemoteUrl !== undefined
+    ? { provider: filter.provider, remoteUrl: selfHostedRemoteUrl }
+    : undefined;
+}
+
+/** The provider `url` names a self-hosted request under: `instance`'s, on it only. */
+function getSelfHostedProvider(
+  url: string,
+  instance: SelfHostedInstance | undefined
+): SessionArtifactProvider | undefined {
+  return instance !== undefined &&
+    URL.canParse(url) &&
+    isOnRepositoryRemote(new URL(url), instance.remoteUrl)
+    ? instance.provider
+    : undefined;
+}
+
+function isArtifactUrl(url: string, selfHosted?: SelfHostedInstance): boolean {
+  return (
+    parseSessionArtifactUrl(url, {
+      pullRequestProvider: getSelfHostedProvider(url, selfHosted),
+    }) !== null
+  );
+}
+
+/** The text of a Notion rich-text array, or undefined when it holds none. */
+function notionPlainText(richText: unknown): string | undefined {
+  if (!Array.isArray(richText)) return undefined;
+  const text = richText
+    .map((part) =>
+      isRecord(part) && typeof part.plain_text === 'string'
+        ? part.plain_text
+        : ''
+    )
+    .join('');
+  return text.trim() ? text : undefined;
+}
+
+/**
+ * A Notion page's or database's title. Notion's API gives it as rich text
+ * rather than a string: a database's `title`, and a page's property of type
+ * `title`, which the database the page sits in may name anything.
+ */
+function notionTitleOfRecord(
   record: Record<string, unknown>
 ): string | undefined {
-  for (const key of URL_FIELD_NAMES) {
-    const value = record[key];
-    if (typeof value === 'string' && parseSessionArtifactUrl(value)) {
-      return value;
-    }
+  const ownTitle = notionPlainText(record.title);
+  if (ownTitle !== undefined || !isRecord(record.properties)) return ownTitle;
+  const titleProperty = Object.values(record.properties).find(
+    (property) =>
+      isRecord(property) && property.type === NOTION_TITLE_PROPERTY_TYPE
+  );
+  return isRecord(titleProperty)
+    ? notionPlainText(titleProperty.title)
+    : undefined;
+}
+
+/** The record's own web URL, with a Notion record's title, which no plain title field holds. */
+function artifactUrlOfRecord(
+  record: Record<string, unknown>,
+  selfHosted: SelfHostedInstance | undefined
+): RecordLink | undefined {
+  const url = firstUrlField(record, (candidate) =>
+    isArtifactUrl(candidate, selfHosted)
+  );
+  if (url) {
+    const title =
+      parseSessionArtifactUrl(url)?.provider === SessionArtifactProvider.Notion
+        ? notionTitleOfRecord(record)
+        : undefined;
+    return title === undefined ? { url } : { url, title };
   }
   const jiraUrl = jiraBrowseUrlFromRecord(record);
-  return jiraUrl && parseSessionArtifactUrl(jiraUrl) ? jiraUrl : undefined;
+  return jiraUrl && isArtifactUrl(jiraUrl) ? { url: jiraUrl } : undefined;
 }
 
-/**
- * Walks a parsed JSON result and pairs each artifact URL with the title of
- * the object it lives on, so a PR's `html_url` gets that PR's `title` rather
- * than an unrelated string elsewhere in the payload.
- */
-function collectJsonCandidates(
-  value: unknown,
-  depth: number,
-  into: OutputCandidate[]
-): void {
-  if (depth > JSON_WALK_MAX_DEPTH) return;
-  if (Array.isArray(value)) {
-    for (const item of value) collectJsonCandidates(item, depth + 1, into);
-    return;
-  }
-  if (!isRecord(value)) return;
-  const url = artifactUrlOfRecord(value);
-  if (url) {
-    into.push({ url, title: firstString(value, TITLE_FIELD_NAMES), depth });
-  }
-  for (const nested of Object.values(value)) {
-    if (typeof nested === 'object' && nested !== null) {
-      collectJsonCandidates(nested, depth + 1, into);
-    }
-  }
-}
-
-/**
- * Parses the result as one JSON document, or failing that, each JSON line
- * within it: `gh pr create ... && gh pr view --json` prints the PR URL and
- * then a JSON object carrying its title.
- */
-function parseJsonDocuments(text: string): unknown[] {
-  const whole = parseJson(text);
-  if (whole !== undefined) return [whole];
-  const documents: unknown[] = [];
-  for (const line of text.split('\n')) {
-    const parsed = parseJson(line);
-    if (parsed !== undefined) documents.push(parsed);
-  }
-  return documents;
+function collectDocumentCandidates(
+  documents: readonly unknown[],
+  selfHosted: SelfHostedInstance | undefined
+): OutputCandidate[] {
+  return shallowestCandidates(
+    documents.flatMap((document) => [
+      ...collectJsonCandidates(document, 0, {
+        includeLists: true,
+        linkOf: (record) => artifactUrlOfRecord(record, selfHosted),
+      }),
+    ])
+  );
 }
 
 /**
  * Candidates from a structured result, or from plain text when there is no
- * structure. Within JSON only the shallowest artifacts count: a response
- * nests related records (parent issue, linked PR, project) deeper than the
- * record it is about, and those were not touched by this call.
+ * structure. Within JSON only the shallowest artifacts count, and a record
+ * names a self-hosted request only on `selfHosted`.
  */
-function collectCandidates(text: string): OutputCandidate[] {
-  const jsonCandidates: OutputCandidate[] = [];
-  for (const document of parseJsonDocuments(text)) {
-    collectJsonCandidates(document, 0, jsonCandidates);
-  }
-  if (jsonCandidates.length > 0) {
-    const shallowest = Math.min(
-      ...jsonCandidates.map((candidate) => candidate.depth ?? 0)
-    );
-    return jsonCandidates.filter((candidate) => candidate.depth === shallowest);
-  }
+function collectCandidates(
+  text: string,
+  selfHosted?: SelfHostedInstance
+): OutputCandidate[] {
+  const candidates = collectDocumentCandidates(
+    parseJsonDocuments(text),
+    selfHosted
+  );
+  if (candidates.length > 0) return candidates;
   return findUrlsInText(text).map((url) => ({ url }));
+}
+
+/** The URLs that stand alone on their line, as `gh`/`glab` print a creation. */
+function findStandaloneUrls(text: string): string[] {
+  return text.split('\n').flatMap((line) => {
+    const urls = findUrlsInText(line);
+    return urls.length === 1 && urls[0] === line.trim() ? urls : [];
+  });
+}
+
+/**
+ * What a creation printed. `gh`/`glab` print the new request's URL on a
+ * line of its own, and a JSON view joined to the command can add its title,
+ * so both count, JSON first: JSON alone would lose the creation whenever
+ * that view named another request. Beside JSON only a URL standing alone
+ * counts, so a commit message or body linking another request is not taken
+ * for a second creation.
+ */
+function collectCreationCandidates(
+  text: string,
+  selfHosted: SelfHostedInstance | undefined
+): OutputCandidate[] {
+  const { documents, plainText } = splitJsonOutput(text);
+  const candidates = collectDocumentCandidates(documents, selfHosted);
+  if (candidates.length === 0) {
+    return findUrlsInText(text).map((url) => ({ url }));
+  }
+  return [
+    ...candidates,
+    ...findStandaloneUrls(plainText).map((url) => ({ url })),
+  ];
 }
 
 function toArtifacts(
   candidates: readonly OutputCandidate[],
   filter: ArtifactFilter,
   toolCallId: string | undefined,
-  max = SESSION_ARTIFACTS_PER_TOOL_CALL_MAX
+  max: number,
+  selfHosted?: SelfHostedInstance
 ): SessionArtifact[] {
   const artifacts: SessionArtifact[] = [];
   const seen = new Set<string>();
@@ -471,6 +562,7 @@ function toArtifacts(
       source: SessionArtifactSource.Tool,
       toolCallId,
       createdAt,
+      pullRequestProvider: getSelfHostedProvider(candidate.url, selfHosted),
     });
     if (!artifact || seen.has(artifact.id)) continue;
     if (filter.provider && artifact.provider !== filter.provider) continue;
@@ -482,7 +574,11 @@ function toArtifacts(
   return artifacts;
 }
 
-/** The command with heredoc bodies, quoted strings, and printed text removed, leaving only what the shell runs. */
+/**
+ * The command with heredoc bodies, quoted strings, and printed text removed,
+ * leaving only what the shell runs. A quoted string becomes the empty word
+ * `''` rather than nothing, so a quoted command (`; "$cleanup"`) still runs.
+ */
 function stripShellLiterals(command: string): string {
   return command
     .replace(
@@ -506,10 +602,10 @@ function stripShellLiterals(command: string): string {
         script: string | undefined
       ) =>
         shellPrefix === undefined || script === undefined
-          ? ''
+          ? "''"
           : shellPrefix + stripShellLiterals(dequoteShellWord(script))
     )
-    .replace(PRINTED_TEXT_PATTERN, '$1');
+    .replace(PRINTED_TEXT_PATTERN, '$1:');
 }
 
 /** The number in a `owner/repo#123`, `group/project!42`, `FAC-123`, or `PROJ-9` external id. */
@@ -524,6 +620,25 @@ function repositoryPathOf(externalId: string | undefined): string | undefined {
 }
 
 /**
+ * The number and repository an artifact names: its external id's, or, for a
+ * request whose path outgrew an external id, its URL's.
+ */
+function artifactReference(
+  artifact: Pick<SessionArtifact, 'externalId' | 'kind' | 'provider' | 'url'>
+): { number?: number; repositoryPath?: string } {
+  if (artifact.externalId !== undefined) {
+    return {
+      number: externalIdNumber(artifact.externalId),
+      repositoryPath: repositoryPathOf(artifact.externalId),
+    };
+  }
+  const pullRequest = parseSessionArtifactPullRequest(artifact);
+  return pullRequest
+    ? { number: pullRequest.number, repositoryPath: pullRequest.repositoryPath }
+    : {};
+}
+
+/**
  * The one known artifact of this provider and kind carrying `number`, when
  * the session has touched exactly one such artifact. A repository path
  * narrows the match when the reference carried one.
@@ -534,15 +649,17 @@ function knownArtifactByNumber(
   number: number,
   repositoryPath?: string
 ): SessionArtifact | undefined {
-  const matches = known.filter(
-    (artifact) =>
-      (!filter.provider || artifact.provider === filter.provider) &&
-      (!filter.kind || artifact.kind === filter.kind) &&
-      externalIdNumber(artifact.externalId) === number &&
+  const matches = known.filter((artifact) => {
+    if (filter.provider && artifact.provider !== filter.provider) return false;
+    if (filter.kind && artifact.kind !== filter.kind) return false;
+    const reference = artifactReference(artifact);
+    return (
+      reference.number === number &&
       (repositoryPath === undefined ||
-        repositoryPathOf(artifact.externalId)?.toLowerCase() ===
+        reference.repositoryPath?.toLowerCase() ===
           repositoryPath.toLowerCase())
-  );
+    );
+  });
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -582,42 +699,148 @@ function gitArtifactUrl(
   return `https://${host}/${repositoryPath}/${segment}/${number}`;
 }
 
+/** The web host a remote names: an HTTPS remote's with its port, else its host. */
+function getRemoteWebHost(remoteUrl: string): string | undefined {
+  if (!/^https:\/\//i.test(remoteUrl)) {
+    return getRemoteHost(remoteUrl) ?? undefined;
+  }
+  return URL.canParse(remoteUrl) ? new URL(remoteUrl).host : undefined;
+}
+
+/**
+ * The host and repository a `-R`/`--repo` value (`[HOST/]OWNER/REPO`)
+ * names. Without a host it names a repository on the instance the CLI
+ * reaches by default, which glab takes from the checkout's own repository:
+ * the self-hosted instance the session repository is served from, when it
+ * is one, else gitlab.com.
+ */
+function parseRepositoryFlag({
+  filter,
+  repository,
+  selfHostedRemoteUrl,
+}: Pick<CliInvocation, 'filter' | 'repository' | 'selfHostedRemoteUrl'>):
+  | { host: string; repositoryPath: string; onSelfHostedRemote: boolean }
+  | undefined {
+  if (!repository) return undefined;
+  const segments = repository.split('/').filter(Boolean);
+  const hasHost = segments.length > 2 && segments[0].includes('.');
+  const onSelfHostedRemote = !hasHost && selfHostedRemoteUrl !== undefined;
+  const host = hasHost
+    ? segments[0].toLowerCase()
+    : selfHostedRemoteUrl === undefined
+      ? PROVIDER_DEFAULT_HOST[filter.provider]
+      : getRemoteWebHost(selfHostedRemoteUrl);
+  const repositoryPath = (hasHost ? segments.slice(1) : segments).join('/');
+  return host && repositoryPath.includes('/')
+    ? { host, repositoryPath, onSelfHostedRemote }
+    : undefined;
+}
+
+/**
+ * Where an invocation's number alone names a request: in the repository its
+ * `--repo` names, else, from a self-hosted checkout, in the session
+ * repository, since GitLab numbers merge requests per project, else in any
+ * repository on its provider's own host.
+ */
+function getInvocationScope(invocation: CliInvocation): {
+  isOnInstance: (url: URL) => boolean;
+  repositoryPath?: string;
+} {
+  const { filter, selfHostedRemoteUrl } = invocation;
+  const flagged = parseRepositoryFlag(invocation);
+  if (
+    selfHostedRemoteUrl !== undefined &&
+    (!flagged || flagged.onSelfHostedRemote)
+  ) {
+    return {
+      isOnInstance: (url) => isOnRepositoryRemote(url, selfHostedRemoteUrl),
+      repositoryPath:
+        flagged?.repositoryPath ??
+        parsePullRequestRemote(
+          selfHostedRemoteUrl,
+          SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS.get(filter.provider)
+        )?.repositoryPath,
+    };
+  }
+  if (flagged) {
+    return {
+      isOnInstance: (url) => url.host === flagged.host,
+      repositoryPath: flagged.repositoryPath,
+    };
+  }
+  return {
+    isOnInstance: (url) =>
+      url.hostname === PROVIDER_DEFAULT_HOST[filter.provider],
+  };
+}
+
 /**
  * URL for a numbered target: the repository comes from the `-R`/`--repo`
- * flag (`[HOST/]OWNER/REPO`), else from the session's own artifacts so a
+ * flag (`[HOST/]OWNER/REPO`), else from the session's own artifacts in
+ * `repositoryPath`, when the invocation's scope names one, so a
  * `gh pr close 123` after `gh pr create` lands on the PR it created.
  */
 function resolveNumberedTarget(
   number: number,
-  filter: Required<ArtifactFilter>,
-  repository: string | undefined,
-  known: readonly SessionArtifact[]
+  invocation: CliInvocation,
+  known: readonly SessionArtifact[],
+  repositoryPath: string | undefined
 ): string | undefined {
-  if (repository) {
-    const segments = repository.split('/').filter(Boolean);
-    const hasHost = segments.length > 2 && segments[0].includes('.');
-    const host = hasHost
-      ? segments[0].toLowerCase()
-      : PROVIDER_DEFAULT_HOST[filter.provider];
-    const repositoryPath = (hasHost ? segments.slice(1) : segments).join('/');
-    if (host && repositoryPath.includes('/')) {
-      return gitArtifactUrl(
-        filter.provider,
-        host,
-        repositoryPath,
-        filter.kind,
-        number
-      );
+  const { filter } = invocation;
+  const flagged = parseRepositoryFlag(invocation);
+  if (flagged) {
+    return gitArtifactUrl(
+      filter.provider,
+      flagged.host,
+      flagged.repositoryPath,
+      filter.kind,
+      number
+    );
+  }
+  return knownArtifactByNumber(known, filter, number, repositoryPath)?.url;
+}
+
+/**
+ * Whether an invocation that fails sets the command's exit code, given the
+ * shell text after it: nothing pipes its output on, and no later command runs
+ * once it fails. `&&` skips what it joins, pipelines included; `;`, a new
+ * line, `||`, and `&` run a command whose status the shell exits with instead.
+ */
+function failureSetsExitCode(following: string): boolean {
+  if (TRAILING_BACKGROUND_PATTERN.test(following)) return false;
+  let inOwnPipeline = true;
+  // `:` stands in for the invocation, so a new line right after it still
+  // starts another command rather than continuing an operator.
+  for (const { separator } of splitCommandsWithOperators(
+    `:${following}`,
+    false
+  )) {
+    if (separator === '&&') {
+      inOwnPipeline = false;
+    } else if (separator === '|') {
+      if (inOwnPipeline) return false;
+    } else if (separator !== '') {
+      return false;
     }
   }
-  return knownArtifactByNumber(known, filter, number)?.url;
+  return true;
 }
 
 /** Every `gh`/`glab` invocation in the command, with its action, target, and repo flag. */
-function parseCliInvocations(rawCommand: string): CliInvocation[] {
-  const command = stripShellLiterals(rawCommand);
+function parseCliInvocations(
+  rawCommand: string,
+  repositoryRemoteUrl: string | undefined
+): CliInvocation[] {
+  const command = stripShellLiterals(rawCommand).replace(
+    STREAM_DUPLICATION_PATTERN,
+    ' '
+  );
   const invocations: CliInvocation[] = [];
   for (const tool of CLI_TOOLS) {
+    const selfHostedRemoteUrl = getSelfHostedRemoteUrl(
+      tool.provider,
+      repositoryRemoteUrl
+    );
     for (const match of command.matchAll(tool.pattern)) {
       const [, noun, subcommand, rest = ''] = match;
       const action = tool.actions[subcommand];
@@ -641,7 +864,16 @@ function parseCliInvocations(rawCommand: string): CliInvocation[] {
               NUMBER_TARGET_PATTERN.test(token) || /^https?:\/\//.test(token)
           );
       }
-      invocations.push({ filter, subcommand, target, repository });
+      invocations.push({
+        filter,
+        subcommand,
+        target,
+        repository,
+        ownsExitCode: failureSetsExitCode(
+          command.slice(match.index + match[0].length)
+        ),
+        ...(selfHostedRemoteUrl === undefined ? {} : { selfHostedRemoteUrl }),
+      });
     }
   }
   return invocations;
@@ -660,25 +892,33 @@ interface ResolvedTarget {
  * CLI prints, and finally the last matching URL in the output (`gh pr view`
  * ends with one). When the argument named a number, only that number is
  * accepted, so a URL quoted in a PR body or diff never stands in for the
- * target.
+ * target, and a number resolves only against the session's artifacts on the
+ * instance the invocation reached. When a later command set the exit code,
+ * the output must name the target too.
  */
 function resolveInvocationTarget(
   invocation: CliInvocation,
   text: string,
-  exitCode: string | undefined,
+  exitCode: number | null,
   toolCallId: string | undefined,
   known: readonly SessionArtifact[]
 ): ResolvedTarget | undefined {
-  const { filter, subcommand, target, repository } = invocation;
+  const { filter, subcommand, target, ownsExitCode } = invocation;
   // A failed close, merge, or view did nothing to the target, and gh's error
   // text still names it (`Pull request o/r#5 is not mergeable`).
   const reportsCheckStatus =
     filter.provider === SessionArtifactProvider.GitHub &&
     subcommand === GH_CHECKS_SUBCOMMAND &&
     exitCode === GH_CHECKS_STATUS_EXIT_CODE;
-  if (exitCode !== undefined && exitCode !== '0' && !reportsCheckStatus) {
+  if (exitCode !== null && exitCode !== 0 && !reportsCheckStatus) {
     return undefined;
   }
+  const scope = getInvocationScope(invocation);
+  const knownOnInstance = known.filter(
+    (artifact) =>
+      URL.canParse(artifact.url) && scope.isOnInstance(new URL(artifact.url))
+  );
+  const selfHosted = getSelfHostedInstance(invocation);
   const candidates: OutputCandidate[] = [];
   const targetNumber =
     target === undefined ? undefined : NUMBER_TARGET_PATTERN.exec(target)?.[1];
@@ -688,19 +928,22 @@ function resolveInvocationTarget(
         ? target
         : resolveNumberedTarget(
             Number(targetNumber),
-            filter,
-            repository,
-            known
+            invocation,
+            knownOnInstance,
+            scope.repositoryPath
           );
     if (url) candidates.push({ url });
   }
   const argumentCandidates = candidates.length;
+  // glab's `!N` names a target without its repository, so only its number
+  // can be matched.
+  const printedIids = new Set<number>();
   if (filter.provider === SessionArtifactProvider.GitHub) {
     for (const [, repositoryPath, number] of text.matchAll(
       GH_REFERENCE_PATTERN
     )) {
       const knownUrl = knownArtifactByNumber(
-        known,
+        knownOnInstance,
         filter,
         Number(number),
         repositoryPath
@@ -719,11 +962,17 @@ function resolveInvocationTarget(
     }
   } else {
     for (const [, number] of text.matchAll(GLAB_REFERENCE_PATTERN)) {
-      const url = knownArtifactByNumber(known, filter, Number(number))?.url;
+      printedIids.add(Number(number));
+      const url = knownArtifactByNumber(
+        knownOnInstance,
+        filter,
+        Number(number),
+        scope.repositoryPath
+      )?.url;
       if (url) candidates.push({ url });
     }
   }
-  const fromOutput = collectCandidates(text);
+  const fromOutput = collectCandidates(text, selfHosted);
   const jsonOutput = fromOutput.some(
     (candidate) => candidate.depth !== undefined
   );
@@ -732,29 +981,106 @@ function resolveInvocationTarget(
     candidates,
     filter,
     toolCallId,
-    Number.POSITIVE_INFINITY
+    Number.POSITIVE_INFINITY,
+    selfHosted
   ).filter(
     (candidate) =>
       targetNumber === undefined ||
-      externalIdNumber(candidate.externalId) === Number(targetNumber)
+      artifactReference(candidate).number === Number(targetNumber)
   );
   if (!artifact) return undefined;
+  if (!ownsExitCode) {
+    // The shell exited with a later command's status, so this invocation may
+    // have failed (`glab mr view 8 -R g/p 2>&1 | head` exits 0 on an error);
+    // only output that names the target shows it ran.
+    const { number } = artifactReference(artifact);
+    const printed = toArtifacts(
+      candidates.slice(argumentCandidates),
+      filter,
+      toolCallId,
+      Number.POSITIVE_INFINITY,
+      selfHosted
+    );
+    if (
+      !(number !== undefined && printedIids.has(number)) &&
+      !printed.some((candidate) => candidate.id === artifact.id)
+    ) {
+      return undefined;
+    }
+  }
+  // The filter above admits only the argument's number, so a numbered
+  // argument named the artifact even when no URL resolved from it.
+  if (targetNumber !== undefined) return { artifact, fromArgument: true };
   const [fromArgument] = toArtifacts(
     candidates.slice(0, argumentCandidates),
     filter,
     toolCallId,
-    1
+    1,
+    selfHosted
   );
   return { artifact, fromArgument: fromArgument?.id === artifact.id };
+}
+
+/**
+ * What the `gh`/`glab` creations in a command made. The CLI prints the new
+ * URL and nothing else identifies it, so each creation accounts for one URL
+ * of its kind in the output, minus any URL another invocation named as its
+ * argument (`gh pr create && gh pr view 7` did not create PR 7). More URLs of
+ * a kind than creations of it cannot be told apart, so none count. Only a
+ * command that exited 0 made anything: a failed one may just have printed an
+ * existing request (`gh pr create` names the open PR when it refuses), so
+ * its URLs count as views.
+ */
+function detectCliCreations(
+  invocations: readonly CliInvocation[],
+  text: string,
+  exitCode: number | null,
+  toolCallId: string | undefined,
+  argumentIds: ReadonlySet<string>
+): SessionArtifact[] {
+  const creations = new Map<
+    string,
+    {
+      filter: Required<ArtifactFilter>;
+      count: number;
+      selfHosted: SelfHostedInstance | undefined;
+    }
+  >();
+  for (const invocation of invocations) {
+    const { filter } = invocation;
+    if (filter.action !== SessionArtifactAction.Create) continue;
+    const key = `${filter.provider}:${filter.kind}`;
+    const creation = creations.get(key);
+    if (creation) creation.count += 1;
+    else
+      creations.set(key, {
+        filter,
+        count: 1,
+        selfHosted: getSelfHostedInstance(invocation),
+      });
+  }
+  if (creations.size === 0) return [];
+  const action =
+    exitCode === 0 ? SessionArtifactAction.Create : SessionArtifactAction.View;
+  return [...creations.values()].flatMap(({ filter, count, selfHosted }) => {
+    const printed = toArtifacts(
+      collectCreationCandidates(text, selfHosted),
+      { ...filter, action },
+      toolCallId,
+      Number.POSITIVE_INFINITY,
+      selfHosted
+    ).filter((artifact) => !argumentIds.has(artifact.id));
+    return printed.length <= count ? printed : [];
+  });
 }
 
 /**
  * Artifacts from a `gh`/`glab` command. Each invocation resolves its own
  * target and the results combine per artifact, strongest action first, so
  * `gh pr view 4 && gh pr close 5` yields a view and a close rather than one
- * of them. Creations keep the URL-in-output rule (the CLI prints the new URL
- * and nothing else identifies it), minus any URL another invocation named as
- * its argument: `gh pr create && gh pr view 7` did not create PR 7.
+ * of them. Creations follow {@link detectCliCreations}. The exit code is the
+ * marker Execute appends last, so output that prints its own marker cannot
+ * stand in for it.
  */
 function detectExecuteArtifacts(
   invocations: readonly CliInvocation[],
@@ -762,7 +1088,7 @@ function detectExecuteArtifacts(
   toolCallId: string | undefined,
   known: readonly SessionArtifact[]
 ): SessionArtifact[] {
-  const exitCode = EXIT_CODE_PATTERN.exec(text)?.[1];
+  const exitCode = getExecuteExitCode(text);
   const targets: ResolvedTarget[] = [];
   for (const invocation of invocations) {
     if (invocation.filter.action === SessionArtifactAction.Create) continue;
@@ -780,33 +1106,15 @@ function detectExecuteArtifacts(
       .filter((target) => target.fromArgument)
       .map((target) => target.artifact.id)
   );
-  const byId = new Map<string, SessionArtifact>();
-  const record = (artifact: SessionArtifact): void => {
-    const existing = byId.get(artifact.id);
-    if (
-      !existing ||
-      isStrongerSessionArtifactAction(artifact.action, existing.action)
-    ) {
-      byId.set(artifact.id, artifact);
-    }
-  };
-  for (const invocation of invocations) {
-    if (invocation.filter.action !== SessionArtifactAction.Create) continue;
-    for (const artifact of toArtifacts(
-      collectCandidates(text),
-      invocation.filter,
-      toolCallId
-    )) {
-      if (!argumentIds.has(artifact.id)) record(artifact);
-    }
-  }
-  for (const target of targets) record(target.artifact);
-  return [...byId.values()];
-}
-
-function closesTarget(input: Record<string, unknown>): boolean {
-  const state = firstString(input, INPUT_STATE_FIELD_NAMES);
-  return state !== undefined && CLOSING_STATE_PATTERN.test(state);
+  const artifacts = detectCliCreations(
+    invocations,
+    text,
+    exitCode,
+    toolCallId,
+    argumentIds
+  );
+  for (const target of targets) artifacts.push(target.artifact);
+  return strongestPerId(artifacts);
 }
 
 /** `pull_request_read` / `issue_write` style names, where `method` carries the verb. */
@@ -879,38 +1187,23 @@ function toolArguments(
   return isRecord(nested) ? { ...toolInput, ...nested } : toolInput;
 }
 
-/** Filter for a connector `app__capability` name, or null when it does not act on an artifact. */
-function connectorFilter(
-  name: string,
-  input: Record<string, unknown>
-): ArtifactFilter | null {
-  const parsed = parseConnectorToolName(name);
-  if (!parsed) return null;
-  const action = classifyToolName(parsed.capability, input);
-  if (!action) return null;
-  // An app outside the taxonomy still gets URL-parsed: the parser only
-  // recognizes supported providers, so nothing unsupported gets through.
-  return {
-    action,
-    provider: CONNECTOR_APP_TO_PROVIDER[parsed.app.toLowerCase()],
-  };
-}
-
 /**
- * Filter for an `mcp_<server>_<tool>` id. The server segment is user-chosen,
- * so it only sets the provider when it names one outright (`mcp_github_...`);
+ * Filter for an MCP tool call. The server name is user-chosen, so it only
+ * sets the provider when it names one outright (`github`, `github-mcp`);
  * that lets a mutation whose result carries no URL be rebuilt from
  * `owner`/`repo`/number arguments the way connector calls are.
  */
 function mcpFilter(
-  toolId: string,
+  {
+    serverName,
+    toolName,
+  }: NonNullable<DetectSessionArtifactsParams['mcpIdentity']>,
   input: Record<string, unknown>
 ): ArtifactFilter | null {
-  const name = toolId.slice(MCP_TOOL_ID_PREFIX.length);
-  const action = classifyToolName(name, input);
+  const action = classifyToolName(toolName, input);
   if (!action) return null;
-  const server = /^[A-Za-z]+/.exec(name)?.[0].toLowerCase();
-  const provider = server ? CONNECTOR_APP_TO_PROVIDER[server] : undefined;
+  const app = /^[A-Za-z]+/.exec(serverName)?.[0].toLowerCase();
+  const provider = app ? CONNECTOR_APP_TO_PROVIDER[app] : undefined;
   return provider ? { action, provider } : { action };
 }
 
@@ -981,13 +1274,45 @@ function candidatesFromInput(
   return [];
 }
 
-/** Whether a connector or MCP result reports failure rather than a record. */
-function isErrorResult(text: string): boolean {
-  if (ERROR_TEXT_PATTERN.test(text)) return true;
-  return parseJsonDocuments(text).some(
-    (document) =>
-      isRecord(document) &&
-      ('error' in document || 'errors' in document || document.isError === true)
+function normalizeNotionId(id: string): string {
+  return id.replaceAll('-', '').toLowerCase();
+}
+
+/**
+ * The Notion page a block-children read or append acted on: the block the
+ * call named, when every block its answer lists sits on it as on a page.
+ * The children of a block within a page name that block, not a page.
+ */
+function detectNotionBlockChildrenArtifacts(
+  capability: string,
+  input: Record<string, unknown>,
+  text: string,
+  toolCallId: string | undefined
+): SessionArtifact[] {
+  const verb = NOTION_BLOCK_CHILDREN_CAPABILITY_PATTERN.exec(capability)?.[1];
+  const blockId = input.block_id;
+  if (verb === undefined || typeof blockId !== 'string') return [];
+  const [document] = parseJsonDocuments(text);
+  const blocks = isRecord(document) ? document.results : undefined;
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  const pageId = normalizeNotionId(blockId);
+  const isOnPage = blocks.every(
+    (block) =>
+      isRecord(block) &&
+      isRecord(block.parent) &&
+      block.parent.type === NOTION_PAGE_PARENT_TYPE &&
+      typeof block.parent.page_id === 'string' &&
+      normalizeNotionId(block.parent.page_id) === pageId
+  );
+  if (!isOnPage) return [];
+  return toArtifacts(
+    [{ url: `${NOTION_PAGE_URL_PREFIX}${pageId}` }],
+    {
+      action: TOOL_VERB_ACTIONS[verb],
+      provider: SessionArtifactProvider.Notion,
+    },
+    toolCallId,
+    1
   );
 }
 
@@ -1026,25 +1351,34 @@ export function detectSessionArtifacts(
 ): SessionArtifact[] {
   const {
     toolId,
+    mcpIdentity,
     toolInput,
     result,
     toolCallId,
     knownArtifacts = [],
-    includeWebLinks = false,
+    repositoryRemoteUrl,
+    includeOutputsPanelArtifacts = false,
+    connectorReadOnly,
   } = params;
   if (toolId === fetchUrlTool.id) {
     return detectFetchUrlArtifacts(
       toolInput,
       result,
       toolCallId,
-      includeWebLinks
+      includeOutputsPanelArtifacts
     );
   }
   const text = toolResultText(result);
+  if (includeOutputsPanelArtifacts) {
+    const fileWrites = getFileWrites(toolId, toolInput, result, text);
+    if (fileWrites.length > 0) {
+      return detectFileArtifacts(fileWrites, toolCallId, knownArtifacts);
+    }
+  }
   if (toolId === EXECUTE_CLI_TOOL_ID) {
     const command = toolInput.command;
     if (typeof command !== 'string') return [];
-    const invocations = parseCliInvocations(command);
+    const invocations = parseCliInvocations(command, repositoryRemoteUrl);
     if (invocations.length === 0) return [];
     return detectExecuteArtifacts(
       invocations,
@@ -1057,45 +1391,139 @@ export function detectSessionArtifacts(
   const args = toolArguments(toolInput);
   let filter: ArtifactFilter | null = null;
   if (connectorName !== null) {
-    filter = connectorFilter(connectorName, args);
-  } else if (toolId.startsWith(MCP_TOOL_ID_PREFIX)) {
-    filter = mcpFilter(toolId, args);
+    const parsed = parseConnectorToolName(connectorName);
+    if (!parsed) return [];
+    const provider = CONNECTOR_APP_TO_PROVIDER[parsed.app.toLowerCase()];
+    if (
+      provider === SessionArtifactProvider.Notion &&
+      includeOutputsPanelArtifacts
+    ) {
+      const pages = detectNotionBlockChildrenArtifacts(
+        parsed.capability,
+        args,
+        text,
+        toolCallId
+      );
+      if (pages.length > 0) return pages;
+    }
+    if (!provider && includeOutputsPanelArtifacts) {
+      const records = detectConnectorRecordArtifacts(
+        {
+          connector: normalizeConnectorSlug(parsed.app),
+          capability: parsed.capability,
+          readOnly: connectorReadOnly,
+        },
+        args,
+        text,
+        toolCallId,
+        knownArtifacts
+      );
+      if (records.length > 0) return records;
+    }
+    // An app outside the taxonomy still gets URL-parsed: the parser only
+    // recognizes supported providers, so nothing unsupported gets through.
+    const action = classifyToolName(parsed.capability, args);
+    filter = action ? { action, provider } : null;
+  } else if (mcpIdentity) {
+    filter = mcpFilter(mcpIdentity, args);
   }
   if (!filter) return [];
   if (filter.action === SessionArtifactAction.Create) {
-    if (!text) return [];
-    return toArtifacts(collectCandidates(text), filter, toolCallId);
+    // Connectors and MCP servers report failures as ordinary results, which
+    // can still echo records. A creation makes one record, so an answer that
+    // carries several says nothing about which one it made.
+    if (!text || isErrorResult(text)) return [];
+    const created = toArtifacts(collectCandidates(text), filter, toolCallId, 2);
+    return created.length === 1 ? created : [];
   }
   const candidates = text ? collectCandidates(text) : [];
   // Only fall back to the named input target when the call did not fail:
   // connectors report API errors as ordinary results.
-  if (candidates.length === 0 && !isErrorResult(text)) {
+  if (candidates.length === 0 && !reportsFailure(text)) {
     candidates.push(...candidatesFromInput(args, filter, knownArtifacts));
   }
   return toArtifacts(candidates, filter, toolCallId, 1);
 }
 
-/**
- * Detects artifacts from a completed tool call and records them on the session.
- * Never throws: artifact tracking must not affect the tool result.
- */
-export function recordSessionArtifactsFromToolResult(
-  params: Omit<
-    DetectSessionArtifactsParams,
-    'knownArtifacts' | 'includeWebLinks'
-  > & {
-    sessionId: string;
-  }
+type RecordSessionArtifactsParams = Omit<
+  DetectSessionArtifactsParams,
+  | 'knownArtifacts'
+  | 'repositoryRemoteUrl'
+  | 'includeOutputsPanelArtifacts'
+  | 'connectorReadOnly'
+> & {
+  sessionId: string;
+  /** The tool's working directory, where a `git push` it ran resolves its remote. */
+  cwd?: string;
+  /** Set when the call failed, with whether its error carries the tool's value. */
+  failure?: { carriesValue: boolean };
+};
+
+function recordDetectedSessionArtifacts(
+  params: RecordSessionArtifactsParams,
+  repositoryRemoteUrl: string | undefined
 ): void {
   try {
+    // A program's failure carries its value; a direct Execute call's text
+    // ends with the exit code of a command that ran. Any other failure
+    // happened before the tool did anything.
+    if (
+      params.failure &&
+      !params.failure.carriesValue &&
+      !(
+        params.toolId === EXECUTE_CLI_TOOL_ID &&
+        getExecuteExitCode(toolResultText(params.result) ?? '') !== null
+      )
+    ) {
+      return;
+    }
+    if (
+      params.toolId === EXECUTE_CLI_TOOL_ID &&
+      typeof params.toolInput.command === 'string' &&
+      params.cwd !== undefined
+    ) {
+      void recordGitPushes({
+        sessionId: params.sessionId,
+        command: params.toolInput.command,
+        text: toolResultText(params.result) ?? '',
+        cwd: params.cwd,
+        toolCallId: params.toolCallId,
+      });
+    }
     const sessionService = getSessionService();
+    const connectorName = connectorToolNameFromId(params.toolId);
+    const includeOutputsPanelArtifacts = getFlag(
+      FactoryFeatureFlags.OutputsPanel
+    );
     const artifacts = detectSessionArtifacts({
       ...params,
       knownArtifacts: sessionService.getSessionArtifacts(),
-      includeWebLinks: getFlag(FactoryFeatureFlags.OutputsPanel),
+      repositoryRemoteUrl,
+      includeOutputsPanelArtifacts,
+      connectorReadOnly:
+        connectorName === null
+          ? undefined
+          : getRegisteredConnectorTool(connectorName)?.readOnly,
     });
+    // Measures how often each connector tool's answers yield a record. The
+    // name is the connector catalog's; the call's input and answer stay out.
+    if (includeOutputsPanelArtifacts && connectorName !== null) {
+      logInfo(CONNECTOR_CALL_ARTIFACTS_MESSAGE, {
+        toolName: connectorName,
+        outcome:
+          artifacts.length > 0
+            ? ConnectorCallArtifactOutcome.Recorded
+            : ConnectorCallArtifactOutcome.None,
+        count: artifacts.length,
+      });
+    }
     if (artifacts.length === 0) return;
-    sessionService.recordSessionArtifacts(params.sessionId, artifacts);
+    sessionService.recordSessionArtifacts(params.sessionId, artifacts, {
+      // `gh`/`glab` and Factory's connectors report what the provider
+      // answered; an MCP server's answer is whatever that server chose to say.
+      subscribePullRequests:
+        params.toolId === EXECUTE_CLI_TOOL_ID || connectorName !== null,
+    });
   } catch (error) {
     logWarn('Failed to record session artifacts from tool result', {
       cause: error,
@@ -1103,4 +1531,67 @@ export function recordSessionArtifactsFromToolResult(
       toolId: params.toolId,
     });
   }
+}
+
+async function readRepositoryRemoteUrl(
+  params: RecordSessionArtifactsParams
+): Promise<string | undefined> {
+  try {
+    return (await getConfiguredRemoteUrl()) || undefined;
+  } catch {
+    // Outside a repository, or without an `origin`, no remote vouches for a
+    // self-hosted instance, and every other artifact is still recorded. The
+    // remote and git's output stay out of the log.
+    logInfo('Could not read the configured origin for session artifacts', {
+      sessionId: params.sessionId,
+      toolId: params.toolId,
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Each session's recordings still waiting on a remote lookup, or behind one.
+ * A numbered action resolves against what the session recorded before it,
+ * so results are recorded in the order they completed, however their
+ * lookups settle.
+ */
+const pendingRecordings = new Map<string, Promise<void>>();
+
+/**
+ * Detects artifacts from a completed tool call and records them on the session.
+ * Never throws: artifact tracking must not affect the tool result. A command
+ * that runs a CLI also serving self-hosted instances is read against the
+ * session repository's remote, which git is asked for, so its artifacts are
+ * recorded once that answer arrives, and the session's later results are
+ * recorded after them.
+ */
+export function recordSessionArtifactsFromToolResult(
+  params: RecordSessionArtifactsParams
+): void {
+  const { command } = params.toolInput;
+  const readsRemote =
+    params.toolId === EXECUTE_CLI_TOOL_ID &&
+    typeof command === 'string' &&
+    parseCliInvocations(command, undefined).some(({ filter }) =>
+      SELF_HOSTED_PULL_REQUEST_GIT_PROVIDERS.has(filter.provider)
+    );
+  const pending = pendingRecordings.get(params.sessionId);
+  if (!readsRemote && pending === undefined) {
+    recordDetectedSessionArtifacts(params, undefined);
+    return;
+  }
+  // The lookup starts now; only the recording waits for the ones before it.
+  const remoteUrl = readsRemote
+    ? readRepositoryRemoteUrl(params)
+    : Promise.resolve(undefined);
+  const recording = (pending ?? Promise.resolve()).then(async () => {
+    recordDetectedSessionArtifacts(params, await remoteUrl);
+  });
+  pendingRecordings.set(params.sessionId, recording);
+  void recording.finally(() => {
+    if (pendingRecordings.get(params.sessionId) === recording) {
+      pendingRecordings.delete(params.sessionId);
+    }
+  });
 }

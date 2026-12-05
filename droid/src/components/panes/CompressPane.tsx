@@ -25,11 +25,9 @@ export function CompressPane({
   return (
     <CompactionConfirmation
       currentSessionId={currentSessionId}
-      isProcessing={false}
       instructions={instructions}
       mode={mode}
       onCancel={wiring.onCompactCancel}
-      onAbort={wiring.onCompactAbort}
       onConfirm={() => {
         void wiring.onCompactConfirm();
       }}

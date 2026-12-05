@@ -1,14 +1,17 @@
 import { spawn } from 'child_process';
-import { createHash } from 'crypto';
-import { constants as fsConstants, promises as fs } from 'fs';
+import { constants, promises as fs } from 'fs';
 import * as path from 'path';
+import { Worker } from 'worker_threads';
 
 import { SemVer } from 'semver';
 
+import { FactoryBinaryName } from '@factory/common/cli';
 import {
   BinaryDownloadPlanSchema,
+  BinaryReleaseUnavailableResponseSchema,
+  UPDATE_MANIFEST_FILE_NAME,
   UpdateArch,
-  UpdatePlatform,
+  UpdateManifestSchema,
 } from '@factory/common/updater';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
@@ -19,57 +22,120 @@ import {
   StartupPhase,
   getStartupTraceRecorder,
 } from '@factory/logging/tracing/startup';
+import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
+import { getErrorCode } from '@factory/utils/errors';
+import { isAbortError, retry } from '@factory/utils/function';
 import {
-  acquireFileLock,
-  isProcessAlive,
-  releaseFileLock,
-} from '@factory/runtime/auth';
-import { getFactoryHome } from '@factory/runtime/cli';
-import { getFactoryDirName } from '@factory/utils/environment';
-import { isErrnoException } from '@factory/utils/errors';
-import {
-  isAbortError,
-  nextRetryDelay,
-  retry,
-  type RetrySchedule,
-} from '@factory/utils/function';
+  droidBinaryFileName,
+  getUpdatePlatform,
+  isInstalledDroidBinary,
+} from '@factory/utils/updater';
 
+import {
+  TransportFailures,
+  acquireUpdateLock,
+  decodeArtifact,
+  decodeMemoryBytes,
+  downloadToPart,
+  hashFile,
+  reserveDecodeMemory,
+  sweepUpdateCacheDir,
+} from './artifacts';
+import { RAW_BINARY_SIZE_LIMIT_FACTOR } from './constants';
 import {
   PreservedBinaryResult,
   UpdateOutcome,
+  UpdateSkipReason,
   UpdaterStateType,
 } from './enums';
 import { getRestartChildEnvironment, isBaselineBuild } from './environment';
-import { preserveCurrentBinary } from './preservedBinary';
 import {
-  MAX_PENDING_UPDATE_ATTEMPTS,
-  MAX_PENDING_UPDATE_AGE_MS,
-} from './utils/constants';
+  DownloadInterruptedError,
+  InsufficientMemoryError,
+  ReleaseUnavailableError,
+  UpdateLockLostError,
+  UpdateVerificationError,
+} from './errors';
 import {
-  setExecutablePermissions,
-  setSecureDirectoryPermissions,
-} from './utils/filePermissions';
-import {
-  deletePendingUpdateMarker,
-  readPendingUpdateMarker,
-  verifyStagedBinaryExists,
-  writePendingUpdateMarker,
-} from './utils/pendingUpdate';
-import { renameWithRetry } from './utils/windowsRetry';
+  getNextBinaryPath,
+  getWriteProbePath,
+  preserveCurrentBinary,
+  replaceCurrentBinary,
+} from './preservedBinary';
+import { setSecureDirectoryPermissions } from './utils/filePermissions';
+import { memoryHeadroomBytes } from './utils/memoryHeadroom';
 
-import type { PendingUpdateMarker, UpdateInfo, UpdaterConfig } from './types';
-import type { BinaryDownloadPlan } from '@factory/common/updater';
-import type { StartupOperationScope } from '@factory/logging/tracing/startup';
+import type {
+  DownloadProgress,
+  DownloadResult,
+  UpdateInfo,
+  UpdaterConfig,
+  UpdaterState,
+} from './types';
+import type {
+  BinaryDownloadPlan,
+  UpdateArtifact,
+  UpdateManifest,
+  UpdatePlatform,
+} from '@factory/common/updater';
+import type { Attributes } from '@factory/logging/tracing';
 
-interface UpdateLaunchOptions {
-  launchUpdatedAsChild?: boolean;
+/**
+ * Source of the warm-up worker, which posts null once the child spawned, or a
+ * WarmFailure carrying the spawn error's message, stack and code, since a
+ * structured clone of the error itself drops the code. Spawning blocks the
+ * calling thread until the OS has loaded the image, and on Windows that
+ * includes the antivirus scan of a freshly installed binary, which takes
+ * seconds and would block the TUI for that long on the main thread. Plain
+ * JavaScript text for the reason given at the decode worker's source
+ * (artifacts/index.ts). Bun throws spawn failures such as ENOEXEC
+ * synchronously where Node emits 'error', so both are relayed.
+ */
+const WARM_WORKER_SOURCE = `
+const { parentPort, workerData: executable } = process.getBuiltinModule('node:worker_threads');
+const { spawn } = process.getBuiltinModule('node:child_process');
+function report(error) {
+  parentPort.postMessage({
+    message: error instanceof Error ? error.message : String(error),
+    stack: error?.stack,
+    code: typeof error?.code === 'string' ? error.code : undefined,
+  });
+}
+try {
+  const child = spawn(executable, ['--version'], {
+    detached: true,
+    shell: false,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.once('spawn', () => {
+    child.unref();
+    parentPort.postMessage(null);
+  });
+  child.once('error', report);
+} catch (error) {
+  report(error);
+}
+`;
+
+/** A warm-up spawn failure as the worker relays it. */
+interface WarmFailure {
+  message: string;
+  stack?: string;
+  code?: string;
+}
+
+interface PerformUpdateOptions {
   /**
-   * Run the installed binary once after replacement. Immediate-relaunch
-   * callers should disable this because the relaunch warms the same binary.
+   * Start the installed binary once after replacement, without waiting for
+   * it, so first-execution scans happen before the user's next launch.
+   * Callers that launch the new binary right away disable this.
    */
   warmAfterInstall?: boolean;
   /** Cancels the run in any state before the binary is replaced. */
   signal?: AbortSignal;
+  /** Called once the path holds the release, past every cancellation point. */
+  onPublished?: () => void;
 }
 
 const SIGNALS_TO_FORWARD: NodeJS.Signals[] =
@@ -77,26 +143,179 @@ const SIGNALS_TO_FORWARD: NodeJS.Signals[] =
     ? (['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK', 'SIGQUIT'] as const)
     : (['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'] as const);
 
-const BINARY_WARMUP_TIMEOUT_MS = 5_000;
+/** The CDN answers 403 rather than 404 for a key that does not exist. */
+const MISSING_OBJECT_STATUSES = new Set([403, 404]);
 
-const TRANSFER_DIR_PATTERN = /^download-(\d+)-/;
-const SWEEP_LOCK_WAIT_MS = 2_000;
-const LOCK_RELEASE_RETRY = {
-  retries: Infinity,
-  delay: 1_000,
-  exponentialBackoff: true,
-  backoffFactor: 2,
-  maxDelay: 30_000,
-  jitter: false,
-} as const satisfies RetrySchedule;
+/**
+ * The manifest is optional, so a slow read must not hold back the raw binary
+ * a caller without a deadline of its own (`droid update`) could install.
+ */
+const MANIFEST_TIMEOUT_MS = 2_000;
+
+/**
+ * Write-probe failures that mean the install directory refuses writes. Any
+ * other (a full disk, an exhausted quota) would fail the update too, and must
+ * report as that failure rather than as a skip.
+ */
+const UNWRITABLE_DIRECTORY_CODES = new Set(['EACCES', 'EPERM', 'EROFS']);
+
+/** Attempts at reading the raw binary's checksum across dropped connections. */
+const CHECKSUM_RETRIES = 5;
+
+enum ArtifactKind {
+  Delta = 'delta',
+  Full = 'full',
+  Raw = 'raw',
+}
+
+/** A manifest artifact the installed binary is decoded from. */
+interface DecodedSource {
+  kind: ArtifactKind.Delta | ArtifactKind.Full;
+  artifact: UpdateArtifact;
+  manifest: UpdateManifest;
+}
+
+/** Where the installed binary gets its bytes from. */
+type InstallSource = DecodedSource | { kind: ArtifactKind.Raw };
+
+/** One decode of a downloaded part into the staged binary. */
+interface DecodeRequest {
+  source: DecodedSource;
+  partPath: string;
+  nextPath: string;
+  cacheDir: string;
+  /** Present while the download still appends to the part. */
+  partComplete?: Promise<void>;
+}
+
+/** How a phase whose operation returned ends; the outcome defaults to success. */
+interface UpdatePhaseEnd {
+  outcome?: StartupOperationOutcome;
+  attributes?: Attributes;
+}
+
+interface UpdatePhaseOptions<T> {
+  endOf?: (result: T) => UpdatePhaseEnd;
+  /** A throw after this aborts ends the phase as cancelled, not failed. */
+  signal?: AbortSignal;
+}
 
 // Parented by whichever operation is active when the install runs, so the CLI
 // startup installer and `droid update` both nest these without extra wiring.
-function openUpdatePhase(phase: StartupPhase): StartupOperationScope {
-  return getStartupTraceRecorder().openOperation({
+async function runUpdatePhase<T>(
+  phase: StartupPhase,
+  operation: () => Promise<T>,
+  { endOf, signal }: UpdatePhaseOptions<T> = {}
+): Promise<T> {
+  const scope = getStartupTraceRecorder().openOperation({
     name: SpanName.CLI_STARTUP_PHASE,
     phase,
   });
+  try {
+    const result = await operation();
+    const { outcome = StartupOperationOutcome.Success, attributes } =
+      endOf?.(result) ?? {};
+    scope.end({ outcome, ...(attributes ? { attributes } : {}) });
+    return result;
+  } catch (error) {
+    scope.end({
+      outcome:
+        signal?.aborted && isAbortError(error)
+          ? StartupOperationOutcome.Cancelled
+          : StartupOperationOutcome.Error,
+    });
+    throw error;
+  }
+}
+
+/**
+ * A decode started this long before its download ends finishes with it: the
+ * decoder catches up on the bytes already there (a 300 MB binary decodes in
+ * about 1 s) and then only waits on the network.
+ */
+const DECODE_LEAD_MS = 3_000;
+
+/**
+ * A progress listener that reports whether a download of `totalBytes`, at
+ * its rate since the previous report, ends within DECODE_LEAD_MS.
+ */
+function decodeLeadReached(
+  totalBytes: number
+): (progress: DownloadProgress) => boolean {
+  let previous: { bytes: number; at: number } | undefined;
+  return ({ downloadedBytes }) => {
+    const at = performance.now();
+    const last = previous;
+    previous = { bytes: downloadedBytes, at };
+    const remainingBytes = totalBytes - downloadedBytes;
+    // A finished download decodes after its verification instead.
+    if (last === undefined || remainingBytes <= 0) return false;
+    const bytesPerMs = (downloadedBytes - last.bytes) / (at - last.at);
+    return remainingBytes <= bytesPerMs * DECODE_LEAD_MS;
+  };
+}
+
+/**
+ * The release directory name. `SemVer.version` drops build metadata, which
+ * mirrors keep to distinguish releases.
+ */
+export function releaseIdentifier({ version, build }: SemVer): string {
+  return build.length > 0 ? `${version}+${build.join('.')}` : version;
+}
+
+function downloadAttributes(
+  kind: ArtifactKind,
+  download: DownloadResult
+): Attributes {
+  return {
+    [SpanAttribute.FACTORY_UPDATE_ARTIFACT_KIND]: kind,
+    [SpanAttribute.FACTORY_UPDATE_BYTES]: download.bytes,
+    [SpanAttribute.FACTORY_UPDATE_RESUMED_BYTES]: download.resumedBytes,
+    [SpanAttribute.FACTORY_UPDATE_TTFB_MS]: download.ttfbMs,
+  };
+}
+
+/**
+ * `json` as an installable manifest, artifact urls resolved against
+ * `manifestUrl`. Throws when it is not one, including a version that is not
+ * semver or an artifact url that does not resolve.
+ */
+function parseManifest(json: unknown, manifestUrl: string): UpdateManifest {
+  const manifest = UpdateManifestSchema.parse(json);
+  const resolve = (artifact: UpdateArtifact): UpdateArtifact => ({
+    ...artifact,
+    url: new URL(artifact.url, manifestUrl).toString(),
+  });
+  return {
+    ...manifest,
+    version: releaseIdentifier(new SemVer(manifest.version)),
+    full: resolve(manifest.full),
+    deltas: Object.fromEntries(
+      Object.entries(manifest.deltas).map(([from, delta]) => [
+        from,
+        resolve(delta),
+      ])
+    ),
+  };
+}
+
+/**
+ * Whether a plan response is the 503 a deployment sends when it has no
+ * release to serve yet. Other 503s, including a proxy's non-JSON page, are
+ * outages and stay failures.
+ */
+async function isReleaseUnavailableResponse(
+  response: Response
+): Promise<boolean> {
+  if (response.status !== 503) return false;
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+  return BinaryReleaseUnavailableResponseSchema.safeParse(body).success;
 }
 
 /**
@@ -110,32 +329,19 @@ export class Updater {
 
   private arch: UpdateArch;
 
-  private stagedUpdatePath?: string;
-
-  private stagedUpdateVersion?: string;
-
   private config: UpdaterConfig;
 
   public constructor(config: UpdaterConfig) {
     this.config = config;
     this.currentVersion = new SemVer(config.currentVersion);
 
-    // Detect platform
-    switch (process.platform) {
-      case 'darwin':
-        this.platform = UpdatePlatform.Darwin;
-        break;
-      case 'linux':
-        this.platform = UpdatePlatform.Linux;
-        break;
-      case 'win32':
-        this.platform = UpdatePlatform.Windows;
-        break;
-      default:
-        throw new MetaError('Unsupported platform', {
-          platform: process.platform,
-        });
+    const platform = getUpdatePlatform(process.platform);
+    if (!platform) {
+      throw new MetaError('Unsupported platform', {
+        platform: process.platform,
+      });
     }
+    this.platform = platform;
 
     // Detect architecture
     this.arch = process.arch === 'arm64' ? UpdateArch.Arm64 : UpdateArch.X64;
@@ -165,24 +371,41 @@ export class Updater {
    * Check if the install directory (where the current binary lives) is writable.
    * Returns false when the binary is installed in a read-only location
    * (e.g. /usr/local/bin owned by root in a container), which means the update
-   * would always fail with EACCES at rename/copy time.
+   * would always fail with EACCES at rename time.
    *
-   * On Windows, updates are staged as pending and applied on next restart,
-   * so write permission to the install directory is not required at update time.
+   * Creates a file instead of asking fs.access, which ignores Windows ACLs
+   * and so passes for Program Files. The file is created exclusively under
+   * an unguessable name, so an entry planted there is never written through.
+   * Throws a probe failure that is not a refused write.
    */
   private static async isTargetDirectoryWritable(): Promise<boolean> {
-    if (process.platform === 'win32') {
-      return true;
-    }
+    const probePath = getWriteProbePath();
     try {
-      const targetDir = path.dirname(process.execPath);
-      // eslint-disable-next-line no-bitwise -- combining POSIX permission flags
-      await fs.access(targetDir, fsConstants.W_OK | fsConstants.X_OK);
-      return true;
+      await fs.writeFile(probePath, '', { flag: 'wx' });
     } catch (err) {
+      if (!UNWRITABLE_DIRECTORY_CODES.has(getErrorCode(err) ?? '')) throw err;
       logWarn('Target directory not writable for update', { cause: err });
       return false;
     }
+    // The write succeeded, so the directory is writable. An antivirus
+    // scanner can hold the new probe open; the startup sweep deletes it later.
+    await fs.rm(probePath, { force: true }).catch((error: unknown) => {
+      logWarn('Failed to delete the install-directory write probe', {
+        path: probePath,
+        cause: error,
+      });
+    });
+    return true;
+  }
+
+  /**
+   * Holds the update lock and resumable parts. Never `updates`, which
+   * updaters before the update lock delete recursively.
+   */
+  private getUpdateCacheDir(): string {
+    return (
+      this.config.stagingDir || getFactoryHomeOperationalPath('update-cache')
+    );
   }
 
   /**
@@ -197,944 +420,940 @@ export class Updater {
   }
 
   /**
-   * Fetch binary download plan from backend API.
-   * Returns presigned URLs or a baseUrl depending on environment.
+   * Fetch the binary download plan for `version` (latest when omitted) from
+   * the backend API, which returns presigned URLs or public CDN URLs.
    */
   private async fetchDownloadPlan(
-    signal?: AbortSignal,
-    version?: string
-  ): Promise<BinaryDownloadPlan> {
+    version: string | undefined,
+    signal?: AbortSignal
+  ): Promise<{ plan: BinaryDownloadPlan; planUrl: string }> {
     const config = this.config.remoteConfig;
     if (!config.apiUrl) {
       throw new MetaError('API URL not configured');
     }
 
-    const binaryName = this.config.binaryName.replace('.exe', '');
     const params = new URLSearchParams({
-      binaryName,
+      binaryName: FactoryBinaryName.Droid,
       platform: this.platform,
       arch: this.arch,
+      includeManifest: 'true',
+      ...(version ? { version } : {}),
     });
-    if (version !== undefined) {
-      params.set('version', version);
-    }
 
-    const url = `${config.apiUrl}/api/binary-download-plan?${params}`;
+    const planUrl = `${config.apiUrl}/api/binary-download-plan?${params}`;
 
     logInfo('Fetching binary download plan from backend API', {
-      url,
+      url: planUrl,
       platform: this.platform,
     });
 
-    const response = await fetch(url, { signal });
+    const response = await fetch(planUrl, { signal });
+    if (await isReleaseUnavailableResponse(response)) {
+      throw new ReleaseUnavailableError({ url: planUrl });
+    }
     if (!response.ok) {
       throw new MetaError('Failed to fetch binary download plan', {
         statusCode: response.status,
         statusText: response.statusText,
-        url,
+        url: planUrl,
       });
     }
 
     const json: unknown = await response.json();
-    return BinaryDownloadPlanSchema.parse(json);
+    return { plan: BinaryDownloadPlanSchema.parse(json), planUrl };
+  }
+
+  private createUpdateInfo(
+    versionText: string,
+    release: Omit<UpdateInfo, 'version' | 'isRollback'>
+  ): UpdateInfo {
+    const version = new SemVer(versionText);
+    const { manifest } = release;
+    if (manifest && releaseIdentifier(version) !== manifest.version) {
+      throw new MetaError('Update manifest is for a different version', {
+        version: version.version,
+        latestVersion: manifest.version,
+      });
+    }
+    // Build metadata has no precedence, so a metadata-only change is not a rollback.
+    const isRollback = version.compare(this.currentVersion) < 0;
+    logInfo('Update available', {
+      currentVersion: this.currentVersion.version,
+      latestVersion: version.version,
+      isRollback,
+    });
+    return { version, isRollback, ...release };
+  }
+
+  private updateInfoFromPlan(
+    plan: BinaryDownloadPlan,
+    planUrl: string
+  ): UpdateInfo {
+    let manifest: UpdateManifest | undefined;
+    if (plan.manifest) {
+      try {
+        manifest = parseManifest(plan.manifest, planUrl);
+      } catch (error) {
+        logWarn(
+          'Download plan has an unusable update manifest; installing the raw binary',
+          { cause: error, url: planUrl }
+        );
+      }
+    }
+    return this.createUpdateInfo(plan.version, {
+      binaryUrl: plan.binaryUrl,
+      checksumUrl: plan.checksumUrl,
+      ...(manifest ? { manifest } : {}),
+    });
+  }
+
+  /** Resolve a CDN release, reading its manifest when it was published with one. */
+  private async resolveCdnRelease(
+    versionText: string,
+    signal?: AbortSignal
+  ): Promise<UpdateInfo> {
+    const releaseUrl = this.getDownloadUrl(
+      `releases/${releaseIdentifier(new SemVer(versionText))}/${this.platform}/${this.arch}/`
+    );
+    const manifestUrl = new URL(
+      UPDATE_MANIFEST_FILE_NAME,
+      releaseUrl
+    ).toString();
+    const binaryFileName = droidBinaryFileName(this.platform);
+    const release = {
+      binaryUrl: new URL(binaryFileName, releaseUrl).toString(),
+      checksumUrl: new URL(`${binaryFileName}.sha256`, releaseUrl).toString(),
+    };
+
+    const manifest = await Updater.fetchManifest(manifestUrl, signal);
+    return this.createUpdateInfo(versionText, {
+      ...release,
+      ...(manifest ? { manifest } : {}),
+    });
   }
 
   /**
-   * Compare the current version against `/LATEST` and return update info if a new version is available.
+   * Fetch a release manifest, or undefined when the release cannot be read
+   * with one: never published (403/404), or unreachable, slower than
+   * MANIFEST_TIMEOUT_MS, or malformed. Either way the raw binary is still
+   * installable, so only the caller's abort propagates.
+   */
+  private static async fetchManifest(
+    manifestUrl: string,
+    signal?: AbortSignal
+  ): Promise<UpdateManifest | undefined> {
+    const timeout = AbortSignal.timeout(MANIFEST_TIMEOUT_MS);
+    try {
+      // The signal also aborts the body read below.
+      const response = await fetch(manifestUrl, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (response.ok) {
+        return parseManifest(await response.json(), manifestUrl);
+      }
+      await response.body?.cancel();
+      const log = MISSING_OBJECT_STATUSES.has(response.status)
+        ? logInfo
+        : logWarn;
+      log(
+        'Release has no readable update manifest; installing the raw binary',
+        {
+          statusCode: response.status,
+          url: manifestUrl,
+        }
+      );
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      logWarn('Failed to read update manifest; installing the raw binary', {
+        cause: error,
+        url: manifestUrl,
+      });
+    }
+    return undefined;
+  }
+
+  private isCurrentVersion(versionText: string): boolean {
+    // `compare()` ignores build metadata, so releases that differ only in
+    // metadata compare equal; match the full identifier instead.
+    if (
+      releaseIdentifier(new SemVer(versionText)) !==
+      releaseIdentifier(this.currentVersion)
+    ) {
+      return false;
+    }
+    logInfo('Already on target version', {
+      currentVersion: this.currentVersion.version,
+      latestVersion: versionText,
+    });
+    return true;
+  }
+
+  /**
+   * Compare the current version against the latest release and return update info if it differs.
    * Returns null if no update is available.
    */
   async checkForUpdates(
     options: { signal?: AbortSignal } = {}
   ): Promise<UpdateInfo | null> {
-    options.signal?.throwIfAborted();
-    let latestVersionText: string;
-    const { remoteConfig } = this.config;
+    const { signal } = options;
+    signal?.throwIfAborted();
 
-    if (remoteConfig.apiUrl) {
-      // API mode: backend resolves version and returns full download URLs
-      const plan = await this.fetchDownloadPlan(options.signal);
-      latestVersionText = plan.version;
-    } else {
-      // HTTP/CDN mode: fetch LATEST directly
-      const latestUrl = this.getDownloadUrl('LATEST');
-
-      logInfo('Checking for updates via HTTP', {
-        currentVersion: this.currentVersion.version,
-        url: latestUrl,
-        platform: this.platform,
-      });
-
-      const response = await fetch(latestUrl, { signal: options.signal });
-      if (!response.ok) {
-        throw new MetaError('Failed to fetch latest version', {
-          statusCode: response.status,
-          statusText: response.statusText,
-          url: latestUrl,
-        });
-      }
-      latestVersionText = (await response.text()).trim();
+    if (this.config.remoteConfig.apiUrl) {
+      // API mode: backend resolves the version and returns full download URLs
+      const { plan, planUrl } = await this.fetchDownloadPlan(undefined, signal);
+      return this.isCurrentVersion(plan.version)
+        ? null
+        : this.updateInfoFromPlan(plan, planUrl);
     }
 
-    const latestVersion = new SemVer(latestVersionText);
-
-    const versionComparison = latestVersion.compare(this.currentVersion);
-
-    // Skip update only if versions are exactly the same
-    if (versionComparison === 0) {
-      logInfo('Already on target version', {
-        currentVersion: this.currentVersion.version,
-        latestVersion: latestVersion.version,
-      });
-      return null;
-    }
-
-    // Construct the subpaths for the UpdateInfo return object
-    const releasePath = `releases/${latestVersion.toString()}/${this.platform}/${this.arch}`;
-    const binPath = `${releasePath}/${this.config.binaryName}`;
-    const checksumFileName = `${this.config.binaryName}.sha256`;
-    const checksumPath = `${releasePath}/${checksumFileName}`;
-
-    const isRollback = versionComparison < 0;
-    logInfo('Update available', {
+    const latestUrl = this.getDownloadUrl('LATEST');
+    logInfo('Checking for updates via HTTP', {
       currentVersion: this.currentVersion.version,
-      latestVersion: latestVersion.version,
-      isRollback,
+      url: latestUrl,
+      platform: this.platform,
     });
+    const response = await fetch(latestUrl, { signal });
+    if (!response.ok) {
+      throw new MetaError('Failed to fetch latest version', {
+        statusCode: response.status,
+        statusText: response.statusText,
+        url: latestUrl,
+      });
+    }
+    const latestVersion = (await response.text()).trim();
+    return this.isCurrentVersion(latestVersion)
+      ? null
+      : this.resolveCdnRelease(latestVersion, signal);
+  }
 
-    return {
-      version: latestVersion,
-      binPath,
-      checksumPath,
-      isRollback,
-    };
+  /** Resolve update info for a specific release, e.g. `droid update --version`. */
+  async resolveUpdate(version: string): Promise<UpdateInfo> {
+    if (this.config.remoteConfig.apiUrl) {
+      const { plan, planUrl } = await this.fetchDownloadPlan(version);
+      // A backend older than the `version` parameter answers with LATEST.
+      if (
+        releaseIdentifier(new SemVer(plan.version)) !==
+        releaseIdentifier(new SemVer(version))
+      ) {
+        throw new MetaError(
+          'Download plan is for a different version than requested',
+          { version, latestVersion: plan.version }
+        );
+      }
+      return this.updateInfoFromPlan(plan, planUrl);
+    }
+    return await this.resolveCdnRelease(version);
+  }
+
+  private emitState(state: UpdaterState): void {
+    this.config.onStateChange?.(state);
   }
 
   /**
-   * Download and stage an update for later installation.
+   * Download one artifact into its `.part` file, verify it, and write the
+   * binary it carries to `nextPath`. Resolves to the part path, which the
+   * caller deletes after the swap. Any UpdateVerificationError deletes the
+   * part here, so the next attempt downloads it again instead of resuming it.
    */
-  async downloadAndStageUpdate(
-    updateInfo: UpdateInfo,
-    options: { signal?: AbortSignal } = {}
-  ): Promise<void> {
-    options.signal?.throwIfAborted();
-
-    // Create updates directory within FACTORY_DIR for staging updates
-    const factoryDir = path.join(getFactoryHome(), getFactoryDirName());
-    const updatesDir =
-      this.config.stagingDir || path.join(factoryDir, 'updates');
-    await fs.mkdir(updatesDir, { recursive: true });
-    await setSecureDirectoryPermissions(updatesDir);
-    await Updater.sweepAbandonedTransfers(updatesDir);
-    // Each transfer stages into its own directory: other processes share
-    // updatesDir, and a pending Windows binary must outlive this process.
-    const transferDir = await fs.mkdtemp(
-      path.join(updatesDir, `download-${process.pid}-`)
-    );
-
-    if (this.config.onStateChange) {
-      this.config.onStateChange({ type: UpdaterStateType.Downloading });
-    }
-
-    logInfo('Downloading update', {
-      version: updateInfo.version.version,
-    });
-
-    let step: StartupOperationScope | undefined;
+  private async stageArtifact({
+    source,
+    fallback,
+    updateInfo,
+    cacheDir,
+    nextPath,
+    signal,
+  }: {
+    source: InstallSource;
+    /** Whether this replaces an artifact of the release that failed. */
+    fallback: boolean;
+    updateInfo: UpdateInfo;
+    cacheDir: string;
+    nextPath: string;
+    signal?: AbortSignal;
+  }): Promise<string> {
+    const partPath = path.join(cacheDir, this.partName(source, updateInfo));
+    // Settles once the download is verified, for a decode started before it
+    // ended. Rejected on every failure, which nothing reads when no decode
+    // started.
+    const partComplete = Promise.withResolvers<void>();
+    partComplete.promise.catch(() => undefined);
+    const downloadStopped = new AbortController();
+    // Whether the binary was staged while the download finished; false when
+    // that decode did not fit in memory.
+    let stagedAhead: Promise<boolean> | undefined;
+    // The early decode a restart from zero rewrote the part under. Its
+    // decoder cannot rewind to the new bytes, so its output is discarded and
+    // the decode after the download stages the binary; no second early
+    // decode starts, since it would race the first for `nextPath`.
+    let discardedStage: Promise<boolean> | undefined;
     try {
-      // Resolve download URLs based on mode
-      let binUrl: string;
-      let checksumUrl: string;
-
-      if (this.config.remoteConfig.apiUrl) {
-        // API mode: use resolved URLs from backend
-        const plan = await this.fetchDownloadPlan(
-          options.signal,
-          updateInfo.version.version
+      const executablePath = process.execPath;
+      const { mode, size } = await fs.stat(executablePath);
+      // The staged binary is created exclusively, and `nextPath` names this
+      // pid, so only a process that died under the same pid (a restarted
+      // container) left one behind.
+      await fs.rm(nextPath, { force: true });
+      const maxBytes =
+        source.kind === ArtifactKind.Raw
+          ? size * RAW_BINARY_SIZE_LIMIT_FACTOR
+          : source.artifact.size;
+      // Opened while the download finishes, the stage takes `downloadStopped`
+      // and ends cancelled if that download fails or restarts from zero.
+      const stage = (
+        stageBinary: () => Promise<void>,
+        stageSignal?: AbortSignal
+      ) =>
+        runUpdatePhase(
+          StartupPhase.UpdateStage,
+          async () => {
+            await stageBinary();
+            await fs.chmod(nextPath, mode);
+          },
+          stageSignal ? { signal: stageSignal } : {}
         );
-        if (plan.version !== updateInfo.version.version) {
-          throw new MetaError('Download plan version mismatch', {
-            version: updateInfo.version.version,
-            latestVersion: plan.version,
-          });
-        }
-        binUrl = plan.binaryUrl;
-        checksumUrl = plan.checksumUrl;
-      } else {
-        // Direct baseUrl mode (production CDN)
-        binUrl = this.getDownloadUrl(updateInfo.binPath);
-        checksumUrl = this.getDownloadUrl(updateInfo.checksumPath);
-      }
-
-      // 1. Download the binary file
-      logInfo('Downloading update binary', {
-        version: updateInfo.version.version,
-      });
-
-      step = openUpdatePhase(StartupPhase.UpdateDownload);
-      const requestedAt = performance.now();
-      let ttfbMs: number | undefined;
-      // Stream the payload to disk and hash it incrementally. Buffering the
-      // whole binary (`arrayBuffer` + a one-shot sha256 over ~300MB) blocks
-      // the host process's event loop for hundreds of milliseconds, which
-      // shows up as typing latency in the TUI while a background update runs.
-      //
-      // A dropped connection mid-body continues the same transfer from the
-      // bytes already staged (Range + If-Range), so the state below outlives
-      // each individual request.
-      const tempBinPath = path.join(transferDir, this.config.binaryName);
-      const onDownloadProgress = this.config.onDownloadProgress;
-      let hash = createHash('sha256');
-      let receivedBytes = 0;
-      let furthestStagedBytes = 0;
-      let validator: string | null = null;
-      let totalBytes: number | undefined;
-      let lastProgressAt = 0;
-      let fileHandle: fs.FileHandle | undefined;
-      let failuresSinceProgress = 0;
-
-      // Only errors thrown by the transport awaits below are retried. They
-      // are identified by where they were thrown, not by class or message:
-      // a TypeError from a file write or the progress callback stays fatal.
-      const transportFailures = new WeakSet<object>();
-      const markTransportFailure = (error: unknown): never => {
-        if (typeof error === 'object' && error !== null) {
-          transportFailures.add(error);
-        }
-        failuresSinceProgress += 1;
-        throw error;
-      };
-      const isRetryableTransportFailure = (error: unknown): boolean =>
-        typeof error === 'object' &&
-        error !== null &&
-        transportFailures.has(error) &&
-        !options.signal?.aborted;
-      const logRetry = (cause: unknown) => {
-        logWarn('Update download interrupted; retrying', {
-          version: updateInfo.version.version,
-          size: receivedBytes,
-          cause,
-        });
-      };
-      // fetch decodes compressed responses: Content-Length counts encoded
-      // bytes and a Range offset in decoded bytes would address the wrong
-      // representation, so neither is usable unless the body is identity.
-      const isIdentityEncoded = (headers: Headers) => {
-        const encoding = headers.get('content-encoding');
-        return !encoding || encoding === 'identity';
-      };
-
-      const downloadSegment = async () => {
-        const rangeHeaders =
-          receivedBytes > 0 && validator !== null
-            ? { range: `bytes=${receivedBytes}-`, 'if-range': validator }
-            : undefined;
-        const binResponse = await fetch(binUrl, {
-          signal: options.signal,
-          headers: rangeHeaders,
-        }).catch(markTransportFailure);
-        ttfbMs ??= Math.round(performance.now() - requestedAt);
-        // Only a full body (200) or the continuation we asked for (206 whose
-        // Content-Range starts at receivedBytes) is admitted.
-        const resumedRange =
-          binResponse.status === 206 && rangeHeaders !== undefined
-            ? /^bytes (\d+)-\d+\/(\d+|\*)$/.exec(
-                binResponse.headers.get('content-range') ?? ''
-              )
-            : null;
-        if (
-          binResponse.status !== 200 &&
-          (resumedRange === null || Number(resumedRange[1]) !== receivedBytes)
-        ) {
-          throw new MetaError('Failed to download update binary', {
-            statusCode: binResponse.status,
-            statusText: binResponse.statusText,
-            url: binUrl,
-          });
-        }
-        if (!binResponse.body) {
-          throw new MetaError('Update binary response had no body', {
-            url: binUrl,
-          });
-        }
-        fileHandle ??= await fs.open(tempBinPath, 'w');
-
-        if (resumedRange !== null) {
-          if (resumedRange[2] !== '*') {
-            totalBytes = Number(resumedRange[2]);
-          }
-        } else {
-          // A full body after a resume request means the server changed the
-          // file (If-Range mismatch) or ignored the range: start over.
-          if (receivedBytes > 0) {
-            await fileHandle.truncate(0);
-            hash = createHash('sha256');
-            receivedBytes = 0;
-          }
-          const etag = binResponse.headers.get('etag');
-          // A weak ETag is not a valid If-Range validator.
-          validator =
-            etag !== null &&
-            !etag.startsWith('W/') &&
-            isIdentityEncoded(binResponse.headers)
-              ? etag
-              : null;
-          if (onDownloadProgress) {
-            const contentLength = Number(
-              binResponse.headers.get('content-length')
-            );
-            totalBytes =
-              Number.isSafeInteger(contentLength) &&
-              contentLength > 0 &&
-              isIdentityEncoded(binResponse.headers)
-                ? contentLength
-                : undefined;
-            lastProgressAt = Date.now();
-          }
-        }
-
-        const reader = binResponse.body.getReader();
-        while (true) {
-          const { done, value } = await reader
-            .read()
-            .catch(markTransportFailure);
-          if (done) break;
-          if (value !== undefined && value.byteLength > 0) {
-            hash.update(value);
-            // FileHandle.write() may legally persist fewer bytes than asked;
-            // the digest must only ever cover bytes that reached the staging
-            // file, so retry the remainder until the chunk is fully written.
-            // Positions are explicit because a restart rewinds to byte 0.
-            let written = 0;
-            while (written < value.byteLength) {
-              const { bytesWritten } = await fileHandle.write(
-                value,
-                written,
-                value.byteLength - written,
-                receivedBytes + written
+      this.emitState({ type: UpdaterStateType.Downloading, fallback });
+      const leadReached =
+        source.kind === ArtifactKind.Raw
+          ? undefined
+          : decodeLeadReached(source.artifact.size);
+      const downloadOptions = {
+        partPath,
+        maxBytes,
+        ...(signal ? { signal } : {}),
+        onProgress: (progress: DownloadProgress) => {
+          this.config.onDownloadProgress?.(progress);
+          if (source.kind === ArtifactKind.Raw || stagedAhead) return;
+          if (!leadReached?.(progress)) return;
+          stagedAhead = Updater.fitsInMemory(source).then(async (fits) => {
+            if (fits) {
+              await stage(
+                () =>
+                  Updater.decodeToNext({
+                    source,
+                    partPath,
+                    nextPath,
+                    cacheDir,
+                    partComplete: partComplete.promise,
+                  }),
+                downloadStopped.signal
               );
-              if (bytesWritten <= 0) {
-                throw new MetaError('Failed to write update binary chunk', {
-                  path: tempBinPath,
-                });
-              }
-              written += bytesWritten;
             }
-            receivedBytes += written;
-            // A restart re-delivers bytes that were just discarded; only
-            // bytes past the furthest staged offset count as progress.
-            if (receivedBytes > furthestStagedBytes) {
-              furthestStagedBytes = receivedBytes;
-              failuresSinceProgress = 0;
-            }
-            if (onDownloadProgress) {
-              const now = Date.now();
-              if (now - lastProgressAt >= 1000) {
-                onDownloadProgress({
-                  downloadedBytes: receivedBytes,
-                  totalBytes,
-                });
-                lastProgressAt = now;
-              }
-            }
-          }
-        }
+            return fits;
+          });
+          // Awaited once the download settles; a failure before then is not
+          // lost.
+          stagedAhead.catch(() => undefined);
+        },
+        onRestart: () => {
+          if (!stagedAhead) return;
+          discardedStage = stagedAhead;
+          downloadStopped.abort();
+          partComplete.reject(downloadStopped.signal.reason);
+        },
       };
 
-      try {
-        await retry(downloadSegment, {
-          retries: Number.POSITIVE_INFINITY,
-          signal: options.signal,
-          logRetryWarnings: false,
-          isRetryableError: (error) =>
-            isRetryableTransportFailure(error) && failuresSinceProgress < 5,
-          getDelay: () =>
-            Math.min(2000 * 2 ** (failuresSinceProgress - 1), 16_000) *
-            (0.5 + Math.random() * 0.5),
-          onBeforeRetry: logRetry,
-        })();
-      } finally {
-        await fileHandle?.close();
-      }
-      onDownloadProgress?.({ downloadedBytes: receivedBytes, totalBytes });
-      step.end({
-        outcome: StartupOperationOutcome.Success,
-        attributes: {
-          [SpanAttribute.FACTORY_UPDATE_BYTES]: receivedBytes,
-          [SpanAttribute.FACTORY_UPDATE_TTFB_MS]: ttfbMs,
-        },
-      });
-
-      // 2. Download and verify checksum
-      step = openUpdatePhase(StartupPhase.UpdateVerify);
-      if (this.config.onStateChange) {
-        this.config.onStateChange({ type: UpdaterStateType.Verifying });
-      }
-
-      logInfo('Downloading and verifying checksum');
-
-      const checksumText = await retry(
-        async () => {
-          const checksumResponse = await fetch(checksumUrl, {
-            signal: options.signal,
-          }).catch(markTransportFailure);
-          if (!checksumResponse.ok) {
-            throw new MetaError('Failed to download update checksum', {
-              statusCode: checksumResponse.status,
-              statusText: checksumResponse.statusText,
-              url: checksumUrl,
-            });
+      const [download, expectedSha256] = await runUpdatePhase(
+        StartupPhase.UpdateDownload,
+        async (): Promise<[DownloadResult, string]> => {
+          if (source.kind !== ArtifactKind.Raw) {
+            return [
+              await downloadToPart({
+                url: source.artifact.url,
+                ...downloadOptions,
+              }),
+              source.artifact.sha256,
+            ];
           }
-          return checksumResponse.text().catch(markTransportFailure);
+          // A failed request aborts its sibling, which would otherwise hold
+          // the update lock until it settled on its own, and is the one
+          // reported rather than the abort it caused.
+          const sibling = new AbortController();
+          const requestSignal = signal
+            ? AbortSignal.any([signal, sibling.signal])
+            : sibling.signal;
+          let failure: { error: unknown } | undefined;
+          async function abortSiblingOnFailure<T>(
+            request: Promise<T>
+          ): Promise<T> {
+            try {
+              return await request;
+            } catch (error) {
+              failure ??= { error };
+              sibling.abort();
+              throw error;
+            }
+          }
+          const [binary, checksum] = await Promise.allSettled([
+            abortSiblingOnFailure(
+              downloadToPart({
+                url: updateInfo.binaryUrl,
+                ...downloadOptions,
+                signal: requestSignal,
+              })
+            ),
+            abortSiblingOnFailure(
+              this.fetchChecksum(updateInfo.checksumUrl, requestSignal)
+            ),
+          ]);
+          if (binary.status === 'rejected' || checksum.status === 'rejected') {
+            throw failure?.error;
+          }
+          return [binary.value, checksum.value];
         },
         {
-          retries: 5,
-          delay: 1000,
-          exponentialBackoff: true,
-          maxDelay: 16_000,
-          jitter: true,
-          signal: options.signal,
-          logRetryWarnings: false,
-          isRetryableError: isRetryableTransportFailure,
-          onBeforeRetry: logRetry,
+          endOf: ([result]) => ({
+            attributes: downloadAttributes(source.kind, result),
+          }),
+          signal,
         }
-      )();
+      );
 
-      const expectedChecksum = checksumText.trim().split(' ')[0];
-      const actualChecksum = hash.digest('hex');
-
-      if (expectedChecksum !== actualChecksum) {
-        throw new MetaError('Checksum verification failed', {
-          checksumExpected: expectedChecksum,
-          checksumActual: actualChecksum,
+      this.emitState({ type: UpdaterStateType.Verifying });
+      await runUpdatePhase(StartupPhase.UpdateVerify, async () => {
+        if (download.sha256 === expectedSha256) return;
+        throw new UpdateVerificationError('Checksum verification failed', {
+          type: source.kind,
+          checksumExpected: expectedSha256,
+          checksumActual: download.sha256,
         });
+      });
+      partComplete.resolve();
+
+      if (discardedStage) {
+        // Its worker holds `nextPath` until it has stopped.
+        await discardedStage.catch(() => undefined);
+        await fs.rm(nextPath, { force: true });
+      } else if (await stagedAhead) {
+        return partPath;
       }
-
-      step.end({ outcome: StartupOperationOutcome.Success });
-
-      // 3. Copy file permissions from current executable
-      step = openUpdatePhase(StartupPhase.UpdateStage);
-      const currentStats = await fs.stat(process.execPath);
-      await fs.chmod(tempBinPath, currentStats.mode);
-      step.end({ outcome: StartupOperationOutcome.Success });
-
-      // Store the staged update path and version for applyUpdate()
-      this.stagedUpdatePath = tempBinPath;
-      this.stagedUpdateVersion = updateInfo.version.version;
-
-      logInfo('Update staged successfully', {
-        path: this.stagedUpdatePath,
-        version: this.stagedUpdateVersion,
+      // Memory admitted before a slow download may have gone to other
+      // processes since.
+      if (
+        source.kind !== ArtifactKind.Raw &&
+        !(await Updater.fitsInMemory(source))
+      ) {
+        throw new InsufficientMemoryError({ type: source.kind });
+      }
+      await stage(async () => {
+        if (source.kind !== ArtifactKind.Raw) {
+          await Updater.decodeToNext({ source, partPath, nextPath, cacheDir });
+          return;
+        }
+        // The copy keeps the part's owner-only mode.
+        await fs.copyFile(partPath, nextPath, constants.COPYFILE_EXCL);
+        // The download digest covers the stream, not the part on disk, which
+        // a writer outside the lock could have changed since.
+        const copiedSha256 = await hashFile(nextPath);
+        if (copiedSha256 !== expectedSha256) {
+          throw new UpdateVerificationError(
+            'Checksum verification failed for the staged binary',
+            {
+              type: source.kind,
+              checksumExpected: expectedSha256,
+              checksumActual: copiedSha256,
+            }
+          );
+        }
       });
+      return partPath;
     } catch (error) {
-      step?.end({
-        outcome:
-          options.signal?.aborted && isAbortError(error)
-            ? StartupOperationOutcome.Cancelled
-            : StartupOperationOutcome.Error,
-      });
-      // Cleanup on error - legitimate recovery logic
-      logWarn('Failed to download and stage update', {
-        version: updateInfo.version.version,
-        cause: error,
-      });
-      await fs.rm(transferDir, { recursive: true, force: true });
+      downloadStopped.abort();
+      partComplete.reject(downloadStopped.signal.reason);
+      await stagedAhead?.catch(() => undefined);
+      if (error instanceof UpdateVerificationError) {
+        await fs.rm(partPath, { force: true });
+      }
       throw error;
     }
   }
 
-  private async cleanupStagedUpdate(): Promise<void> {
-    const stagedPath = this.stagedUpdatePath;
-    this.stagedUpdatePath = undefined;
-    this.stagedUpdateVersion = undefined;
-    if (stagedPath) {
-      await fs.rm(path.dirname(stagedPath), { recursive: true, force: true });
-    }
-  }
-
   /**
-   * Cross-process lock: a sweep never reclaims a live publisher's transfer,
-   * and the startup applier only acts on the marker it read under it.
+   * Decode `source`'s part into `nextPath` and check the decoded bytes
+   * against the manifest.
    */
-  private static async lockMarkerSlot(
-    updatesDir: string,
-    // The startup applier holds the lock while copying a ~300 MB binary.
-    waitMs = 60_000
-  ): Promise<() => Promise<void>> {
-    const lockPath = path.join(updatesDir, 'pending-update.lock');
-    const token = await acquireFileLock(lockPath, { waitMs });
-    let releasing: Promise<void> | undefined;
-    return () => {
-      releasing ??= Updater.releaseMarkerSlot(lockPath, token);
-      return releasing;
-    };
-  }
-
-  /**
-   * Resolves after the first release attempt; a failed release never undoes
-   * the work done under the lock. acquireFileLock never reclaims a live
-   * process's lock, so the holder keeps retrying until the release lands:
-   * waiters in this and other processes are already polling for it. The
-   * timer is unref'd because an exit frees the lock too (its owner is dead).
-   */
-  private static async releaseMarkerSlot(
-    lockPath: string,
-    token: string
-  ): Promise<void> {
-    let failures = 0;
-    const attempt = (): Promise<void> =>
-      releaseFileLock(lockPath, token).catch((releaseErr: unknown) => {
-        const delay =
-          nextRetryDelay(LOCK_RELEASE_RETRY, releaseErr, failures) ??
-          LOCK_RELEASE_RETRY.maxDelay;
-        failures += 1;
-        logWarn('Failed to release pending update lock; retrying', {
-          count: failures,
-          cause: releaseErr,
-        });
-        setTimeout(() => {
-          void attempt();
-        }, delay).unref();
-      });
-    await attempt();
-  }
-
-  /**
-   * Remove transfer directories whose owning process is gone, except the one
-   * the pending Windows marker points into: that marker outlives the process
-   * that staged it by design. Best-effort, like cleanupStalePreservedBinaries.
-   */
-  private static async sweepAbandonedTransfers(
-    updatesDir: string
-  ): Promise<void> {
-    let unlock: (() => Promise<void>) | undefined;
+  private static async decodeToNext({
+    source,
+    partPath,
+    nextPath,
+    cacheDir,
+    partComplete,
+  }: DecodeRequest): Promise<void> {
+    // Present only while a delta decodes: one left behind means the process
+    // died decoding it, likely killed for memory, so the next attempt must
+    // not decode it again.
+    const decodingMarker =
+      source.kind === ArtifactKind.Delta
+        ? path.join(cacheDir, Updater.decodingMarkerName(source.artifact))
+        : undefined;
+    let decodedSha256: string;
+    if (decodingMarker) await fs.writeFile(decodingMarker, '');
     try {
-      unlock = await Updater.lockMarkerSlot(updatesDir, SWEEP_LOCK_WAIT_MS);
-      const [entries, marker] = await Promise.all([
-        fs.readdir(updatesDir),
-        readPendingUpdateMarker(updatesDir, { throwOnReadError: true }),
-      ]);
-      const pendingDir = marker ? path.dirname(marker.stagedPath) : undefined;
-      await Promise.all(
-        entries.map(async (name) => {
-          const pid = TRANSFER_DIR_PATTERN.exec(name)?.[1];
-          const dir = path.join(updatesDir, name);
-          if (
-            pid === undefined ||
-            dir === pendingDir ||
-            isProcessAlive(Number(pid))
-          ) {
-            return;
-          }
-          try {
-            await fs.rm(dir, { recursive: true, force: true });
-          } catch (entryErr) {
-            logWarn('Failed to remove abandoned update transfer', {
-              path: dir,
-              cause: entryErr,
-            });
-          }
-        })
-      );
-    } catch (sweepErr) {
-      logWarn('Failed to sweep abandoned update transfers', {
-        cause: sweepErr,
+      decodedSha256 = await decodeArtifact({
+        partPath,
+        outputPath: nextPath,
+        ...(decodingMarker ? { referencePath: process.execPath } : {}),
+        maxOutputBytes: source.manifest.size,
+        ...(partComplete ? { partComplete } : {}),
       });
     } finally {
-      await unlock?.();
+      if (decodingMarker) await fs.rm(decodingMarker, { force: true });
+    }
+    if (decodedSha256 !== source.manifest.sha256) {
+      throw new UpdateVerificationError(
+        'Checksum verification failed for the decoded binary',
+        {
+          type: source.kind,
+          checksumExpected: source.manifest.sha256,
+          checksumActual: decodedSha256,
+        }
+      );
     }
   }
 
-  /**
-   * Remove a staged binary recorded by a pending marker: its transfer
-   * directory when that is directly under updatesDir, otherwise (a marker from
-   * an older updater pointing into the shared updatesDir) only the file.
-   */
-  private static async discardStagedBinary(
-    updatesDir: string,
-    stagedPath: string
-  ): Promise<void> {
-    const transferDir = path.dirname(stagedPath);
-    const owned =
-      path.dirname(transferDir) === updatesDir ? transferDir : stagedPath;
-    await fs
-      .rm(owned, { recursive: true, force: true })
-      .catch((rmErr: unknown) => {
-        logWarn('Failed to remove discarded staged update', {
-          path: owned,
-          cause: rmErr,
-        });
-      });
+  private static decodingMarkerName(artifact: UpdateArtifact): string {
+    return `${artifact.sha256}.decoding`;
   }
 
   /**
-   * Run the installed executable once so the OS can populate its file and
-   * executable caches before the user's next launch.
-   *
-   * POSIX only: Windows applies its pending update during the next startup,
-   * so that startup itself is the first execution of the installed binary.
+   * Whether decoding `source` fits in the memory free right now. A delta's
+   * reference is the installed binary.
    */
-  private static async warmInstalledBinary(
-    executablePath: string
-  ): Promise<StartupOperationOutcome> {
-    return new Promise<StartupOperationOutcome>((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
+  private static async fitsInMemory(source: DecodedSource): Promise<boolean> {
+    const neededBytes = decodeMemoryBytes({
+      ...(source.kind === ArtifactKind.Delta
+        ? { referenceBytes: (await fs.stat(process.execPath)).size }
+        : {}),
+      maxOutputBytes: source.manifest.size,
+    });
+    const availableBytes = await memoryHeadroomBytes();
+    if (availableBytes >= neededBytes) return true;
+    logInfo('Too little free memory to decode the update artifact', {
+      type: source.kind,
+      threshold: neededBytes,
+      budget: availableBytes,
+    });
+    return false;
+  }
 
-      const finish = (outcome: StartupOperationOutcome) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== undefined) clearTimeout(timer);
-        resolve(outcome);
-      };
-
-      try {
-        const child = spawn(executablePath, ['--version'], {
-          shell: false,
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        child.unref();
-
-        child.once('error', (error) => {
-          if (settled) return;
-          logWarn('Failed to warm installed binary', {
-            cause: error,
-          });
-          finish(StartupOperationOutcome.Error);
-        });
-        child.once('exit', (code, signal) => {
-          if (settled) return;
-          if (code !== 0) {
-            logWarn('Installed binary warm-up exited unsuccessfully', {
-              exitCode: code,
-              signal,
-            });
-          }
-          finish(
-            code === 0
-              ? StartupOperationOutcome.Success
-              : StartupOperationOutcome.Error
-          );
-        });
-
-        timer = setTimeout(() => {
-          logWarn('Installed binary warm-up timed out', {
-            timeout: BINARY_WARMUP_TIMEOUT_MS,
-          });
-          try {
-            child.kill();
-          } catch (error) {
-            logWarn('Failed to stop timed-out binary warm-up', {
-              cause: error,
-            });
-          }
-          finish(StartupOperationOutcome.Timeout);
-        }, BINARY_WARMUP_TIMEOUT_MS);
-      } catch (error) {
-        logWarn('Failed to start installed binary warm-up', {
-          cause: error,
-        });
-        finish(StartupOperationOutcome.Error);
+  /**
+   * Reserve the memory to decode `delta` in this process, unless an earlier
+   * decode of it never finished. Resolves with the release, or undefined when
+   * the fallback should be installed instead.
+   */
+  private static async reserveDeltaDecode(
+    delta: DecodedSource,
+    cacheDir: string
+  ): Promise<(() => void) | undefined> {
+    const marker = path.join(
+      cacheDir,
+      Updater.decodingMarkerName(delta.artifact)
+    );
+    const markerExists = await fs.stat(marker).then(
+      () => true,
+      (error: unknown) => {
+        if (getErrorCode(error) === 'ENOENT') return false;
+        throw error;
       }
+    );
+    if (markerExists) {
+      logWarn(
+        'An earlier decode of this delta never finished; not decoding it again',
+        { checksumExpected: delta.artifact.sha256 }
+      );
+      return undefined;
+    }
+    const { size } = await fs.stat(process.execPath);
+    return await reserveDecodeMemory({
+      referenceBytes: size,
+      maxOutputBytes: delta.manifest.size,
     });
   }
 
+  private partName(source: InstallSource, updateInfo: UpdateInfo): string {
+    return source.kind === ArtifactKind.Raw
+      ? `${droidBinaryFileName(this.platform)}-${releaseIdentifier(updateInfo.version)}.part`
+      : `${source.artifact.sha256}.part`;
+  }
+
   /**
-   * Apply a previously staged update using atomic file replacement.
-   * This method implements cross-platform atomic binary replacement strategies.
-   * Returns true if update was applied and false otherwise.
+   * Read the raw binary's checksum, retrying a connection that fails
+   * (CHECKSUM_RETRIES attempts, 1 s doubling to 16 s, jittered); a refused
+   * request is reported as is.
    */
-  async applyUpdate(
-    options: { warmAfterInstall?: boolean } = {}
-  ): Promise<boolean> {
-    const { warmAfterInstall = true } = options;
-    if (!this.stagedUpdatePath) {
-      throw new MetaError(
-        'No update has been staged. Call downloadAndStageUpdate() first.'
-      );
-    }
-
-    const currentExecutablePath = process.execPath;
-
-    // Make sure that we only apply the update against the correct binary to prevent us from accidentally
-    // overwriting the wrong executable when running in dev mode.
-    if (
-      path.basename(currentExecutablePath) !==
-      path.basename(this.stagedUpdatePath)
-    ) {
-      throw new MetaError(
-        'Should have skipped update - executable name mismatch (development mode)',
-        {
-          currentExecutable: currentExecutablePath,
-          stagedExecutable: this.stagedUpdatePath,
-        }
-      );
-    }
-
-    if (this.config.onStateChange) {
-      this.config.onStateChange({ type: UpdaterStateType.Installing });
-    }
-
-    let step: StartupOperationScope | undefined;
-    try {
-      if (this.platform === UpdatePlatform.Windows) {
-        // Windows strategy: Stage update and defer installation to next startup.
-        // Windows locks running executables, making in-place updates impossible.
-        // Instead, we write a pending update marker that will be applied on next CLI startup.
-        const factoryDir = path.join(getFactoryHome(), getFactoryDirName());
-        const updatesDir =
-          this.config.stagingDir || path.join(factoryDir, 'updates');
-
-        const marker: PendingUpdateMarker = {
-          version: this.stagedUpdateVersion || 'unknown',
-          stagedPath: this.stagedUpdatePath,
-          targetPath: currentExecutablePath,
-          createdAt: new Date().toISOString(),
-        };
-
-        step = openUpdatePhase(StartupPhase.UpdateSwap);
-        const unlock = await Updater.lockMarkerSlot(updatesDir);
-        try {
-          await writePendingUpdateMarker(updatesDir, marker);
-          // The marker owns the staged binary now; never reclaim it as ours.
-          this.stagedUpdatePath = undefined;
-          this.stagedUpdateVersion = undefined;
-        } finally {
-          await unlock();
-        }
-        step.end({
-          outcome: StartupOperationOutcome.Success,
-          attributes: {
-            [SpanAttribute.FACTORY_UPDATE_SWAP_METHOD]: 'pending_marker',
-          },
-        });
-
-        logInfo(
-          'Windows update staged as pending - will apply on next restart',
-          {
-            version: marker.version,
-            sourcePath: marker.stagedPath,
-            targetPath: marker.targetPath,
-          }
+  private async fetchChecksum(
+    checksumUrl: string,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const transport = new TransportFailures();
+    return await retry(
+      async () => {
+        const response = await fetch(checksumUrl, { signal }).catch(
+          transport.mark
         );
-
-        // Emit pending install state for UI feedback
-        if (this.config.onStateChange) {
-          this.config.onStateChange({
-            type: UpdaterStateType.PendingInstall,
-            version: marker.version,
+        if (!response.ok) {
+          throw new MetaError('Failed to download update checksum', {
+            statusCode: response.status,
+            statusText: response.statusText,
+            url: checksumUrl,
           });
         }
-
-        // Return false to indicate update is pending, not applied
-        return false;
-      }
-      // POSIX (Linux/macOS) strategy: Direct atomic rename
-      // The running process continues using the old inode. Before we replace
-      // the on-disk binary, copy the currently-running executable to a temp
-      // directory and point FACTORY_DROID_BINARY at it so any child processes
-      // we spawn after this update (subagents, daemon, exec runners) keep
-      // using the same version as this TUI for the rest of its lifetime.
-      step = openUpdatePhase(StartupPhase.UpdatePreserve);
-      const preserveResult = await preserveCurrentBinary();
-      step.end({
-        outcome:
-          preserveResult === PreservedBinaryResult.Failed
-            ? StartupOperationOutcome.Error
-            : StartupOperationOutcome.Success,
-        attributes: {
-          [SpanAttribute.FACTORY_UPDATE_PRESERVE_RESULT]: preserveResult,
-        },
-      });
-      step = openUpdatePhase(StartupPhase.UpdateSwap);
-      let swapMethod: 'rename' | 'copy' = 'rename';
-      try {
-        await fs.rename(this.stagedUpdatePath, currentExecutablePath);
-      } catch (error) {
-        // EXDEV: cross-device link not permitted - staged dir and target are on different filesystems
-        // Fallback: copy to a sibling only this process writes, then rename it
-        // over the target: no ETXTBSY, no shared inode with other installers.
-        logWarn('Rename failed during update apply', { cause: error });
-        if (isErrnoException(error) && error.code === 'EXDEV') {
-          logInfo('Cross-device rename failed, using copy fallback', {
-            sourcePath: this.stagedUpdatePath,
-            targetPath: currentExecutablePath,
+        const text = await response.text().catch(transport.mark);
+        return text.trim().split(/\s+/)[0] ?? '';
+      },
+      {
+        retries: CHECKSUM_RETRIES,
+        delay: 1_000,
+        exponentialBackoff: true,
+        maxDelay: 16_000,
+        jitter: true,
+        ...(signal ? { signal } : {}),
+        logRetryWarnings: false,
+        isRetryableError: (error) => transport.has(error) && !signal?.aborted,
+        onBeforeRetry: (cause) => {
+          logWarn('Update checksum download interrupted; retrying', {
+            url: checksumUrl,
+            cause,
           });
-          swapMethod = 'copy';
-          const siblingPath = `${currentExecutablePath}.${process.pid}.update`;
-          // Preserve mode bits from staged binary before copying
-          const stagedStats = await fs.stat(this.stagedUpdatePath);
-          try {
-            await fs.copyFile(this.stagedUpdatePath, siblingPath);
-            await fs.chmod(siblingPath, stagedStats.mode);
-            await fs.rename(siblingPath, currentExecutablePath);
-          } catch (copyError) {
-            logWarn('Copy failed during update apply', { cause: copyError });
-            await fs
-              .rm(siblingPath, { force: true })
-              .catch((rmErr: unknown) => {
-                logWarn('Failed to remove update copy sibling', {
-                  path: siblingPath,
-                  cause: rmErr,
-                });
-              });
-            throw copyError;
-          }
-          await fs.unlink(this.stagedUpdatePath);
-        } else {
+        },
+      }
+    )();
+  }
+
+  /**
+   * Stage the update from the manifest or, for a release without one, the raw
+   * binary. A manifest release tries the delta, then the full artifact, then
+   * the raw binary, moving on whenever one fails for any reason but an abort
+   * or an interrupted download. It skips the delta when that cannot be
+   * decoded here, and the full when too little memory is free to decode it,
+   * before it downloads or once it has. Resolves to the part file to delete
+   * after the swap, or undefined when the installed binary already is this
+   * release and there is nothing to swap.
+   */
+  private async stageUpdate(
+    updateInfo: UpdateInfo,
+    cacheDir: string,
+    nextPath: string,
+    signal?: AbortSignal
+  ): Promise<string | undefined> {
+    const { manifest } = updateInfo;
+    const stage = (source: InstallSource, fallback: boolean) =>
+      this.stageArtifact({
+        source,
+        fallback,
+        updateInfo,
+        cacheDir,
+        nextPath,
+        signal,
+      });
+    const raw: InstallSource = { kind: ArtifactKind.Raw };
+
+    if (!manifest) {
+      await sweepUpdateCacheDir(
+        cacheDir,
+        new Set([this.partName(raw, updateInfo)])
+      );
+      return await stage(raw, false);
+    }
+
+    const installedSha256 = await hashFile(process.execPath);
+    if (installedSha256 === manifest.sha256) {
+      logInfo('Installed binary already matches the release', {
+        version: updateInfo.version.version,
+      });
+      return undefined;
+    }
+    const full: DecodedSource = {
+      kind: ArtifactKind.Full,
+      artifact: manifest.full,
+      manifest,
+    };
+    const deltaArtifact = manifest.deltas[installedSha256];
+    const delta: DecodedSource | undefined = deltaArtifact
+      ? { kind: ArtifactKind.Delta, artifact: deltaArtifact, manifest }
+      : undefined;
+    await sweepUpdateCacheDir(
+      cacheDir,
+      new Set([
+        ...[full, delta, raw].flatMap((source) =>
+          source ? [this.partName(source, updateInfo)] : []
+        ),
+        ...(delta ? [Updater.decodingMarkerName(delta.artifact)] : []),
+      ])
+    );
+    // Deltas expire from the CDN while old manifests still list them, a bad
+    // publish can break one artifact, and a decode can find too little memory
+    // once it has downloaded; the next artifact is as likely to install as
+    // ever. A dropped connection is none of these: the next attempt resumes
+    // this artifact's part, where the next artifact would start over.
+    const stageOrNext = async (
+      source: InstallSource,
+      fallback: boolean,
+      next: () => Promise<string>
+    ): Promise<string> => {
+      try {
+        return await stage(source, fallback);
+      } catch (error) {
+        if (signal?.aborted || error instanceof DownloadInterruptedError) {
           throw error;
         }
-      }
-
-      // Ensure executable permissions are set
-      await setExecutablePermissions(currentExecutablePath);
-      step.end({
-        outcome: StartupOperationOutcome.Success,
-        attributes: { [SpanAttribute.FACTORY_UPDATE_SWAP_METHOD]: swapMethod },
-      });
-
-      // Cleanup staged path reference and this transfer's directory
-      const transferDir = path.dirname(this.stagedUpdatePath);
-      this.stagedUpdatePath = undefined;
-      await fs.rm(transferDir, { recursive: true, force: true });
-
-      if (warmAfterInstall) {
-        step = openUpdatePhase(StartupPhase.UpdateWarm);
-        step.end({
-          outcome: await Updater.warmInstalledBinary(currentExecutablePath),
+        logWarn('Update artifact failed; installing the next one', {
+          version: updateInfo.version.version,
+          cause: error,
         });
+        return await next();
       }
-    } catch (error) {
-      step?.end({ outcome: StartupOperationOutcome.Error });
-      logWarn('Failed to apply update', {
-        platform: this.platform,
-        cause: error,
-        targetPath: currentExecutablePath,
-        sourcePath: this.stagedUpdatePath,
-      });
-      throw error;
+    };
+    // A delta's decoding marker stops a decode the OS killed for memory from
+    // running again; nothing would stop the full's, so it must fit up front.
+    const stageFallback = async (fallback: boolean): Promise<string> =>
+      (await Updater.fitsInMemory(full))
+        ? await stageOrNext(full, fallback, () => stage(raw, true))
+        : await stage(raw, fallback);
+    if (!delta) return await stageFallback(false);
+    const releaseDecodeMemory = await Updater.reserveDeltaDecode(
+      delta,
+      cacheDir
+    );
+    if (!releaseDecodeMemory) return await stageFallback(false);
+    try {
+      return await stageOrNext(delta, false, () => stageFallback(true));
+    } finally {
+      releaseDecodeMemory();
     }
+  }
 
+  /**
+   * Run the installed executable once, detached, so the OS scans and caches it
+   * before the user's next launch. Resolves once the child has started, never
+   * on its exit, so a caller that exits right after (`droid update`) does not
+   * take the launch down with it. The binary is already installed, so a failed
+   * warm-up only logs.
+   */
+  private static async warmInstalledBinary(): Promise<void> {
+    try {
+      const worker = new Worker(WARM_WORKER_SOURCE, {
+        eval: true,
+        workerData: process.execPath,
+      });
+      // A message or error always arrives before 'exit', so 'exit' settles
+      // only a worker that ended without reporting.
+      const failure = await new Promise<WarmFailure | Error | null>(
+        (resolve) => {
+          worker.once('message', resolve);
+          worker.once('error', resolve);
+          worker.once('exit', () => {
+            resolve(
+              new MetaError('Warm-up worker exited without starting the binary')
+            );
+          });
+        }
+      );
+      void worker.terminate();
+      if (failure === null) return;
+      if (failure instanceof Error) throw failure;
+      const { message, stack, code } = failure;
+      const error = new MetaError(message, { errnoCode: code });
+      if (stack) error.stack = stack;
+      throw error;
+    } catch (error) {
+      logWarn('Failed to warm installed binary', { cause: error });
+    }
+  }
+
+  private emitSkippedState(version: string, reason: UpdateSkipReason): void {
+    this.emitState({
+      type: UpdaterStateType.Complete,
+      version,
+      skipped: true,
+      reason,
+    });
+  }
+
+  /** Only the installed binary is replaced. */
+  private shouldSkipNotInstalled(updateInfo: UpdateInfo): boolean {
+    if (isInstalledDroidBinary(process)) return false;
+    logInfo('Skipping update - not running the installed binary', {
+      currentExecutable: process.execPath,
+    });
+    this.emitSkippedState(
+      updateInfo.version.version,
+      UpdateSkipReason.NotInstalled
+    );
     return true;
   }
 
-  private emitCompleteState(version: string, skipped: boolean): void {
-    if (this.config.onStateChange) {
-      this.config.onStateChange({
-        type: UpdaterStateType.Complete,
-        version,
-        skipped,
-      });
-    }
-  }
-
-  private shouldSkipRollback(updateInfo: UpdateInfo, context: string): boolean {
+  private shouldSkipRollback(updateInfo: UpdateInfo): boolean {
     if (!updateInfo.isRollback || !this.config.skipRollbacks) {
       return false;
     }
     logInfo('Rollback detected but rollbacks are disabled', {
-      caller: context,
       currentVersion: this.currentVersion.version,
       latestVersion: updateInfo.version.version,
     });
-    this.emitCompleteState(updateInfo.version.version, true);
+    this.emitSkippedState(
+      updateInfo.version.version,
+      UpdateSkipReason.Rollback
+    );
     return true;
   }
 
   private async shouldSkipNotWritable(
-    updateInfo: UpdateInfo,
-    caller: string
+    updateInfo: UpdateInfo
   ): Promise<boolean> {
     if (await Updater.isTargetDirectoryWritable()) {
       return false;
     }
     logInfo('Skipping update - install directory not writable', {
-      caller,
       directory: path.dirname(process.execPath),
       version: updateInfo.version.version,
     });
-    this.emitCompleteState(updateInfo.version.version, true);
+    this.emitSkippedState(
+      updateInfo.version.version,
+      UpdateSkipReason.NotWritable
+    );
     return true;
   }
 
-  private async runStagedUpdateFlow({
+  /**
+   * Install `updateInfo` under the update lock: stage the new binary next to
+   * the executable, keep the running one at `<exe>.old-<pid>-<time>`, and rename the
+   * new one into place. Skipped when another updater holds the lock or takes
+   * it over before the swap. When the installed binary already is this
+   * release, another process installed it, and only the swap is skipped: this
+   * process still runs the old version.
+   */
+  private async runUpdateFlow({
     updateInfo,
-    caller,
-    extraSuccessMetadata,
     signal,
     warmAfterInstall,
-  }: {
+    onPublished,
+  }: PerformUpdateOptions & {
     updateInfo: UpdateInfo;
-    caller: string;
-    extraSuccessMetadata?: Record<string, unknown>;
-    signal?: AbortSignal;
     warmAfterInstall: boolean;
-  }): Promise<UpdateOutcome.Updated | UpdateOutcome.PendingRestart> {
+  }): Promise<UpdateOutcome.Updated | UpdateOutcome.Skipped> {
     signal?.throwIfAborted();
+    const version = updateInfo.version.version;
 
-    if (this.config.onStateChange) {
-      this.config.onStateChange({
-        type: UpdaterStateType.UpdateAvailable,
-        version: updateInfo.version.version,
+    this.emitState({ type: UpdaterStateType.UpdateAvailable, version });
+
+    const cacheDir = this.getUpdateCacheDir();
+    await fs.mkdir(cacheDir, { recursive: true });
+    await setSecureDirectoryPermissions(cacheDir);
+    const skipInProgress = (): UpdateOutcome.Skipped => {
+      logInfo('Skipping update - another update is in progress', {
+        version,
       });
+      this.emitSkippedState(version, UpdateSkipReason.InProgress);
+      return UpdateOutcome.Skipped;
+    };
+    const lock = await acquireUpdateLock(cacheDir);
+    if (!lock) return skipInProgress();
+
+    const nextPath = getNextBinaryPath();
+    try {
+      logInfo('Downloading update', { version });
+      const partPath = await this.stageUpdate(
+        updateInfo,
+        cacheDir,
+        nextPath,
+        signal
+      );
+      await lock.assertHeld();
+      // Last cancellation point: past it the run publishes, by the match it
+      // found under a lock still held or by the swap, which mutates the binary.
+      signal?.throwIfAborted();
+      if (partPath === undefined) onPublished?.();
+      if (partPath !== undefined) {
+        this.emitState({ type: UpdaterStateType.Installing });
+        await runUpdatePhase(
+          StartupPhase.UpdatePreserve,
+          () => preserveCurrentBinary(),
+          {
+            endOf: ({ result }) => ({
+              // The install goes on without a preserved copy, but the phase
+              // still reports that children may now spawn the new version.
+              outcome:
+                result === PreservedBinaryResult.Failed
+                  ? StartupOperationOutcome.Error
+                  : StartupOperationOutcome.Success,
+              attributes: {
+                [SpanAttribute.FACTORY_UPDATE_PRESERVE_RESULT]: result,
+              },
+            }),
+          }
+        );
+        await runUpdatePhase(StartupPhase.UpdateSwap, async () => {
+          await replaceCurrentBinary(nextPath, this.platform);
+          onPublished?.();
+        });
+        await fs.rm(partPath, { force: true }).catch((error: unknown) => {
+          logWarn('Failed to delete the installed update part', {
+            path: partPath,
+            cause: error,
+          });
+        });
+      }
+    } catch (error) {
+      if (error instanceof UpdateLockLostError) return skipInProgress();
+      if (signal?.aborted && isAbortError(error)) throw error;
+      // An updater that reclaimed the lock deletes the part it installed, so
+      // losing the lock mid-stage surfaces as a failure on the missing file.
+      const lockLost = await lock.assertHeld().then(
+        () => false,
+        (lockError: unknown) => lockError instanceof UpdateLockLostError
+      );
+      if (lockLost) return skipInProgress();
+      throw error;
+    } finally {
+      // A staged binary another process still holds open (an antivirus
+      // scanner) is swept by a later startup; failing to delete it must not
+      // replace the install's outcome.
+      await fs.rm(nextPath, { force: true }).catch((error: unknown) => {
+        logWarn('Failed to delete the staged binary', {
+          path: nextPath,
+          cause: error,
+        });
+      });
+      await lock.release();
     }
 
-    await this.downloadAndStageUpdate(updateInfo, { signal });
-
-    // Last cancellation point: applyUpdate mutates the target binary.
-    signal?.throwIfAborted();
-
-    const updated = await this.applyUpdate({ warmAfterInstall });
-
-    if (!updated) {
-      logInfo('Update staged as pending (Windows)', {
-        caller,
-        currentVersion: this.currentVersion.version,
-        latestVersion: updateInfo.version.version,
-        platform: this.platform,
-      });
-      return UpdateOutcome.PendingRestart;
+    if (warmAfterInstall) {
+      await Updater.warmInstalledBinary();
     }
 
-    this.emitCompleteState(updateInfo.version.version, false);
-
-    logInfo('Update completed successfully', {
-      caller,
-      currentVersion: this.currentVersion.version,
-      latestVersion: updateInfo.version.version,
-      platform: this.platform,
-      ...extraSuccessMetadata,
+    this.emitState({
+      type: UpdaterStateType.Complete,
+      version,
+      skipped: false,
     });
-
+    logInfo('Update completed successfully', {
+      currentVersion: this.currentVersion.version,
+      latestVersion: version,
+      platform: this.platform,
+    });
     return UpdateOutcome.Updated;
   }
 
   private emitErrorState(error: unknown): void {
-    if (this.config.onStateChange) {
-      this.config.onStateChange({
-        type: UpdaterStateType.Error,
-        error: error instanceof Error ? error : new Error(String(error)),
-      });
-    }
+    this.emitState({
+      type: UpdaterStateType.Error,
+      error: error instanceof Error ? error : new Error(String(error)),
+    });
   }
 
   /**
-   * Classifies a failed run as Cancelled when its caller aborted it, removing
-   * the staging directory so the next attempt starts clean. Only aborts we
-   * requested count: a genuine network failure with an "aborted"-shaped
-   * message must stay an Error.
+   * Classifies a failed run as Cancelled when its caller aborted it. Only
+   * aborts we requested count: a genuine network failure with an
+   * "aborted"-shaped message must stay an Error. The staged binary and the
+   * update lock are already released by the install flow; the partial
+   * download stays on disk for the next attempt to resume.
    */
-  private async settleCancelledUpdate(
+  private settleCancelledUpdate(
     error: unknown,
     signal: AbortSignal | undefined,
     latestVersion: string | undefined
-  ): Promise<UpdateOutcome.Cancelled | undefined> {
+  ): UpdateOutcome.Cancelled | undefined {
     if (!signal?.aborted || !isAbortError(error)) return undefined;
-    await this.cleanupStagedUpdate().catch((cleanupError) => {
-      logWarn('Failed to clean up cancelled update', {
-        cause: cleanupError,
-      });
-    });
     logInfo('Update cancelled', {
       currentVersion: this.currentVersion.version,
       latestVersion,
@@ -1144,69 +1363,37 @@ export class Updater {
   }
 
   /**
-   * Starts the installed binary as this process's successor unless the run
-   * was cancelled meanwhile. Checked at the launch itself, so an abort that
-   * lands during any work between the install and here still holds: a
-   * process told to stop must not start its replacement.
-   */
-  private async relaunchUnlessCancelled(
-    signal: AbortSignal | undefined
-  ): Promise<void> {
-    if (signal?.aborted) {
-      logInfo(
-        'Update applied after cancellation was requested; not restarting'
-      );
-      return;
-    }
-    await Updater.launchUpdatedAsChild(this.config.relaunchArgs);
-  }
-
-  /**
-   * Download, stage, and apply an update with optional process restart.
-   * This method is useful when you want fine-grained control over the update process.
+   * Download and install an update. Restarting onto it is the caller's call.
    *
-   * @param updateInfo - Update information from checkForUpdates()
-   * @param options - Options for the update process
-   * @param options.launchUpdatedAsChild - Whether to relaunch the process after applying the update (default: true)
-   * @param options.warmAfterInstall - Whether to run the installed binary once before returning (default: true unless immediately relaunching)
-   * @param options.signal - Cancels the run in any state before the binary is replaced; an abort after that lets the install finish but skips the relaunch
+   * @param updateInfo - Update information from checkForUpdates() or resolveUpdate()
+   * @param options.warmAfterInstall - Whether to start the installed binary once in the background (default: true)
+   * @param options.signal - Cancels the run in any state before the binary is replaced
    * @returns The outcome of the update process
    */
   async performUpdate(
     updateInfo: UpdateInfo,
-    options?: UpdateLaunchOptions
+    options?: PerformUpdateOptions
   ): Promise<UpdateOutcome> {
-    const {
-      launchUpdatedAsChild = true,
-      signal,
-      warmAfterInstall = !launchUpdatedAsChild,
-    } = options || {};
+    const { signal, warmAfterInstall = true } = options ?? {};
 
     try {
       signal?.throwIfAborted();
 
-      if (this.shouldSkipRollback(updateInfo, 'perform update')) {
+      if (
+        this.shouldSkipNotInstalled(updateInfo) ||
+        this.shouldSkipRollback(updateInfo) ||
+        (await this.shouldSkipNotWritable(updateInfo))
+      ) {
         return UpdateOutcome.Skipped;
       }
 
-      if (await this.shouldSkipNotWritable(updateInfo, 'perform update')) {
-        return UpdateOutcome.Skipped;
-      }
-
-      const outcome = await this.runStagedUpdateFlow({
+      return await this.runUpdateFlow({
+        ...options,
         updateInfo,
-        caller: 'perform update',
-        signal,
         warmAfterInstall,
       });
-
-      if (outcome === UpdateOutcome.Updated && launchUpdatedAsChild) {
-        await this.relaunchUnlessCancelled(signal);
-      }
-
-      return outcome;
     } catch (error) {
-      const cancelled = await this.settleCancelledUpdate(
+      const cancelled = this.settleCancelledUpdate(
         error,
         signal,
         updateInfo.version.version
@@ -1218,113 +1405,6 @@ export class Updater {
       logException(error, 'Update failed', {
         currentVersion: this.currentVersion.version,
         platform: this.platform,
-      });
-
-      return UpdateOutcome.Error;
-    }
-  }
-
-  /**
-   * Run the complete auto-update process.
-   * This method handles all errors internally and reports them via onStateChange callback.
-   * @param options.launchUpdatedAsChild - Whether to relaunch the updated binary as a child after applying the update (default: true)
-   * @param options.warmAfterInstall - Whether to run the installed binary once before returning (default: true unless immediately relaunching)
-   * @param options.signal - Cancels the run in any state before the binary is replaced; an abort after that lets the install finish but skips the relaunch
-   * @returns The outcome of the update process for metrics reporting
-   */
-  async runAutoUpdate(options?: UpdateLaunchOptions): Promise<UpdateOutcome> {
-    const {
-      launchUpdatedAsChild = true,
-      signal,
-      warmAfterInstall = !launchUpdatedAsChild,
-    } = options || {};
-    let updateInfo: UpdateInfo | null = null;
-
-    try {
-      // Skip auto-update if executable name doesn't match (development mode)
-      // Same check as in applyUpdate() to avoid downloading when we won't apply
-      if (path.basename(process.execPath) !== this.config.binaryName) {
-        logInfo(
-          'Skipping auto-update - executable name mismatch (development mode)',
-          {
-            currentExecutable: process.execPath,
-            stagedExecutable: this.config.binaryName,
-          }
-        );
-        if (this.config.onStateChange) {
-          this.config.onStateChange({ type: UpdaterStateType.NoUpdate });
-        }
-        return UpdateOutcome.NoUpdate;
-      }
-
-      logInfo('Starting auto-update', {
-        currentVersion: this.currentVersion.version,
-        platform: this.platform,
-        arch: this.arch,
-      });
-
-      if (this.config.onStateChange) {
-        this.config.onStateChange({ type: UpdaterStateType.Checking });
-      }
-
-      updateInfo = await this.checkForUpdates({ signal });
-      if (!updateInfo) {
-        // No update available
-        if (this.config.onStateChange) {
-          this.config.onStateChange({ type: UpdaterStateType.NoUpdate });
-        }
-        return UpdateOutcome.NoUpdate;
-      }
-
-      if (this.shouldSkipRollback(updateInfo, 'check for updates')) {
-        return UpdateOutcome.Skipped;
-      }
-
-      if (await this.shouldSkipNotWritable(updateInfo, 'check for updates')) {
-        return UpdateOutcome.Skipped;
-      }
-
-      const outcome = await this.runStagedUpdateFlow({
-        updateInfo,
-        caller: 'check for updates',
-        extraSuccessMetadata: { succeeded: true },
-        signal,
-        warmAfterInstall,
-      });
-
-      if (outcome === UpdateOutcome.PendingRestart) {
-        return outcome;
-      }
-
-      // Flush logs/telemetry before restarting. Pre-restart work only serves
-      // a restart, and an install-time abort already rules one out.
-      if (this.config.onBeforeRestart && !signal?.aborted) {
-        try {
-          await this.config.onBeforeRestart();
-        } catch (err) {
-          logWarn('Pre-restart flush failed', { cause: err });
-        }
-      }
-
-      if (launchUpdatedAsChild) {
-        await this.relaunchUnlessCancelled(signal);
-      }
-      return UpdateOutcome.Updated;
-    } catch (error) {
-      const cancelled = await this.settleCancelledUpdate(
-        error,
-        signal,
-        updateInfo?.version.version
-      );
-      if (cancelled) return cancelled;
-
-      this.emitErrorState(error);
-
-      // Log the error but don't throw - this is a background operation
-      logException(error, 'Auto-update failed', {
-        currentVersion: this.currentVersion.version,
-        platform: this.platform,
-        succeeded: false,
       });
 
       return UpdateOutcome.Error;
@@ -1395,165 +1475,6 @@ export class Updater {
         'The process could not restart. Start it again manually. Any saved configuration will be used.\n'
       );
       process.exit(1);
-    }
-  }
-
-  /**
-   * Apply a pending Windows update that was staged during a previous session.
-   * This should be called early in startup, before any other operations,
-   * when the binary is no longer locked.
-   *
-   * @returns Object with applied status, version if applied, and optional error
-   */
-  public static async applyPendingWindowsUpdate(): Promise<{
-    applied: boolean;
-    version?: string;
-    error?: Error;
-  }> {
-    // Only applicable on Windows
-    if (process.platform !== 'win32') {
-      return { applied: false };
-    }
-
-    const factoryDir = path.join(getFactoryHome(), getFactoryDirName());
-    const updatesDir = path.join(factoryDir, 'updates');
-
-    let marker: PendingUpdateMarker | null = null;
-    let unlock: (() => Promise<void>) | undefined;
-    try {
-      // Only lock when an unlocked read finds a marker; the re-read decides.
-      if (!(await readPendingUpdateMarker(updatesDir))) {
-        return { applied: false };
-      }
-      unlock = await Updater.lockMarkerSlot(updatesDir);
-      marker = await readPendingUpdateMarker(updatesDir);
-
-      if (!marker) {
-        return { applied: false };
-      }
-
-      // Check if marker is stale (older than MAX_PENDING_UPDATE_AGE_MS)
-      const markerAge = Date.now() - new Date(marker.createdAt).getTime();
-      if (markerAge > MAX_PENDING_UPDATE_AGE_MS) {
-        logWarn('Pending update marker is stale, cleaning up', {
-          version: marker.version,
-          createdAt: new Date(marker.createdAt).getTime(),
-          durationMs: markerAge,
-        });
-        await deletePendingUpdateMarker(updatesDir);
-        await Updater.discardStagedBinary(updatesDir, marker.stagedPath);
-        return { applied: false };
-      }
-
-      // Check if max retry attempts have been exceeded
-      const failedAttempts = marker.failedAttempts ?? 0;
-      if (failedAttempts >= MAX_PENDING_UPDATE_ATTEMPTS) {
-        logWarn('Pending update exceeded max retry attempts, cleaning up', {
-          version: marker.version,
-          failedAttempts,
-          maxAttempts: MAX_PENDING_UPDATE_ATTEMPTS,
-        });
-        await deletePendingUpdateMarker(updatesDir);
-        await Updater.discardStagedBinary(updatesDir, marker.stagedPath);
-        return {
-          applied: false,
-          error: new MetaError(
-            'Pending update failed after max retry attempts',
-            {
-              failedAttempts,
-              maxAttempts: MAX_PENDING_UPDATE_ATTEMPTS,
-            }
-          ),
-        };
-      }
-
-      logInfo('Found pending Windows update, applying', {
-        version: marker.version,
-        path: marker.stagedPath,
-        targetPath: marker.targetPath,
-        attempt: failedAttempts + 1,
-      });
-
-      // Verify staged binary still exists
-      const stagedExists = await verifyStagedBinaryExists(marker.stagedPath);
-      if (!stagedExists) {
-        logWarn('Staged binary not found, cleaning up marker', {
-          path: marker.stagedPath,
-        });
-        await deletePendingUpdateMarker(updatesDir);
-        return {
-          applied: false,
-          error: new Error('Staged binary not found'),
-        };
-      }
-
-      // Now we can safely apply the update since the old binary is not running
-      const backupPath = `${marker.targetPath}.old`;
-
-      // Step 1: Rename current executable to backup with retry logic
-      await renameWithRetry(marker.targetPath, backupPath, 'windows');
-
-      try {
-        // Step 2: Copy staged update to target location
-        await fs.copyFile(marker.stagedPath, marker.targetPath);
-
-        // Ensure executable permissions are set
-        await setExecutablePermissions(marker.targetPath);
-
-        // Step 3: Delete the staged update and marker
-        await fs.unlink(marker.stagedPath);
-        await deletePendingUpdateMarker(updatesDir);
-        await Updater.discardStagedBinary(updatesDir, marker.stagedPath);
-
-        // A leftover backup is harmless.
-        await fs.unlink(backupPath).catch((unlinkErr: unknown) => {
-          logWarn('Failed to remove pending update backup', {
-            path: backupPath,
-            cause: unlinkErr,
-          });
-        });
-
-        logInfo('Successfully applied pending Windows update', {
-          version: marker.version,
-        });
-
-        return { applied: true, version: marker.version };
-      } catch (error) {
-        // Rollback: restore original executable
-        logWarn('Rolling back pending update after failure', {
-          path: backupPath,
-          targetPath: marker.targetPath,
-          cause: error,
-        });
-        await renameWithRetry(backupPath, marker.targetPath, 'windows');
-        throw error;
-      }
-    } catch (error) {
-      // Increment failed attempts counter so we don't retry indefinitely
-      const currentAttempts = marker?.failedAttempts ?? 0;
-      if (marker) {
-        try {
-          await writePendingUpdateMarker(updatesDir, {
-            ...marker,
-            failedAttempts: currentAttempts + 1,
-          });
-        } catch (err) {
-          // Best-effort: if we can't write the marker, the next startup
-          // will still read the old one and eventually hit the max retry limit
-          logWarn('Failed to update pending update marker', { cause: err });
-        }
-      }
-
-      logException(error, 'Failed to apply pending Windows update (updater)', {
-        attempt: currentAttempts + 1,
-        maxAttempts: MAX_PENDING_UPDATE_ATTEMPTS,
-      });
-      return {
-        applied: false,
-        error: error instanceof Error ? error : new Error(String(error)),
-      };
-    } finally {
-      await unlock?.();
     }
   }
 }

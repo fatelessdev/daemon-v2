@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
 import { assertNever } from '@factory/utils/errors';
+import { getMarkdownPlainText } from '@factory/utils/text';
 
 import { COLORS } from '@/components/chat/themedColors';
 import {
@@ -15,6 +16,7 @@ import {
   DROIDS_LIST_SUBAGENT_INDENT,
   DROIDS_LIST_SUMMARY_GAP,
   DROIDS_LIST_SUMMARY_SEPARATOR,
+  DROIDS_LIST_TABLE_GAP,
 } from '@/components/droids-view/constants';
 import {
   DroidsListItemKind,
@@ -26,6 +28,7 @@ import type {
   DroidsListColumnsWidest,
   DroidsListItem,
   DroidsListLine,
+  DroidsListTable,
   DroidSubagentSummaryPart,
 } from '@/components/droids-view/types';
 import {
@@ -44,6 +47,7 @@ import {
   getDroidSubagentSummaries,
   getDroidSubagentSummaryWidth,
   getDroidTitle,
+  getMachineDaemonVersionLabel,
   getMachineHeadingError,
   getMachineHeadingSummary,
   getTemplateHeading,
@@ -120,6 +124,12 @@ interface DroidsListProps {
   opening: DroidOpening | undefined;
   /** Names a status heading; the Droids view's words by default. */
   groupLabel?: (group: DroidGroup) => string;
+  /** Counts a status heading's droids; the Droids view's words by default. */
+  countLabel?: (count: number) => string;
+  /** Ages read `2m` rather than `2m ago`, under a heading that says what they count. */
+  shortAges?: boolean;
+  /** Previews read as plain text, without the Markdown of the droid's reply. */
+  plainPreviews?: boolean;
   /** Idle top-level droids active since they were last on screen. */
   unseenIds?: ReadonlySet<string>;
   /**
@@ -127,6 +137,12 @@ interface DroidsListProps {
    * last loaded, show their ages as of this time and hold their spinners.
    */
   staleNow?: number;
+  /** Draws droid rows as a table, which takes the place of the location columns. */
+  table?: DroidsListTable;
+}
+
+function getDroidCountLabel(count: number): string {
+  return getI18n().t('common:droidsView.droidCount', { count });
 }
 
 /** Marks a droid active since it was last on screen, like an unread email. */
@@ -147,8 +163,8 @@ function UnseenCount({ count }: { count: number }) {
   );
 }
 
-/** A status: waiting on the user, working, unreachable or ready. */
-function StatusGlyph({ group }: { group: DroidGroup }) {
+/** A status: waiting on the user, working, ready, unreachable or archived. */
+export function StatusGlyph({ group }: { group: DroidGroup }) {
   switch (group) {
     case DroidGroup.NeedsAttention:
       return <Text color={COLORS.warning}>!</Text>;
@@ -159,6 +175,7 @@ function StatusGlyph({ group }: { group: DroidGroup }) {
         </Text>
       );
     case DroidGroup.Unavailable:
+    case DroidGroup.Archived:
       return <Text color={COLORS.text.muted}>·</Text>;
     case DroidGroup.Ready:
       return <Text color={COLORS.success}>✓</Text>;
@@ -247,9 +264,11 @@ function SubagentSummary({
 function GroupHeadingRow({
   item,
   label,
+  countLabel,
 }: {
   item: GroupHeadingItem;
   label: string;
+  countLabel: (count: number) => string;
 }) {
   return (
     <Text wrap="truncate-end">
@@ -259,11 +278,7 @@ function GroupHeadingRow({
         {label}
       </Text>
       {'  '}
-      <Text color={COLORS.text.muted}>
-        {getI18n().t('common:droidsView.droidCount', {
-          count: item.nodes.length,
-        })}
-      </Text>
+      <Text color={COLORS.text.muted}>{countLabel(item.nodes.length)}</Text>
       <UnseenCount count={item.unseen} />
     </Text>
   );
@@ -314,6 +329,26 @@ function MachineHeadingRow({
           parts: getTemplateHeading(templateId, templateNames, nodes, compact)
             .parts,
         };
+  const versionLabel =
+    templateId === undefined
+      ? getMachineDaemonVersionLabel(machine?.daemonVersion)
+      : undefined;
+  // The version gives way before the summary, which the row would cut.
+  const showsVersion =
+    versionLabel !== undefined &&
+    4 +
+      displayWidth(name) +
+      1 +
+      displayWidth(versionLabel) +
+      2 +
+      getDroidSubagentSummaryWidth(parts) +
+      (item.unseen > 0
+        ? displayWidth(
+            DROIDS_LIST_SUMMARY_SEPARATOR +
+              getI18n().t('common:droidsView.newCount', { count: item.unseen })
+          )
+        : 0) <=
+      width;
   return (
     <Text wrap="truncate-end">
       <Text color={COLORS.text.primary}>{arrow} </Text>
@@ -321,6 +356,9 @@ function MachineHeadingRow({
       <Text bold color={COLORS.text.primary}>
         {name}
       </Text>
+      {showsVersion ? (
+        <Text color={COLORS.text.muted}>{` ${versionLabel}`}</Text>
+      ) : null}
       {'  '}
       <SubagentSummary parts={parts} />
       <UnseenCount count={item.unseen} />
@@ -428,6 +466,18 @@ function LocationCell({
   );
 }
 
+/** A table cell aligned to its right edge, after the table's gap. */
+function RightAlignedCell({ text, width }: { text: string; width: number }) {
+  if (width <= 0) return null;
+  const shown = truncateEndByDisplayWidth(text, width);
+  return (
+    <>
+      {' '.repeat(DROIDS_LIST_TABLE_GAP + width - displayWidth(shown))}
+      <Text color={COLORS.text.muted}>{shown}</Text>
+    </>
+  );
+}
+
 /**
  * A droid's pull request, linked where the terminal supports it, or else
  * its branch.
@@ -468,10 +518,13 @@ function DroidRow({
   templateNamesPending,
   onScreen,
   unseen,
+  shortAge,
+  table,
 }: {
   item: DroidItem;
   focused: boolean;
   byMachine: boolean;
+  shortAge: boolean;
   templateNames: ReadonlyMap<string, string>;
   templateNamesPending: boolean;
   onScreen: boolean;
@@ -484,6 +537,7 @@ function DroidRow({
   showBranch: boolean;
   now: number;
   machine: MachineEntry | undefined;
+  table: DroidsListTable | undefined;
 }) {
   const { node, parent, depth } = item;
   const { droid } = node;
@@ -501,7 +555,9 @@ function DroidRow({
         : '';
   const titleColumnWidth = Math.max(
     1,
-    columns.title - getDroidRowTitleOffset(item) - displayWidth(kind)
+    (table?.columns.title ?? columns.title) -
+      getDroidRowTitleOffset(item) -
+      displayWidth(kind)
   );
   const { titlePending } = droid;
   const fullTitle = titlePending
@@ -553,8 +609,33 @@ function DroidRow({
           templateNames,
           templateNamesPending
         );
-  const age = formatDroidAge(droid, now);
+  const age = formatDroidAge(droid, now, { ago: !shortAge });
   const agePadding = ' '.repeat(Math.max(0, columns.age - displayWidth(age)));
+  const machineCell = (
+    <LocationCell
+      text={machineName}
+      glyph={
+        machineName ? (
+          <MachineGlyph
+            machineId={droid.machineId}
+            machine={machine}
+            startFailed={droid.startFailure !== null}
+          />
+        ) : undefined
+      }
+      width={table?.columns.machine ?? columns.machine}
+    />
+  );
+  const machineVersionCell = (
+    <LocationCell
+      text={
+        machineName
+          ? (getMachineDaemonVersionLabel(machine?.daemonVersion) ?? '')
+          : ''
+      }
+      width={table?.columns.machineVersion ?? columns.machineVersion}
+    />
+  );
   const titleColor = titlePending
     ? COLORS.text.muted
     : depth > 0 && !focused
@@ -587,30 +668,39 @@ function DroidRow({
           <SubagentSummary parts={summary} />
         </>
       ) : null}
-      <LocationCell
-        text={parent && getDroidFolder(parent) === folder ? '' : folder}
-        width={columns.folder}
-      />
-      <BranchCell
-        pullRequest={columns.pullRequests ? droid.pullRequest : null}
-        branch={showBranch && branch && !parentShowsBranch ? branch : ''}
-        width={columns.branch}
-      />
-      <LocationCell
-        text={machineName}
-        glyph={
-          machineName ? (
-            <MachineGlyph
-              machineId={droid.machineId}
-              machine={machine}
-              startFailed={droid.startFailure !== null}
-            />
-          ) : undefined
-        }
-        width={columns.machine}
-      />
-      {agePadding}
-      <Text color={COLORS.text.muted}>{age}</Text>
+      {/* getDroidsListTablePullRequestAt mirrors this cell order to find the pull request under a click. */}
+      {table ? (
+        <>
+          {machineCell}
+          {machineVersionCell}
+          <BranchCell
+            pullRequest={depth === 0 ? droid.pullRequest : null}
+            branch=""
+            width={table.columns.pullRequest}
+          />
+          <RightAlignedCell
+            text={depth === 0 ? table.credits(droid.sessionId) : ''}
+            width={table.columns.credits}
+          />
+          <RightAlignedCell text={age} width={table.columns.age} />
+        </>
+      ) : (
+        <>
+          <LocationCell
+            text={parent && getDroidFolder(parent) === folder ? '' : folder}
+            width={columns.folder}
+          />
+          <BranchCell
+            pullRequest={columns.pullRequests ? droid.pullRequest : null}
+            branch={showBranch && branch && !parentShowsBranch ? branch : ''}
+            width={columns.branch}
+          />
+          {machineCell}
+          {machineVersionCell}
+          {agePadding}
+          <Text color={COLORS.text.muted}>{age}</Text>
+        </>
+      )}
     </Text>
   );
 }
@@ -624,6 +714,7 @@ function PreviewRow({
   templateNames,
   opening,
   unseen,
+  plain,
 }: {
   item: DroidItem;
   width: number;
@@ -634,6 +725,7 @@ function PreviewRow({
   /** What opening the droid waits on, while it opens. */
   opening: DroidOpening | undefined;
   unseen: boolean;
+  plain: boolean;
 }) {
   const indent = DROIDS_LIST_GUTTER_WIDTH + getDroidRowTitleOffset(item);
   const { node, expanded } = item;
@@ -644,17 +736,23 @@ function PreviewRow({
     machine,
     byMachine && !item.olderMatch
   );
+  const preview = opening
+    ? getDroidOpeningText(opening, machine, templateNames)
+    : getDroidPreviewText(
+        node,
+        expanded,
+        machine,
+        now,
+        machineOnHeading,
+        templateNames
+      );
+  // A reply can run long; parse it once per change, not on every spinner frame.
+  const shown = useMemo(
+    () => (plain ? getMarkdownPlainText(preview) : preview),
+    [plain, preview]
+  );
   const text = truncateEndByDisplayWidth(
-    opening
-      ? getDroidOpeningText(opening, machine, templateNames)
-      : getDroidPreviewText(
-          node,
-          expanded,
-          machine,
-          now,
-          machineOnHeading,
-          templateNames
-        ),
+    shown,
     Math.max(1, width - indent - 2)
   );
   // An expanded parent leaves its subagent's prompt to the subagent's row.
@@ -718,8 +816,12 @@ export function DroidsList({
   onScreenSessionId,
   opening,
   groupLabel = getDroidsGroupLabel,
+  countLabel = getDroidCountLabel,
+  shortAges = false,
+  plainPreviews = false,
   unseenIds,
   staleNow,
+  table,
 }: DroidsListProps) {
   const columns = getDroidsListColumns(width, shown, widest);
   const isStale = (machineId: string) =>
@@ -787,7 +889,11 @@ export function DroidsList({
         if (item.kind === DroidsListItemKind.Heading) {
           return (
             <SelectionBand key={line.key} focused={focused} width={width}>
-              <GroupHeadingRow item={item} label={groupLabel(item.group)} />
+              <GroupHeadingRow
+                item={item}
+                label={groupLabel(item.group)}
+                countLabel={countLabel}
+              />
             </SelectionBand>
           );
         }
@@ -833,6 +939,7 @@ export function DroidsList({
                     : undefined
                 }
                 unseen={unseen}
+                plain={plainPreviews}
               />
             </SelectionBand>
           );
@@ -851,6 +958,7 @@ export function DroidsList({
                     : item.kindWidth
                 }
                 showBranch={shown.branch}
+                shortAge={shortAges}
                 now={rowNow}
                 machine={machine}
                 templateNames={templateNames}
@@ -860,6 +968,7 @@ export function DroidsList({
                   item.node.droid.sessionId === onScreenSessionId
                 }
                 unseen={unseen}
+                table={table}
               />
             </SpinnerPausedContext.Provider>
           </SelectionBand>

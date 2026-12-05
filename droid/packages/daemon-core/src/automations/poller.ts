@@ -6,12 +6,15 @@
  * duplicate triggering within the same due window.
  *
  * Key behaviors:
- * - Polls at configurable intervals (default: 60 seconds)
+ * - Polls at configurable intervals (default: 10 seconds)
  * - Skips paused automations
  * - Prevents duplicate dispatch within the same scheduled time slot
  * - Updates run history and status on dispatch
  * - Dispatches due automations SEQUENTIALLY (not parallel) to ensure
- *   dispatch tracking consistency and predictable ordering
+ *   dispatch tracking consistency
+ * - Scans round-robin: each cycle resumes after the last automation that
+ *   consumed dispatch budget, or at the start when there is none, so
+ *   continuously due automations cannot starve later ones under the caps
  */
 
 import * as fs from 'fs';
@@ -40,6 +43,7 @@ import { MetaError } from '@factory/logging/errors';
 import {
   buildAutomationRunLabels,
   getAutomationRunFailureDetail,
+  getAutomationWorkstreamId,
 } from '@factory/utils/automations';
 import { isErrnoException, isHostResourceErrno } from '@factory/utils/errors';
 
@@ -52,7 +56,6 @@ import {
   runAutomationForScheduler,
 } from './control-plane';
 import { computeNextRun, scheduleMatchesNow } from './schedule';
-import { AutomationRunInProgressError } from '../server/handlers/errors';
 
 import type {
   AutomationDispatchFailureReason,
@@ -129,8 +132,11 @@ export function runsLocalAutomationSchedules(
 // Constants
 // =============================================================================
 
-/** Default polling interval in milliseconds (60 seconds) */
-const DEFAULT_POLL_INTERVAL_MS = 60_000;
+/**
+ * Default cadence for checking for due runs (10 seconds). A due run can
+ * still be deferred past a check.
+ */
+const DEFAULT_POLL_INTERVAL_MS = 10_000;
 
 /** Minimum allowed polling interval in milliseconds (1 second) */
 const MIN_POLL_INTERVAL_MS = 1_000;
@@ -381,6 +387,14 @@ export class DueRunPoller {
   private lastDispatched: Map<string, Date> = new Map();
 
   /**
+   * Last automation that consumed dispatch budget, including a skipped
+   * dispatch. The next cycle's scan starts after it, or from the beginning
+   * when it is unset or no longer listed; inspecting or deferring an
+   * automation never moves it.
+   */
+  private lastAttemptedAutomationId?: string;
+
+  /**
    * Whether the "not enabled for this organization" notice has been logged
    * since the org last read as enabled. Once per stretch, not per cycle: the
    * condition holds until the org is whitelisted and the hourly sync hears it.
@@ -534,8 +548,12 @@ export class DueRunPoller {
    * DISPATCH STRATEGY: Sequential (not parallel)
    * Automations are dispatched one at a time to ensure:
    * - Proper tracking of dispatch times (lastDispatched map updates)
-   * - Predictable ordering for debugging and logging
    * - No race conditions between dispatch tracking and duplicate prevention
+   *
+   * SCAN ORDER: Round-robin. Each cycle resumes after the last automation that
+   * consumed dispatch budget (`lastAttemptedAutomationId`), or at the start
+   * when there is none, so continuously due automations cannot starve later
+   * ones under the dispatch caps.
    *
    * @returns Result of the check cycle
    */
@@ -701,9 +719,6 @@ export class DueRunPoller {
       // ones count against the budget). Deferred automations stay due and
       // drain on subsequent polls via the catch-up path.
       const activeRuns = this.getActiveAutomationRuns?.() ?? null;
-      const activeAutomationIds = activeRuns
-        ? new Set(activeRuns.map((run) => run.automationId))
-        : null;
       const cycle = {
         runningCount:
           activeRuns?.length ??
@@ -711,9 +726,16 @@ export class DueRunPoller {
         dispatchedCount: 0,
       };
 
-      // Process each automation sequentially to maintain consistency
-      // We use sequential processing to ensure proper tracking of dispatch times
-      for (const automation of automations) {
+      const startIndex =
+        automations.findIndex(
+          (automation) => automation.id === this.lastAttemptedAutomationId
+        ) + 1;
+      // Resume after the last budget-consuming attempt (lastAttemptedAutomationId).
+      const orderedAutomations = [
+        ...automations.slice(startIndex),
+        ...automations.slice(0, startIndex),
+      ];
+      for (const automation of orderedAutomations) {
         if (requireRunning && !this.running) {
           return result;
         }
@@ -722,10 +744,7 @@ export class DueRunPoller {
           automation,
           now,
           cycle,
-          {
-            requireRunning,
-            activeAutomationIds,
-          }
+          { requireRunning }
         );
         if (dispatchResult) {
           result.dispatches.push(dispatchResult);
@@ -750,11 +769,15 @@ export class DueRunPoller {
         this.onScheduledRunApproaching();
       }
 
-      logInfo('[Automation] Poller check complete', {
-        processedCount: result.checkedCount,
-        updatedCount: result.dispatchedCount,
-        skippedCount: result.skippedCount,
-      });
+      // Most checks find nothing due, on every local daemon, so the summary
+      // is written only for a check that attempted a dispatch.
+      if (result.dispatches.length > 0) {
+        logInfo('[Automation] Poller check complete', {
+          processedCount: result.checkedCount,
+          updatedCount: result.dispatchedCount,
+          skippedCount: result.skippedCount,
+        });
+      }
 
       // Invoke callback if provided
       this.onCheckComplete?.(result);
@@ -921,27 +944,18 @@ export class DueRunPoller {
     automation: AutomationRuntimeState,
     now: Date,
     cycle: { runningCount: number; dispatchedCount: number },
-    {
-      requireRunning = false,
-      activeAutomationIds = null,
-    }: {
-      requireRunning?: boolean;
-      activeAutomationIds?: ReadonlySet<string> | null;
-    } = {}
+    { requireRunning = false }: { requireRunning?: boolean } = {}
   ): Promise<PollerDispatchResult | null> {
-    const { id, status, config, isRunning, path: automationPath } = automation;
+    const { id, status, config, path: automationPath } = automation;
 
-    // Skip if paused
     if (status === AutomationStatus.Paused) {
-      logInfo('[Automation] Poller skipping paused automation', {
-        automationId: id,
-      });
       return null;
     }
 
-    // Skip if already running
-    if (activeAutomationIds?.has(id) || isRunning) {
-      logInfo('[Automation] Poller skipping already running automation', {
+    // Workstream-linked prompts shell out to `droid sf`, which falls through
+    // to the interactive TUI and hangs each run until timeout.
+    if (getAutomationWorkstreamId(config)) {
+      logInfo('[Automation] Poller skipping workstream-linked automation', {
         automationId: id,
       });
       return null;
@@ -1076,6 +1090,7 @@ export class DueRunPoller {
       return null;
     }
     cycle.dispatchedCount++;
+    this.lastAttemptedAutomationId = id;
 
     // Dispatch the automation. We persist `lastRunAt` on every dispatch
     // *attempt* that actually reached a run attempt (not just success) so that
@@ -1086,10 +1101,7 @@ export class DueRunPoller {
     const dispatchResult = await this.dispatchAutomation(id, now, {
       requireRunning,
     });
-    if (
-      !dispatchResult ||
-      dispatchResult.failureReason === 'dispatch_skipped'
-    ) {
+    if (dispatchResult.failureReason === 'dispatch_skipped') {
       return dispatchResult;
     }
     // Missed-run detection is backend-owned (the nextExpectedRunAt watchdog):
@@ -1106,9 +1118,16 @@ export class DueRunPoller {
       // which every trigger source passes through. The one case registration
       // cannot see is a dispatch that failed before a session was initialized:
       // no completion hook will ever fire for it, so record the terminal
-      // failure here. In skeleton/control-plane mode (no dispatchFn)
-      // executeHeartbeat maintains the run-outcome fields itself.
-      if (this.dispatchFn && dispatchResult && !dispatchResult.success) {
+      // failure here, unless another run of the automation registered while
+      // this dispatch was failing: the last-run fields are that run's now,
+      // and its completion hook writes its status. In skeleton/control-plane
+      // mode (no dispatchFn) executeHeartbeat maintains the run-outcome
+      // fields itself.
+      if (
+        this.dispatchFn &&
+        !dispatchResult.success &&
+        readAutomationState(automationPath)?.lastRunId === state?.lastRunId
+      ) {
         patch.lastRunStatus = AutomationRunStatus.Failure;
       }
       writeAutomationState(automationPath, patch);
@@ -1126,7 +1145,7 @@ export class DueRunPoller {
     // with every other run, so it has no run record of its own to key on.
     if (
       this.recordCatchUpContext &&
-      dispatchResult?.success &&
+      dispatchResult.success &&
       dispatchResult.sessionId &&
       !config.targetSessionId
     ) {
@@ -1192,15 +1211,13 @@ export class DueRunPoller {
    *
    * @param automationId - ID of the automation to dispatch
    * @param now - Current time (used for tracking)
-   * @returns Result of the dispatch attempt, or null when the dispatcher
-   *   refused it because a run is already in progress (same as the
-   *   already-running skip before dispatch: nothing recorded, stays due)
+   * @returns Result of the dispatch attempt
    */
   private async dispatchAutomation(
     automationId: string,
     now: Date,
     { requireRunning = false }: { requireRunning?: boolean } = {}
-  ): Promise<PollerDispatchResult | null> {
+  ): Promise<PollerDispatchResult> {
     if (requireRunning && !this.running) {
       return {
         automationId,
@@ -1266,7 +1283,7 @@ export class DueRunPoller {
     // A skip is a transient deferral, not an execution failure: the run could
     // not be dispatched yet and is retried on the next poll. Emit a metric only
     // and never persist a RUN record -- persisting to automationRuns would
-    // re-fire every poll (~once/minute) and flood the success-rate denominator
+    // re-fire every poll and flood the success-rate denominator
     // with phantom failures. The skip IS recorded as a non-run automation
     // EVENT (AUT-1537), which lives in a separate collection outside the run
     // denominator, so the failure mode stays queryable without corrupting
@@ -1381,19 +1398,6 @@ export class DueRunPoller {
       // Invoke callback
       this.onDispatch?.(result);
     } catch (err) {
-      // The dispatcher found a run that this cycle's active-run snapshot
-      // predates (a remote run landed after the snapshot). Same outcome as
-      // an automation already running when the cycle began: skipped, no
-      // failure record, no dispatch time, no lastRunAt advance.
-      if (err instanceof AutomationRunInProgressError) {
-        logInfo(
-          '[Automation] Poller dispatcher refused an automation already running',
-          {
-            automationId,
-          }
-        );
-        return null;
-      }
       // Treat a thrown dispatch as a terminal failure for this due window
       // (mirroring the control-plane dispatch_failed path): record it so a
       // sub-60s poll interval can't re-fire and persist duplicate

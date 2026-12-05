@@ -68,6 +68,18 @@ export function computeMcpServerIdentity(
 }
 
 /**
+ * Whether an approval bound to `approved` still holds for the server now at
+ * `current`. Either one missing (an approval written before identity
+ * binding, or a server that is gone or cannot be read) fails closed.
+ */
+export function mcpServerIdentityMatches(
+  approved: string | undefined,
+  current: string | undefined
+): boolean {
+  return Boolean(approved) && approved === current;
+}
+
+/**
  * Resolve the identity fingerprint for the currently-configured MCP
  * server by `serverName`. Returns `undefined` when no server with that
  * name is currently configured (or McpService is unavailable). Callers

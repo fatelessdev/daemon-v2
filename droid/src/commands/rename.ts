@@ -3,11 +3,11 @@ import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo } from '@factory/logging';
 import { hasMissionV2SessionTag } from '@factory/utils/session';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { renameDroid } from '@/services/droids-view/droidActions';
-import { getSessionService } from '@/services/SessionService';
 
 // eslint-disable-next-line factory/constants-file-organization
 export const renameCommand: SlashCommand = {
@@ -18,7 +18,7 @@ export const renameCommand: SlashCommand = {
     context: CommandContext,
     rawArgs?: string
   ): Promise<CommandResult> => {
-    const { addEphemeralSystemMessage, forceUIRefresh } = context;
+    const { addEphemeralSystemMessage } = context;
 
     const title = (rawArgs ?? args.join(' ')).trim();
     if (!title) {
@@ -32,8 +32,8 @@ export const renameCommand: SlashCommand = {
       return { handled: true };
     }
 
-    const sessionService = getSessionService();
-    const sessionId = sessionService.getCurrentSessionId();
+    const session = getCommandSession(context);
+    const { sessionId } = session;
     if (!sessionId) {
       addEphemeralSystemMessage(
         getI18n().t('commands:slashMessages.noActiveSessionToRename'),
@@ -46,18 +46,20 @@ export const renameCommand: SlashCommand = {
     }
 
     try {
-      await renameDroid({ sessionId, machineId: LOCAL_MACHINE_ID }, title, {
-        missionSession: hasMissionV2SessionTag(
-          sessionService.getCurrentSessionTags()
-        ),
-      });
+      const tags = session.getTags();
+      await renameDroid(
+        {
+          sessionId,
+          machineId: context.session?.machineId ?? LOCAL_MACHINE_ID,
+        },
+        title,
+        { missionSession: hasMissionV2SessionTag(tags ?? undefined) }
+      );
 
       logInfo('[Rename Command] Session renamed', {
         sessionId,
         length: title.length,
       });
-
-      forceUIRefresh?.();
 
       addEphemeralSystemMessage(
         getI18n().t('commands:slashMessages.sessionRenamed'),

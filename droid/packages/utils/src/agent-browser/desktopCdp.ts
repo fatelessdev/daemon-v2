@@ -2,7 +2,12 @@ import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 
 import { DESKTOP_CDP_IDENTITY_VALUE } from './constants';
-import { getAgentBrowserConnection, isAgentBrowserCommand } from './invocation';
+import {
+  getAgentBrowserConnection,
+  isAgentBrowserCommand,
+  readsUrlsOnly,
+  withoutSessionDefaultExport,
+} from './invocation';
 
 import type { DesktopCdpIdentity } from './types';
 
@@ -150,11 +155,15 @@ export function getAgentBrowserIdleTimeout(
  * A capability snapshot at daemon startup cannot represent renderer opt-in.
  * A command that names another browser gets `externalSession`, a sibling
  * daemon name, so it cannot rebind the session's pinned desktop tab.
+ * `urlReadsOnly` marks a command that only runs `read <url>` and never names
+ * AGENT_BROWSER_CDP, so it can run without the desktop endpoint.
  */
 export function getDesktopCdpPinningDiscovery(
   command: string,
   env: Record<string, string | undefined>
-): { url: string; externalSession: string | undefined } | undefined {
+):
+  | { url: string; externalSession: string | undefined; urlReadsOnly: boolean }
+  | undefined {
   const cdpUrl = env.AGENT_BROWSER_CDP;
   if (
     !cdpUrl ||
@@ -170,7 +179,11 @@ export function getDesktopCdpPinningDiscovery(
     !URL.canParse(cdpUrl)
   )
     return undefined;
-  const connection = getAgentBrowserConnection(command, cdpUrl);
+  const sessionCommand = withoutSessionDefaultExport(
+    command,
+    env.AGENT_BROWSER_SESSION
+  );
+  const connection = getAgentBrowserConnection(sessionCommand, cdpUrl);
   if (!connection) return undefined;
   const url = new URL(cdpUrl);
   if (url.username || url.password || url.hash) return undefined;
@@ -200,5 +213,8 @@ export function getDesktopCdpPinningDiscovery(
       connection === 'external'
         ? `${expected.AGENT_BROWSER_SESSION}${DESKTOP_CDP_EXTERNAL_SESSION_SUFFIX}`
         : undefined,
+    urlReadsOnly:
+      readsUrlsOnly(sessionCommand) &&
+      !/AGENT_BROWSER_CDP/i.test(sessionCommand),
   };
 }

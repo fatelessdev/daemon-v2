@@ -5,14 +5,6 @@
  */
 import z from 'zod';
 
-import {
-  DaemonCustomModelsConflictReason,
-  DaemonSettingsMethod,
-  DaemonUserPreferencesApplyStatus,
-  DaemonUserPreferencesResolution,
-  DaemonUserPreferencesStateStatus,
-  DaemonUserPreferencesSyncStatus,
-} from './enums';
 import { ReasoningEffort } from '../../llm';
 import { ModelInfoSchema } from '../../models';
 import {
@@ -21,6 +13,7 @@ import {
   SettingsLevel,
 } from '../../settings';
 import {
+  AnthropicConversationCacheMode,
   AutonomyLevel,
   AutonomyMode,
   DroidInteractionMode,
@@ -30,6 +23,22 @@ import {
   JsonRpcBaseResponseSuccessSchema,
 } from '../../shared';
 import { filterInvalidArrayEntries } from '../../shared/schemas';
+import {
+  DAEMON_TEST_CUSTOM_MODEL_DEFAULT_TIMEOUT_MS,
+  DAEMON_TEST_CUSTOM_MODEL_MAX_TIMEOUT_MS,
+  MODEL_PROVIDER_CHOICE_KEY_MAX_LENGTH,
+  MODEL_PROVIDER_CHOICE_ROW_ID_MAX_LENGTH,
+  MODEL_PROVIDER_CHOICES_MAX_ENTRIES,
+} from '../constants';
+import {
+  CustomModelTestFailureReason,
+  DaemonCustomModelsConflictReason,
+  DaemonSettingsMethod,
+  DaemonUserPreferencesApplyStatus,
+  DaemonUserPreferencesResolution,
+  DaemonUserPreferencesStateStatus,
+  DaemonUserPreferencesSyncStatus,
+} from './enums';
 
 const SessionDefaultSettingsSchema = z.object({
   model: z.string().optional(),
@@ -38,7 +47,44 @@ const SessionDefaultSettingsSchema = z.object({
   autonomyLevel: z.nativeEnum(AutonomyLevel).optional(),
   specModeModel: z.string().optional(),
   specModeReasoningEffort: z.nativeEnum(ReasoningEffort).optional(),
+  fusion: z.boolean().optional(),
 });
+const ModelProviderChoiceKeySchema = z
+  .string()
+  .min(1)
+  .max(MODEL_PROVIDER_CHOICE_KEY_MAX_LENGTH);
+const ModelProviderChoiceRowIdSchema = z
+  .string()
+  .min(1)
+  .max(MODEL_PROVIDER_CHOICE_ROW_ID_MAX_LENGTH);
+
+/**
+ * Records provider choices per model key in choice order, the one policy the
+ * daemon's settings and clients' local fallback share. A chosen key moves to
+ * the end, null forgets it, malformed entries are dropped, and past the cap
+ * the least recently chosen keys at the front are forgotten. With no updates
+ * it returns the stored choices clients may rely on.
+ */
+export function recordModelProviderChoices(
+  stored: Readonly<Record<string, unknown>> | undefined,
+  updates: Readonly<Record<string, string | null>> = {}
+): Record<string, string> {
+  const isChoice = (key: string, rowId: unknown): rowId is string =>
+    ModelProviderChoiceKeySchema.safeParse(key).success &&
+    ModelProviderChoiceRowIdSchema.safeParse(rowId).success;
+  const recorded = new Map(
+    Object.entries(stored ?? {}).filter((entry): entry is [string, string] =>
+      isChoice(entry[0], entry[1])
+    )
+  );
+  for (const [key, rowId] of Object.entries(updates)) {
+    recorded.delete(key);
+    if (rowId !== null && isChoice(key, rowId)) recorded.set(key, rowId);
+  }
+  return Object.fromEntries(
+    [...recorded].slice(-MODEL_PROVIDER_CHOICES_MAX_ENTRIES)
+  );
+}
 const SubagentModelSettingsSchema = z.object({
   lightModel: z.string().optional(),
   lightReasoningEffort: z.nativeEnum(ReasoningEffort).optional(),
@@ -63,7 +109,9 @@ const GeneralSettingsSchema = z.object({
   // and permanently retain them in the protocol manifest.
   compactionModel: z.string().optional(),
   compactionThresholdCheckEnabled: z.boolean().optional(),
-  enableOneHourAnthropicCaching: z.boolean().optional(),
+  anthropicConversationCacheMode: z
+    .nativeEnum(AnthropicConversationCacheMode)
+    .optional(),
   cloudSessionSync: z.boolean().optional(),
   cloudConfigSync: z.boolean().optional(),
   cloudItemPull: z.boolean().optional(),
@@ -85,6 +133,8 @@ const GeneralSettingsResponseSchema = GeneralSettingsSchema.extend({
     GeneralSettingsSchema.shape.missionOrchestratorReasoningEffort.catch(
       undefined
     ),
+  anthropicConversationCacheMode:
+    GeneralSettingsSchema.shape.anthropicConversationCacheMode.catch(undefined),
 });
 
 /**
@@ -109,14 +159,24 @@ const DaemonOutputStyleOptionSchema = z.object({
   plugin: z.boolean().optional(),
 });
 /**
+ * The model a setting uses when the user has no value of their own, named
+ * for display, with the level that sets it (`null` for Factory's default).
+ * Clients label the "clear my override" choice with it.
+ */
+export const DaemonModelFallbackSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  source: z.nativeEnum(SettingsLevel).nullable().catch(null),
+});
+/**
  * The model `generate_image` uses when the user has no override of their
  * own: the highest-precedence non-user level that names an available model
  * (`source` is that level, usually the org), else the first available model
- * in Factory preference order (`source: null`). Clients label the
- * "clear my override" choice with it.
+ * in Factory preference order (`source: null`).
  */
 export const DaemonImageGenerationModelFallbackSchema =
-  DaemonImageGenerationModelOptionSchema.extend({
+  DaemonModelFallbackSchema.extend({
+    // Shipped as a required field, so it keeps its strict parse.
     source: z.nativeEnum(SettingsLevel).nullable(),
   });
 const SettingsResolutionEventSchema = z.object({
@@ -210,7 +270,7 @@ export const DaemonApplyUserPreferencesRequestParamsSchema = z
   .strict();
 const DaemonSettingsManagementInfoSchema = z.object({
   disabled: z.boolean(),
-  source: z.nativeEnum(SettingsLevel).nullable(),
+  source: z.nativeEnum(SettingsLevel).nullable().catch(null),
   folderPath: z.string().optional(),
 });
 const DaemonSettingsManagementInfoFieldSchema =
@@ -257,7 +317,7 @@ export const DaemonSessionDefaultsManagementMapSchema = z
     compactionTokenLimitPerModel: DaemonSettingsManagementInfoFieldSchema,
     compactionModel: DaemonSettingsManagementInfoFieldSchema,
     compactionThresholdCheckEnabled: DaemonSettingsManagementInfoFieldSchema,
-    enableOneHourAnthropicCaching: DaemonSettingsManagementInfoFieldSchema,
+    anthropicConversationCacheMode: DaemonSettingsManagementInfoFieldSchema,
     compactionModelMode: DaemonSettingsManagementInfoFieldSchema,
     cloudSessionSync: DaemonSettingsManagementInfoFieldSchema,
     cloudConfigSync: DaemonSettingsManagementInfoFieldSchema,
@@ -287,21 +347,28 @@ const DaemonSubagentTierSchema = z.enum(['light', 'medium', 'heavy']);
 export const DaemonUpdateSessionDefaultsRequestParamsSchema = z.object({
   /** Explicit user choice to keep a legacy model after seeing the warning. */
   acknowledgeLegacyModelId: z.string().min(1).optional(),
-  modelId: SessionDefaultSettingsSchema.shape.model,
+  modelId: SessionDefaultSettingsSchema.shape.model
+    .nullable()
+    .describe(
+      'Default model for new sessions; null clears it so new sessions reuse the last selected model.'
+    ),
   reasoningEffort: SessionDefaultSettingsSchema.shape.reasoningEffort,
   interactionMode: SessionDefaultSettingsSchema.shape.interactionMode,
   autonomyLevel: SessionDefaultSettingsSchema.shape.autonomyLevel,
   specModeModelId: SessionDefaultSettingsSchema.shape.specModeModel.nullable(),
   specModeReasoningEffort:
     SessionDefaultSettingsSchema.shape.specModeReasoningEffort.nullable(),
+  fusion: SessionDefaultSettingsSchema.shape.fusion.describe(
+    'true saves Fusion, with its lead model and the chosen effort, as the default for new sessions; false or a default model change clears it, and a default effort change keeps it.'
+  ),
   compactionTokenLimit: GeneralSettingsSchema.shape.compactionTokenLimit,
   compactionTokenLimitPerModel:
     GeneralSettingsSchema.shape.compactionTokenLimitPerModel,
   compactionModel: GeneralSettingsSchema.shape.compactionModel,
   compactionThresholdCheckEnabled:
     GeneralSettingsSchema.shape.compactionThresholdCheckEnabled,
-  enableOneHourAnthropicCaching:
-    GeneralSettingsSchema.shape.enableOneHourAnthropicCaching,
+  anthropicConversationCacheMode:
+    GeneralSettingsSchema.shape.anthropicConversationCacheMode,
   compactionModelMode: LegacyCompactionModelModeWireSchema.optional().describe(
     'Deprecated wire input retained for existing daemon clients; use compactionModel instead.'
   ),
@@ -310,12 +377,16 @@ export const DaemonUpdateSessionDefaultsRequestParamsSchema = z.object({
   cloudItemPull: GeneralSettingsSchema.shape.cloudItemPull,
   routedModelVisibilityEnabled:
     GeneralSettingsSchema.shape.routedModelVisibilityEnabled,
-  subagentModelSettings: SubagentModelSettingsSchema.partial().optional(),
+  subagentModelSettings: SubagentModelSettingsSchema.partial()
+    .optional()
+    .describe(
+      "User tier overrides. A tier model of 'inherit' saves an explicit inherit that follows the spawning session model, even over an org tier default."
+    ),
   subagentInheritTiers: z
     .array(DaemonSubagentTierSchema)
     .optional()
     .describe(
-      'Complexity tiers to reset so they inherit the spawning session model.'
+      "Complexity tiers whose user model and reasoning overrides to clear. The next applicable default then applies: an org tier default when one exists, otherwise the spawning session model. Send subagentModelSettings with 'inherit' to follow the session model over an org default."
     ),
   subagentAutonomyLevel: GeneralSettingsSchema.shape.subagentAutonomyLevel
     .nullable()
@@ -335,6 +406,20 @@ export const DaemonUpdateSessionDefaultsRequestParamsSchema = z.object({
     .optional()
     .describe(
       'Preferred Droid Core model; null clears it back to the Factory default.'
+    ),
+  modelProviderChoices: z
+    .record(
+      ModelProviderChoiceKeySchema,
+      ModelProviderChoiceRowIdSchema.nullable()
+    )
+    .refine(
+      (choices) =>
+        Object.keys(choices).length <= MODEL_PROVIDER_CHOICES_MAX_ENTRIES,
+      `At most ${MODEL_PROVIDER_CHOICES_MAX_ENTRIES} provider choices per update`
+    )
+    .optional()
+    .describe(
+      'Provider choices to record, merged per model key; null forgets one. Past the cap the least recently chosen are forgotten.'
     ),
   imageGenerationModel: GeneralSettingsSchema.shape.imageGenerationModel
     .nullable()
@@ -456,6 +541,27 @@ export const DaemonDeleteCustomModelRequestParamsSchema = z.object({
   ),
 });
 
+export const DaemonTestCustomModelRequestParamsSchema = z.object({
+  rawIndex: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe('Entry to test, as returned by daemon.list_custom_models.'),
+  expectedModel: z
+    .string()
+    .describe('Identity guard: must match the current model at rawIndex.'),
+  expectedRevision: DaemonCustomModelsRevisionSchema,
+  timeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(DAEMON_TEST_CUSTOM_MODEL_MAX_TIMEOUT_MS)
+    .optional()
+    .describe(
+      `Upper bound for the provider request; defaults to ${DAEMON_TEST_CUSTOM_MODEL_DEFAULT_TIMEOUT_MS} ms.`
+    ),
+});
+
 // Request schemas
 export const DaemonGetDefaultSettingsRequestSchema =
   JsonRpcBaseRequestSchema.extend({
@@ -499,6 +605,12 @@ export const DaemonDeleteCustomModelRequestSchema =
     params: DaemonDeleteCustomModelRequestParamsSchema,
   });
 
+export const DaemonTestCustomModelRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonSettingsMethod.TEST_CUSTOM_MODEL),
+    params: DaemonTestCustomModelRequestParamsSchema,
+  });
+
 // Result schemas
 export const DaemonGetDefaultSettingsResultSchema = z.object({
   /** User-level acknowledgements only; project settings cannot suppress the warning. */
@@ -510,6 +622,8 @@ export const DaemonGetDefaultSettingsResultSchema = z.object({
     .catch(undefined),
   interactionMode: DroidInteractionModeSchema.optional().catch(undefined),
   autonomyLevel: z.nativeEnum(AutonomyLevel).optional().catch(undefined),
+  /** New sessions start in Fusion when they can use it; `modelId` is its lead. */
+  fusion: z.boolean().optional().catch(undefined),
   maxAutonomyLevel: z.nativeEnum(AutonomyLevel).optional().catch(undefined),
   availableAutonomyLevels: filterInvalidArrayEntries(
     z.nativeEnum(AutonomyLevel)
@@ -520,7 +634,26 @@ export const DaemonGetDefaultSettingsResultSchema = z.object({
       'Autonomy levels the user may select under the organization managed maxAutonomyLevel policy. Clients must build autonomy pickers from this list instead of the full AutonomyLevel enum.'
     ),
   modelId: z.string().optional(),
+  isPlanDefaultModel: z
+    .boolean()
+    .optional()
+    .describe(
+      'True when modelId is the connected ChatGPT plan fallback rather than a saved default model. Clients treat such a modelId as no default.'
+    ),
   reasoningEffort: z.nativeEnum(ReasoningEffort).optional().catch(undefined),
+  newSessionModelId: z
+    .string()
+    .optional()
+    .describe(
+      'Model a new session starts on without an explicit model or effort, including implicit defaults and legacy-model upgrades.'
+    ),
+  newSessionReasoningEffort: z
+    .nativeEnum(ReasoningEffort)
+    .optional()
+    .catch(undefined)
+    .describe(
+      'Base reasoning effort requested without an explicit session effort, before model-specific clamping. Clamp it to the chosen model, including newSessionModelId.'
+    ),
   specSaveDir: z.string().optional(),
   specModeModelId: z.string().optional(),
   specModeReasoningEffort: z
@@ -532,8 +665,8 @@ export const DaemonGetDefaultSettingsResultSchema = z.object({
   compactionModel: GeneralSettingsResponseSchema.shape.compactionModel,
   compactionThresholdCheckEnabled:
     GeneralSettingsResponseSchema.shape.compactionThresholdCheckEnabled,
-  enableOneHourAnthropicCaching:
-    GeneralSettingsResponseSchema.shape.enableOneHourAnthropicCaching,
+  anthropicConversationCacheMode:
+    GeneralSettingsResponseSchema.shape.anthropicConversationCacheMode,
   compactionModelMode: LegacyCompactionModelModeWireSchema.optional()
     .catch(undefined)
     .describe(
@@ -588,6 +721,13 @@ export const DaemonGetDefaultSettingsResultSchema = z.object({
     .describe(
       "The user's preferred Droid Core model; absent when unset or no longer selectable."
     ),
+  modelProviderChoices: z
+    .record(z.string(), z.string())
+    .optional()
+    .catch(undefined)
+    .describe(
+      "The inference provider the user chose for each model several providers serve: the model's key (the built-in a custom row is the same model as, else its id) to the chosen catalog row id. Rows that no longer exist are kept. Absent from daemons that predate the setting; an empty map means none chosen."
+    ),
   droidCoreModelFallback: z
     .string()
     .optional()
@@ -596,6 +736,17 @@ export const DaemonGetDefaultSettingsResultSchema = z.object({
     ),
   subagentModelSettings:
     SubagentModelSettingsResponseSchema.optional().catch(undefined),
+  subagentModelFallbacks: z
+    .object({
+      lightModel: DaemonModelFallbackSchema.optional(),
+      mediumModel: DaemonModelFallbackSchema.optional(),
+      heavyModel: DaemonModelFallbackSchema.optional(),
+    })
+    .optional()
+    .catch(undefined)
+    .describe(
+      'The model each subagent tier uses without a user value, even while one overrides it; a tier is absent when the session model applies or users cannot override it, and the field when the daemon predates it.'
+    ),
   availableModels: filterInvalidArrayEntries(ModelInfoSchema).optional(),
   imageGenerationModel: z
     .string()
@@ -751,6 +902,33 @@ export const DaemonDeleteCustomModelResultSchema = z.object({
   revision: DaemonCustomModelsRevisionSchema,
 });
 
+/**
+ * Outcome of one minimal request sent through the session LLM client. A
+ * provider failure is a result, not a JSON-RPC error; JSON-RPC errors mean the
+ * entry could not be resolved or tested at all. A shape this client cannot
+ * read is reported as an unknown failure rather than rejecting the response.
+ */
+export const DaemonTestCustomModelResultSchema = z
+  .discriminatedUnion('ok', [
+    z.object({
+      ok: z.literal(true),
+      latencyMs: z.number(),
+      modelId: z.string().describe('Custom model id a session selects.'),
+    }),
+    z.object({
+      ok: z.literal(false),
+      reason: z
+        .nativeEnum(CustomModelTestFailureReason)
+        .catch(CustomModelTestFailureReason.Unknown),
+      detail: z
+        .string()
+        .optional()
+        .describe('Short sanitized provider diagnostic for display.'),
+      status: z.number().optional().describe('Provider HTTP status, if any.'),
+    }),
+  ])
+  .catch({ ok: false, reason: CustomModelTestFailureReason.Unknown });
+
 // Response schemas
 export const DaemonGetDefaultSettingsResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
@@ -798,6 +976,14 @@ export const DaemonUpsertCustomModelResponseSchema = z.union([
 export const DaemonDeleteCustomModelResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
     result: DaemonDeleteCustomModelResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const DaemonTestCustomModelResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: DaemonTestCustomModelResultSchema,
+    error: z.never().optional(),
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);

@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 
+import { SessionPrivacyLevel } from '../../../session/enums';
 import {
   WIKI_MAX_PAGES,
   WIKI_MAX_PAGE_CONTENT_LENGTH,
@@ -15,7 +16,6 @@ import {
   WIKI_VIDEO_CAPTION_MAX_BYTES,
   WIKI_VIDEO_CAPTION_CONTENT_TYPE,
 } from './constants';
-import { SessionPrivacyLevel } from '../../../session/enums';
 
 /**
  * Schema for a single page tree node (recursive, with depth validation)
@@ -130,7 +130,7 @@ const WikiVideoCaptionLanguageSchema = z
     'language must be a lowercase BCP 47 language tag'
   );
 
-export const WikiVideoCaptionTrackMetadataSchema = z.object({
+const WikiVideoCaptionTrackMetadataSchema = z.object({
   language: WikiVideoCaptionLanguageSchema,
   label: z.string().min(1, 'label is required').max(80),
   s3Key: z.string().min(1, 's3Key is required'),
@@ -305,18 +305,31 @@ export const WikiVideoUploadUrlRequestSchema = z.object({
   captionTracks: WikiVideoUploadCaptionTracksRequestSchema,
 });
 
+const WikiUploadUrlExpiresAtSchema = z
+  .number()
+  .int()
+  .describe('Unix timestamp, in seconds, when the upload URL expires.');
+
 /**
  * Schema for POST /api/v0/wiki/video-upload-url - Response
  */
 export const WikiVideoUploadUrlResponseSchema = z.object({
-  wikiRunId: z.string().min(1),
-  video: z.object({
-    uploadUrl: z.string().min(1),
-    s3Key: z.string().min(1),
-    expiresAt: z.number().int(),
-    maxBytes: z.number().int(),
-    contentType: z.literal(WIKI_VIDEO_CONTENT_TYPE),
-  }),
+  wikiRunId: z
+    .string()
+    .min(1)
+    .describe('Reserved wiki run id to pass to POST /api/v0/wiki.'),
+  video: z
+    .object({
+      uploadUrl: z.string().min(1).describe('Presigned PUT URL for the video.'),
+      s3Key: z
+        .string()
+        .min(1)
+        .describe('Object key to report in `videoOverview.s3Key`.'),
+      expiresAt: WikiUploadUrlExpiresAtSchema,
+      maxBytes: z.number().int().describe('Maximum accepted video size.'),
+      contentType: z.literal(WIKI_VIDEO_CONTENT_TYPE),
+    })
+    .describe('Upload target for the video overview.'),
   captionTracks: z
     .array(
       z.object({
@@ -324,12 +337,13 @@ export const WikiVideoUploadUrlResponseSchema = z.object({
         label: z.string().min(1).max(80),
         uploadUrl: z.string().min(1),
         s3Key: z.string().min(1),
-        expiresAt: z.number().int(),
+        expiresAt: WikiUploadUrlExpiresAtSchema,
         maxBytes: z.number().int(),
         contentType: z.literal(WIKI_VIDEO_CAPTION_CONTENT_TYPE),
       })
     )
-    .min(1),
+    .min(1)
+    .describe('Upload targets for each requested caption track.'),
 });
 
 /**
@@ -407,79 +421,105 @@ export const CreateWikiRunRequestSchema = z
  * Schema for POST /api/v0/wiki - Create wiki run response
  */
 export const CreateWikiRunResponseSchema = z.object({
-  wikiRunId: z.string(),
+  wikiRunId: z.string().describe('Id of the created wiki run.'),
 });
 
 /**
  * Schema for a wiki run in list responses (without page content)
  */
 export const WikiRunSummarySchema = z.object({
-  wikiRunId: z.string(),
-  createdAt: z.number().int(),
-  sourceSessionId: z.string().optional(),
-  ownerUserId: z.string().optional(),
-  repoUrl: z.string(),
-  commitHash: z.string(),
-  branch: z.string(),
-  hasLocalChanges: z.boolean(),
-  hasNonRemoteCommits: z.boolean(),
-  modelUsed: ModelUsedSchema.optional(),
-  droidVersion: z.string().optional(),
-  privacyLevel: z.nativeEnum(SessionPrivacyLevel).optional(),
-  isRepoCoveredByOrgIntegration: z.boolean().optional(),
-  canUpdatePrivacy: z.boolean().optional(),
-  pageCount: z.number().int(),
-  pageTree: z.array(PageTreeNodeSchema),
+  wikiRunId: z.string().describe('Id of the wiki run.'),
+  createdAt: z
+    .number()
+    .int()
+    .describe('Unix ms timestamp of when the wiki was generated.'),
+  sourceSessionId: z
+    .string()
+    .optional()
+    .describe('Session that generated the wiki.'),
+  ownerUserId: z
+    .string()
+    .optional()
+    .describe('User id of the uploader who owns the wiki run.'),
+  repoUrl: z.string().describe('Normalized repository URL.'),
+  commitHash: z.string().describe('Git commit the wiki was generated from.'),
+  branch: z.string().describe('Git branch the wiki was generated from.'),
+  hasLocalChanges: z
+    .boolean()
+    .describe('Whether the checkout had uncommitted local changes.'),
+  hasNonRemoteCommits: z
+    .boolean()
+    .describe('Whether the checkout had commits not pushed to the remote.'),
+  modelUsed: ModelUsedSchema.optional().describe(
+    'Model and reasoning effort used to generate the wiki.'
+  ),
+  droidVersion: z
+    .string()
+    .optional()
+    .describe('Version of the CLI that generated the wiki.'),
+  privacyLevel: z
+    .nativeEnum(SessionPrivacyLevel)
+    .optional()
+    .describe('Visibility of the wiki run; private when absent.'),
+  isRepoCoveredByOrgIntegration: z
+    .boolean()
+    .optional()
+    .describe(
+      'Whether the repository is covered by an organization SCM integration.'
+    ),
+  canUpdatePrivacy: z
+    .boolean()
+    .optional()
+    .describe("Whether the caller can change this wiki run's privacy level."),
+  pageCount: z.number().int().describe('Number of pages in the wiki run.'),
+  pageTree: z
+    .array(PageTreeNodeSchema)
+    .describe('Hierarchical page tree of the wiki.'),
 });
 
 /**
  * Schema for GET /api/v0/wiki - List latest wiki runs response
  */
 export const ListWikiRunsResponseSchema = z.object({
-  wikiRuns: z.array(WikiRunSummarySchema),
+  wikiRuns: z
+    .array(WikiRunSummarySchema)
+    .describe(
+      'Latest wiki run per repository among the runs the caller can read.'
+    ),
 });
 
 /**
  * Schema for GET /api/v0/wiki/[wikiRunId] - Get wiki run response
  * Same shape as WikiRunSummarySchema plus optional videoOverview
  */
-export const GetWikiRunResponseSchema = z.object({
-  wikiRunId: z.string(),
-  createdAt: z.number().int(),
-  sourceSessionId: z.string().optional(),
-  ownerUserId: z.string().optional(),
-  repoUrl: z.string(),
-  commitHash: z.string(),
-  branch: z.string(),
-  hasLocalChanges: z.boolean(),
-  hasNonRemoteCommits: z.boolean(),
-  modelUsed: ModelUsedSchema.optional(),
-  droidVersion: z.string().optional(),
-  privacyLevel: z.nativeEnum(SessionPrivacyLevel).optional(),
-  isRepoCoveredByOrgIntegration: z.boolean().optional(),
-  canUpdatePrivacy: z.boolean().optional(),
-  pageCount: z.number().int(),
-  pageTree: z.array(PageTreeNodeSchema),
-  /** Video overview with playbackUrl when status is 'ready' */
-  videoOverview: WikiVideoOverviewResponseSchema.optional(),
+export const GetWikiRunResponseSchema = WikiRunSummarySchema.extend({
+  videoOverview: WikiVideoOverviewResponseSchema.optional().describe(
+    "Video overview of the wiki; includes presigned playback URLs when status is 'ready'."
+  ),
 });
 
 /**
  * Schema for GET /api/v0/wiki/[wikiRunId]/pages/[pageId] - Get wiki page response
  */
 export const GetWikiPageResponseSchema = z.object({
-  pageId: z.string(),
-  path: z.string(),
-  title: z.string(),
-  content: z.string(),
-  order: z.number().int(),
+  pageId: z.string().describe('Page id.'),
+  path: z.string().describe('Relative file path of the page.'),
+  title: z.string().describe('Display title of the page.'),
+  content: z
+    .string()
+    .describe(
+      'Markdown content, with uploaded image paths replaced by signed URLs.'
+    ),
+  order: z.number().int().describe('Sort order among sibling pages.'),
 });
 
 /**
  * Schema for GET /api/v0/wiki/history/[repoUrl] - List wiki run history response
  */
 export const ListWikiRunHistoryResponseSchema = z.object({
-  wikiRuns: z.array(WikiRunSummarySchema),
+  wikiRuns: z
+    .array(WikiRunSummarySchema)
+    .describe('Live wiki runs for the repository.'),
 });
 
 /**
@@ -514,25 +554,36 @@ export const WikiSearchQuerySchema = z.object({
  * Schema for a single search result
  */
 export const WikiSearchResultSchema = z.object({
-  pageId: z.string(),
-  title: z.string(),
-  path: z.string(),
-  snippet: z.string(),
-  matchCount: z.number().int(),
+  pageId: z.string().describe('Id of the matching page.'),
+  title: z.string().describe('Title of the matching page.'),
+  path: z.string().describe('Relative file path of the matching page.'),
+  snippet: z
+    .string()
+    .describe('About 200 characters of content around the first match.'),
+  matchCount: z
+    .number()
+    .int()
+    .describe(
+      'Case-insensitive occurrences of the query in title and content.'
+    ),
 });
 
 /**
  * Schema for GET /api/v0/wiki/[wikiRunId]/search - Search response
  */
 export const WikiSearchResponseSchema = z.object({
-  results: z.array(WikiSearchResultSchema),
+  results: z
+    .array(WikiSearchResultSchema)
+    .describe('Matching pages; title matches first, then by path.'),
 });
 
 /**
  * Schema for GET /api/v0/wiki/[wikiRunId]/export - Export response
  */
 export const WikiExportResponseSchema = z.object({
-  url: z.string(),
+  url: z
+    .string()
+    .describe('Presigned URL to download the wiki pages as a zip archive.'),
 });
 
 /**
@@ -540,4 +591,20 @@ export const WikiExportResponseSchema = z.object({
  */
 export const DeleteWikiRunResponseSchema = z.object({
   deleted: z.literal(true),
+});
+
+/**
+ * Schema for POST /api/v0/wiki/[wikiRunId]/privacy - Request body
+ */
+export const UpdateWikiRunPrivacyRequestSchema = z.object({
+  privacyLevel: z
+    .nativeEnum(SessionPrivacyLevel)
+    .describe('New visibility of the wiki run.'),
+});
+
+/**
+ * Schema for POST /api/v0/wiki/[wikiRunId]/privacy - Response
+ */
+export const UpdateWikiRunPrivacyResponseSchema = z.object({
+  success: z.literal(true),
 });

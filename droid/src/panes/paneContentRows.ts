@@ -69,16 +69,14 @@ export function resolvePaneContentRows({
     // viewport exactly the body so it renders every line with no scroll.
     // `/status`, `/cost`, `/settings-debug`, and `/help` always pre-render their
     // rows; `/diagnostics` derives its count from `payload.results`; `/stats`
-    // (live-stats variant) and `/context` load their body async and report the
-    // settled count up via PaneContentReportContext, which arrives here as
-    // `infoLineCount`, so they content-size once loaded (the fixed loading height
-    // governs until then, when `infoLineCount` is still `undefined`).
+    // (live-stats variant) loads its body async and reports the settled count
+    // up via PaneContentReportContext, which arrives here as `infoLineCount`,
+    // so it content-sizes once loaded (the fixed loading height governs until
+    // then, when `infoLineCount` is still `undefined`).
     case PaneKind.Account:
     case PaneKind.Status:
     case PaneKind.Bug:
     case PaneKind.Cost:
-    case PaneKind.Context:
-    case PaneKind.Experiments:
     case PaneKind.Stats:
     case PaneKind.SettingsDebug:
     case PaneKind.Diagnostics:
@@ -105,8 +103,13 @@ export function resolvePaneContentRows({
     // until records land, then content-sizes. While the detail sub-view is open,
     // the pane is instead sized to that detail's line count (+ the detail frame
     // chrome) so the whole detail is visible — sizing to the (possibly tiny)
-    // list count left a 1-droid detail clipped below the viewport.
+    // list count left a 1-droid detail clipped below the viewport. The
+    // create/edit/delete/import flows measure their own frame and report it,
+    // which wins over both: their steps are unrelated to the list's height.
     case PaneKind.Droids:
+      if (measuredContentRows !== undefined) {
+        return measuredContentRows;
+      }
       if (droidsDetailRowCount !== undefined) {
         return droidsDetailRowCount + DROID_DETAIL_CHROME_ROWS;
       }
@@ -114,8 +117,9 @@ export function resolvePaneContentRows({
         ? undefined
         : droidsRecordCount + DROIDS_LIST_CHROME_ROWS;
 
-    // Tabbed list manager (/sessions). Sized to the CURRENT-TAB, search-
-    // independent session count (reported up from SessionList), capped at
+    // Tabbed list manager (/sessions). Sized to the CURRENT-TAB row count
+    // (reported up from SessionList: unsearched rows with the user's unfolds,
+    // grown while a search unfolds callers to more), capped at
     // MANAGER_PANE_MAX_ROWS so a huge list preserves the transcript band on tall
     // terminals and the height stays reflow-stable once there are >= cap items.
     // Undefined until the pane reports its count (async open) → preference

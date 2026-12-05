@@ -1,14 +1,18 @@
 import { Box, Text } from 'ink';
 
+import { getCachedPrincipalKind } from '@factory/runtime/auth';
 import {
   classifyConnectAppResult,
   ConnectAppOutcome,
   connectorDisplayName,
   extractConnectorMagicLinkUrls,
+  isConnectorMagicLinkUrl,
+  normalizeConnectorMagicLinkUrl,
 } from '@factory/utils/connectors';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { isHostStoppedResult } from '@/components/toolHeaderState';
 import { DefaultTool } from '@/components/tools/implementations/DefaultTool';
 import {
   ToolComponent,
@@ -17,34 +21,126 @@ import {
 import type { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 
+/**
+ * The line and link a result that asks to connect `connector` shows. A
+ * recorded link was minted for whoever the session ran as, so once the
+ * session runs as an agent profile's service account (after a move to the
+ * profile) it would connect the wrong identity. Only a Manager or an owner of
+ * the profile can connect apps for it, from the profile's settings, so the
+ * line says that instead and the link is dropped.
+ */
+export function getConnectLinkNotice({
+  connector,
+  connectLink,
+}: {
+  connector: string;
+  connectLink: string | undefined;
+}): { label: string; connectLink?: string } {
+  const t = getI18n().t;
+  if (getCachedPrincipalKind() === 'service') {
+    return {
+      label: t('common:toolDisplay.connectApp.managedByAgentProfile', {
+        connector,
+      }),
+    };
+  }
+  return {
+    label: t('common:toolDisplay.connectApp.connectToContinue', { connector }),
+    connectLink,
+  };
+}
+
 function getRequestedApp(input: Record<string, unknown>): string | undefined {
   return typeof input.app === 'string' ? input.app : undefined;
 }
 
 /**
- * One generic line per ConnectApp call shape. The untruncated app listing and
- * the auth text carrying the magic link are both walls of text in the main
- * chat. A safe connect link is rendered separately below the summary, and the
- * full result stays available in the Ctrl+O detailed transcript.
+ * A Markdown link with an optional title, an `<https://…>` autolink, or a bare
+ * URL. The label excludes `[`, so a run of unmatched brackets is scanned once
+ * rather than once per bracket.
+ */
+const REPLY_LINK_PATTERN =
+  /\[([^[\]\n]*)\]\(\s*<?(https:\/\/[^\s<>()"'`]+)>?(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)|<(https:\/\/[^\s<>()"'`]+)>|(https:\/\/[^\s<>()"'`]+)/gi;
+/** Prose punctuation and Markdown emphasis that can follow a bare URL. */
+const TRAILING_MARKUP_PATTERN = /[.,!?:;\]}*_~]+$/;
+
+/** The rule connect-link rows use too: any HTTPS URL on a connector host. */
+function isConnectLink(url: string): boolean {
+  return isConnectorMagicLinkUrl(normalizeConnectorMagicLinkUrl(url));
+}
+
+/**
+ * Replaces each connect link in assistant text when the session runs as an
+ * agent profile's service account, for the reason in getConnectLinkNotice: the
+ * reply that shared a link before the move would otherwise still offer it. A
+ * Markdown link keeps its text. Each URL is judged whole, so a connect link
+ * embedded in another URL leaves that URL intact.
+ */
+export function withoutAgentProfileConnectLinks(text: string): string {
+  if (getCachedPrincipalKind() !== 'service') return text;
+  const note = getI18n().t(
+    'common:toolDisplay.connectApp.linkManagedByAgentProfile'
+  );
+  return text.replace(
+    REPLY_LINK_PATTERN,
+    (
+      match: string,
+      label: string | undefined,
+      markdownUrl: string | undefined,
+      autolinkUrl: string | undefined,
+      bareUrl: string | undefined
+    ) => {
+      if (markdownUrl !== undefined) {
+        return isConnectLink(markdownUrl) ? `${label ?? ''} ${note}` : match;
+      }
+      if (autolinkUrl !== undefined) {
+        return isConnectLink(autolinkUrl) ? note : match;
+      }
+      const url = bareUrl ?? match;
+      const trailing = TRAILING_MARKUP_PATTERN.exec(url)?.[0] ?? '';
+      return isConnectLink(url.slice(0, url.length - trailing.length))
+        ? `${note}${trailing}`
+        : match;
+    }
+  );
+}
+
+/**
+ * One generic line per ConnectApp call shape, and the safe connect link to
+ * show below it. The untruncated app listing and the auth text carrying the
+ * magic link are both walls of text in the main chat; the full result stays
+ * available in the Ctrl+O detailed transcript.
  */
 function getConnectAppLine({
   classification,
+  resultText,
+  isError,
 }: {
   classification: ReturnType<typeof classifyConnectAppResult>;
-}): string {
+  resultText: string;
+  isError: boolean;
+}): { label: string; connectLink?: string } {
+  // A call the host cancelled, or whose answer was lost, never failed.
+  if (isHostStoppedResult(resultText, isError)) {
+    return { label: resultText };
+  }
   const t = getI18n().t;
   const { outcome, connectorSlug } = classification;
   const connector = connectorSlug ? connectorDisplayName(connectorSlug) : '';
+  if (outcome === ConnectAppOutcome.ConnectLinkReady) {
+    return getConnectLinkNotice({
+      connector,
+      connectLink: extractConnectorMagicLinkUrls(resultText)[0],
+    });
+  }
 
-  const lines: Record<ConnectAppOutcome, () => string> = {
+  const lines: Record<
+    Exclude<ConnectAppOutcome, ConnectAppOutcome.ConnectLinkReady>,
+    () => string
+  > = {
     [ConnectAppOutcome.ListedApps]: () =>
       t('common:toolDisplay.connectApp.searchedApps', {
         defaultValue: 'Searched connected apps',
-      }),
-    [ConnectAppOutcome.ConnectLinkReady]: () =>
-      t('common:toolDisplay.connectApp.connectToContinue', {
-        connector,
-        defaultValue: 'Connect {{connector}} to continue',
       }),
     [ConnectAppOutcome.AlreadyConnected]: () =>
       t('common:toolDisplay.connectApp.alreadyConnected', {
@@ -66,7 +162,7 @@ function getConnectAppLine({
           }),
   };
 
-  return lines[outcome]();
+  return { label: lines[outcome]() };
 }
 
 function createConnectAppTool(): ToolComponent {
@@ -91,15 +187,16 @@ function createConnectAppTool(): ToolComponent {
         resultText,
         isError,
       });
-      const connectLink =
-        classification.outcome === ConnectAppOutcome.ConnectLinkReady
-          ? extractConnectorMagicLinkUrls(resultText)[0]
-          : undefined;
+      const { label, connectLink } = getConnectAppLine({
+        classification,
+        resultText,
+        isError: isError === true,
+      });
 
       return (
         <Box flexDirection="column">
           <Text color={isError ? COLORS.error : COLORS.text.muted}>
-            ↳ {getConnectAppLine({ classification })}
+            ↳ {label}
           </Text>
           {connectLink ? (
             <Text color={COLORS.text.secondary}>
@@ -116,13 +213,16 @@ function createConnectAppTool(): ToolComponent {
       result: ToolResultContent,
       isError: boolean
     ): string {
+      const resultText = toolResultDisplayText(result) || '';
       return getConnectAppLine({
         classification: classifyConnectAppResult({
           app: getRequestedApp(input),
-          resultText: toolResultDisplayText(result) || '',
+          resultText,
           isError,
         }),
-      });
+        resultText,
+        isError,
+      }).label;
     },
   };
 }

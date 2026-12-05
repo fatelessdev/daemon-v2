@@ -3,10 +3,10 @@ import {
   TOOL_LLM_ID_EXIT_SPEC_MODE,
   TOOL_LLM_ID_SCRIPT,
 } from '@factory/droid-sdk-core/protocol/tools';
-import { countPlannedActions } from '@factory/utils/messages';
 
 import { AgentStatusState, MessageRole, ToolCallStatus } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
+import { scriptOracleFor } from '@/repl/scriptOracle';
 import type { ToolExecution } from '@/types/types';
 
 const proposalConfirmationToolNames = new Set<string>(
@@ -68,17 +68,22 @@ export function shouldShowInvokingToolsStatus(
     return false;
   }
 
+  // A call a Script made is never one the model is still emitting: a
+  // background Script keeps it pending while the model thinks and streams on.
   return hasPendingToolInvocationInCurrentTurn(
     uiMessages,
-    (item) => !proposalConfirmationToolNames.has(item.toolName)
+    (item) =>
+      item.scriptExecution === undefined &&
+      !proposalConfirmationToolNames.has(item.toolName)
   );
 }
 
 /**
- * How many tool call sites the Script whose source is still streaming, as the
- * newest call of the current turn, has written.
+ * How many tool calls the oracle has seen in the Script whose source is still
+ * streaming, as the newest call of the current turn.
  */
 export function getPlannedActionCount(
+  sessionId: string | null | undefined,
   sessionStatus: AgentStatusState,
   uiMessages: Array<HistoryMessage | ToolExecution>
 ): number | undefined {
@@ -91,12 +96,12 @@ export function getPlannedActionCount(
     if (isToolExecution(item)) {
       if (
         item.toolName !== TOOL_LLM_ID_SCRIPT ||
-        item.isScriptOwned === true ||
+        item.scriptExecution !== undefined ||
         item.status !== ToolCallStatus.Pending
       ) {
         return undefined;
       }
-      return countPlannedActions(item.toolInput);
+      return scriptOracleFor(sessionId, item)?.callCount;
     }
     if (item.role === MessageRole.User) {
       return undefined;

@@ -11,6 +11,7 @@ import {
   getBackgroundTaskCompletionCandidatesForParent,
   getNewestTaskInvocationsByChildTurn,
   hasLiveTaskInvocationDescendant,
+  isFinishedTask,
 } from '@/services/task-invocations/taskInvocationStore';
 import type { TaskInvocationState } from '@/services/task-invocations/types';
 
@@ -149,8 +150,9 @@ function logRetention(
  *    durable turn outcome for that exact invocation exists, so an unloaded
  *    parent cannot drop a result that was already produced.
  *
- * Fails open: a corrupt ledger or an unreadable transcript releases the
- * session to ordinary cleanup rather than pinning it forever.
+ * Resolves true for either obligation, false for a finished Task whose ledger
+ * it can read whole, and undefined when it cannot tell (any other session, a
+ * failed check, a receipt whose transcript is gone).
  */
 export async function shouldRetainSessionForTaskWork(
   params: {
@@ -158,13 +160,14 @@ export async function shouldRetainSessionForTaskWork(
     activeSessionIds: readonly string[];
   },
   depsOverrides?: Partial<SessionRetentionDeps>
-): Promise<boolean> {
+): Promise<boolean | undefined> {
   const deps: SessionRetentionDeps = {
     ...buildDefaultDeps(),
     ...depsOverrides,
   };
   const { sessionId } = params;
   const hostedSessionIds = new Set(params.activeSessionIds);
+  const nothingOwed = () => (isFinishedTask(sessionId) ? false : undefined);
 
   try {
     // Settle this session's own stale generations first so a child whose
@@ -188,7 +191,7 @@ export async function shouldRetainSessionForTaskWork(
         invocation.completionEvidenceVersion !== undefined
     );
     if (terminal.length === 0) {
-      return false;
+      return nothingOwed();
     }
 
     const { deliveryEligible: deliveryEligibleInvocationIds, pendingHandoff } =
@@ -213,7 +216,7 @@ export async function shouldRetainSessionForTaskWork(
         })
     );
     if (awaitingReceipt.length === 0) {
-      return false;
+      return nothingOwed();
     }
 
     const { delivered: deliveredInvocationIds, unprovable } =
@@ -232,7 +235,7 @@ export async function shouldRetainSessionForTaskWork(
       )
       .map((invocation) => invocation.taskInvocationId);
     if (owedIds.length === 0) {
-      return false;
+      return unprovable.size > 0 ? undefined : nothingOwed();
     }
     logRetention(sessionId, 'awaiting_receipt', owedIds);
     return true;
@@ -241,6 +244,6 @@ export async function shouldRetainSessionForTaskWork(
       sessionId,
       cause: error,
     });
-    return false;
+    return undefined;
   }
 }

@@ -32,6 +32,37 @@ export function compileExcludedDirectoryMatcher(
   return (posixPath) => pattern.test(posixPath);
 }
 
+type WorkspaceRelativePathResult =
+  | { ok: true; path: string }
+  | { ok: false; reason: 'empty' | 'escapes' };
+
+/**
+ * Normalize a client-supplied workspace-relative path to POSIX form without
+ * a leading `./` or trailing slashes, and reject anything that could name a
+ * location outside the working directory lexically: absolute paths
+ * (including `//` and drive letters) and `.` or `..` segments. Symlinks
+ * still need a realpath containment check by the caller.
+ */
+export function normalizeWorkspaceRelativePath(
+  input: string
+): WorkspaceRelativePathResult {
+  const normalized = input
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  if (normalized.length === 0) {
+    return { ok: false, reason: 'empty' };
+  }
+  if (
+    normalized.startsWith('/') ||
+    /^[A-Za-z]:\//.test(normalized) ||
+    normalized.split('/').some((segment) => segment === '..' || segment === '.')
+  ) {
+    return { ok: false, reason: 'escapes' };
+  }
+  return { ok: true, path: normalized };
+}
+
 /**
  * The paths of a `--files --null --path-separator /` listing. NUL is the only
  * framing (a path can itself contain a newline) and every byte between two
@@ -44,6 +75,12 @@ export function normalizeRipgrepStdout(stdout: string): string[] {
   return (stdout.endsWith('\0') ? stdout.slice(0, -1) : stdout)
     .split('\0')
     .map((file) => (file.startsWith('./') ? file.substring(2) : file));
+}
+
+// Only the host's own separator converts: on POSIX a backslash is a byte of
+// a file name.
+export function toPosixPath(relativePath: string): string {
+  return relativePath.split(path.sep).join('/');
 }
 
 export function sortShallowestFirst(files: string[]): string[] {

@@ -95,7 +95,7 @@ export function stripTrailingAssistantMessages(
  * @returns A new conversation history with transforms applied
  */
 export function applyOutputTransforms(
-  history: FactoryDroidMessage[],
+  history: readonly FactoryDroidMessage[],
   options?: { preserveTrailingAssistantMessages?: boolean }
 ): FactoryDroidMessage[] {
   const idToName = new Map<string, string>();

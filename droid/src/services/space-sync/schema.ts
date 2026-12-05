@@ -28,7 +28,7 @@ const DocEntrySchema = z.object({
   /** Size and mtime after the last write; any other value means tampering. */
   size: z.number(),
   mtimeMs: z.number(),
-  /** Set for an image or PDF, whose local file holds its raw bytes. */
+  /** Set for an image, PDF or ZIP, whose local file holds its raw bytes. */
   contentType: z.string().optional(),
 });
 export type DocEntry = z.infer<typeof DocEntrySchema>;
@@ -37,6 +37,10 @@ export type DocEntry = z.infer<typeof DocEntrySchema>;
 const UnreadableFileSchema = z.object({
   documentId: z.string(),
   version: z.string(),
+  /** Failed downloads of this version so far. */
+  attempts: z.number().int().positive().optional(),
+  /** When to download it again, in ms since the epoch; absent from older CLIs, which never retried. */
+  retryAt: z.number().optional(),
 });
 
 /** `.sync/docs.json`: which version of each document the copy holds. */
@@ -44,8 +48,9 @@ export const DocManifestSchema = z.object({
   version: z.literal(1),
   documents: z.record(DocEntrySchema),
   /**
-   * Images and PDFs, by path, whose download failed its size or SHA-256
-   * check. Sync skips that version instead of downloading it every pass.
+   * Images, PDFs and ZIPs, by path, whose download failed its size or SHA-256
+   * check. Sync waits before downloading that version again, longer after
+   * each failure, instead of downloading it every pass.
    */
   unreadable: z.record(UnreadableFileSchema).optional(),
 });

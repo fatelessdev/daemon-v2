@@ -1,3 +1,11 @@
+/** Which inbox email template a link was sent in, as its `utm_campaign`. */
+export enum InboxEmailCampaign {
+  /** One item's email. */
+  Single = 'single',
+  /** A digest of several items. */
+  List = 'list',
+}
+
 /**
  * Highest parent an inbox item belongs to. Parent scopes are internal rollup
  * metadata used for deduplication, authorization, routing, and reconciliation;
@@ -42,10 +50,11 @@ export enum InboxQueryMode {
 }
 
 /**
- * Typed prefix every item title starts with: `<label>: <subject>`. Only the
- * labels the projected event families use are listed; the remaining ADR
- * labels (Connection needed, Automation failed, Usage warning, New reply)
- * join this enum with their producers.
+ * Typed prefix a projected item's title starts with: `<label>: <subject>`.
+ * Only the labels the projected event families use are listed; the remaining
+ * ADR labels (Connection needed, Automation failed, Usage warning, New reply)
+ * join this enum with their producers. A message an agent composed carries
+ * its own title and no label.
  */
 export enum InboxTitleLabel {
   ResponseNeeded = 'Response needed',
@@ -56,6 +65,7 @@ export enum InboxTitleLabel {
   ReviewNeeded = 'Review needed',
   ChangeFailed = 'Change failed',
   WorkstreamError = 'Workstream error',
+  WorkstreamInvite = 'Added to workstream',
 }
 
 /**
@@ -88,7 +98,14 @@ export enum InboxSourceDomain {
  * the open pull request its implementation produced), a change whose worker
  * run failed, and an error the workstream recorded that is about no single
  * change (a triage run failing, a worker recovery, or an intake run failing on
- * a workstream older than template v12).
+ * a workstream older than template v12). `Message` is a note an agent
+ * composed for one or more members on a user's request (a summary, an alert,
+ * a reminder), delivered as a session item with the sending session behind it.
+ * `WorkstreamInvite` tells a member that a colleague added them to a
+ * workstream; it is written for that member alone and settles when they open
+ * the workstream, set it aside, or leave it. `Reaction` tells a member that a
+ * teammate reacted to their message in a shared session; one item per
+ * session and member carries the latest reaction.
  */
 export enum InboxItemType {
   AskUser = 'ask_user',
@@ -101,6 +118,9 @@ export enum InboxItemType {
   PullRequestReview = 'pull_request_review',
   ChangeFailed = 'change_failed',
   WorkstreamError = 'workstream_error',
+  Message = 'message',
+  WorkstreamInvite = 'workstream_invite',
+  Reaction = 'reaction',
 }
 
 export enum InboxAttentionClass {
@@ -128,7 +148,12 @@ export enum InboxScopeState {
   Archived = 'archived',
 }
 
-/** Why an actionable item stopped being actionable. Never carries the answer. */
+/**
+ * Why an actionable item stopped being actionable. Never carries the answer.
+ * `Opened` and `Ignored` are the two ways a recipient settles an item that
+ * asks nothing of the source (a workstream invite): by going there, or by
+ * setting it aside.
+ */
 export enum InboxResolutionReason {
   Answered = 'answered',
   Cancelled = 'cancelled',
@@ -137,6 +162,8 @@ export enum InboxResolutionReason {
   SourceTerminated = 'source_terminated',
   Reconciled = 'reconciled',
   Unauthorized = 'unauthorized',
+  Opened = 'opened',
+  Ignored = 'ignored',
 }
 
 /** Whether the owning source was verified live when the item was last projected. */
@@ -160,6 +187,8 @@ export enum InboxItemAction {
   Archive = 'archive',
   Restore = 'restore',
   Snooze = 'snooze',
+  /** Settle an item the recipient alone answers; see `InboxResolveRequestSchema`. */
+  Resolve = 'resolve',
 }
 
 export enum MissionGeneration {
@@ -181,6 +210,15 @@ export enum MissionAttentionState {
   AwaitingInput = 'awaiting_input',
   Paused = 'paused',
   Completed = 'completed',
+}
+
+/**
+ * What kind of principal an item's actor is: a member, traced by address,
+ * or a service account, traced by the name it gives itself and its id.
+ */
+export enum InboxActorKind {
+  Human = 'human',
+  Service = 'service',
 }
 
 // ---------------------------------------------------------------------------
@@ -212,6 +250,19 @@ export enum AttentionResolutionOutcome {
   Superseded = 'superseded',
   SessionTerminated = 'session_terminated',
   Reconciled = 'reconciled',
+}
+
+/**
+ * How one recipient of an agent-composed message fared. The sender sees
+ * their own outcome in full; another member's outcome never says whether
+ * they exist, have the inbox, or turned the category off, only that the
+ * message did not reach them.
+ */
+export enum InboxMessageDeliveryStatus {
+  Created = 'created',
+  Duplicate = 'duplicate',
+  Disabled = 'disabled',
+  NotDelivered = 'not_delivered',
 }
 
 export enum AttentionEventRejectionReason {

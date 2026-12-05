@@ -210,9 +210,8 @@ Save progress after this category.
 ## Category 5: Cleanup
 
 - "After QA creates test users or data, how should it clean up?" Options:
-  - Delete via API endpoint (which one?)
+  - Run a delete API endpoint or a database reset command (which one?)
   - Admin panel cleanup
-  - Database reset command
   - Leave for manual cleanup
   - Not applicable (tests are read-only)
 

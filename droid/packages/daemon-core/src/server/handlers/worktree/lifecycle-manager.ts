@@ -12,24 +12,32 @@ import { MetaError } from '@factory/logging/errors';
 import {
   branchHasOwnCommits,
   buildGeneratedBranchName,
+  CheckoutRemovalInProgressError,
+  claimCheckout,
   cleanupWorktree,
   countWorktreeLocalCommits,
   deleteRemoteWorktreeBranch,
   deleteWorktreeBranch,
+  deleteWorktreeTrash,
   findAvailableBranchName,
   getDirectorySizeBytes,
   getExistingWorktreeSessionInfo,
   getWorktreeStatusEntries,
-  getWorktreeUserWorkState,
+  hasPendingCheckoutDeletion,
+  hasWorktreeUnlistedWork,
+  hasWorktreeUserWork,
+  holdCheckoutDeletion,
   isBranchPublished,
+  isClaimPidOf,
   isFactoryManagedWorktreePath,
   isGeneratedBranchName,
   isWorktreeBranchUnavailableError,
   listFactoryManagedWorktrees,
   listWorktrees,
   markEphemeralWorktreeSetupCompleted,
+  mayBePutBack,
   normalizeWorktreePath,
-  pruneWorktrees,
+  readCheckoutOccupancy,
   readEphemeralWorktreeSetupReceipt,
   readWorktreeChangesFingerprint,
   readWorktreeCreationSnapshotState,
@@ -51,6 +59,7 @@ import { assertNever } from '@factory/utils/errors';
 
 import { getDaemonFolderTrust } from '../../../utils/folder-trust';
 import { getWorktreeDefaults } from '../../../utils/settings';
+import { SessionInventoryError } from '../errors';
 import { BoundedExpiringMap } from '../expiring-map';
 import { sessionIndexCache } from '../session-index-cache';
 import {
@@ -68,6 +77,7 @@ import {
   WORKTREE_CREATION_MAX_CONCURRENT,
   WORKTREE_CREATION_MAX_CONCURRENT_PER_REPO,
   WORKTREE_RECOVERY_GRACE_PERIOD_MS,
+  WORKTREE_RECOVERY_RETRY_MAX_INTERVAL_MS,
   WORKTREE_REMOVAL_MAX_CONCURRENT,
 } from './constants';
 import {
@@ -79,20 +89,24 @@ import {
 import { WorktreeGuard } from './guard';
 import { WorktreeOperationLimiter } from './operation-limiter';
 
+import type { IAuthedDaemonConnection } from '../../types';
+import type {
+  InventoriedSession,
+  SessionIndexEntry,
+  SessionInventory,
+} from '../types';
 import type {
   AutoDeleteLimitParams,
   PrepareWorktreeForSessionParams,
   PreparedWorktreeSession,
+  RemovalRefusal,
   TeardownWorktreeOptions,
   TeardownWorktreeResult,
   WorktreeLifecycleDeps,
   WorktreeOperationSlot,
-  WorktreeReservation,
   WorktreeSetupPhase,
   WorktreeSetupRunInfo,
 } from './types';
-import type { IAuthedDaemonConnection } from '../../types';
-import type { SessionIndexEntry } from '../types';
 import type { SessionWorktreeMetadata } from '@factory/common/session/settings';
 import type {
   DaemonCheckoutGitBranchConflictData,
@@ -102,9 +116,11 @@ import type {
   WorktreeSetupProfileFile,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import type {
+  CheckoutHold,
   WorktreeCleanupOutcome,
   WorktreeInfo,
   WorktreeSessionInfo,
+  WorktreeSetupResult,
 } from '@factory/runtime/git';
 
 const WORKTREE_SIZE_CACHE_MAX_ENTRIES = 256;
@@ -125,8 +141,18 @@ const WORKTREE_SIZE_REQUEST_BUDGET_MS = 5_000;
 interface WorktreeSessionLike {
   sessionId: string;
   cwd?: string;
+  /** Further directories that tie the session to a checkout, as `cwd` does. */
+  otherDirectories?: string[];
   archivedAt?: string;
   worktree?: SessionWorktreeMetadata;
+}
+
+/** The counts as one string, the same whatever order they were counted in. */
+function describeCounts(counts: ReadonlyMap<string, number>): string {
+  return [...counts]
+    .map(([reason, count]) => `${reason}:${count}`)
+    .sort()
+    .join(',');
 }
 
 type RemovedWorktreeInfo = Omit<WorktreeSessionInfo, 'repoRoot'> & {
@@ -135,6 +161,14 @@ type RemovedWorktreeInfo = Omit<WorktreeSessionInfo, 'repoRoot'> & {
 
 /** Why an auto-delete pass leaves a managed worktree out of its count. */
 type AutoDeleteBudgetExclusion = EphemeralProvenanceGap | AutoDeleteExemption;
+
+/** Which sessions are pinned; all a pass asks of the lookup's answer. */
+type PinnedSessionIds = Pick<ReadonlySet<string>, 'has'>;
+
+/** What takes a counted worktree out of the budget while a pass runs. */
+type AutoDeleteBudgetExemption =
+  | AutoDeleteExemption
+  | EphemeralProvenanceGap.PersistentRecorded;
 
 /** The provenance gap each creation snapshot state leaves, if any. */
 const CREATION_SNAPSHOT_GAPS: Record<
@@ -203,6 +237,20 @@ function mergeWorktreeSessionCandidates(
   return [...candidates.values()];
 }
 
+/**
+ * The checkout an archived session's record names as its ephemeral worktree
+ * and has not recorded as removed.
+ */
+function archivedEphemeralWorktreePath(
+  session: InventoriedSession | undefined
+): string | undefined {
+  const worktree = session?.archivedAt ? session.worktree : undefined;
+  return worktree?.lifecycle === WorktreeLifecycle.Ephemeral &&
+    !worktree.removedAt
+    ? worktree.path || undefined
+    : undefined;
+}
+
 function samePath(left: string | undefined, right: string): boolean {
   return left !== undefined && normalizeWorktreePath(left) === right;
 }
@@ -222,13 +270,18 @@ function recordedRemovalAt(
  * path under it look deleted, so the absence only counts when the directory
  * the checkout lived in is still reachable. A checkout always sits at
  * `<worktrees root>/<group>/<repo>`, so its grandparent is the root it
- * belonged to, whether or not that is still the configured one.
+ * belonged to, whether or not that is still the configured one. Nor is a
+ * checkout gone while a removal has yet to read it for user work, and may
+ * put it back.
  */
 export function isWorktreeCheckoutMissing(checkoutPath: string): boolean {
   if (fs.existsSync(checkoutPath)) {
     return false;
   }
-  return fs.existsSync(path.dirname(path.dirname(checkoutPath)));
+  return (
+    fs.existsSync(path.dirname(path.dirname(checkoutPath))) &&
+    !mayBePutBack(checkoutPath)
+  );
 }
 
 function getErrorName(error: unknown): string {
@@ -262,10 +315,11 @@ async function timePhase<T>({
 
 /**
  * Whether a session ran in the worktree at `normalizedPath`: its recorded
- * worktree metadata names the checkout, or its cwd is the checkout or a
- * directory inside it. The cwd half matches descendants because a session can
- * be started in a subdirectory of a checkout; matching it exactly would make
- * every protection built on this read that checkout as unreferenced.
+ * worktree metadata names the checkout, or its cwd or one of its other
+ * directories is the checkout or a directory inside it. That half matches
+ * descendants because a session can be started in a subdirectory of a
+ * checkout; matching it exactly would make every protection built on this
+ * read that checkout as unreferenced.
  */
 function referencesWorktree(
   session: WorktreeSessionLike,
@@ -273,11 +327,14 @@ function referencesWorktree(
 ): boolean {
   return (
     samePath(session.worktree?.path, normalizedPath) ||
-    (session.cwd !== undefined &&
-      isPathEqualOrDescendant(
-        normalizeWorktreePath(session.cwd),
-        normalizedPath
-      ))
+    [session.cwd, ...(session.otherDirectories ?? [])].some(
+      (directory) =>
+        directory !== undefined &&
+        isPathEqualOrDescendant(
+          normalizeWorktreePath(directory),
+          normalizedPath
+        )
+    )
   );
 }
 
@@ -301,7 +358,7 @@ export class WorktreeLifecycleManager {
 
   private readonly removalLimiter = new WorktreeOperationLimiter({
     maxConcurrent: WORKTREE_REMOVAL_MAX_CONCURRENT,
-    // Removal touches a repository only to drop the checkout's admin entry,
+    // Removal touches a repository only to drop an admin entry,
     // so the overall limit is the only one that bounds it.
     maxConcurrentPerRepo: WORKTREE_REMOVAL_MAX_CONCURRENT,
   });
@@ -357,8 +414,13 @@ export class WorktreeLifecycleManager {
 
   private lastRecoveryAttemptAt: number | undefined;
 
+  private recoveryFailureCount = 0;
+
   /** The exclusion breakdown the last auto-delete pass reported. */
   private reportedBudgetExclusions = '';
+
+  /** The findings breakdown the last session inventory reported. */
+  private reportedInventoryFindings = '';
 
   private readonly deps: WorktreeLifecycleDeps;
 
@@ -367,19 +429,59 @@ export class WorktreeLifecycleManager {
   }
 
   /**
-   * Hold the worktree a session is about to create, so no cleanup pass can
-   * remove it while setup profiles run and the session is not registered yet.
+   * Why a removal of the checkout at `checkoutPath` is refused right now, or
+   * nothing: Factory did not create it, or a claim on it is not one the
+   * removal ends. Those are the claims that name a session the removal
+   * closes, which is every session recorded in the checkout, and that the
+   * process this daemon hosts that session in holds. A teardown ends those
+   * hosts, so their claims are gone when the removal closes the checkout,
+   * and every other claim would refuse it there: a launch's, which names no
+   * session, whichever process holds it; one naming a session some other
+   * process hosts, or hosts too. The one reading behind the inventory's
+   * `removable` and a teardown's refusal before it closes or runs anything;
+   * the removal itself asks again by closing the checkout. A checkout an
+   * earlier removal closed, or whose directory is gone, has nothing left to
+   * refuse; one off its path that another removal may still put back is
+   * that removal's.
    */
-  reserve(worktreeName: string): WorktreeReservation {
-    return this.guard.reserve(worktreeName);
+  private async inspectRemoval(
+    checkoutPath: string,
+    sessions: SessionIndexEntry[]
+  ): Promise<RemovalRefusal | undefined> {
+    if (!fs.existsSync(checkoutPath)) {
+      return mayBePutBack(checkoutPath) ? 'in_use' : undefined;
+    }
+    const occupancy = await readCheckoutOccupancy(checkoutPath);
+    if (occupancy.state === 'not_created_by_factory') {
+      return occupancy.state;
+    }
+    if (occupancy.state === 'closed') {
+      return undefined;
+    }
+    const closed = this.collectSessionIds(checkoutPath, sessions, {
+      includeArchived: true,
+    });
+    return occupancy.occupants.every((claim) => {
+      if (claim?.session === undefined || !closed.has(claim.session)) {
+        return false;
+      }
+      const hostPid = this.deps.registry.getSessionHostPid(claim.session);
+      return hostPid !== undefined && isClaimPidOf(claim.pid, hostPid);
+    })
+      ? undefined
+      : 'in_use';
   }
 
   /**
    * Every live checkout under the configured Factory-managed root, enriched
-   * with the lifecycle Factory recorded for it and the top-level sessions the
-   * user can still open. A checkout with no lifecycle is one Factory adopted
-   * rather than created, so it is intentionally omitted instead of guessing
-   * whether it belongs in the ephemeral or persistent section.
+   * with the lifecycle Factory recorded for it, its sessions, and whether a
+   * removal would accept it. A checkout's sessions are the top-level,
+   * unarchived sessions that reference it ({@link referencesWorktree}),
+   * newest first. A session whose record says the checkout at this path was
+   * removed is left out: it worked in an earlier checkout at the same path.
+   * A checkout with no lifecycle is one Factory adopted rather than created,
+   * so it is intentionally omitted instead of guessing whether it belongs in
+   * the ephemeral or persistent section.
    */
   async listManagedWorktrees(
     params: DaemonListManagedWorktreesRequestParams = {}
@@ -389,10 +491,24 @@ export class WorktreeLifecycleManager {
       this.loadSessions(),
       listFactoryManagedWorktrees(worktreesRoot),
     ]);
+    const removable = await Promise.all(
+      managedWorktrees.map((worktree) =>
+        this.inspectRemoval(worktree.path, sessions).then(
+          (refusal) => refusal === undefined,
+          (error: unknown) => {
+            logWarn('[Daemon] Worktree list could not read a checkout', {
+              reason: 'worktree_ownership_unreadable',
+              errorName: getErrorName(error),
+            });
+            return false;
+          }
+        )
+      )
+    );
     const liveSessions = this.deps.registry.getAllSessionsWithStates();
     const candidates = mergeWorktreeSessionCandidates(sessions, liveSessions);
     const worktrees: DaemonManagedWorktree[] = managedWorktrees.flatMap(
-      (worktree) => {
+      (worktree, index) => {
         const { lifecycle } = this.resolveRecordedWorktreeMetadata(
           sessions,
           worktree.path,
@@ -408,7 +524,7 @@ export class WorktreeLifecycleManager {
             (session) =>
               !session.archivedAt &&
               !session.callingSessionId &&
-              !session.worktree?.removedAt &&
+              !recordedRemovalAt(session.worktree, normalizedPath) &&
               referencesWorktree(session, normalizedPath)
           )
           .map((session) => ({
@@ -429,6 +545,7 @@ export class WorktreeLifecycleManager {
             ...(worktree.branch ? { branch: worktree.branch } : {}),
             lifecycle,
             sessions: associatedSessions,
+            removable: removable[index] === true,
           },
         ];
       }
@@ -695,12 +812,19 @@ export class WorktreeLifecycleManager {
         samePath(worktreesRoot, normalizeWorktreePath(settingsRoot)),
     });
 
-    // Hold the worktree from before it exists until its session is
-    // registered, so a concurrent auto-delete pass cannot remove a worktree
-    // whose setup profile is still running.
-    const reservation = this.reserve(worktreeName);
+    // Setup claims the checkout as soon as it exists; the claim, with the
+    // persistent parent's, lasts until the session's own process holds the
+    // checkout, so no removal anywhere can take it while a setup profile is
+    // still running.
+    const holds: CheckoutHold[] = [];
+    const reservation: CheckoutHold = {
+      release: () => {
+        for (const hold of holds.splice(0)) hold.release();
+      },
+    };
 
     let worktreeInfo: WorktreeSessionInfo | undefined;
+    let created: WorktreeSetupResult;
     let setupRun: WorktreeSetupRunInfo | undefined;
     let setupProfile: WorktreeSetupProfileFile | undefined;
     const onPhaseFinished = (
@@ -729,7 +853,7 @@ export class WorktreeLifecycleManager {
         // the selected-base semantics. Otherwise, fall back to the legacy
         // `<current-branch>-wt` path.
         if (params.baseBranch) {
-          worktreeInfo = await setupWorktree(true, {
+          created = await setupWorktree(true, {
             worktreesRoot,
             worktreeName,
             cwd,
@@ -739,18 +863,20 @@ export class WorktreeLifecycleManager {
             newBranch: params.newBranch,
             promptSlug: params.promptSlug,
             newBranchStartRef: params.newBranchStartRef,
+            workspaceSnapshot: params.workspaceSnapshot,
             seedWorktreeIncludes: params.seedWorktreeIncludes,
             onPhaseFinished,
             checkoutControls,
           });
         } else {
-          worktreeInfo = await setupWorktree(true, {
+          created = await setupWorktree(true, {
             worktreesRoot,
             worktreeName,
             cwd,
             newBranch: params.newBranch,
             promptSlug: params.promptSlug,
             uniqueSuffix: worktreeName,
+            workspaceSnapshot: params.workspaceSnapshot,
             seedWorktreeIncludes: params.seedWorktreeIncludes,
             onPhaseFinished,
             checkoutControls,
@@ -759,6 +885,8 @@ export class WorktreeLifecycleManager {
       } finally {
         clearTimeout(checkoutTimer);
       }
+      worktreeInfo = created.worktreeInfo;
+      holds.push(created.reservation);
       if (worktreeInfo.parentWorktreePath) {
         if (
           await this.isLivePersistentParent(worktreeInfo.parentWorktreePath)
@@ -766,7 +894,7 @@ export class WorktreeLifecycleManager {
           // Hold the parent until the child session is registered. Otherwise
           // another daemon client can remove it while a setup profile runs,
           // before the child is visible in the registry.
-          reservation.addPath(worktreeInfo.parentWorktreePath);
+          holds.push(await claimCheckout(worktreeInfo.parentWorktreePath));
         } else {
           const {
             parentWorktreePath: _unverifiedParentWorktreePath,
@@ -775,7 +903,6 @@ export class WorktreeLifecycleManager {
           worktreeInfo = verifiedWorktreeInfo;
         }
       }
-      reservation.addPath(worktreeInfo.path);
       if (params.newBranch) {
         // The branch is the client's own choice, so nothing later gets to
         // improve on it, however well it reads.
@@ -904,8 +1031,8 @@ export class WorktreeLifecycleManager {
       }
 
       // A setup profile can run for minutes, and the checkout can also be
-      // removed directly through Git despite the daemon reservation. Never
-      // persist provenance that stopped being live while setup was running.
+      // removed directly through Git despite the claim. Never persist
+      // provenance that stopped being live while setup was running.
       if (
         worktreeInfo.parentWorktreePath &&
         !(await this.isLivePersistentParent(worktreeInfo.parentWorktreePath))
@@ -944,7 +1071,8 @@ export class WorktreeLifecycleManager {
       }
     } catch (err) {
       // Setup failed, so either the worktree is being discarded below or no
-      // worktree exists at all; the creation hold is no longer needed.
+      // worktree exists at all; the creation hold is no longer needed, and
+      // would refuse the discard.
       reservation.release();
       if (
         err instanceof WorktreeSetupError &&
@@ -994,6 +1122,7 @@ export class WorktreeLifecycleManager {
             setupProfile
           );
         }
+        if (err instanceof CheckoutRemovalInProgressError) throw err;
         throw new MetaError('Failed to set up worktree for session', {
           cause: err,
           sessionId,
@@ -1037,11 +1166,8 @@ export class WorktreeLifecycleManager {
   // Protection
   // ---------------------------------------------------------------------
 
-  /** Whether a worktree is being created in, or has an agent mid-turn in it. */
+  /** Whether a worktree has an agent mid-turn in it. */
   private isActivelyWorkedIn(worktreePath: string): boolean {
-    if (this.guard.isReserved(worktreePath)) {
-      return true;
-    }
     const normalized = normalizeWorktreePath(worktreePath);
     return this.deps.registry
       .getAllSessionsWithStates()
@@ -1061,9 +1187,6 @@ export class WorktreeLifecycleManager {
     liveSessions: WorktreeSessionLike[],
     worktreePath: string
   ): boolean {
-    if (this.guard.isReserved(worktreePath)) {
-      return true;
-    }
     const normalized = normalizeWorktreePath(worktreePath);
     return liveSessions.some(
       (session) =>
@@ -1076,59 +1199,79 @@ export class WorktreeLifecycleManager {
    * The sessions the user pinned in `organizationId`. An unanswered lookup
    * reads as nothing pinned: a pin only exempts a worktree from the
    * auto-delete budget, and holding every deletion back while the backend is
-   * unreachable would let worktrees pile up past the limit.
+   * unreachable would let worktrees pile up past the limit. Under disk
+   * pressure there is no limit to pile past, and nothing is budgeted to
+   * stay, so there it reads as every session pinned.
    */
   private async lookUpPinnedSessionIds(
-    organizationId: string
-  ): Promise<ReadonlySet<string>> {
+    organizationId: string,
+    underPressure: boolean
+  ): Promise<PinnedSessionIds> {
     return (
-      (await this.deps.lookUpPinnedSessionIds(organizationId)) ?? new Set()
+      (await this.deps.lookUpPinnedSessionIds(organizationId)) ??
+      (underPressure ? { has: () => true } : new Set())
     );
   }
 
   /**
-   * Whether an unarchived session in the worktree belongs to an organization
-   * other than `organizationId`. Pins are stored per organization, so such a
-   * session may be pinned where a lookup for `organizationId` cannot see it.
-   * A session with no recorded organization predates organization tagging
-   * and counts as the caller's, as it does for session visibility.
+   * What exempts each of `worktreePaths` from the auto-delete budget in one
+   * snapshot of session records and pins, indexed once for all of them: a
+   * session that recorded the checkout persistent, a session in it whose
+   * settings cannot be used and so may have, an unarchived session in it
+   * from another organization (pins are stored per organization, so this
+   * lookup cannot see its pin; a session with no recorded organization counts
+   * as the caller's), or an unarchived pinned session in it. An archived
+   * session's pin protects nothing: archiving says the user is done with it.
    */
-  private hasOpenSessionInOtherOrganization(
-    sessions: SessionIndexEntry[],
-    worktreePath: string,
+  private classifyBudgetExemptions(
+    worktreePaths: Iterable<string>,
+    sessions: InventoriedSession[],
+    pinnedSessionIds: PinnedSessionIds,
     organizationId: string
-  ): boolean {
-    const normalized = normalizeWorktreePath(worktreePath);
-    return sessions.some(
+  ): Map<string, AutoDeleteBudgetExemption> {
+    const recordedSessions = this.indexRecordedWorktreeSessions(sessions);
+    const unreadableSessions = sessions.filter(
+      (session) => session.settingsUnusable
+    );
+    const otherOrganizationSessions = sessions.filter(
       (session) =>
         !session.archivedAt &&
         session.organizationId !== undefined &&
-        session.organizationId !== organizationId &&
-        referencesWorktree(session, normalized)
+        session.organizationId !== organizationId
     );
-  }
-
-  /**
-   * Whether an unarchived session in the worktree is pinned. An archived
-   * session's pin protects nothing: archiving is the user saying they are done
-   * with it.
-   */
-  private hasOpenPinnedSession(
-    sessions: SessionIndexEntry[],
-    worktreePath: string,
-    pinnedSessionIds: ReadonlySet<string>
-  ): boolean {
-    if (pinnedSessionIds.size === 0) {
-      return false;
-    }
-    for (const sessionId of this.collectSessionIds(worktreePath, sessions, {
-      includeArchived: false,
-    })) {
-      if (pinnedSessionIds.has(sessionId)) {
-        return true;
+    const pinnedSessions = [
+      ...sessions,
+      ...this.deps.registry.getAllSessionsWithStates(),
+    ].filter(
+      (session) =>
+        !session.archivedAt && pinnedSessionIds.has(session.sessionId)
+    );
+    const exemptions = new Map<string, AutoDeleteBudgetExemption>();
+    for (const worktreePath of worktreePaths) {
+      const normalized = normalizeWorktreePath(worktreePath);
+      const inWorktree = (session: WorktreeSessionLike): boolean =>
+        referencesWorktree(session, normalized);
+      if (
+        WorktreeLifecycleManager.hasPersistentRecord(
+          recordedSessions.get(normalized) ?? []
+        )
+      ) {
+        exemptions.set(worktreePath, EphemeralProvenanceGap.PersistentRecorded);
+      } else if (unreadableSessions.some(inWorktree)) {
+        exemptions.set(
+          worktreePath,
+          AutoDeleteExemption.SessionRecordUnreadable
+        );
+      } else if (otherOrganizationSessions.some(inWorktree)) {
+        exemptions.set(
+          worktreePath,
+          AutoDeleteExemption.OtherOrganizationSession
+        );
+      } else if (pinnedSessions.some(inWorktree)) {
+        exemptions.set(worktreePath, AutoDeleteExemption.PinnedSession);
       }
     }
-    return false;
+    return exemptions;
   }
 
   /**
@@ -1189,9 +1332,55 @@ export class WorktreeLifecycleManager {
   }
 
   /**
+   * The worktree at `worktreePath` as the sessions that ran in it recorded it,
+   * for a checkout git no longer answers for: one whose directory was deleted
+   * outside Factory, or whose `.git/worktrees` admin entry was pruned from
+   * under it. Both leave a checkout the user can still see and ask to delete,
+   * and refusing that request is what strands it. It reads the same
+   * candidates as the inventory, live sessions included.
+   *
+   * A session records `worktree.path` for any linked checkout it ran in,
+   * including one Factory adopted rather than created, and the path may hold
+   * another checkout since, so this metadata never makes a path Factory's to
+   * remove; it names the repository whose registration at the path decides.
+   */
+  resolveRecordedWorktreeInfo(
+    worktreePath: string,
+    sessions: SessionIndexEntry[]
+  ): WorktreeSessionInfo | undefined {
+    const normalized = normalizeWorktreePath(worktreePath);
+    const recorded = mergeWorktreeSessionCandidates(
+      sessions,
+      this.deps.registry.getAllSessionsWithStates()
+    )
+      .filter(
+        (session) =>
+          session.worktree?.path &&
+          normalizeWorktreePath(session.worktree.path) === normalized
+      )
+      .sort((left, right) => right.updatedAt - left.updatedAt)[0]?.worktree;
+    // The recorded path is carried through verbatim rather than in its
+    // comparable form, which is case-folded: it is what git was given when the
+    // checkout was created and what the removal is stamped back onto sessions.
+    const checkoutPath = recorded?.path;
+    if (!checkoutPath || !recorded?.repoRoot) {
+      return undefined;
+    }
+    return {
+      name: path.basename(path.dirname(checkoutPath)),
+      path: checkoutPath,
+      branch: recorded.branch ?? '',
+      repoRoot: recorded.repoRoot,
+      isNewlyCreated: false,
+    };
+  }
+
+  /**
    * Recorded lifecycle and parent provenance for a checkout. Live registry
    * state wins over persisted metadata; among persisted sessions the newest
-   * settings record wins.
+   * settings record wins. A record marked removed describes a checkout that
+   * is gone, so it never supplies a live checkout's lifecycle, wherever its
+   * session works now.
    */
   resolveRecordedWorktreeMetadata(
     sessions: SessionIndexEntry[],
@@ -1311,6 +1500,15 @@ export class WorktreeLifecycleManager {
     return byPath;
   }
 
+  /** Whether a session on record for the checkout recorded it persistent. */
+  private static hasPersistentRecord(
+    sessionsOnRecord: WorktreeSessionLike[]
+  ): boolean {
+    return sessionsOnRecord.some(
+      (session) => session.worktree?.lifecycle === WorktreeLifecycle.Persistent
+    );
+  }
+
   /**
    * What keeps session records from showing the checkout was created
    * ephemeral, or nothing when they show it: the session that created it
@@ -1321,12 +1519,7 @@ export class WorktreeLifecycleManager {
     sessionsOnRecord: WorktreeSessionLike[],
     worktreePath: string
   ): EphemeralProvenanceGap | undefined {
-    if (
-      sessionsOnRecord.some(
-        (session) =>
-          session.worktree?.lifecycle === WorktreeLifecycle.Persistent
-      )
-    ) {
+    if (WorktreeLifecycleManager.hasPersistentRecord(sessionsOnRecord)) {
       return EphemeralProvenanceGap.PersistentRecorded;
     }
 
@@ -1355,7 +1548,9 @@ export class WorktreeLifecycleManager {
   /**
    * What keeps the checkout from proving it was created ephemeral, or nothing
    * when it proves it: a parseable creation snapshot once session records
-   * show the lifecycle, and otherwise only a receipt.
+   * show the lifecycle, and otherwise only a receipt. A session record that
+   * says persistent wins over both, since they prove only how the checkout
+   * was created.
    */
   private async findEphemeralProvenanceGap(
     recordedSessions: Map<string, WorktreeSessionLike[]>,
@@ -1368,14 +1563,14 @@ export class WorktreeLifecycleManager {
         sessionsOnRecord,
         worktreePath
       );
+      if (creatorGap === EphemeralProvenanceGap.PersistentRecorded) {
+        return creatorGap;
+      }
       if (
         creatorGap !== undefined &&
         (await readEphemeralWorktreeSetupReceipt(worktreePath)) !== undefined
       ) {
         return undefined;
-      }
-      if (creatorGap === EphemeralProvenanceGap.PersistentRecorded) {
-        return creatorGap;
       }
       // When session records prove the lifecycle, a parseable snapshot is all
       // that is left to prove. Otherwise the checkout is already left out and
@@ -1416,10 +1611,10 @@ export class WorktreeLifecycleManager {
   // ---------------------------------------------------------------------
 
   /**
-   * The one root whose worktrees this class manages, from the current worktree
-   * directory setting. A checkout anywhere else — under a root the user has
-   * since changed away from, or one a `git worktree add` of their own created —
-   * is the user's to keep and to delete.
+   * The one root whose worktrees this class creates, budgets and recovers,
+   * from the current worktree directory setting. Which checkouts are
+   * Factory's to remove is decided by the mark their creation left, not by
+   * this root.
    */
   static async resolveWorktreesRoot(): Promise<string> {
     return resolveWorktreesRoot(
@@ -1449,11 +1644,13 @@ export class WorktreeLifecycleManager {
    * deletion: archiving broadcasts to every connected client, which drops the
    * checkout's rows — and with them the progress the sidebar reports on those
    * rows — so announcing it before the checkout is gone would report a
-   * deletion still deleting files. Closing the sessions is what has to happen
-   * before removal, so no worker process holds the directory open.
+   * deletion that can still fail. "Gone" means off its path and out of git's
+   * worktree list; the files themselves are deleted in the background after
+   * that. Closing the sessions is what has to happen before removal, because
+   * this daemon's own workers hold the checkout like any other Droid process.
    *
    * Concurrent teardowns of the same worktree join the first one instead of
-   * racing `git worktree remove`; a forced request that joins a non-forced
+   * racing its removal; a forced request that joins a non-forced
    * teardown retries with force once that teardown is done. Teardowns of
    * different worktrees remove their checkouts through the removal limiter,
    * so a burst of deletions queues rather than slowing every one of them.
@@ -1468,8 +1665,7 @@ export class WorktreeLifecycleManager {
     const key = normalizeWorktreePath(worktreeInfo.path);
     // Loop rather than joining once: by the time a joined pass has settled,
     // another forced caller may already have started a fresh pass for the
-    // same checkout, and starting ours regardless would race it on
-    // `git worktree remove`.
+    // same checkout, and starting ours regardless would race its removal.
     let inFlight = this.teardowns.get(key);
     while (inFlight) {
       const joined = await inFlight;
@@ -1519,13 +1715,16 @@ export class WorktreeLifecycleManager {
       { includeArchived: false }
     );
 
-    // A child launch holds both its new checkout and its persistent parent
-    // until registry registration. Even a forced deletion must wait, or it can
-    // leave the child with stale provenance after setup completes.
-    if (this.guard.isReserved(worktreeInfo.path)) {
+    // Asked before anything is closed or run, and of a forced deletion too:
+    // a checkout that is not Factory's is never removed, and one a Droid
+    // process holds for anything but a session this teardown closes is left
+    // to it. A launch holds both its new checkout and its persistent parent
+    // this way until its worker does.
+    const refusal = await this.inspectRemoval(worktreeInfo.path, sessions);
+    if (refusal) {
       return {
         archivedSessionIds: [],
-        cleanupResult: { removed: false, reason: 'in_use' },
+        cleanupResult: { removed: false, reason: refusal },
       };
     }
     if (
@@ -1553,32 +1752,46 @@ export class WorktreeLifecycleManager {
       };
     }
 
-    // Whether the checkout survives has to be settled before anything else
-    // runs. Closing its sessions first would take the only handle the user has
-    // on their uncommitted work away while leaving the worktree in place; and
-    // the cleanup script may only run when removal will actually proceed — a
-    // preserved worktree keeps whatever the setup script started running
-    // until it is really deleted, the script re-running on every retry pass
-    // is not idempotent-safe, and its own output must never be what
-    // preserves the checkout.
-    if (!force && (await this.hasUncommittedWork(worktreeInfo.path))) {
-      this.guard.markPreserved(worktreeInfo.path);
-      logInfo('[Daemon] Preserved worktree with uncommitted changes', {
-        reason: 'uncommitted_changes',
-      });
-      return {
-        archivedSessionIds: [],
-        cleanupResult: { removed: false, reason: 'uncommitted_changes' },
-      };
+    // Blockers already known are screened before anything acts on the
+    // checkout: closing its sessions would take away the user's only handle
+    // on their uncommitted work, and the cleanup script tears down what the
+    // setup script started, re-runs on every retry pass and is not
+    // idempotent-safe. Commits and the pull request are screened here only
+    // when a cleanup script will run, since nothing else acts before the final
+    // check; that check can still keep the checkout after the script ran. The
+    // working tree is read last, after any network wait, so an edit made
+    // during one is still seen.
+    const cleanupProfile = skipProfileCleanup
+      ? undefined
+      : await this.findSetupProfileCleanup(worktreeInfo, sessions);
+    if (!force) {
+      const blocker = this.isRecordedPersistent(worktreeInfo.path, sessions)
+        ? EphemeralProvenanceGap.PersistentRecorded
+        : cleanupProfile && (await this.findCommitBlocker(worktreeInfo));
+      if (blocker) {
+        return this.preserveFor(worktreeInfo.path, blocker);
+      }
+      // The checkout's own commits are not part of this reading: they live
+      // on the branch, which no teardown deletes on its own, and
+      // `findCommitBlocker` asks about them.
+      if (await hasWorktreeUserWork(worktreeInfo.path)) {
+        this.guard.markPreserved(worktreeInfo.path);
+        logInfo('[Daemon] Preserved worktree with uncommitted changes', {
+          reason: 'uncommitted_changes',
+        });
+        return {
+          archivedSessionIds: [],
+          cleanupResult: { removed: false, reason: 'uncommitted_changes' },
+        };
+      }
     }
-
     // The cleanup script tears down whatever the setup script started, so it
     // runs while the checkout and its sessions are still around. An explicit
     // force delete still runs it exactly once, right here. It runs before a
     // removal slot is taken: it is the user's own workload, which can run for
     // minutes, and must not hold up other deletions.
-    if (!skipProfileCleanup) {
-      await this.runSetupProfileCleanup(context, worktreeInfo, sessions);
+    if (cleanupProfile) {
+      await this.runSetupProfileCleanup(context, worktreeInfo, cleanupProfile);
     }
 
     // Nothing the daemon tracks shows an edit made outside a session, say in
@@ -1594,28 +1807,45 @@ export class WorktreeLifecycleManager {
     );
     // Taken before the final checks, so they run right before removal.
     const removalSlot = await this.acquireRemovalSlot(worktreeInfo.repoRoot);
-    let currentSessions: SessionIndexEntry[];
+    let currentSessions: InventoriedSession[];
     let cleanupResult: WorktreeCleanupOutcome;
+    let settleDecision: (() => void) | undefined;
     try {
-      // Every read that waits on git, the session index or the caller comes
-      // first. From the session checks below to closing the sessions nothing
-      // yields, so a session that loads meanwhile cannot slip past them.
+      // The answers that wait on the network come first, then the session
+      // records, and the working tree last, so a commit, edit or record made
+      // while an earlier read was out is read after it, never before. The
+      // working tree goes last because an edit is the one loss nothing
+      // restores; its fingerprint covers HEAD, so a commit made during the
+      // inventory read counts as a change too. From the session checks below
+      // to closing the sessions nothing yields, so a session that loads
+      // meanwhile cannot slip past them.
+      const keptByCaller = force ? undefined : await preserveBeforeRemoval?.();
+      const commitBlocker = force
+        ? undefined
+        : await this.findCommitBlocker(worktreeInfo);
+      // Absence from the session list is never deletion authority, so an
+      // unattended removal reads the complete inventory.
+      currentSessions = force
+        ? await this.loadSessions()
+        : await this.readSessionInventory();
+      // The checkout's own files are left to the fingerprint, so the cleanup
+      // script's output there cannot preserve the checkout while a commit or
+      // a record can. The fingerprint covers what a status lists and no
+      // more, so work a status does not list is asked about again: a
+      // repository inside the checkout or an operation git stopped partway
+      // may have come to hold some while this teardown waited.
       const changedWhileQueued =
         !force &&
         (changesBeforeQueue === undefined ||
+          (await hasWorktreeUnlistedWork(worktreeInfo.path)) ||
           (await this.readChangesFingerprint(worktreeInfo.path)) !==
             changesBeforeQueue);
-      currentSessions = await this.loadSessions();
-      const strictSessions =
-        !force && preserveSessionUse ? await this.loadSessionsStrict() : [];
-      // The caller owns this condition and reports it, so the worktree is
-      // neither logged nor put in the preserve cooldown here.
-      if (!force && (await preserveBeforeRemoval?.())) {
-        return {
-          archivedSessionIds: [],
-          cleanupResult: { removed: false, reason: 'in_use' },
-        };
-      }
+      // The same question as at the start, which binds a forced deletion too:
+      // a launch may have claimed the checkout while this teardown waited.
+      const refusalNow = await this.inspectRemoval(
+        worktreeInfo.path,
+        currentSessions
+      );
 
       // Inspection, cleanup scripts, and the wait for a removal slot can run
       // for minutes. Re-check immediately before closing sessions so a session
@@ -1623,9 +1853,26 @@ export class WorktreeLifecycleManager {
       // a checkout written to meanwhile. A forced deletion proceeds because
       // the user explicitly confirmed it.
       if (!force) {
+        const blocker = this.isRecordedPersistent(
+          worktreeInfo.path,
+          currentSessions
+        )
+          ? EphemeralProvenanceGap.PersistentRecorded
+          : commitBlocker;
+        if (blocker) {
+          return this.preserveFor(worktreeInfo.path, blocker);
+        }
+        // The caller owns this condition and reports it, so the worktree is
+        // neither logged nor put in the preserve cooldown here.
+        if (keptByCaller?.(currentSessions)) {
+          return {
+            archivedSessionIds: [],
+            cleanupResult: { removed: false, reason: 'in_use' },
+          };
+        }
         const becameInUse =
           (preserveSessionUse &&
-            this.collectSessionIds(worktreeInfo.path, strictSessions, {
+            this.collectSessionIds(worktreeInfo.path, currentSessions, {
               includeArchived: false,
             }).size > 0) ||
           (preserveRecentlyUsedSession
@@ -1656,14 +1903,16 @@ export class WorktreeLifecycleManager {
           };
         }
       }
-      // The same hold as at the start, which binds a forced deletion too: a
-      // child launch may have reserved the checkout while this teardown waited.
-      if (this.guard.isReserved(worktreeInfo.path)) {
+      if (refusalNow) {
         return {
           archivedSessionIds: [],
-          cleanupResult: { removed: false, reason: 'in_use' },
+          cleanupResult: { removed: false, reason: refusalNow },
         };
       }
+      // Decided, with nothing yielded since the checks: the checkout is
+      // pending deletion from here, not from when it leaves its path, so a
+      // pass under disk pressure in another repository's slot counts it.
+      settleDecision = holdCheckoutDeletion();
 
       // A session started in the checkout during the wait would lose its
       // directory too, so it joins the sessions collected up front. Those stay
@@ -1684,10 +1933,9 @@ export class WorktreeLifecycleManager {
         unarchivedSessionIds.add(sessionId);
       }
 
-      // Closed before removal so no worker process is left holding the
-      // directory git is about to delete. If any session cannot close,
-      // preserve the checkout rather than leaving that process running in a
-      // deleted cwd.
+      // Closed before removal, which a worker still holding the checkout
+      // would refuse. If any session cannot close, preserve the checkout
+      // rather than leaving that process running in a deleted cwd.
       const closeFailedSessionIds = await this.closeWorktreeSessions(
         removalSessionIds,
         warnings
@@ -1705,17 +1953,25 @@ export class WorktreeLifecycleManager {
 
       cleanupResult = await this.timeRemovalPhase(
         WorktreeRemovalPhase.Removal,
-        () =>
+        async () =>
           cleanupWorktree(worktreeInfo, {
             force,
             // The user-work check above already passed (or force overrode
             // it); without this, untracked files the cleanup script just
             // wrote would re-block the removal the script was run for.
             skipDirtyCheck: true,
+            // Unlinking a checkout with installed dependencies takes most of
+            // a minute, and the archive below (which drops the checkout's
+            // rows on every client) must not wait for it: the checkout's path
+            // is free and git has forgotten it once it is moved aside. Only a
+            // Delete's answer waits for the files, afterwards and for a
+            // bounded time, through the outcome's `deletion`.
+            deferDeletion: true,
           }),
         (outcome) => outcome.removed
       );
     } finally {
+      settleDecision?.();
       removalSlot.release();
     }
 
@@ -1835,6 +2091,7 @@ export class WorktreeLifecycleManager {
       // a non-forced removal would read that output as user work and leak a
       // checkout that later non-forced passes then refuse to touch.
       force: true,
+      deferDeletion: true,
     })
       .then(async (outcome) => {
         logInfo('[Daemon] Discarded new worktree', { reason });
@@ -2060,37 +2317,94 @@ export class WorktreeLifecycleManager {
       return this.autoDeletePass;
     }
 
-    this.autoDeletePass = this.runAutoDeletePasses(context, params).finally(
-      () => {
+    return this.runAutoDeletePasses(
+      this.runAutoDeleteLimitPass(context, params)
+    );
+  }
+
+  /**
+   * Seat `firstPass`, then each limit request queued behind it, as the one
+   * auto-delete pass in flight. No pass rejects.
+   */
+  private runAutoDeletePasses(firstPass: Promise<void>): Promise<void> {
+    this.autoDeletePass = (async () => {
+      try {
+        await firstPass;
+        for (
+          let next = this.queuedAutoDeletePass;
+          next;
+          next = this.queuedAutoDeletePass
+        ) {
+          this.queuedAutoDeletePass = undefined;
+          await this.runAutoDeleteLimitPass(next.context, next.params);
+        }
+      } finally {
+        // In the tick of the queue's last read, so no request finds a seat
+        // that will run nothing more and waits in the queue behind it.
         this.autoDeletePass = undefined;
       }
-    );
+    })();
     return this.autoDeletePass;
   }
 
-  private async runAutoDeletePasses(
-    initialContext: IAuthedDaemonConnection,
-    initialParams: AutoDeleteLimitParams
+  /**
+   * Remove one idle ephemeral worktree from the filesystem `device` names,
+   * which is under disk pressure: the first in the auto-delete pass's order
+   * that the pass and its teardown let go. It is the auto-delete pass with
+   * nothing budgeted to stay, ended at its first removal, so every exemption
+   * and every teardown check of a limit pass holds here too. Whether another
+   * worktree goes is the caller's next pass to decide. `isPressured` says
+   * whether the caller's latest disk sample still calls for a removal.
+   *
+   * It takes the auto-delete seat, and nothing waits for it: a read of a
+   * mount that has stopped answering holds the seat, not its caller. While a
+   * pass is seated this starts none, and the caller's next pass asks again.
+   */
+  reclaimIdleWorktree(
+    context: IAuthedDaemonConnection,
+    device: number,
+    isPressured: () => boolean
   ): Promise<void> {
-    let next:
-      | {
-          context: IAuthedDaemonConnection;
-          params: AutoDeleteLimitParams;
-        }
-      | undefined = { context: initialContext, params: initialParams };
+    return (
+      this.autoDeletePass ??
+      this.runAutoDeletePasses(
+        this.runAutoDeletePressurePass(context, device, isPressured)
+      )
+    );
+  }
 
-    while (next) {
-      this.queuedAutoDeletePass = undefined;
-      const { context, params } = next;
-      try {
-        await this.runAutoDeleteLimitPass(context, params);
-      } catch (error) {
-        logWarn('[Daemon] Worktree auto-delete pass failed', {
-          count: params.limit,
-          errorName: getErrorName(error),
+  private async runAutoDeletePressurePass(
+    context: IAuthedDaemonConnection,
+    device: number,
+    isPressured: () => boolean
+  ): Promise<void> {
+    try {
+      const worktreesRoot =
+        await WorktreeLifecycleManager.resolveWorktreesRoot();
+      // What an earlier daemon left half-deleted on the device is queued for
+      // deletion first; nothing else sweeps it on a computer no client lists
+      // sessions on.
+      await deleteWorktreeTrash(worktreesRoot, [], device);
+      // A removal is owed only while the disk still reads as pressured and no
+      // checkout is pending deletion, that trash and any other caller's
+      // removal included: its bytes may be all the disk needs. The pass asks
+      // again at each of its decisions, the last inside the removal slot.
+      const owed = (): boolean =>
+        isPressured() && !hasPendingCheckoutDeletion();
+      if (owed()) {
+        await this.runAutoDeletePass(context, worktreesRoot, {
+          device,
+          budget: 0,
+          owed,
         });
       }
-      next = this.queuedAutoDeletePass;
+    } catch (error) {
+      logWarn('[Daemon] Worktree reclaim pass failed', {
+        errorName: getErrorName(error),
+        ...(error instanceof SessionInventoryError && {
+          reason: error.reason,
+        }),
+      });
     }
   }
 
@@ -2104,18 +2418,52 @@ export class WorktreeLifecycleManager {
       // otherwise read it as "keep nothing" and delete every worktree.
       return;
     }
+    try {
+      await this.runAutoDeletePass(context, worktreesRoot, {
+        limit,
+        // A pass that runs ahead of a creation keeps a slot free for it,
+        // unless the worktree being created is persistent and spends nothing.
+        budget: Math.max(limit - (reserveSlot ? 1 : 0), 0),
+      });
+    } catch (error) {
+      logWarn('[Daemon] Worktree auto-delete pass failed', {
+        count: limit,
+        errorName: getErrorName(error),
+        ...(error instanceof SessionInventoryError && {
+          reason: error.reason,
+        }),
+      });
+    }
+  }
 
-    const sessions = await this.loadSessions();
-    const managedWorktrees = await listFactoryManagedWorktrees(worktreesRoot);
-    // A pass that runs ahead of a creation keeps a slot free for it, unless
-    // the worktree being created is persistent and spends nothing.
-    const budget = Math.max(limit - (reserveSlot ? 1 : 0), 0);
+  /**
+   * One pass over the ephemeral worktrees under `worktreesRoot`: down to the
+   * `budget` a limit leaves or, under disk pressure, over the worktrees the
+   * pressured `device` held when the pass listed them, with nothing budgeted
+   * to stay, until one removal.
+   */
+  private async runAutoDeletePass(
+    context: IAuthedDaemonConnection,
+    worktreesRoot: string,
+    goal:
+      | { device?: undefined; limit: number; budget: number }
+      | { device: number; budget: 0; owed: () => boolean }
+  ): Promise<void> {
+    const { budget, device } = goal;
+    const underPressure = device !== undefined;
+    const managedWorktrees = await listFactoryManagedWorktrees(
+      worktreesRoot,
+      device
+    );
     // Upper bound before per-checkout provenance reads: excluding unproven
     // worktrees can only lower the count.
     if (managedWorktrees.length - budget <= 0) {
       return;
     }
 
+    // The complete inventory, not the session list: the list leaves out the
+    // empty drafts whose records may be all that marks a checkout persistent.
+    const sessions = await this.readSessionInventory();
     const recordedSessions = this.indexRecordedWorktreeSessions(sessions);
     const exclusions = new Map<AutoDeleteBudgetExclusion, number>();
     const exclude = (reason: AutoDeleteBudgetExclusion): void => {
@@ -2136,42 +2484,38 @@ export class WorktreeLifecycleManager {
     // Pins are looked up for the connection's organization only, so a
     // worktree with an open session from another organization may be pinned
     // where this pass cannot see it. It is left to that organization's passes:
-    // neither counted nor deleted here.
+    // neither counted nor deleted here. A worktree with a pinned open session
+    // spends nothing from the budget, like a persistent one. The pin lookup is
+    // a network call, skipped when the count is already within budget without
+    // it: dropping the pinned worktrees can only lower it.
     const organizationId = context.user.orgId;
-    const organizationWorktrees: WorktreeSessionInfo[] = [];
-    for (const worktree of ephemeralWorktrees) {
-      if (
-        this.hasOpenSessionInOtherOrganization(
-          sessions,
-          worktree.path,
-          organizationId
-        )
-      ) {
-        exclude(AutoDeleteExemption.OtherOrganizationSession);
-      } else {
-        organizationWorktrees.push(worktree);
-      }
+    const ephemeralPaths = ephemeralWorktrees.map((worktree) => worktree.path);
+    let countExemptions = this.classifyBudgetExemptions(
+      ephemeralPaths,
+      sessions,
+      new Set(),
+      organizationId
+    );
+    if (ephemeralWorktrees.length - countExemptions.size > budget) {
+      countExemptions = this.classifyBudgetExemptions(
+        ephemeralPaths,
+        sessions,
+        await this.lookUpPinnedSessionIds(organizationId, underPressure),
+        organizationId
+      );
     }
-
-    // A worktree with a pinned open session spends nothing from the budget,
-    // like a persistent one. The lookup is a network call, skipped when the
-    // count is already within budget: dropping the pinned worktrees can only
-    // lower it.
-    const pinnedSessionIds =
-      organizationWorktrees.length - budget > 0
-        ? await this.lookUpPinnedSessionIds(organizationId)
-        : new Set<string>();
-    const budgetedWorktrees: WorktreeSessionInfo[] = [];
-    for (const worktree of organizationWorktrees) {
-      if (
-        this.hasOpenPinnedSession(sessions, worktree.path, pinnedSessionIds)
-      ) {
-        exclude(AutoDeleteExemption.PinnedSession);
-      } else {
-        budgetedWorktrees.push(worktree);
+    const budgetedWorktrees = ephemeralWorktrees.filter((worktree) => {
+      const exemption = countExemptions.get(worktree.path);
+      if (exemption !== undefined) {
+        exclude(exemption);
       }
+      return exemption === undefined;
+    });
+    // The report is the limit's: it goes out when its breakdown changes, and
+    // a pressure pass counts another set of worktrees.
+    if (!underPressure) {
+      this.reportBudgetExclusions(exclusions, managedWorktrees.length);
     }
-    this.reportBudgetExclusions(exclusions, managedWorktrees.length);
     const overflow = budgetedWorktrees.length - budget;
     if (overflow <= 0) {
       return;
@@ -2212,14 +2556,59 @@ export class WorktreeLifecycleManager {
       return;
     }
 
-    logInfo('[Daemon] Auto-deleting worktrees over the limit', {
-      count: overflow,
-      value: limit,
-    });
+    if (goal.device !== undefined) {
+      logInfo('[Daemon] Reclaiming an idle worktree under disk pressure', {
+        count: candidates.length,
+      });
+    } else {
+      logInfo('[Daemon] Auto-deleting worktrees over the limit', {
+        count: overflow,
+        value: goal.limit,
+      });
+    }
 
-    let owedDeletions = overflow;
+    // The budget is the worktrees counted against it that remain; one leaves
+    // only on its removal. Earlier teardowns give the user time to pin a
+    // session in any of them, reopen one in another organization or adopt one
+    // as persistent, candidate or not, so every read of the complete
+    // inventory and the pins classifies them all, and a deletion is owed while
+    // the unexempt ones exceed the budget. The newest read decides: the one
+    // before each teardown, which must see a record the session index leaves
+    // out because the teardown runs the cleanup script before its own read,
+    // then the teardown's own in its removal slot.
+    const remaining = new Set(
+      budgetedWorktrees.map((worktree) => worktree.path)
+    );
+    const classifyRemaining = (
+      currentSessions: InventoriedSession[],
+      pins: PinnedSessionIds
+    ) =>
+      this.classifyBudgetExemptions(
+        remaining,
+        [...sessions, ...currentSessions],
+        pins,
+        organizationId
+      );
+    let exemptions = new Map<string, AutoDeleteBudgetExemption>();
+    const owesDeletion = (): boolean =>
+      (goal.device === undefined || goal.owed()) &&
+      [...remaining].filter((worktreePath) => !exemptions.has(worktreePath))
+        .length > budget;
+    // The teardown's own verdict inside its removal slot. The pins arrive over
+    // the network ahead of its other reads, and are matched against the
+    // complete inventory it reads there.
+    const keepUnlessOwed = (worktreePath: string) => async () => {
+      const pins = await this.lookUpPinnedSessionIds(
+        organizationId,
+        underPressure
+      );
+      return (sessionsNow: InventoriedSession[]): boolean => {
+        exemptions = classifyRemaining(sessionsNow, pins);
+        return exemptions.has(worktreePath) || !owesDeletion();
+      };
+    };
     for (const worktreeInfo of candidates) {
-      if (owedDeletions <= 0) {
+      if (!owesDeletion()) {
         break;
       }
       // Re-checked right before each teardown: an earlier candidate's
@@ -2251,92 +2640,74 @@ export class WorktreeLifecycleManager {
         });
         continue;
       }
-      const preservedFor = await this.findAutoDeleteBlocker(worktreeInfo);
-      if (preservedFor) {
-        logInfo('[Daemon] Auto-delete skipped worktree holding work', {
-          reason: preservedFor,
-        });
+      const [currentSessions, currentPins] = await Promise.all([
+        this.readSessionInventory(),
+        this.lookUpPinnedSessionIds(organizationId, underPressure),
+      ]);
+      exemptions = classifyRemaining(currentSessions, currentPins);
+      if (!owesDeletion()) {
+        break;
+      }
+      const exemption = exemptions.get(worktreeInfo.path);
+      if (exemption !== undefined) {
+        switch (exemption) {
+          case AutoDeleteExemption.PinnedSession:
+            logInfo('[Daemon] Auto-delete skipped pinned worktree', {
+              reason: exemption,
+            });
+            break;
+          case AutoDeleteExemption.OtherOrganizationSession:
+            logInfo(
+              '[Daemon] Auto-delete skipped worktree open in another organization',
+              { reason: exemption }
+            );
+            break;
+          case EphemeralProvenanceGap.PersistentRecorded:
+            logInfo(
+              '[Daemon] Auto-delete skipped worktree recorded persistent',
+              { reason: exemption }
+            );
+            break;
+          case AutoDeleteExemption.SessionRecordUnreadable:
+            logInfo(
+              '[Daemon] Auto-delete skipped worktree with an unreadable session record',
+              { reason: exemption }
+            );
+            break;
+          default:
+            assertNever(exemption);
+        }
         continue;
       }
-      // Pins and other organizations' open sessions are checked again right
-      // before the teardown for the same reason: the checks above and earlier
-      // teardowns leave the user time to pin a session in the worktree, or to
-      // reopen one there in another organization. Neither leaves recency for
-      // the teardown's own re-check to see when the session is not loaded, so
-      // the teardown asks once more after its cleanup script, right before it
-      // closes the sessions. Each ask reloads the index: a session started in
-      // the checkout since the pass began may have been closed again, leaving
-      // the index its only record.
-      const findExemption = async (): Promise<
-        AutoDeleteExemption | undefined
-      > => {
-        const [currentSessions, currentPins] = await Promise.all([
-          this.loadSessions(),
-          this.lookUpPinnedSessionIds(organizationId),
-        ]);
-        const knownSessions = [...sessions, ...currentSessions];
-        if (
-          this.hasOpenSessionInOtherOrganization(
-            knownSessions,
-            worktreeInfo.path,
-            organizationId
-          )
-        ) {
-          return AutoDeleteExemption.OtherOrganizationSession;
+      const { cleanupResult } = await this.teardown(
+        context,
+        worktreeInfo,
+        sessions,
+        [],
+        {
+          preserveRecentlyUsedSession: true,
+          preserveBeforeRemoval: keepUnlessOwed(worktreeInfo.path),
+          // No user script runs on a disk under pressure: it can run for
+          // minutes and write to the filesystem the pass is relieving.
+          skipProfileCleanup: underPressure,
         }
-        return this.hasOpenPinnedSession(
-          knownSessions,
-          worktreeInfo.path,
-          currentPins
-        )
-          ? AutoDeleteExemption.PinnedSession
-          : undefined;
-      };
-      let exemption = await findExemption();
-      if (exemption === undefined) {
-        const { cleanupResult } = await this.teardown(
-          context,
-          worktreeInfo,
-          sessions,
-          [],
-          {
-            preserveRecentlyUsedSession: true,
-            preserveBeforeRemoval: async () =>
-              (await findExemption()) !== undefined,
-          }
-        );
-        if (cleanupResult.removed) {
-          owedDeletions--;
-          continue;
-        }
-        // Asked again rather than carried out of the teardown, which reports
-        // every preservation alike: an exemption that arrived while it ran is
-        // what the accounting below needs to see.
-        exemption = await findExemption();
-        if (exemption === undefined) {
-          logInfo('[Daemon] Auto-delete preserved worktree', {
-            reason: cleanupResult.reason ?? 'unknown',
-          });
-          continue;
-        }
-      }
-      // The exemption took the worktree out of the budget, which is itself one
-      // fewer worktree over the limit.
-      owedDeletions--;
-      switch (exemption) {
-        case AutoDeleteExemption.PinnedSession:
-          logInfo('[Daemon] Auto-delete skipped pinned worktree', {
-            reason: exemption,
-          });
+      );
+      if (cleanupResult.removed) {
+        remaining.delete(worktreeInfo.path);
+        // One that was already gone freed nothing now.
+        if (underPressure && cleanupResult.reason !== 'already_missing') {
           break;
-        case AutoDeleteExemption.OtherOrganizationSession:
-          logInfo(
-            '[Daemon] Auto-delete skipped worktree open in another organization',
-            { reason: exemption }
-          );
+        }
+      } else {
+        logInfo('[Daemon] Auto-delete preserved worktree', {
+          reason: cleanupResult.reason ?? 'unknown',
+        });
+        // A removal that got as far as failing was this pass's one attempt:
+        // on a filesystem with no inode left it leaves the checkout closed to
+        // Droid, and so would the next.
+        if (underPressure && cleanupResult.reason === 'removal_failed') {
           break;
-        default:
-          assertNever(exemption);
+        }
       }
     }
   }
@@ -2351,10 +2722,7 @@ export class WorktreeLifecycleManager {
     exclusions: ReadonlyMap<AutoDeleteBudgetExclusion, number>,
     totalCount: number
   ): void {
-    const breakdown = [...exclusions]
-      .map(([reason, count]) => `${reason}:${count}`)
-      .sort()
-      .join(',');
+    const breakdown = describeCounts(exclusions);
     if (breakdown === this.reportedBudgetExclusions) {
       return;
     }
@@ -2433,11 +2801,18 @@ export class WorktreeLifecycleManager {
    * scheduling cheap maintenance, but never repeat this destructive scan.
    */
   scheduleRecovery(context: IAuthedDaemonConnection): void {
+    // A pass that failed is likely to fail the same way again, and each
+    // attempt reads every session file, so the wait doubles with each one.
+    const retryIntervalMs = Math.min(
+      MAINTENANCE_MIN_INTERVAL_MS *
+        2 ** Math.max(this.recoveryFailureCount - 1, 0),
+      WORKTREE_RECOVERY_RETRY_MAX_INTERVAL_MS
+    );
     if (
       this.recoveryCompleted ||
       this.recoveryPass ||
       (this.lastRecoveryAttemptAt !== undefined &&
-        Date.now() - this.lastRecoveryAttemptAt < MAINTENANCE_MIN_INTERVAL_MS)
+        Date.now() - this.lastRecoveryAttemptAt < retryIntervalMs)
     ) {
       return;
     }
@@ -2446,11 +2821,16 @@ export class WorktreeLifecycleManager {
       .then(() => {
         this.recoveryCompleted = true;
       })
-      .catch((error: unknown) =>
+      .catch((error: unknown) => {
+        this.recoveryFailureCount += 1;
         logWarn('[Daemon] Worktree recovery pass failed', {
           errorName: getErrorName(error),
-        })
-      )
+          ...(error instanceof SessionInventoryError && {
+            reason: error.reason,
+          }),
+          attempt: this.recoveryFailureCount,
+        });
+      })
       .finally(() => {
         this.recoveryPass = undefined;
       });
@@ -2466,7 +2846,7 @@ export class WorktreeLifecycleManager {
     knownSessions?: SessionIndexEntry[],
     now = Date.now()
   ): Promise<void> {
-    const sessions = knownSessions ?? (await this.loadSessionsStrict());
+    const sessions = knownSessions ?? (await this.readSessionInventory());
     const worktreesRoot = await WorktreeLifecycleManager.resolveWorktreesRoot();
     const managedWorktrees = await listFactoryManagedWorktrees(worktreesRoot);
     const liveSessions = this.deps.registry.getAllSessionsWithStates();
@@ -2503,19 +2883,16 @@ export class WorktreeLifecycleManager {
         ) {
           continue;
         }
-        const preservedFor = await this.findAutoDeleteBlocker(worktreeInfo);
-        if (preservedFor) {
-          this.guard.markPreserved(worktreeInfo.path);
-          logInfo('[Daemon] Recovery preserved worktree holding work', {
-            reason: preservedFor,
-          });
-          continue;
-        }
         await this.teardown(context, worktreeInfo, sessions, [], {
           preserveRecentlyUsedSession: true,
           preserveSessionUse: true,
         });
       } catch (error) {
+        // A teardown that could not take its own inventory says nothing
+        // about this checkout, so the pass fails and is tried again.
+        if (error instanceof SessionInventoryError) {
+          throw error;
+        }
         // One unreadable checkout must not keep later candidates from being
         // inspected. It stays in place, which is the fail-closed outcome.
         logWarn('[Daemon] Recovery preserved unreadable worktree', {
@@ -2532,33 +2909,22 @@ export class WorktreeLifecycleManager {
     context: IAuthedDaemonConnection,
     sessionId: string
   ): Promise<void> {
-    const indexedSessions = await this.loadSessions();
-    const indexedSession = indexedSessions.find(
-      (session) => session.sessionId === sessionId
-    );
+    // The archived session has to prove its own worktree record: one whose
+    // settings cannot be used reads as unarchived here, and nothing is removed.
+    // Its own files answer for most archives, which name no such worktree, so
+    // only the others pay for a read of every session on disk.
     if (
-      !indexedSession?.archivedAt ||
-      indexedSession.worktree?.lifecycle !== WorktreeLifecycle.Ephemeral ||
-      indexedSession.worktree.removedAt ||
-      !indexedSession.worktree.path
+      !archivedEphemeralWorktreePath(
+        await sessionIndexCache.readSession(sessionId)
+      )
     ) {
       return;
     }
-    const sessions = await this.loadSessionsStrict();
-    const archivedSession = sessions.find(
-      (session) => session.sessionId === sessionId
+    const sessions = await this.readSessionInventory();
+    const worktreePath = archivedEphemeralWorktreePath(
+      sessions.find((session) => session.sessionId === sessionId)
     );
-    const worktreePath = archivedSession?.worktree?.path;
-    if (
-      !archivedSession?.archivedAt ||
-      archivedSession.worktree?.lifecycle !== WorktreeLifecycle.Ephemeral ||
-      archivedSession.worktree.removedAt ||
-      !worktreePath
-    ) {
-      return;
-    }
-    const worktreesRoot = await WorktreeLifecycleManager.resolveWorktreesRoot();
-    if (!isFactoryManagedWorktreePath(worktreePath, worktreesRoot)) {
+    if (!worktreePath) {
       return;
     }
     const normalizedPath = normalizeWorktreePath(worktreePath);
@@ -2588,15 +2954,6 @@ export class WorktreeLifecycleManager {
     ) {
       return;
     }
-    const preservedFor = await this.findAutoDeleteBlocker(worktreeInfo);
-    if (preservedFor) {
-      this.guard.markPreserved(worktreePath);
-      logInfo(
-        '[Daemon] Archived-session cleanup preserved worktree holding work',
-        { reason: preservedFor }
-      );
-      return;
-    }
     await this.teardown(context, worktreeInfo, sessions, [], {
       preserveSessionUse: true,
     });
@@ -2604,33 +2961,30 @@ export class WorktreeLifecycleManager {
 
   /**
    * Sweep the leftovers the checkout-level passes cannot see: group
-   * directories with no checkout left in them, and stale `.git/worktrees`
-   * admin entries in the repositories that session metadata points at. Both
-   * helpers are best-effort internally, so one bad directory or repository
-   * cannot abort maintenance.
+   * directories with no checkout left in them, and checkouts moved aside
+   * whose background deletion a restart cut short. Session metadata also
+   * points at checkouts under a root the user has since changed away from,
+   * whose trash is beside them. The helpers are best-effort internally, so
+   * one bad directory cannot abort maintenance.
    */
   private static async sweepWorktreeDebris(
     sessions: SessionIndexEntry[],
     worktreesRoot: string
   ): Promise<void> {
     removeEmptyWorktreeGroupDirectories(worktreesRoot);
-
-    const repoRoots = new Set<string>();
-    for (const session of sessions) {
-      const repoRoot = session.worktree?.repoRoot;
-      if (repoRoot && fs.existsSync(repoRoot)) {
-        repoRoots.add(path.resolve(repoRoot));
-      }
-    }
-    for (const repoRoot of repoRoots) {
-      await pruneWorktrees(repoRoot);
-    }
+    await deleteWorktreeTrash(
+      worktreesRoot,
+      sessions.flatMap((session) => session.worktree?.path ?? [])
+    );
   }
 
   /**
-   * Archive sessions whose worktree checkout no longer exists. They can never
-   * be resumed, and leaving them listed puts a dead directory in the sidebar
-   * alongside the live projects.
+   * Collect the worktree checkouts that sessions record and that no longer
+   * exist, so each removal is recorded, and archive the sessions that went
+   * with them: one left listed puts a dead directory in the sidebar alongside
+   * the live projects. A session with a removed record that works at the
+   * repository root the record names is left as it is: that is where a
+   * restore moves a session out of such a checkout.
    */
   private async archiveSessionsWithRemovedWorktrees(
     sessions: SessionIndexEntry[],
@@ -2662,6 +3016,15 @@ export class WorktreeLifecycleManager {
       }
 
       if (session.archivedAt) {
+        continue;
+      }
+      // A restore moves a session out of its removed worktree to the
+      // repository root the record names and keeps the record, so a session
+      // at that root no longer works in the checkout the record removed.
+      if (
+        session.worktree?.removedAt &&
+        samePath(session.worktree.repoRoot, normalizeWorktreePath(cwd))
+      ) {
         continue;
       }
       try {
@@ -2802,31 +3165,44 @@ export class WorktreeLifecycleManager {
     warnings: string[]
   ): Promise<Set<string>> {
     const closeFailedSessionIds = new Set<string>();
-    for (const sessionId of sessionIds) {
-      if (this.deps.registry.getDroidClient(sessionId) === undefined) {
-        continue;
-      }
-      try {
-        await this.deps.closeSession(sessionId);
-      } catch (error) {
-        closeFailedSessionIds.add(sessionId);
-        warnings.push(
-          `Failed to close session ${sessionId}; worktree preserved.`
-        );
-        logWarn('[Daemon] Failed to close worktree session', {
-          sessionId,
-          errorName: getErrorName(error),
-        });
-      }
-    }
+    // A retiring worker is no longer routable, but still owns its checkout
+    // until close finishes. The live inventory includes both states.
+    const liveSessionIds = new Set(
+      this.deps.registry
+        .getAllSessionsWithStates()
+        .map((session) => session.sessionId)
+    );
+    // Every close begins in this one synchronous pass, before any is awaited:
+    // the caller read the sessions' activity a moment ago, and `closeSession`
+    // marks its session closing before it first yields, so no turn starts in
+    // between. Each close gets its handler in the same pass, so one that
+    // rejects while an earlier one is still shutting down is a recorded
+    // failure, not an unhandled rejection.
+    const closes = [...sessionIds]
+      .filter((sessionId) => liveSessionIds.has(sessionId))
+      .map((sessionId) =>
+        this.deps.closeSession(sessionId).catch((error: unknown) => {
+          closeFailedSessionIds.add(sessionId);
+          warnings.push(
+            `Failed to close session ${sessionId}; worktree preserved.`
+          );
+          logWarn('[Daemon] Failed to close worktree session', {
+            sessionId,
+            errorName: getErrorName(error),
+          });
+        })
+      );
+    await Promise.all(closes);
 
     return closeFailedSessionIds;
   }
 
   /**
-   * Archive the given sessions. Runs once the checkout is actually gone: the
-   * archive is what tells every client the deletion is done, so it must not
-   * announce one that is still removing files.
+   * Archive the given sessions that are still there: closing an empty draft
+   * deletes it, and what is gone has nothing to archive. Runs once the
+   * checkout is actually gone: the archive is what tells every client the
+   * deletion is done, so it must not announce one that is still removing
+   * files.
    */
   private async archiveWorktreeSessions(
     sessionIds: Iterable<string>,
@@ -2834,6 +3210,9 @@ export class WorktreeLifecycleManager {
   ): Promise<string[]> {
     const archivedSessionIds: string[] = [];
     for (const sessionId of sessionIds) {
+      if (!this.deps.getSessionSettingsPath(sessionId)) {
+        continue;
+      }
       try {
         await this.deps.archiveSession(sessionId);
         archivedSessionIds.push(sessionId);
@@ -2999,15 +3378,13 @@ export class WorktreeLifecycleManager {
   }
 
   /**
-   * Run the cleanup script of the setup profile a worktree was created with,
-   * while the worktree still exists, to tear down whatever the setup script
-   * started. Cleanup is best-effort: a failing script must not block removal.
+   * The cleanup script a teardown would run: the one in the setup profile the
+   * worktree was created with, when that profile loads, has one, and may run.
    */
-  private async runSetupProfileCleanup(
-    context: IAuthedDaemonConnection,
+  private async findSetupProfileCleanup(
     worktreeInfo: WorktreeSessionInfo,
     sessions: SessionIndexEntry[]
-  ): Promise<void> {
+  ): Promise<WorktreeSetupProfileFile | undefined> {
     const profileId = WorktreeLifecycleManager.findSetupProfileId(
       sessions,
       worktreeInfo.path
@@ -3043,9 +3420,21 @@ export class WorktreeLifecycleManager {
       });
       return;
     }
+    return profile;
+  }
 
+  /**
+   * Run the cleanup script of the setup profile a worktree was created with,
+   * while the worktree still exists, to tear down whatever the setup script
+   * started. Cleanup is best-effort: a failing script must not block removal.
+   */
+  private async runSetupProfileCleanup(
+    context: IAuthedDaemonConnection,
+    worktreeInfo: WorktreeSessionInfo,
+    profile: WorktreeSetupProfileFile
+  ): Promise<void> {
     logInfo('[Daemon] Worktree running setup profile cleanup', {
-      externalId: profileId,
+      externalId: profile.id,
     });
 
     try {
@@ -3057,13 +3446,13 @@ export class WorktreeLifecycleManager {
       });
       if (!execResult.success) {
         logWarn('[Daemon] Worktree cleanup script failed', {
-          externalId: profileId,
+          externalId: profile.id,
           count: execResult.exitCode,
         });
       }
     } catch (error) {
       logWarn('[Daemon] Worktree cleanup script errored', {
-        externalId: profileId,
+        externalId: profile.id,
         errorName: getErrorName(error),
       });
     }
@@ -3084,20 +3473,101 @@ export class WorktreeLifecycleManager {
     }));
   }
 
-  /** Complete session inventory required before unattended deletion. */
-  private async loadSessionsStrict(): Promise<SessionIndexEntry[]> {
-    return sessionIndexCache.getAllStrict();
+  /**
+   * Every session on disk, read from its own files, which an unattended
+   * deletion needs before it may call a worktree unreferenced. A session
+   * whose settings cannot be used counts as an open one wherever it runs, so
+   * it holds its own worktree and no other. Rejects when the inventory could
+   * not account for every file.
+   */
+  private async readSessionInventory(): Promise<InventoriedSession[]> {
+    const inventory = await sessionIndexCache.readInventory();
+    this.reportInventoryFindings(inventory);
+    return inventory.sessions;
   }
 
-  /** Return the first reason an unattended deletion must preserve the worktree. */
-  private async findAutoDeleteBlocker(
-    worktreeInfo: WorktreeSessionInfo
-  ): Promise<
-    'uncommitted_work' | 'local_commits' | 'open_pull_request' | undefined
-  > {
-    if (await this.hasUncommittedWork(worktreeInfo.path)) {
-      return 'uncommitted_work';
+  /**
+   * Report how many session files the inventory met in each state it reads
+   * past, one line per state. Each pass that takes an inventory finds the
+   * same files, so the report only goes out when the breakdown changes.
+   */
+  private reportInventoryFindings({
+    findings,
+    fileCount,
+  }: SessionInventory): void {
+    const breakdown = describeCounts(findings);
+    if (breakdown === this.reportedInventoryFindings) {
+      return;
     }
+    this.reportedInventoryFindings = breakdown;
+    for (const [reason, count] of findings) {
+      logInfo('[Daemon] Session inventory met unusable session files', {
+        reason,
+        count,
+        totalCount: fileCount,
+      });
+    }
+  }
+
+  /**
+   * Keep a checkout an unattended teardown found a reason to keep, and log
+   * which; the outcome maps it onto its shared vocabulary.
+   */
+  private preserveFor(
+    worktreePath: string,
+    blocker:
+      | EphemeralProvenanceGap.PersistentRecorded
+      | 'local_commits'
+      | 'open_pull_request'
+  ): TeardownWorktreeResult {
+    this.guard.markPreserved(worktreePath);
+    logInfo(
+      blocker === EphemeralProvenanceGap.PersistentRecorded
+        ? '[Daemon] Preserved worktree recorded persistent'
+        : '[Daemon] Preserved worktree holding work',
+      { reason: blocker }
+    );
+    return {
+      archivedSessionIds: [],
+      cleanupResult: { removed: false, reason: 'in_use' },
+    };
+  }
+
+  /**
+   * Whether a session on record for the checkout, in `sessions` or the live
+   * registry, recorded it persistent.
+   */
+  private isRecordedPersistent(
+    worktreePath: string,
+    sessions: SessionIndexEntry[]
+  ): boolean {
+    const normalized = normalizeWorktreePath(worktreePath);
+    for (const source of [
+      sessions,
+      this.deps.registry.getAllSessionsWithStates(),
+    ]) {
+      for (const session of source) {
+        if (
+          session.worktree?.lifecycle === WorktreeLifecycle.Persistent &&
+          session.worktree.path &&
+          normalizeWorktreePath(session.worktree.path) === normalized
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Whether the branch's commits keep the checkout: its pull request is still
+   * open, or the checkout holds commits no remote has. The pull request
+   * lookup waits on the network, so the commit count follows it and sees a
+   * commit made meanwhile. The working tree is not part of this reading.
+   */
+  private async findCommitBlocker(
+    worktreeInfo: WorktreeSessionInfo
+  ): Promise<'local_commits' | 'open_pull_request' | undefined> {
     const remote = worktreeInfo.branch
       ? await resolveBranchRemote(worktreeInfo.repoRoot, worktreeInfo.branch)
       : undefined;
@@ -3112,30 +3582,32 @@ export class WorktreeLifecycleManager {
     if (pullRequest?.state === 'open') {
       return 'open_pull_request';
     }
-    // A merged pull request proves the branch's published work has landed.
-    // Commit ancestry may still differ after a squash merge or later rebase,
-    // so the local-only count is not meaningful for this cleanup decision.
-    if (pullRequest?.state === 'merged') {
-      return undefined;
-    }
-    if (await WorktreeLifecycleManager.hasLocalCommits(worktreeInfo, remote)) {
+    if (
+      await WorktreeLifecycleManager.hasLocalCommits(
+        worktreeInfo,
+        remote,
+        pullRequest?.state === 'merged' ? pullRequest.headSha : undefined
+      )
+    ) {
       return 'local_commits';
     }
     return undefined;
   }
 
   /**
-   * Check for commits no remote has beyond the cached upstream or setup
-   * snapshot baseline, or failing both, any commits no remote has. An unknown
-   * count cannot prove the checkout holds nothing unpublished, so it counts as
-   * holding work.
+   * Check for commits no remote has beyond the merged pull request's head,
+   * the cached upstream, or the setup snapshot baseline, or failing all of
+   * them, any commits no remote has. An unknown count cannot prove the
+   * checkout holds nothing unpublished, so it counts as holding work.
    */
   private static async hasLocalCommits(
     worktreeInfo: WorktreeSessionInfo,
-    remote: string | undefined
+    remote: string | undefined,
+    mergedHeadSha: string | undefined
   ): Promise<boolean> {
     const localCommits = await countWorktreeLocalCommits({
       worktreePath: worktreeInfo.path,
+      ...(mergedHeadSha ? { mergedHeadSha } : {}),
       ...(worktreeInfo.branch && remote
         ? {
             upstreamRef: `refs/remotes/${remote}/${worktreeInfo.branch}`,
@@ -3143,27 +3615,6 @@ export class WorktreeLifecycleManager {
         : {}),
     });
     return localCommits === undefined || localCommits > 0;
-  }
-
-  /**
-   * Whether an unattended deletion would destroy work: changes git has not
-   * committed, or files git does not track and no setup output snapshot
-   * excuses. Commits are not part of this reading — they live on the branch,
-   * which no teardown ever deletes on its own — so the teardown itself is
-   * gated on the working tree alone, and the commits a checkout holds are the
-   * auto-delete pass's own question (see `findAutoDeleteBlocker`).
-   */
-  private async hasUncommittedWork(worktreePath: string): Promise<boolean> {
-    try {
-      return (await getWorktreeUserWorkState(worktreePath)).hasUserWork;
-    } catch (error) {
-      // Preserve the worktree when its state cannot be determined, matching
-      // `cleanupWorktree`, which is the authority on the same question.
-      logWarn('[Daemon] Failed to check worktree status', {
-        errorName: getErrorName(error),
-      });
-      return true;
-    }
   }
 
   /**

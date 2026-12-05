@@ -13,7 +13,6 @@ import {
 
 import { JsonRpcWireCloseReason } from '@/exec/wire/enums';
 import type { JsonRpcWire, JsonRpcWireCloseEvent } from '@/exec/wire/types';
-import { isBrokenTerminalWriteError } from '@/utils/terminalWriteErrors';
 
 export class StdioWire implements JsonRpcWire {
   private readonly messageHandlers = new Set<
@@ -74,15 +73,11 @@ export class StdioWire implements JsonRpcWire {
     }
 
     this.ensureOutputListener();
+    const serialized = escapeJsonLineSeparators(JSON.stringify(message));
     try {
-      process.stdout.write(
-        `${escapeJsonLineSeparators(JSON.stringify(message))}\n`
-      );
+      process.stdout.write(`${serialized}\n`);
     } catch (error) {
-      if (this.handleOutputError(error)) {
-        return;
-      }
-      throw error;
+      this.closeOutput(error);
     }
   }
 
@@ -197,7 +192,7 @@ export class StdioWire implements JsonRpcWire {
     }
 
     this.stdoutErrorHandler = (error) => {
-      this.handleOutputError(error);
+      this.closeOutput(error);
     };
     process.stdout.on('error', this.stdoutErrorHandler);
   }
@@ -223,14 +218,14 @@ export class StdioWire implements JsonRpcWire {
     }
   }
 
-  private handleOutputError(error: unknown): boolean {
-    if (!isBrokenTerminalWriteError(error)) {
-      return false;
-    }
-
+  /**
+   * A failed stdout write leaves the peer missing a message it was owed, and
+   * later writes cannot be trusted to reach it. Close the output rather than
+   * retrying, so the owner is told instead of waiting.
+   */
+  private closeOutput(error: unknown): void {
     this.outputClosed = true;
-    this.emitClose({ reason: JsonRpcWireCloseReason.OutputClosed });
-    return true;
+    this.emitClose({ reason: JsonRpcWireCloseReason.OutputClosed, error });
   }
 
   private emitClose(event: JsonRpcWireCloseEvent): void {

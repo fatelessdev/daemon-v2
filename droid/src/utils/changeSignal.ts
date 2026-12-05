@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 
 import { logWarn } from '@factory/logging';
 
+import { runOutsideAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
 import { STORE_REDRAW_INTERVAL_MS } from '@/utils/constants';
 import { DeliveryPhase } from '@/utils/enums';
 import type { ChangeSignal, StoreSubscribe } from '@/utils/types';
@@ -65,7 +66,9 @@ function deliverQueued(): void {
 function queueDelivery(): void {
   if (deliveryPhase !== DeliveryPhase.Idle) return;
   deliveryPhase = DeliveryPhase.Queued;
-  queueMicrotask(deliverQueued);
+  // One microtask runs every store's listeners, which are the TUI's, so it
+  // must not carry the scope of whichever agent's change queued it.
+  runOutsideAgentRuntimeScope(() => queueMicrotask(deliverQueued));
 }
 
 /**
@@ -73,6 +76,11 @@ function queueDelivery(): void {
  * `whileObserved` starts what the store needs while anyone subscribes, on
  * the first subscribe, and returns its stop, which runs when the last
  * subscriber leaves.
+ *
+ * Listeners run outside any agent runtime scope, whichever stack subscribed
+ * or notified, so the scoped services they look up are the process owner's.
+ * A listener that needs its agent's services is one bound with
+ * `bindAgentRuntimeScope`.
  */
 export function createChangeSignal(
   name: string,
@@ -127,6 +135,7 @@ function redraw(): void {
   redrawsDue.clear();
   // A task scheduled by a task keeps the clock pending for the next redraw.
   redrawPending = tasksDue.size > 0;
+  // Armed bare: a redraw runs on the clock's own timer, outside any agent scope.
   if (redrawPending) setTimeout(redraw, STORE_REDRAW_INTERVAL_MS).unref?.();
   for (const onStoreChange of redraws) runListener(onStoreChange, 'redraw');
 }
@@ -139,7 +148,9 @@ function scheduleRedraw(): void {
     STORE_REDRAW_INTERVAL_MS,
     Math.max(0, lastRedrawAt + STORE_REDRAW_INTERVAL_MS - Date.now())
   );
-  setTimeout(redraw, wait).unref?.();
+  // Redraw tasks and store redraws are the TUI's, so the timer must not carry
+  // the scope of whichever agent's change starts the clock.
+  runOutsideAgentRuntimeScope(() => setTimeout(redraw, wait)).unref?.();
 }
 
 function requestRedraw(onStoreChange: Listener): void {
@@ -152,6 +163,12 @@ function requestRedraw(onStoreChange: Listener): void {
  * shows the changes it makes. A store that reads as its sources change reads
  * this way, so it reads at most once per redraw and adds no wait of its own.
  * Scheduling a task already due runs it once.
+ *
+ * The task runs outside any agent runtime scope, whichever stack scheduled
+ * it. A task that needs its agent's services is one bound with
+ * `bindAgentRuntimeScope`: bind it once and schedule that same function,
+ * since a task already due is known by identity and each bind returns a new
+ * function.
  */
 export function onNextRedraw(task: () => void): void {
   tasksDue.add(task);

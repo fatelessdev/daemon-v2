@@ -1,12 +1,17 @@
 import { convertMessageEventToFactoryDroidMessage } from '@factory/common/session';
 import {
   FactoryDroidMessage,
+  isWorkstreamSetupMessage,
   MessageContentBlockType,
   MessageVisibility,
   TextBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logWarn } from '@factory/logging';
-import { stripSystemReminders } from '@factory/utils/messages';
+import {
+  parseCompactionNoticeMessageId,
+  stripSystemReminders,
+} from '@factory/utils/messages';
+import { mentionsToText } from '@factory/utils/text';
 
 import { MessageRole } from '@/hooks/enums';
 import { getConversationStateManager } from '@/services/ConversationStateManager';
@@ -18,7 +23,8 @@ const TURN_PREVIEW_LENGTH = 80;
 
 /**
  * Extract plain text from a FactoryDroidMessage. Concatenates all text blocks
- * with newlines; non-text blocks (tool calls, images, thinking) are ignored.
+ * with newlines, each mention link of an assistant reply as its label;
+ * non-text blocks (tool calls, images, thinking) are ignored.
  */
 export function extractMessageText(message: FactoryDroidMessage): string {
   if (typeof message.content === 'string') {
@@ -35,7 +41,12 @@ export function extractMessageText(message: FactoryDroidMessage): string {
         block.type === MessageContentBlockType.Text &&
         typeof block.text === 'string'
     )
-    .map((block) => stripSystemReminders(block.text))
+    .map((block) => {
+      const text = stripSystemReminders(block.text);
+      return message.role === MessageRole.Assistant
+        ? mentionsToText(text)
+        : text;
+    })
     .filter((text) => text.length > 0)
     .join('\n');
 }
@@ -53,12 +64,15 @@ export function countLines(text: string): number {
 }
 
 /**
- * Load the current conversation history for copy operations. Prefers the
- * daemon's SessionStateManager when a session is active, and falls back to
- * the local ConversationStateManager.
+ * Load a session's conversation history for copy operations: `sessionId`'s,
+ * or else the main chat's. Prefers the daemon's SessionStateManager, and for
+ * the main chat falls back to the local ConversationStateManager.
  */
-export function getConversationHistoryForCopy(): FactoryDroidMessage[] {
-  const currentSessionId = getSessionService().getCurrentSessionId();
+export function getConversationHistoryForCopy(
+  sessionId?: string | null
+): FactoryDroidMessage[] {
+  const mainSessionId = getSessionService().getCurrentSessionId();
+  const currentSessionId = sessionId ?? mainSessionId;
   if (currentSessionId) {
     try {
       const adapter = getTuiDaemonAdapter();
@@ -74,7 +88,10 @@ export function getConversationHistoryForCopy(): FactoryDroidMessage[] {
       // Fall through to ConversationStateManager
     }
   }
-  return getConversationStateManager().getConversationHistory();
+  // The local conversation is only ever the main chat's.
+  return currentSessionId === mainSessionId
+    ? getConversationStateManager().getConversationHistory()
+    : [];
 }
 
 /**
@@ -85,13 +102,20 @@ export function getConversationHistoryForCopy(): FactoryDroidMessage[] {
  * under CLI progressive rendering. Falls back to the in-memory history when
  * there is no session or the persisted read fails/returns nothing.
  */
-export async function loadFullConversationHistoryForCopy(): Promise<
-  FactoryDroidMessage[]
-> {
-  const currentSessionId = getSessionService().getCurrentSessionId();
+export async function loadFullConversationHistoryForCopy(
+  sessionId?: string | null
+): Promise<FactoryDroidMessage[]> {
+  const mainSessionId = getSessionService().getCurrentSessionId();
+  const currentSessionId = sessionId ?? mainSessionId;
   if (currentSessionId) {
     try {
-      const events = await getSessionService().getAllMessageEvents();
+      // The main chat's file is the one SessionService tracks; another
+      // session's, if this machine has it, is found by its id.
+      const sessionService = getSessionService();
+      const events =
+        currentSessionId === mainSessionId
+          ? await sessionService.getAllMessageEvents()
+          : await sessionService.getAllMessageEvents(currentSessionId);
       const fromDisk = events.map(convertMessageEventToFactoryDroidMessage);
       if (fromDisk.length > 0) {
         return fromDisk;
@@ -103,7 +127,21 @@ export async function loadFullConversationHistoryForCopy(): Promise<
       // Fall through to the in-memory history.
     }
   }
-  return getConversationHistoryForCopy();
+  return getConversationHistoryForCopy(currentSessionId);
+}
+
+/**
+ * A session's history for the copy selector: the daemon's copy once this
+ * client loaded the session, else its file. A Workstream Control tab can show
+ * a session from its stored transcript without ever loading it.
+ */
+export async function loadConversationHistoryForCopy(
+  sessionId: string
+): Promise<FactoryDroidMessage[]> {
+  const loaded = getConversationHistoryForCopy(sessionId);
+  return loaded.length > 0
+    ? loaded
+    : await loadFullConversationHistoryForCopy(sessionId);
 }
 
 /**
@@ -112,6 +150,14 @@ export async function loadFullConversationHistoryForCopy(): Promise<
  */
 function isVisibleCopyableMessage(message: FactoryDroidMessage): boolean {
   if (message.visibility === MessageVisibility.LLMOnly) {
+    return false;
+  }
+  // A compaction notice and a workstream's setup row read back from disk as
+  // user messages, but neither is a prompt that starts a turn.
+  if (
+    parseCompactionNoticeMessageId(message.id) !== undefined ||
+    isWorkstreamSetupMessage(message)
+  ) {
     return false;
   }
   return (
@@ -128,10 +174,7 @@ export function findLastTextByRole(
 ): string | null {
   for (let i = history.length - 1; i >= 0; i--) {
     const message = history[i];
-    if (message.role !== role) {
-      continue;
-    }
-    if (message.visibility === MessageVisibility.LLMOnly) {
+    if (message.role !== role || !isVisibleCopyableMessage(message)) {
       continue;
     }
     const text = extractMessageText(message);

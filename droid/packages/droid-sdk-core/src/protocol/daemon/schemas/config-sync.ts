@@ -1,6 +1,5 @@
 import { z } from 'zod';
 
-import { ConfigItemCategory, DaemonSettingsMethod } from './enums';
 import {
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseFailureSchema,
@@ -10,7 +9,34 @@ import {
   filterInvalidArrayEntries,
   isForwardCompatibleEnumFailure,
 } from '../../shared/schemas';
-import { DAEMON_CONFIG_SYNC_MAX_BATCH_BYTES } from '../constants';
+import {
+  DAEMON_CONFIG_SYNC_MAX_BATCH_BYTES,
+  DAEMON_CONFIG_PULL_STARTUP_WAIT_MS,
+} from '../constants';
+import { DaemonConfigImportBlockedReason } from '../enums';
+import { ConfigItemCategory, DaemonSettingsMethod } from './enums';
+
+/** Join the daemon-owned startup job; never start a second per-session Pull. */
+export const DaemonWaitForConfigPullRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonSettingsMethod.WAIT_FOR_CONFIG_PULL),
+    params: z.object({
+      timeoutMs: z
+        .number()
+        .int()
+        .positive()
+        .max(DAEMON_CONFIG_PULL_STARTUP_WAIT_MS),
+    }),
+  });
+export const DaemonWaitForConfigPullResultSchema = z.object({
+  ready: z.boolean(),
+});
+export const DaemonWaitForConfigPullResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: DaemonWaitForConfigPullResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
 
 const itemId = z.string();
 const revision = z.string();
@@ -404,9 +430,15 @@ const configItemsResult = z.discriminatedUnion('kind', [
           'unpublished',
           'conflict',
           'unavailable',
+          'blocked',
         ]),
         conflicts: conflicts.optional(),
         message: z.string().optional(),
+        reason: z
+          .nativeEnum(DaemonConfigImportBlockedReason)
+          .optional()
+          .catch(undefined),
+        destinationPath: z.string().optional(),
       })
     ),
   }),

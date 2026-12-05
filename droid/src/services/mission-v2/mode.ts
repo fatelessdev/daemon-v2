@@ -1,9 +1,11 @@
+import { MissionV2SessionKind } from '@factory/common/session';
 import {
+  isMissionV2Lead,
   MissionMachineTargetKind,
-  MissionV2SessionKind,
-} from '@factory/common/session';
+} from '@factory/droid-sdk-core/protocol/session';
 import { getCachedPremBaseHost } from '@factory/runtime/auth';
 
+import { isAirgapEnabled } from '@/environment';
 import { MissionStorageMode } from '@/services/mission-v2/enums';
 import type { MissionStorageModeInputs } from '@/services/mission-v2/types';
 import { getSettingsService } from '@/services/SettingsService';
@@ -15,21 +17,36 @@ export function resolveMissionStorageMode({
   premRouted,
   cloudSessionSync,
   machines,
+  removedMachines,
   orchestratorComputerId,
 }: MissionStorageModeInputs): MissionStorageMode {
   if (premRouted || cloudSessionSync) return MissionStorageMode.PremOrSyncOn;
+  // Removed machines count, so removing the last one never hides its agents.
   return orchestratorComputerId !== undefined ||
-    machines?.some(
+    [...(machines ?? []), ...(removedMachines ?? [])].some(
       (machine) => machine.target.kind !== MissionMachineTargetKind.Local
     )
     ? MissionStorageMode.SyncOffMultiMachine
     : MissionStorageMode.SyncOffSingleMachine;
 }
 
+/**
+ * Whether Workstreams here reach nothing beyond this machine. Airgap Mode has
+ * no backend, no Prem and no other computer, so sessions stay on the daemon,
+ * a workstream's shared folder is a directory here and every agent runs here,
+ * whatever the Cloud Sync setting or a session's tags say.
+ */
+export function isLocalOnlyDeployment(): boolean {
+  return isAirgapEnabled();
+}
+
 function readMissionStorageSettings(): Pick<
   MissionStorageModeInputs,
   'premRouted' | 'cloudSessionSync'
 > {
+  if (isLocalOnlyDeployment()) {
+    return { premRouted: false, cloudSessionSync: false };
+  }
   return {
     premRouted: !!getCachedPremBaseHost(),
     cloudSessionSync:
@@ -50,12 +67,13 @@ export function canListMissionSessionsElsewhere(): boolean {
 export function getMissionStorageMode(
   identity: MissionV2SessionTagMetadata
 ): MissionStorageMode {
+  if (isLocalOnlyDeployment()) return MissionStorageMode.SyncOffSingleMachine;
   return resolveMissionStorageMode({
     ...readMissionStorageSettings(),
-    machines:
-      identity.kind === MissionV2SessionKind.Orchestrator
-        ? identity.machines
-        : undefined,
+    machines: isMissionV2Lead(identity) ? identity.machines : undefined,
+    removedMachines: isMissionV2Lead(identity)
+      ? identity.removedMachines
+      : undefined,
     orchestratorComputerId:
       identity.kind === MissionV2SessionKind.Agent
         ? identity.orchestratorComputerId

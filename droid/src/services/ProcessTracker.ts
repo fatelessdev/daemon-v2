@@ -1,8 +1,12 @@
-import { execFile } from 'node:child_process';
-
 import treeKill from 'tree-kill';
 
-import { logInfo, logWarn, Metric, Metrics } from '@factory/logging';
+import {
+  logInfo,
+  logWarn,
+  logWarnOnce,
+  Metric,
+  Metrics,
+} from '@factory/logging';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 
 import { getEnv } from '@/environment';
@@ -11,9 +15,9 @@ import {
   readFilesOpenForWriting,
 } from '@/perf-engine/procfs';
 import type { OpenFileStamp } from '@/perf-engine/types';
+import { EXIT_STOP_BUDGET_MS } from '@/repl/constants';
 import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
-import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import {
   FamilyCleanupSurvivorKind,
   OwnedFamilyReapOutcome,
@@ -32,16 +36,60 @@ import type {
   ProcessOwnershipRoot,
   TrackedProcessRegistration,
 } from '@/services/types';
+import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import { classifySignalSendFailure, isPidGone } from '@/utils/process-utils';
 import {
-  SHUTDOWN_HOOK_PRIORITY,
-  UNKNOWN_START_TOKEN,
-  WINDOWS_CREATION_DATE_TOKEN,
-} from '@/utils/constants';
-import { compareOrderedStartTokens } from '@/utils/process-utils';
+  indexProcessTable,
+  isRunningAs,
+  readProcessTable,
+  walkLiveDescendants,
+} from '@/utils/processTable';
+import {
+  endTree,
+  killTreeNow,
+  reconcileFamily,
+  runs,
+} from '@/utils/processTree';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
-import { withWindowsPowerShellFallback } from '@/utils/windowsShell';
+import type {
+  DistributiveOmit,
+  OwnedTree,
+  ProcessEvidence,
+  ProcessIdentity,
+  ProcessTableEntry,
+  ProcessTableIndex,
+  TreeEndOptions,
+} from '@/utils/types';
 
-interface ProcessInfo {
+/**
+ * What shows a registered root still running (`runs`).
+ *
+ * `startToken` is the root's start token, read when it was spawned
+ * (`readChildStartToken`). With the PID it identifies the root, so a later
+ * holder of the PID is never sampled, attributed, or signalled as this
+ * root. Without one the root is never matched in a table and none of its
+ * family is recorded.
+ *
+ * `exitShown` is whether this process has been shown the root's exit
+ * (`isExitShown`). It is what shows a root still running when its row
+ * cannot be read: the host gave no start token at its spawn (under Node,
+ * where the unit tests run, macOS and Windows have no reader at all), or
+ * this process has no file descriptor left for the read. It is weaker than
+ * a row: the runtime can collect a child off its main thread (a Linux
+ * kernel without `pidfd_open`, a macOS child slow to become a zombie)
+ * before it shows the exit, and the PID can be reused in between. A stop
+ * that ends nothing on such a host would be worse. A function, so that the
+ * child and its command line stay out of metadata that is listed for
+ * debugging. A Windows stop does not read it: it ends a root whose PID
+ * answers, unless the root has a start token that a readable table does
+ * not show at that PID (`killWindowsRoot`).
+ */
+type RootEvidence = {
+  startToken: string | undefined;
+  exitShown: () => boolean;
+};
+
+type ProcessInfo = RootEvidence & {
   command: string;
   cwd: string;
   startTime: number;
@@ -50,19 +98,39 @@ interface ProcessInfo {
   source?: ProcessSource;
   detachedProcessGroup?: boolean;
   /**
-   * The registering owner terminates and unregisters this process on every
-   * shutdown path itself (`LocalTerminalService.releaseAll`).
-   * `killAllProcesses` leaves it alone: dropping it first would discard the
-   * recorded family the owner's reap depends on.
+   * The registering owner signals and unregisters this process on every
+   * shutdown path itself (`LocalTerminalService.releaseAll`), so the tracker
+   * never ends it. `killAllProcesses` leaves it alone: dropping it first
+   * would discard the recorded family the owner's reap depends on. An exit
+   * hands it to the courier rather than killing its group: a root the
+   * tracker ended would look to its owner like one that exited on its own.
    */
   releasedByOwner?: boolean;
   /**
+   * Whether the root's command exited on its own, before any stop of it, as
+   * the owner was shown (`escapedOf`, `killLiveProcessGroups`). Absent for
+   * an owner that never leaves running what its root moved out of its group.
+   */
+  exitedOnItsOwn?: () => boolean;
+  /**
    * Take one family sample right after registration instead of waiting for
    * the first interval. Only for roots whose short-lived children must be
-   * recorded before they exit (Windows Execute wrappers): on Windows every
-   * sample is a PowerShell CIM spawn, so it is not paid for every hook.
+   * recorded before they exit (Execute wrappers), so the extra read is not
+   * paid for every hook.
    */
   sampleFamilyPromptly?: boolean;
+  /**
+   * Whether this root keeps the interval sample running. One that does not
+   * has its family read right after registration (`sampleFamilyPromptly`)
+   * and by each stop, and on the interval only while another registration
+   * keeps that running. That is a POSIX foreground command, whose process
+   * group ends the descendants that stay in it, so that it does not pay for
+   * a read of every process each second it runs. What that gives up is a
+   * descendant that leaves the group after the first read and whose parent
+   * then exits before the stop: no read links it to the command any more.
+   * Its owner can change it through the registration.
+   */
+  keepsIntervalSample: boolean;
   /**
    * Called once when a sample finds the root gone or its PID held by another
    * process. The tracker does not unregister on its own: only the owner knows
@@ -70,43 +138,67 @@ interface ProcessInfo {
    * first, then release).
    */
   onRootGone?: () => void;
-}
+};
 
 /**
- * One row of the OS process table. `startToken` is the OS-reported start time
- * and forms, together with the PID, the identity of a process: a PID alone is
- * reused by the OS and can point at an unrelated process by the time cleanup
- * runs.
+ * Whether `FACTORY_PRESERVE_BACKGROUND_PROCESSES` leaves a process Droid
+ * started running as a background process: `root` when a tracker holds it as
+ * a registered root, no argument for any other process, which is a
+ * background command or a descendant that left its command's process group.
+ *
+ * The setting's rule, said here for the three places that act on it:
+ *
+ * - Droid's exit and the close of an agent's scope end only a root its owner
+ *   ends whatever the setting says. Those are the roots registered as
+ *   released by their owner: a terminal service's foreground command and
+ *   doctor's worker. The background tracker's root is the exception, and the
+ *   source is asked because the registration cannot tell it apart: on
+ *   Windows that tracker registers its roots as released by their owner so
+ *   that it alone decides their lifetime, and it is the owner the setting is
+ *   about.
+ * - A background command is started so that it does not stop with Droid.
+ * - The stop of a foreground command, whenever it comes, ends the command's
+ *   process group and not what left it.
+ *
+ * No other stop asks. A hook's timeout or abort, a tool's cancel, a Script
+ * worker's stop and the user's kill of a background command end their root
+ * and what is recorded below it, with the setting as without. The eval
+ * harness sets it so that a server a task started is still running for the
+ * task's verifier once `droid exec` has exited.
  */
-interface ProcessTableEntry {
-  pid: number;
-  parentPid: number;
-  /** POSIX process group; `UNKNOWN_PROCESS_GROUP` where the OS has no groups. */
-  processGroupId: number;
-  startToken: string;
+export function preservedAsBackground(root?: {
+  releasedByOwner?: boolean;
+  source?: ProcessSource;
+}): boolean {
+  return (
+    getEnv().extras.preserveBackgroundProcesses &&
+    !(
+      root?.releasedByOwner === true &&
+      root.source !== ProcessSource.BackgroundExecute
+    )
+  );
 }
 
 /**
  * Why a process-table read could not be trusted. Kept to a bounded set of
- * categories because cleanup telemetry must never carry a raw error message:
- * `execFile` failures embed the full command line and the child's stderr.
+ * categories because cleanup telemetry must never carry a raw error message.
  */
 type ProcessInspectionFailure = {
-  reason: 'spawn-failed' | 'timed-out' | 'nonzero-exit' | 'empty-table';
+  reason: 'read-failed' | 'empty-table';
+  /** Set when enumerating `/proc` failed with an errno. */
   errnoCode?: string;
-  exitCode?: number;
 };
 
 /** See `ProcessTracker.recordOwnership`. */
 interface OwnershipRecord {
   source: ProcessSource;
   processGroup: boolean;
-  recordedAtMs: number;
+  startToken: string;
 }
 
 type ProcessTableRead =
-  | { entries: ProcessTableEntry[]; failure?: undefined }
-  | { entries?: undefined; failure: ProcessInspectionFailure };
+  | { table: ProcessTableIndex; failure?: undefined }
+  | { table?: undefined; failure: ProcessInspectionFailure };
 
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 500;
 
@@ -114,11 +206,10 @@ const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 500;
  * Descendants are only discoverable through the parent chain while the root is
  * alive; once it exits POSIX reparents them. Ownership is therefore sampled
  * while the root runs, at an interval that trades staleness against the cost
- * of a process-table read (a PowerShell CIM query on Windows).
+ * of a process-table read.
  *
  * A registration that sets `sampleFamilyPromptly` also gets one sample right
- * away, so the root's identity and any early descendants are recorded before
- * the first interval.
+ * away, so any early descendants are recorded before the first interval.
  *
  * Limit: a descendant never observed while its parent was alive is not reaped
  * here. On Windows that includes a descendant whose parent spawns it and exits
@@ -126,131 +217,79 @@ const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 500;
  * prove the parent's PID was not reused in between. On POSIX it includes any
  * descendant spawned within the last interval before an abrupt root exit.
  *
- * The sampler runs whenever any registration exists, which on Windows
- * includes every foreground Execute terminal.
+ * The sampler runs while a registration keeps it running, which a POSIX
+ * foreground Execute terminal does not (`keepsIntervalSample`).
  */
 const OWNED_FAMILY_SAMPLE_INTERVAL_MS =
   process.platform === 'win32' ? 2_000 : 1_000;
 
-const PROCESS_TABLE_TIMEOUT_MS = 10_000;
-const PROCESS_TABLE_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
-
-/** Windows has no process groups. */
-const UNKNOWN_PROCESS_GROUP = 0;
-
-const WINDOWS_PROCESS_TABLE_COMMAND = [
-  "$ErrorActionPreference = 'Stop'",
-  `Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} ${UNKNOWN_PROCESS_GROUP} {2}' -f $_.ProcessId, $_.ParentProcessId, $(if ($null -ne $_.CreationDate) { ${WINDOWS_CREATION_DATE_TOKEN} } else { '${UNKNOWN_START_TOKEN}' }) }`,
-].join('; ');
-
-function runProcessTableCommand(file: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      {
-        // `ps -o lstart=` prints localized month names, and a start token that
-        // differs by locale between reads would break identity matching.
-        env: stripWholeProcessSandboxBridgeEnv({
-          ...process.env,
-          LC_ALL: 'C',
-          LANG: 'C',
-        }),
-        timeout: PROCESS_TABLE_TIMEOUT_MS,
-        maxBuffer: PROCESS_TABLE_MAX_BUFFER_BYTES,
-        windowsHide: true,
-      },
-      (error, stdout) => {
-        if (error) {
-          reject(error);
-          return;
-        }
-        resolve(stdout);
-      }
-    );
-  });
-}
-
-function parseProcessTable(output: string): ProcessTableEntry[] {
-  const entries: ProcessTableEntry[] = [];
-
-  for (const line of output.split('\n')) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S.*?)\s*$/.exec(line);
-    if (!match) continue;
-    const pid = Number(match[1]);
-    const parentPid = Number(match[2]);
-    const processGroupId = Number(match[3]);
-    if (
-      !Number.isSafeInteger(pid) ||
-      !Number.isSafeInteger(parentPid) ||
-      !Number.isSafeInteger(processGroupId)
-    ) {
-      continue;
-    }
-    entries.push({ pid, parentPid, processGroupId, startToken: match[4] });
+/**
+ * Runs one tracker's or one owner's step of a shared table read, so a
+ * failure in it stays its own: the other trackers still apply the table and
+ * every caller waiting on the read still gets it.
+ */
+function runApart(
+  step: 'family-reconciliation' | 'root-exit-callback',
+  run: () => void
+): void {
+  try {
+    run();
+  } catch (error) {
+    logWarn('[Agent] A step of a process-table read failed', {
+      step,
+      errorName: error instanceof Error ? error.name : 'unknown',
+    });
   }
-
-  return entries;
 }
 
 /**
- * Reduces a spawn failure to a bounded category. The error object itself is
- * never logged or propagated: its `message` contains the executed command line
- * and the child's stderr.
+ * The stop of the Script runs this process holds, set by ScriptRuns once it
+ * starts; this module cannot import ScriptRuns, whose workers it tracks.
  */
-function classifyProcessInspectionFailure(
-  error: unknown
-): ProcessInspectionFailure {
-  if (typeof error !== 'object' || error === null) {
-    return { reason: 'spawn-failed' };
-  }
-  if (
-    ('killed' in error && error.killed === true) ||
-    ('signal' in error && error.signal)
-  ) {
-    return { reason: 'timed-out' };
-  }
-  const code = 'code' in error ? error.code : undefined;
-  if (typeof code === 'string') {
-    return { reason: 'spawn-failed', errnoCode: code };
-  }
-  if (typeof code === 'number') {
-    return { reason: 'nonzero-exit', exitCode: code };
-  }
-  return { reason: 'spawn-failed' };
+let exitStop: (() => Promise<void>) | undefined;
+
+/** Has every exit kill (`killForExit`) start `stop` first. */
+export function stopBeforeExitKill(stop: () => Promise<void>): void {
+  exitStop = stop;
 }
 
-async function readProcessTable(): Promise<ProcessTableRead> {
-  let stdout: string;
+async function inspectProcessTable(): Promise<ProcessTableRead> {
+  let entries: ProcessTableEntry[];
   try {
-    stdout =
-      process.platform === 'win32'
-        ? await withWindowsPowerShellFallback((powershell) =>
-            runProcessTableCommand(powershell, [
-              '-NoProfile',
-              '-NonInteractive',
-              '-Command',
-              WINDOWS_PROCESS_TABLE_COMMAND,
-            ])
-          )
-        : await runProcessTableCommand('ps', [
-            '-Ao',
-            'pid=,ppid=,pgid=,lstart=',
-          ]);
+    entries = await readProcessTable({ memory: false });
   } catch (error) {
-    return { failure: classifyProcessInspectionFailure(error) };
+    const errnoCode = getErrorCode(error);
+    return {
+      failure: {
+        reason: 'read-failed',
+        ...(errnoCode === undefined ? {} : { errnoCode }),
+      },
+    };
   }
 
-  const entries = parseProcessTable(stdout);
-
   // A machine always has running processes, so an empty read is a broken
-  // probe. Accepting it as an empty table would look exactly like "every owned
-  // process already exited" and would silently release ownership.
+  // reader. Accepting it as an empty table would look exactly like "every
+  // owned process already exited" and would silently release ownership.
   if (entries.length === 0) {
     return { failure: { reason: 'empty-table' } };
   }
 
-  return { entries };
+  return { table: indexProcessTable(entries) };
+}
+
+function rootOf(pid: number, info: ProcessInfo): ProcessEvidence {
+  return { pid, startToken: info.startToken, exitShown: info.exitShown };
+}
+
+/**
+ * What a stop of a registered root, by its owner or by a courier, does with
+ * a recorded descendant that has left the group the root leads
+ * (`TreeEndOptions.escaped`). What a command moved out before exiting on its
+ * own is left running; otherwise `preservedAsBackground` decides.
+ */
+function escapedOf(info: ProcessInfo): 'end' | 'count' | 'leave' {
+  if (info.exitedOnItsOwn?.() === true) return 'leave';
+  return preservedAsBackground() ? 'count' : 'end';
 }
 
 /**
@@ -267,50 +306,6 @@ function isPidOrGroupAlive(pid: number, processGroup: boolean): boolean {
     }
   }
   return false;
-}
-
-/**
- * Walks breadth-first below `root`, descending into each child `adopt`
- * accepts. Only children no older than their parent are offered: on Windows
- * a live PID can still be named as parent by children of an earlier holder,
- * which were created before it.
- */
-function walkLiveDescendants(
-  root: ProcessTableEntry,
-  childrenByParent: ReadonlyMap<number, readonly ProcessTableEntry[]>,
-  adopt: (child: ProcessTableEntry) => boolean
-): void {
-  const queue = [root];
-  for (let index = 0; index < queue.length; index += 1) {
-    const parent = queue[index]!;
-    for (const child of childrenByParent.get(parent.pid) ?? []) {
-      if (
-        (compareOrderedStartTokens(child.startToken, parent.startToken) ?? 0) >=
-          0 &&
-        adopt(child)
-      ) {
-        queue.push(child);
-      }
-    }
-  }
-}
-
-function indexProcessTable(entries: readonly ProcessTableEntry[]): {
-  byPid: Map<number, ProcessTableEntry>;
-  childrenByParent: Map<number, ProcessTableEntry[]>;
-} {
-  const byPid = new Map<number, ProcessTableEntry>();
-  const childrenByParent = new Map<number, ProcessTableEntry[]>();
-  for (const entry of entries) {
-    byPid.set(entry.pid, entry);
-    const siblings = childrenByParent.get(entry.parentPid);
-    if (siblings) {
-      siblings.push(entry);
-    } else {
-      childrenByParent.set(entry.parentPid, [entry]);
-    }
-  }
-  return { byPid, childrenByParent };
 }
 
 /**
@@ -332,16 +327,15 @@ export async function readFamilyFilesOpenForWriting(
   rootPids: readonly number[]
 ): Promise<Map<number, Map<string, OpenFileStamp>> | undefined> {
   if (!canReadFilesOpenForWriting()) return undefined;
-  const { entries, failure } = await readProcessTable();
-  if (!entries) {
+  const { table, failure } = await inspectProcessTable();
+  if (!table) {
     logWarn('[Agent] Background process activity inspection failed', {
       reason: failure.reason,
       errnoCode: failure.errnoCode,
-      exitCode: failure.exitCode,
     });
     return undefined;
   }
-  const { byPid, childrenByParent } = indexProcessTable(entries);
+  const { byPid, childrenByParent } = table;
   const families = new Map<number, number[]>();
   for (const rootPid of rootPids) {
     const root = byPid.get(rootPid);
@@ -368,39 +362,128 @@ export async function readFamilyFilesOpenForWriting(
   }
   return filesByRoot;
 }
+
+/**
+ * A round's sender error, with the signal that produced it, in the bounded
+ * shape cleanup telemetry carries. `error.message` embeds the command line and
+ * stderr and is never kept.
+ */
+interface SignalFailure {
+  signal: NodeJS.Signals;
+  errnoCode?: string;
+  exitCode?: number;
+  errorName: string;
+}
+
+type SignalDelivery = { failure?: SignalFailure };
+
+/**
+ * Windows: the sender's round error, shaped for telemetry. It is *not* a
+ * verdict: the target's fate is decided once, after every round, by
+ * `reportFailedSignal`, which asks the target's own probe.
+ */
 function sendTreeKillSignal(
   pid: number,
   signal: NodeJS.Signals
-): Promise<void> {
-  return new Promise<void>((resolve) => {
+): Promise<SignalDelivery> {
+  return new Promise<SignalDelivery>((resolve) => {
     treeKill(pid, signal, (error) => {
       if (error) {
-        const errnoCode = getErrorCode(error);
-        if (errnoCode === 'ESRCH' || errnoCode === 'ENOENT') {
-          logInfo('[Agent] Tracked process already exited before signal', {
-            pid,
-            signal,
-          });
-        } else {
-          // `error.message` from tree-kill embeds the enumeration command line
-          // and its stderr, so only the bounded classification is logged.
-          logWarn('[Agent] Failed to send signal to tracked process', {
-            pid,
-            signal,
-            errnoCode,
-            errorName: error.name,
-          });
-        }
-      } else {
-        logInfo('[Agent] Sent signal to tracked process', {
-          pid,
-          signal,
+        resolve({
+          failure: { signal, ...classifySignalSendFailure(error) },
         });
+        return;
       }
-
-      resolve();
+      logInfo('[Agent] Sent signal to tracked process', {
+        pid,
+        signal,
+      });
+      resolve({});
     });
   });
+}
+
+/**
+ * A sender's error does not establish the target's liveness when we report.
+ * Probe the target's own pid after the rounds actually performed: the grace
+ * wait can return false without probing at its deadline. Report only the
+ * last round's failure, and only while the target still belongs to this
+ * cleanup.
+ *
+ * A failed send is a warning unless the target is *proven* gone, which only
+ * a probe that reported `ESRCH` does ({@link isPidGone}). A probe that
+ * denies access (`EPERM`) proves the process exists under another identity,
+ * and any other probe error means the probe could not be run: both keep the
+ * failure, so no error code is ever read as absence.
+ */
+function reportFailedSignal(
+  pid: number,
+  { signal, errnoCode, exitCode, errorName }: SignalFailure
+): void {
+  if (!isPidGone(pid)) {
+    logWarn('[Agent] Failed to send signal to tracked process', {
+      pid,
+      signal,
+      errnoCode,
+      exitCode,
+      errorName,
+    });
+    return;
+  }
+  logInfo('[Agent] Tracked process is gone after a failed signal', {
+    pid,
+    signal,
+    errnoCode,
+    exitCode,
+  });
+}
+
+/**
+ * Starts the `cli_process_family_cleanup_*` report of one family cleanup.
+ * Every cleanup owner reports through it, so an outcome and a survivor
+ * count mean the same thing for every `processSource` and `context`.
+ *
+ * Survivor counts are recorded only for `terminated` (always zero) and for
+ * `survivors` (each verified count, split by `kind`). Escaped descendants
+ * are recorded only when some survive.
+ */
+export function startFamilyCleanupReport(labels: {
+  processSource: ProcessSource;
+  context: ProcessCleanupTrigger;
+}): FamilyCleanupReport {
+  Metrics.addToCounter(Metric.CLI_PROCESS_FAMILY_CLEANUP_COUNT, 1, {
+    ...labels,
+    outcome: 'attempted',
+  });
+  return {
+    finish: (outcome, survivors) => {
+      Metrics.addToCounter(Metric.CLI_PROCESS_FAMILY_CLEANUP_COUNT, 1, {
+        ...labels,
+        outcome,
+      });
+      const counts: FamilyCleanupSurvivors | undefined =
+        outcome === OwnedFamilyReapOutcome.Terminated
+          ? { targeted: 0 }
+          : outcome === OwnedFamilyReapOutcome.Survivors
+            ? survivors
+            : undefined;
+      if (counts?.targeted !== undefined) {
+        Metrics.recordHistogram(
+          Metric.CLI_PROCESS_FAMILY_CLEANUP_SURVIVOR_COUNT,
+          counts.targeted,
+          { ...labels, outcome, kind: FamilyCleanupSurvivorKind.Targeted }
+        );
+      }
+      if (counts?.escaped) {
+        Metrics.recordHistogram(
+          Metric.CLI_PROCESS_FAMILY_CLEANUP_SURVIVOR_COUNT,
+          counts.escaped,
+          { ...labels, outcome, kind: FamilyCleanupSurvivorKind.Escaped }
+        );
+      }
+      return outcome;
+    },
+  };
 }
 
 /**
@@ -434,47 +517,46 @@ class ProcessTracker {
   // Attribution-only records keyed by root pid; see `recordOwnership`.
   private ownershipRecords: Map<number, OwnershipRecord> = new Map();
 
-  // Map of toolId -> Set of process IDs
-  private activeProcesses: Map<string, Set<number>> = new Map();
-
-  // Map of pid -> process metadata
+  // Map of pid -> process metadata, which names the owning tool
   private processMetadata: Map<number, ProcessInfo> = new Map();
 
-  readonly removeExitSpoolSource = ExitSpool.addSource((spool) => {
-    for (const envelope of this.endLiveProcesses()) spool.append(envelope);
-  });
+  // Set while this tracker holds a registration. Disposal does not end it:
+  // a root its owner releases stays registered until that owner is done with
+  // it, and an exit before then still hands it to the courier.
+  private removeExitSpoolSource?: () => void;
 
   // Map of tracked root pid -> descendants observed while that root was alive,
   // keyed by descendant pid. Entries outlive the root on purpose.
   private ownedFamilies: Map<number, Map<number, ProcessTableEntry>> =
     new Map();
 
-  // Map of tracked root pid -> start token from its first observation after
-  // registration. A live PID with a different token is a reused PID, whose
-  // descendants must never be attributed to this registration.
-  private rootStartTokens: Map<number, string> = new Map();
-
   // Map of tracked root pid -> other registrations observed inside its family.
   private nestedRegistrations: Map<number, Set<number>> = new Map();
 
-  private familySampleTimer: NodeJS.Timeout | undefined;
+  // Every tracker holding a registration: each applies every table read.
+  // One timer and one process-table reader serve them all: a read costs the
+  // same whoever asks for it, and a process can host one tracker per agent.
+  private static readonly sampledTrackers = new Set<ProcessTracker>();
 
-  // A slow tick must never start a second process-table spawn (a PowerShell
-  // CIM query on Windows), so a sample in flight skips rather than queues.
-  private familySampleInFlight = false;
+  private static familySampleTimer: NodeJS.Timeout | undefined;
 
-  // Registrations arriving before a queued prompt sample starts its read are
-  // covered by that read, so bursts cost one table read rather than many.
-  private promptFamilySampleQueued = false;
+  // The process-table read in flight. Reads never overlap, so every tracker
+  // applies tables in the order they were read.
+  private static tableRead: Promise<ProcessTableRead> | undefined;
 
-  // Registrations awaiting the queued prompt sample. The read is skipped when
-  // none of them is still registered by the time it would start.
-  private promptFamilySampleRequests: Map<number, ProcessInfo> = new Map();
+  // The read that begins when the one in flight ends, shared by every
+  // request made meanwhile.
+  private static queuedTableRead:
+    | PromiseWithResolvers<ProcessTableRead>
+    | undefined;
+
+  // Whether each registration awaiting the queued prompt sample is still
+  // registered. Those arriving before it runs are covered by its one read,
+  // so a burst costs one table read, whichever trackers it lands in.
+  private static readonly promptSampleRequests: Array<() => boolean> = [];
 
   // Registrations whose `onRootGone` has already been called.
   private rootGoneNotified = new WeakSet<ProcessInfo>();
-
-  private familyRefreshChain: Promise<void> = Promise.resolve();
 
   static getInstance(): ProcessTracker {
     if (!ProcessTracker.instance) {
@@ -484,36 +566,62 @@ class ProcessTracker {
       // process owner, not the ambient scope at the time shutdown runs.
       getShutdownCoordinator().registerHook(
         'tool-processes',
-        () => tracker.killAllProcesses(),
-        { priority: SHUTDOWN_HOOK_PRIORITY.ToolProcesses }
+        () => tracker.killForExit(),
+        {
+          priority: SHUTDOWN_HOOK_PRIORITY.ToolProcesses,
+          timeoutMs: EXIT_STOP_BUDGET_MS,
+        }
       );
     }
     return ProcessTracker.instance;
   }
 
   /**
-   * Register a new process with the tracker
+   * Registers a process for this tracker to end.
+   *
+   * On POSIX a registration is for a process this process spawned, which is
+   * why it has to say whether the root's exit has been shown. A root
+   * registered with `detachedProcessGroup: true` is spawned detached, so it
+   * leads its own session, and no other process this process spawns can
+   * enter its group: a signal to that group reaches no other registration.
+   * A root registered without the flag is signalled by its PID, whatever
+   * group it leads.
    */
   registerProcess(
     toolId: string,
     pid: number,
-    metadata: Omit<ProcessInfo, 'toolId'>
+    metadata: DistributiveOmit<ProcessInfo, 'toolId'>
   ): TrackedProcessRegistration {
     logInfo('[Agent] Registering tracked process', {
       toolId,
       pid,
     });
 
-    // Add to toolId -> pids mapping
-    if (!this.activeProcesses.has(toolId)) {
-      this.activeProcesses.set(toolId, new Set());
-    }
-    this.activeProcesses.get(toolId)!.add(pid);
-
-    // Store metadata
-    const info: ProcessInfo = { ...metadata, toolId };
+    // A record never loses evidence it holds. A registration that comes
+    // without a start token keeps the one the PID's earlier registration
+    // holds, unless that registration was shown its root's exit: a child
+    // this process has not collected keeps its number, so a record not
+    // shown an exit is of the same process, and one shown it is of an
+    // earlier holder, whose token says nothing about this one.
+    const held = this.processMetadata.get(pid);
+    const heldToken = held?.exitShown() === true ? undefined : held?.startToken;
+    const info: ProcessInfo =
+      metadata.startToken === undefined && heldToken !== undefined
+        ? { ...metadata, toolId, startToken: heldToken }
+        : { ...metadata, toolId };
     this.processMetadata.set(pid, info);
-    this.startFamilySampling();
+    if (info.startToken === undefined && !info.exitShown()) {
+      logWarnOnce(
+        'process-tracker-start-token-unreadable',
+        "[Agent] A running child's start token could not be read at its spawn",
+        { platform: process.platform }
+      );
+    }
+    this.removeExitSpoolSource ??= ExitSpool.addSource((spool) => {
+      for (const envelope of this.endLiveProcesses()) spool.append(envelope);
+    });
+    ProcessTracker.sampledTrackers.add(this);
+    ProcessTracker.runIntervalSampleWhileNeeded();
     if (info.sampleFamilyPromptly) {
       this.requestPromptFamilySample(pid, info);
     }
@@ -526,38 +634,41 @@ class ProcessTracker {
     return {
       reapOwnedFamily: async () =>
         isCurrent()
-          ? this.terminateOwnedFamily({
-              rootPid: pid,
+          ? this.endFamily(pid, info, {
               signal: 'SIGTERM',
-              registration: info,
+              scope: 'descendants',
               trigger: ProcessCleanupTrigger.OwnerReap,
             })
           : OwnedFamilyReapOutcome.None,
+      end: async (options) =>
+        isCurrent()
+          ? endTree(this.treeOf(pid, info), {
+              ...options,
+              escaped: escapedOf(info),
+              logContext: { toolId },
+            })
+          : {
+              outcome: OwnedFamilyReapOutcome.None,
+              survivors: {},
+              signalled: false,
+            },
       unregister: () => {
-        const current = isCurrent();
+        if (isCurrent()) this.unregisterProcess(toolId, pid);
         registered = false;
-        if (current) {
-          this.unregisterProcess(toolId, pid);
-        } else {
-          this.releaseStaleToolMembership(toolId, pid);
-        }
+      },
+      keepIntervalSample: (keeps) => {
+        if (!isCurrent()) return;
+        info.keepsIntervalSample = keeps;
+        ProcessTracker.runIntervalSampleWhileNeeded();
       },
       kill: async (signal = 'SIGTERM') => {
-        if (!isCurrent()) {
-          registered = false;
-          this.releaseStaleToolMembership(toolId, pid);
-          return;
-        }
-        await this.killProcess(
-          pid,
-          signal,
-          info,
-          ProcessCleanupTrigger.OwnerKill
-        );
         if (isCurrent()) {
-          this.unregisterProcess(toolId, pid);
-        } else {
-          this.releaseStaleToolMembership(toolId, pid);
+          await this.killProcess(
+            pid,
+            signal,
+            info,
+            ProcessCleanupTrigger.OwnerKill
+          );
         }
         registered = false;
       },
@@ -576,20 +687,30 @@ class ProcessTracker {
    * cannot accumulate records. With `retainWhileGroupAlive`, a release while
    * the group still has members leaves the record to that pruning instead,
    * so children that outlive the root stay attributed.
+   *
+   * `startToken` is the process's start token, read when it was spawned
+   * (`readChildStartToken`). Without one there is nothing to tell the
+   * process from a later holder of its PID, so nothing is recorded.
    */
   recordOwnership(
     source: ProcessSource,
     pid: number,
     {
+      startToken,
       processGroup = false,
       retainWhileGroupAlive = false,
-    }: { processGroup?: boolean; retainWhileGroupAlive?: boolean } = {}
+    }: {
+      startToken: string | undefined;
+      processGroup?: boolean;
+      retainWhileGroupAlive?: boolean;
+    }
   ): () => void {
     this.pruneExitedOwnership();
+    if (startToken === undefined) return () => {};
     const record: OwnershipRecord = {
       source,
       processGroup: processGroup && process.platform !== 'win32',
-      recordedAtMs: Date.now(),
+      startToken,
     };
     this.ownershipRecords.set(pid, record);
     return () => {
@@ -624,14 +745,12 @@ class ProcessTracker {
     for (const tracker of trackers) {
       for (const [pid, info] of tracker.processMetadata) {
         if (roots.has(pid)) continue;
-        const startToken = tracker.rootStartTokens.get(pid);
         roots.set(pid, {
           pid,
           source: info.source ?? ProcessSource.Other,
-          ...(startToken !== undefined && startToken !== UNKNOWN_START_TOKEN
-            ? { startToken }
-            : {}),
-          recordedAtMs: info.startTime,
+          ...(info.startToken === undefined
+            ? {}
+            : { startToken: info.startToken }),
           processGroup:
             info.detachedProcessGroup === true && process.platform !== 'win32',
           recordedDescendants: Array.from(
@@ -655,32 +774,7 @@ class ProcessTracker {
   async dispose(): Promise<void> {
     ProcessTracker.liveTrackers.delete(this.liveTrackerRef);
     this.ownershipRecords.clear();
-    try {
-      await this.killAllProcesses(
-        'SIGTERM',
-        ProcessCleanupTrigger.SessionClose
-      );
-    } finally {
-      this.removeExitSpoolSource();
-    }
-  }
-
-  /**
-   * Drops `pid` from a superseded registration's tool without touching the
-   * metadata, which now belongs to the owner that re-registered the PID.
-   * Leaving it would let `killToolProcesses(toolId)` signal that other owner.
-   */
-  private releaseStaleToolMembership(toolId: string, pid: number): void {
-    if (this.processMetadata.get(pid)?.toolId === toolId) {
-      return;
-    }
-    const pids = this.activeProcesses.get(toolId);
-    if (!pids?.delete(pid)) {
-      return;
-    }
-    if (pids.size === 0) {
-      this.activeProcesses.delete(toolId);
-    }
+    await this.killAllProcesses('SIGTERM', ProcessCleanupTrigger.SessionClose);
   }
 
   /**
@@ -691,24 +785,13 @@ class ProcessTracker {
       toolId,
       pid,
     });
-
-    // Remove from toolId mapping
-    const pids = this.activeProcesses.get(toolId);
-    if (pids) {
-      pids.delete(pid);
-      if (pids.size === 0) {
-        this.activeProcesses.delete(toolId);
-      }
-    }
-
     this.forgetRegistration(pid);
-    this.stopFamilySamplingWhenIdle();
+    this.retireWhenIdle();
   }
 
   private forgetRegistration(pid: number): void {
     this.processMetadata.delete(pid);
     this.ownedFamilies.delete(pid);
-    this.rootStartTokens.delete(pid);
     this.nestedRegistrations.delete(pid);
     // A later registration can reuse this PID; it must not inherit the
     // nesting relationships observed for this one.
@@ -725,8 +808,8 @@ class ProcessTracker {
     signal: NodeJS.Signals = 'SIGTERM',
     trigger: ProcessCleanupTrigger = ProcessCleanupTrigger.ToolCancel
   ): Promise<void> {
-    const pids = this.activeProcesses.get(toolId);
-    if (!pids || pids.size === 0) {
+    const pids = this.getToolPids(toolId);
+    if (pids.length === 0) {
       logInfo('[Agent] No processes to kill for tool', {
         toolId,
       });
@@ -735,50 +818,33 @@ class ProcessTracker {
 
     logInfo('[Agent] Killing processes for tool', {
       toolId,
-      pids: Array.from(pids),
+      pids,
       signal,
     });
 
-    const targets = Array.from(pids, (pid) => ({
-      pid,
-      metadata: this.processMetadata.get(pid),
-    }));
     await Promise.allSettled(
-      targets.map(({ pid, metadata }) =>
-        this.killProcess(pid, signal, metadata, trigger)
+      pids.map((pid) =>
+        this.killProcess(pid, signal, this.processMetadata.get(pid), trigger)
       )
     );
-
-    // A PID dropped and re-registered during the kill belongs to its new
-    // registration, whose tracking must survive this cleanup.
-    const toolPids = this.activeProcesses.get(toolId);
-    for (const { pid, metadata } of targets) {
-      if (!this.isSuperseded(pid, metadata)) {
-        toolPids?.delete(pid);
-        this.forgetRegistration(pid);
-      } else if (this.processMetadata.get(pid)?.toolId !== toolId) {
-        toolPids?.delete(pid);
-      }
-    }
-    if (toolPids?.size === 0) {
-      this.activeProcesses.delete(toolId);
-    }
-    this.stopFamilySamplingWhenIdle();
   }
 
   /**
    * Get the PIDs registered for a given tool
    */
   getToolPids(toolId: string): number[] {
-    const pids = this.activeProcesses.get(toolId);
-    return pids ? Array.from(pids) : [];
+    return Array.from(this.processMetadata).flatMap(([pid, info]) =>
+      info.toolId === toolId ? [pid] : []
+    );
   }
 
   /**
    * Get the number of tools with tracked processes
    */
   getTrackedToolCount(): number {
-    return this.activeProcesses.size;
+    return new Set(
+      Array.from(this.processMetadata.values(), (info) => info.toolId)
+    ).size;
   }
 
   /**
@@ -788,7 +854,9 @@ class ProcessTracker {
     signal: NodeJS.Signals = 'SIGTERM',
     trigger: ProcessCleanupTrigger = ProcessCleanupTrigger.ProcessExit
   ): Promise<void> {
-    if (getEnv().extras.preserveBackgroundProcesses) {
+    // This kill ends no root its owner releases, so under the setting it
+    // ends nothing.
+    if (preservedAsBackground()) {
       Metrics.addToCounter(Metric.CLI_PROCESS_FAMILY_CLEANUP_COUNT, 1, {
         outcome: 'preserved',
         count: this.processMetadata.size,
@@ -802,22 +870,35 @@ class ProcessTracker {
 
     logInfo('[Agent] Killing all tracked processes', {
       count: this.processMetadata.size,
-      totalTools: this.activeProcesses.size,
+      totalTools: this.getTrackedToolCount(),
     });
 
-    const allToolIds = Array.from(this.activeProcesses).flatMap(
-      ([toolId, pids]) =>
-        Array.from(pids).every(
-          (pid) => this.processMetadata.get(pid)?.releasedByOwner === true
-        )
-          ? []
-          : [toolId]
+    // A tool any of whose roots its owner has not released is killed whole.
+    const toolIds = new Set(
+      Array.from(this.processMetadata.values()).flatMap((info) =>
+        info.releasedByOwner === true ? [] : [info.toolId]
+      )
     );
-    const killPromises = allToolIds.map((toolId) =>
-      this.killToolProcesses(toolId, signal, trigger)
+    await Promise.allSettled(
+      Array.from(toolIds, (toolId) =>
+        this.killToolProcesses(toolId, signal, trigger)
+      )
     );
+  }
 
-    await Promise.allSettled(killPromises);
+  /**
+   * Droid's exit kill of the processes this tracker holds. It starts the
+   * stop of every held Script run first, which claims and aborts each run
+   * synchronously, so a worker killed here records its run's stop rather
+   * than a failure. Settles once the stop has too, so what an exit tears
+   * down after its kill comes after the runs' records; the stop holds the
+   * exit itself, so an owner on a deadline can stop waiting.
+   */
+  async killForExit(trigger?: ProcessCleanupTrigger): Promise<void> {
+    await Promise.all([
+      exitStop?.(),
+      this.killAllProcesses('SIGTERM', trigger),
+    ]);
   }
 
   /**
@@ -825,23 +906,35 @@ class ProcessTracker {
    * that is gone and so cannot wait out `killAllProcesses`' grace period:
    * one synchronous signal reaches every member, so no hook or tool
    * descendant in it outlives the owner and writes to the workspace after
-   * the shell has its prompt back. Returns the roots it could not end this
-   * way: every other live root, and on Windows every registered root, since
-   * one that died in an unfinished kill can leave children naming it.
+   * the shell has its prompt back. A group its owner has not released is
+   * killed with what was recorded leaving it (`killTreeNow`).
+   *
+   * Returns every root it did not kill, unless it shows it has ended
+   * (`runs`), and every one it killed whose tree had a process that could
+   * not be told. Those go to the courier, which shows each root against its
+   * envelope before it signals. A root its owner releases is not judged by
+   * its group: the release ends the group of a command that exited on its
+   * own, once the detach grace its children get to leave it has passed, and
+   * a courier would end them inside it. Such a root is returned unless its
+   * command exited on its own (`exitedOnItsOwn`), so a stop the exit
+   * interrupts after the command died still hands over what it was ending. On
+   * Windows every registered root is returned, since one that died in an
+   * unfinished kill can leave children naming it. A root the setting leaves
+   * running is neither killed nor returned.
    */
   private killLiveProcessGroups(): Array<[number, ProcessInfo]> {
-    if (getEnv().extras.preserveBackgroundProcesses) return [];
     const survivors: Array<[number, ProcessInfo]> = [];
     for (const [pid, metadata] of this.processMetadata) {
-      if (process.platform === 'win32') {
-        survivors.push([pid, metadata]);
-      } else if (!this.isProcessRunning(pid, metadata)) {
-        continue;
-      } else if (metadata.detachedProcessGroup) {
-        this.killProcessGroupNow(pid);
-      } else {
-        survivors.push([pid, metadata]);
-      }
+      if (preservedAsBackground(metadata)) continue;
+      const left =
+        process.platform === 'win32' ||
+        (metadata.releasedByOwner
+          ? metadata.exitedOnItsOwn?.() !== true
+          : metadata.detachedProcessGroup === true
+            ? killTreeNow(this.treeOf(pid, metadata)).length > 0
+            : runs({ kind: 'process', process: rootOf(pid, metadata) }) !==
+              false);
+      if (left) survivors.push([pid, metadata]);
     }
     return survivors;
   }
@@ -850,48 +943,120 @@ class ProcessTracker {
    * Ends every tracked tree still running when an exit on schedule stops
    * waiting on the kills `killAllProcesses` started (or never got to).
    * Process groups end at once; every other root is returned for a courier,
-   * which ends its tree once this process is gone.
+   * which ends its tree once this process is gone. A courier runs seconds
+   * later and reads no state of this process, so each envelope carries the
+   * identities a signal then has to be shown against.
    */
   private endLiveProcesses(): ExitEnvelopeInput[] {
-    return this.killLiveProcessGroups().map(([pid, metadata]) => ({
+    return this.reapEnvelopes(this.killLiveProcessGroups());
+  }
+
+  private reapEnvelopes(
+    roots: ReadonlyArray<[number, ProcessInfo]>
+  ): ExitEnvelopeInput[] {
+    return roots.map(([pid, metadata]) => ({
       kind: ExitEnvelopeKind.Reap,
       pid,
       processGroup: metadata.detachedProcessGroup === true,
       graceMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
       startedAtMs: metadata.startTime,
+      ...(metadata.startToken !== undefined && {
+        startToken: metadata.startToken,
+      }),
+      descendants: this.reapDescendants(pid, metadata),
     }));
+  }
+
+  /**
+   * The identities of every descendant recorded for `pid`, or none for a
+   * group root whose stop leaves what left the group running (`escapedOf`).
+   * A recorded group is no evidence of the group a descendant is in when
+   * the courier signals, since it can call `setsid` meanwhile: the courier
+   * decides that by its own read (`endTree`).
+   */
+  private reapDescendants(
+    pid: number,
+    metadata: ProcessInfo
+  ): ProcessIdentity[] {
+    const leadsGroup = metadata.detachedProcessGroup === true;
+    if (leadsGroup && escapedOf(metadata) !== 'end') return [];
+    return Array.from(this.ownedFamilies.get(pid)?.values() ?? []).map(
+      (owned) => ({ pid: owned.pid, startToken: owned.startToken })
+    );
   }
 
   /**
    * `endLiveProcesses` for an owner that is gone, handing what a group kill
    * cannot end to a courier now: this process may not live to its own exit
    * (on Windows a child dies with its parent).
+   *
+   * A courier may end a root as soon as it is handed over, and a root that
+   * keeps no interval sample has had its family read only right after its
+   * spawn: what has left its group since is ended by its owner's stop only
+   * if a read links it to the root while the root still runs. With such a
+   * root among them, the roots are therefore handed over once a read begun
+   * here has been applied, and only those still registered then: a root
+   * unregistered meanwhile has been released by its owner, and what is
+   * recorded under its PID after that is another registration's. The groups
+   * this ends itself are ended first, in the calling turn.
+   *
+   * A read that fails is neither repeated nor waited out, and the roots are
+   * handed over at once: a command that outlives its session is the worse
+   * failure. What left a root's group then outlives the stop, unless its
+   * owner's own read links it before the courier ends the root.
    */
-  handOffLiveProcesses(): Promise<void> {
-    return dispatchExitEnvelopes(this.endLiveProcesses());
-  }
-
-  /**
-   * The group's id is its leader's pid, which the OS does not reuse while
-   * any member remains, so a live group is still the one this tracker
-   * spawned.
-   */
-  private killProcessGroupNow(pid: number): void {
-    try {
-      process.kill(-pid, 'SIGKILL');
-    } catch (error) {
-      const errnoCode = getErrorCode(error);
-      if (errnoCode !== 'ESRCH') {
-        logWarn('[Agent] Failed to kill tracked process group at exit', {
-          pid,
-          errnoCode,
-        });
-      }
+  async handOffLiveProcesses(): Promise<void> {
+    const roots = this.killLiveProcessGroups();
+    if (roots.some(([, metadata]) => !metadata.keepsIntervalSample)) {
+      await this.refreshOwnedFamilies();
     }
+    await dispatchExitEnvelopes(
+      this.reapEnvelopes(
+        roots.filter(
+          ([pid, metadata]) => this.processMetadata.get(pid) === metadata
+        )
+      )
+    );
   }
 
   /**
-   * Kill a single process with graceful shutdown attempt
+   * POSIX: the tree a stop of the root registered as `info` at `pid` ends.
+   * Each read is applied to the recorded family before the stop chooses its
+   * targets. An owner that unregisters while the stop runs (a hook closing
+   * once its root exits) drops the tracker's record of the family, not what
+   * the stop has begun to end: the tree then goes on from what it had,
+   * applying each read to that itself.
+   */
+  private treeOf(pid: number, info: ProcessInfo): OwnedTree {
+    const root = rootOf(pid, info);
+    let family = this.ownedFamilies.get(pid);
+    const current = () => this.processMetadata.get(pid) === info;
+    return {
+      root,
+      leadsGroup: info.detachedProcessGroup === true,
+      read: async () => {
+        const { table } = await ProcessTracker.readTableAfterNow();
+        if (current()) {
+          family = this.ownedFamilies.get(pid);
+        } else if (table) {
+          family = reconcileFamily(root, family?.values() ?? [], table, (p) =>
+            this.processMetadata.has(p)
+          );
+        }
+        return table;
+      },
+      descendants: () =>
+        (current() ? this.ownedFamilies.get(pid) : family)?.values() ?? [],
+      spares: (descendant, table) =>
+        this.belongsToAnotherOwner(descendant, table?.byPid, pid),
+      stillOwned: () => !this.isSuperseded(pid, info),
+    };
+  }
+
+  /**
+   * Ends a registered root and what is recorded below it, reports the
+   * cleanup, and then forgets the registration, unless another one has
+   * taken its PID meanwhile. A failure is logged, not thrown.
    */
   private async killProcess(
     pid: number,
@@ -899,54 +1064,172 @@ class ProcessTracker {
     metadata: ProcessInfo | undefined,
     trigger: ProcessCleanupTrigger
   ): Promise<void> {
+    if (!metadata) return;
     try {
-      if (!this.isProcessRunning(pid, metadata)) {
-        logInfo('[Agent] Tracked process already exited', {
-          pid,
-        });
+      await this.endFamily(pid, metadata, { signal, scope: 'tree', trigger });
+    } catch (error) {
+      logWarn('[Agent] Failed to end tracked process tree', {
+        pid,
+        errnoCode: getErrorCode(error),
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+    }
+    if (this.processMetadata.get(pid) === metadata) {
+      this.unregisterProcess(metadata.toolId, pid);
+    }
+  }
+
+  /**
+   * Ends the tree of the root registered as `info` at `pid` (`endTree`), or
+   * with `scope: 'descendants'` only what is recorded below it, and reports
+   * the cleanup (`startFamilyCleanupReport`). On Windows the root is ended
+   * through tree-kill (`killWindowsRoot`) and what is recorded below it by
+   * `terminateOwnedFamily`, which reports the cleanup.
+   */
+  private async endFamily(
+    pid: number,
+    info: ProcessInfo,
+    {
+      signal,
+      scope,
+      trigger,
+    }: Required<Pick<TreeEndOptions, 'signal' | 'scope'>> & {
+      trigger: ProcessCleanupTrigger;
+    }
+  ): Promise<OwnedFamilyReapOutcome> {
+    if (process.platform === 'win32') {
+      if (scope === 'tree') await this.killWindowsRoot(pid, signal, info);
+      return this.terminateOwnedFamily({
+        rootPid: pid,
+        signal,
+        registration: info,
+        trigger,
+      });
+    }
+    const report = startFamilyCleanupReport({
+      processSource: info.source ?? ProcessSource.Other,
+      context: trigger,
+    });
+    const { outcome, survivors } = await endTree(this.treeOf(pid, info), {
+      signal,
+      graceMs: GRACEFUL_SHUTDOWN_TIMEOUT_MS,
+      scope,
+      logContext: { toolId: info.toolId },
+    });
+    if (
+      outcome === OwnedFamilyReapOutcome.Survivors ||
+      outcome === OwnedFamilyReapOutcome.InspectionFailed
+    ) {
+      logWarn('[Agent] A tracked process tree outlived its stop', {
+        pid,
+        signal,
+        outcome,
+        ...survivors,
+      });
+    }
+    return report.finish(outcome, survivors);
+  }
+
+  /**
+   * Windows: kills a registered root with a graceful shutdown attempt.
+   *
+   * The pre-flight sends nothing and records "already exited" only when the
+   * target is *proven* gone (`isPidGone`: a probe that reported `ESRCH`), so a
+   * target this cleanup may not inspect still gets its send attempted, and the
+   * failure is the report's to judge. `waitForProcessExit` and the escalation
+   * gate keep reading a probe error as "exited" on purpose: that bounds
+   * cancellation to one grace period for a target nothing can signal. A
+   * failure is logged, not thrown, so the family cleanup that follows runs.
+   */
+  private async killWindowsRoot(
+    pid: number,
+    signal: NodeJS.Signals,
+    metadata: ProcessInfo
+  ): Promise<void> {
+    try {
+      if (isPidGone(pid)) {
+        logInfo('[Agent] Tracked process already exited', { pid });
+        return;
+      }
+      // Record the family before signalling: once the root is gone its
+      // descendants can no longer be attributed to it. The same read decides
+      // which signal may be used below, so it has a purpose even when nothing
+      // new is discovered.
+      const liveProcesses = await this.refreshOwnedFamilies();
+      if (this.isSuperseded(pid, metadata)) {
+        logInfo(
+          '[Agent] Registration was replaced before its kill could signal',
+          { pid }
+        );
+      } else if (this.rootIdentityLost(pid, liveProcesses, metadata)) {
+        logWarn(
+          '[Agent] Registered PID no longer identifies the registered process',
+          { pid }
+        );
       } else {
-        // Record the family before signalling: once the root is gone its
-        // descendants are reparented and can no longer be attributed to it.
-        // The same read decides which signal may be used below, so it has a
-        // purpose even when nothing new is discovered.
-        const liveProcesses = await this.refreshOwnedFamilies();
-        if (this.isSuperseded(pid, metadata)) {
-          logInfo(
-            '[Agent] Registration was replaced before its kill could signal',
-            { pid }
-          );
-        } else if (this.rootIdentityLost(pid, liveProcesses, metadata)) {
-          logWarn(
-            '[Agent] Registered PID no longer identifies the registered process',
-            { pid }
-          );
-        } else {
-          await this.signalRoot(pid, signal, liveProcesses, metadata);
-        }
+        await this.signalRoot(pid, signal, liveProcesses, metadata);
       }
     } catch (error) {
-      // Process might have already exited or we don't have permission
       logWarn('[Agent] Failed to kill tracked process', {
         pid,
         errnoCode: getErrorCode(error),
         errorName: error instanceof Error ? error.name : 'unknown',
       });
     }
+  }
 
-    // Root liveness is not evidence of family liveness: a tracked root that
-    // exited (or was just killed) can leave descendants of its own running.
-    try {
-      await this.terminateOwnedFamily({
-        rootPid: pid,
-        signal,
-        registration: metadata,
-        trigger,
-      });
-    } catch (error) {
-      logWarn('[Agent] Owned-family cleanup failed', {
+  /**
+   * Windows: whether the registered root's PID no longer identifies the
+   * process spawned for this registration: it is held by a different
+   * process, or a readable table no longer lists it. Such a PID must never
+   * be signalled on the registration's behalf.
+   *
+   * Without a recorded identity (no start token was read at the spawn, or
+   * the process table cannot be read) this answers no and the root is
+   * signalled on PID liveness alone: refusing would leave cancellation
+   * unable to stop any tool while inspection is failing.
+   */
+  private rootIdentityLost(
+    pid: number,
+    liveProcesses: Map<number, ProcessTableEntry> | undefined,
+    metadata: ProcessInfo
+  ): boolean {
+    const recorded = metadata.startToken;
+    if (!liveProcesses || recorded === undefined) return false;
+    return liveProcesses.get(pid)?.startToken !== recorded;
+  }
+
+  private async signalRoot(
+    pid: number,
+    signal: NodeJS.Signals,
+    liveProcesses: Map<number, ProcessTableEntry> | undefined,
+    metadata: ProcessInfo
+  ): Promise<void> {
+    const send = (sig: NodeJS.Signals): Promise<SignalDelivery> =>
+      this.signalRespectingRegistrations(pid, sig, liveProcesses, pid);
+
+    let { failure } = await send(signal);
+
+    const exited = await this.waitForProcessExit(
+      pid,
+      GRACEFUL_SHUTDOWN_TIMEOUT_MS
+    );
+
+    if (
+      !exited &&
+      !this.isSuperseded(pid, metadata) &&
+      this.isProcessRunning(pid)
+    ) {
+      logWarn('[Agent] Tracked process did not exit gracefully, forcing kill', {
         pid,
-        errorName: error instanceof Error ? error.name : 'unknown',
       });
+
+      failure = (await send('SIGKILL')).failure;
+      await this.waitForProcessExit(pid, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+    }
+
+    if (failure && !this.isSuperseded(pid, metadata)) {
+      reportFailedSignal(pid, failure);
     }
   }
 
@@ -964,276 +1247,177 @@ class ProcessTracker {
     return current !== undefined && current !== registration;
   }
 
-  /**
-   * Whether the registered root's PID no longer identifies the process first
-   * observed for this registration: it is held by a different process, or it
-   * is gone. Such a PID must never be signalled on the registration's behalf.
-   *
-   * Without a recorded identity (the root was never observed, or the process
-   * table cannot be read) this answers no and the root is signalled on PID
-   * liveness alone, as before identity tracking: refusing would leave
-   * cancellation unable to stop any tool while inspection is failing. A root
-   * missing from a readable table has exited; it is only still signalled as a
-   * POSIX group leader, whose group ID the OS does not reuse while members
-   * remain.
-   */
-  private rootIdentityLost(
-    pid: number,
-    liveProcesses: Map<number, ProcessTableEntry> | undefined,
-    metadata?: ProcessInfo
-  ): boolean {
-    const recorded = this.rootStartTokens.get(pid);
-    if (
-      !liveProcesses ||
-      recorded === undefined ||
-      recorded === UNKNOWN_START_TOKEN
-    ) {
-      return false;
-    }
-    const live = liveProcesses.get(pid);
-    if (live) {
-      return live.startToken !== recorded;
-    }
-    return !(
-      metadata?.detachedProcessGroup === true && process.platform !== 'win32'
-    );
-  }
-
-  private async signalRoot(
-    pid: number,
-    signal: NodeJS.Signals,
-    liveProcesses: Map<number, ProcessTableEntry> | undefined,
-    metadata?: ProcessInfo
-  ): Promise<void> {
-    // A group signal reaches every member of the group, including a
-    // separately registered process that never left it, so it is only
-    // used once the group is known to hold no other registration.
-    const mayKillProcessGroup =
-      metadata?.detachedProcessGroup === true &&
-      process.platform !== 'win32' &&
-      this.processGroupHasNoOtherRegistration(pid, liveProcesses);
-
-    const sendSignal = async (sig: NodeJS.Signals) => {
-      if (mayKillProcessGroup) {
-        try {
-          process.kill(-pid, sig);
-        } catch (error) {
-          const errnoCode = getErrorCode(error);
-          if (errnoCode !== 'ESRCH') {
-            logWarn('[Agent] Failed to signal tracked process group', {
-              pid,
-              signal: sig,
-              errnoCode,
-              errorName: error instanceof Error ? error.name : 'unknown',
-            });
+  /** Runs the interval sample while a registration keeps it running. */
+  private static runIntervalSampleWhileNeeded(): void {
+    for (const tracker of ProcessTracker.sampledTrackers) {
+      for (const info of tracker.processMetadata.values()) {
+        if (!info.keepsIntervalSample) continue;
+        ProcessTracker.familySampleTimer ??= setInterval(() => {
+          // A read in flight is this tick's sample: a slow read queues no
+          // other.
+          if (!ProcessTracker.tableRead) {
+            void ProcessTracker.beginTableRead();
           }
-        }
+        }, OWNED_FAMILY_SAMPLE_INTERVAL_MS);
+        ProcessTracker.familySampleTimer.unref?.();
         return;
       }
-      await this.signalRespectingRegistrations(pid, sig, liveProcesses, pid);
-    };
-
-    await sendSignal(signal);
-
-    const exited = await this.waitForProcessExit(
-      pid,
-      GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-      metadata
-    );
-
-    if (
-      !exited &&
-      !this.isSuperseded(pid, metadata) &&
-      this.isProcessRunning(pid, metadata)
-    ) {
-      logWarn('[Agent] Tracked process did not exit gracefully, forcing kill', {
-        pid,
-      });
-
-      await sendSignal('SIGKILL');
-      await this.waitForProcessExit(
-        pid,
-        GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-        metadata
-      );
     }
-  }
-
-  private startFamilySampling(): void {
-    if (this.familySampleTimer || this.processMetadata.size === 0) {
-      return;
-    }
-
-    this.familySampleTimer = setInterval(() => {
-      void this.sampleOwnedFamilies();
-    }, OWNED_FAMILY_SAMPLE_INTERVAL_MS);
-    this.familySampleTimer.unref?.();
+    clearInterval(ProcessTracker.familySampleTimer);
+    ProcessTracker.familySampleTimer = undefined;
   }
 
   /**
-   * Queues one family sample through the serialized refresh chain without
-   * waiting for the next interval tick. The timer is unref'd so a pending
-   * sample never holds the process open.
+   * Queues one family sample without waiting for the next interval tick.
+   * Nothing is read when every registration that asked is gone by then. The
+   * timer is unref'd so a pending sample never holds the process open.
    */
   private requestPromptFamilySample(pid: number, info: ProcessInfo): void {
-    this.promptFamilySampleRequests.set(pid, info);
-    if (this.promptFamilySampleQueued) {
+    const requests = ProcessTracker.promptSampleRequests;
+    requests.push(() => this.processMetadata.get(pid) === info);
+    if (requests.length > 1) {
       return;
     }
-    this.promptFamilySampleQueued = true;
     const timer = setTimeout(() => {
-      void this.refreshOwnedFamilies(() => {
-        this.promptFamilySampleQueued = false;
-        const requests = Array.from(this.promptFamilySampleRequests);
-        this.promptFamilySampleRequests.clear();
-        return requests.some(
-          ([requestedPid, requestedInfo]) =>
-            this.processMetadata.get(requestedPid) === requestedInfo
-        );
-      });
+      if (requests.splice(0).some((isRegistered) => isRegistered())) {
+        void ProcessTracker.readTableAfterNow();
+      }
     }, 0);
     timer.unref?.();
   }
 
-  private stopFamilySamplingWhenIdle(): void {
-    if (this.processMetadata.size > 0 || !this.familySampleTimer) {
-      return;
+  /** A tracker with no registration is not sampled and owes an exit nothing. */
+  private retireWhenIdle(): void {
+    if (this.processMetadata.size === 0) {
+      this.removeExitSpoolSource?.();
+      this.removeExitSpoolSource = undefined;
+      ProcessTracker.sampledTrackers.delete(this);
     }
-
-    clearInterval(this.familySampleTimer);
-    this.familySampleTimer = undefined;
+    ProcessTracker.runIntervalSampleWhileNeeded();
   }
 
-  private async sampleOwnedFamilies(): Promise<void> {
-    if (this.familySampleInFlight) {
+  /**
+   * A process-table read that began after this call, already applied to
+   * every tracker when it resolves. The caller waits for the read in flight,
+   * if there is one, and then for one read that every caller arriving
+   * meanwhile shares: two reads at most, whatever the other trackers and
+   * callers are doing. Every read that records or judges ownership is this
+   * one. `readFamilyFilesOpenForWriting` reads the table for itself and
+   * records nothing.
+   */
+  private static readTableAfterNow(): Promise<ProcessTableRead> {
+    if (!ProcessTracker.tableRead) {
+      return ProcessTracker.beginTableRead();
+    }
+    ProcessTracker.queuedTableRead ??= Promise.withResolvers();
+    return ProcessTracker.queuedTableRead.promise;
+  }
+
+  private static beginTableRead(): Promise<ProcessTableRead> {
+    // A root registered while the table is being read can be missing from
+    // it without having exited; only the next read can judge it.
+    const registeredBeforeRead = new Set<ProcessInfo>();
+    for (const tracker of ProcessTracker.sampledTrackers) {
+      for (const info of tracker.processMetadata.values()) {
+        registeredBeforeRead.add(info);
+      }
+    }
+    const read = inspectProcessTable().then((result) => {
+      // The queued read begins here, before any caller of this one resumes,
+      // so a request those callers make next finds it in flight; and before
+      // this table is applied, so nothing in applying it can keep it back.
+      const queued = ProcessTracker.queuedTableRead;
+      ProcessTracker.queuedTableRead = undefined;
+      ProcessTracker.tableRead = undefined;
+      queued?.resolve(ProcessTracker.beginTableRead());
+      ProcessTracker.applyTableRead(result, registeredBeforeRead);
+      return result;
+    });
+    ProcessTracker.tableRead = read;
+    return read;
+  }
+
+  /**
+   * Reconciles every sampled tracker against one read, in one synchronous
+   * run, then tells the owners whose roots are gone: an owner may unregister
+   * in response, so each hears only once every tracker has applied the table.
+   */
+  private static applyTableRead(
+    { table, failure }: ProcessTableRead,
+    registeredBeforeRead: ReadonlySet<ProcessInfo>
+  ): void {
+    if (!table) {
+      logWarn('[Agent] Tracked process inspection failed', {
+        reason: failure.reason,
+        errnoCode: failure.errnoCode,
+      });
       return;
     }
-
-    this.familySampleInFlight = true;
-    try {
-      await this.refreshOwnedFamilies();
-    } finally {
-      this.familySampleInFlight = false;
+    const rootsGone: ProcessInfo[] = [];
+    for (const tracker of Array.from(ProcessTracker.sampledTrackers)) {
+      runApart('family-reconciliation', () => {
+        rootsGone.push(
+          ...tracker.reconcileOwnedFamilies(table, registeredBeforeRead)
+        );
+      });
+    }
+    for (const info of rootsGone) {
+      runApart('root-exit-callback', () => info.onRootGone?.());
     }
   }
 
   /**
-   * Re-reads the process table and reconciles the owned families.
+   * Reconciles the owned families against a process-table read that began
+   * after this call.
    *
-   * New descendants are discovered only below the live root whose identity
-   * matches its first observation. Previously established ownership is kept
-   * after the root exits, but only for entries whose (pid, start time)
-   * identity still matches the live table, so a recycled PID can never
-   * inherit ownership.
+   * New descendants are discovered only below the live root whose start
+   * token matches the one read at its spawn. Previously established
+   * ownership is kept after the root exits, but only for entries whose
+   * (pid, start time) identity still matches the live table, so a recycled
+   * PID can never inherit ownership.
    *
    * Returns the live table indexed by pid, or undefined when the process
-   * table could not be read - an inconclusive read, never an empty one. It is
-   * also undefined when `shouldRead`, checked once this call's turn comes,
-   * declines the read.
-   *
-   * Calls are serialized: the sampler and a cleanup can otherwise interleave
-   * their read-modify-write of the family maps, and the later writer would
-   * discard descendants the earlier read had just discovered. Each call still
-   * performs its own fresh read, so no caller acts on another's snapshot.
+   * table could not be read - an inconclusive read, never an empty one.
    */
-  async refreshOwnedFamilies(
-    shouldRead?: () => boolean
-  ): Promise<Map<number, ProcessTableEntry> | undefined> {
-    const runExclusively = async () => {
-      if (shouldRead && !shouldRead()) {
-        return undefined;
-      }
-      return this.reconcileOwnedFamilies();
-    };
-    const refresh = this.familyRefreshChain.then(
-      runExclusively,
-      runExclusively
-    );
-    this.familyRefreshChain = refresh.then(
-      () => undefined,
-      () => undefined
-    );
-    return refresh;
-  }
-
-  private async reconcileOwnedFamilies(): Promise<
+  async refreshOwnedFamilies(): Promise<
     Map<number, ProcessTableEntry> | undefined
   > {
-    // A root registered while the table was being read can be missing from
-    // it without having exited; only the next read can judge it.
-    const registeredBeforeRead = new Set(this.processMetadata.values());
-    const { entries, failure } = await readProcessTable();
-    if (!entries) {
-      logWarn('[Agent] Tracked process inspection failed', {
-        reason: failure.reason,
-        errnoCode: failure.errnoCode,
-        exitCode: failure.exitCode,
-      });
-      return undefined;
-    }
+    return (await ProcessTracker.readTableAfterNow()).table?.byPid;
+  }
 
-    const { byPid, childrenByParent } = indexProcessTable(entries);
-
+  /** Applies one table to the owned families; returns the roots now gone. */
+  private reconcileOwnedFamilies(
+    table: ProcessTableIndex,
+    registeredBeforeRead: ReadonlySet<ProcessInfo>
+  ): ProcessInfo[] {
     const rootsGone: ProcessInfo[] = [];
     for (const [rootPid, info] of this.processMetadata) {
-      const family = new Map<number, ProcessTableEntry>();
-
-      for (const owned of this.ownedFamilies.get(rootPid)?.values() ?? []) {
-        if (byPid.get(owned.pid)?.startToken !== owned.startToken) {
-          continue;
+      // A registration boundary can appear after capture, so a recorded PID
+      // that has become a registration is kept, and the stop decides.
+      const family = reconcileFamily(
+        { pid: rootPid, startToken: info.startToken },
+        this.ownedFamilies.get(rootPid)?.values() ?? [],
+        table,
+        (pid) => {
+          if (!this.processMetadata.has(pid)) return false;
+          this.recordNestedRegistration(rootPid, pid);
+          return true;
         }
-        // A registration boundary can appear after capture, so recorded PIDs
-        // are retained here and filtered at termination, which is the single
-        // place that decides whether this root may kill them.
-        family.set(owned.pid, owned);
-        if (this.processMetadata.has(owned.pid)) {
-          this.recordNestedRegistration(rootPid, owned.pid);
-        }
-      }
+      );
 
-      const liveRoot = byPid.get(rootPid);
-      if (liveRoot && !this.rootStartTokens.has(rootPid)) {
-        this.rootStartTokens.set(rootPid, liveRoot.startToken);
-      }
-      const rootStartToken = this.rootStartTokens.get(rootPid);
-      // A root absent from a readable table has exited even if it was never
-      // observed; a different start token means its PID was reused.
+      const liveRoot = table.byPid.get(rootPid);
+      // A root absent from a readable table has exited; a different start
+      // token means its PID was reused.
       if (
         info.onRootGone &&
         registeredBeforeRead.has(info) &&
         !this.rootGoneNotified.has(info) &&
         (!liveRoot ||
-          (rootStartToken !== undefined &&
-            liveRoot.startToken !== rootStartToken))
+          (info.startToken !== undefined &&
+            liveRoot.startToken !== info.startToken))
       ) {
         this.rootGoneNotified.add(info);
         rootsGone.push(info);
-      }
-
-      const visited = new Set<number>([rootPid, process.pid]);
-      const adopt = (child: ProcessTableEntry): boolean => {
-        if (visited.has(child.pid)) return false;
-        visited.add(child.pid);
-        // A separately registered PID is its own cleanup boundary: it and
-        // everything below it belong to that registration, not this root.
-        if (this.processMetadata.has(child.pid)) {
-          this.recordNestedRegistration(rootPid, child.pid);
-          return false;
-        }
-        family.set(child.pid, child);
-        return true;
-      };
-
-      // Children are discovered only below live parents whose identity is
-      // proven. A child still naming an exited parent is never adopted: a
-      // short-lived process can reuse that PID, spawn it, and exit between two
-      // samples, so no sample proves who created it.
-      if (
-        liveRoot &&
-        rootStartToken !== UNKNOWN_START_TOKEN &&
-        liveRoot.startToken === rootStartToken
-      ) {
-        walkLiveDescendants(liveRoot, childrenByParent, adopt);
       }
 
       if (family.size > 0) {
@@ -1243,18 +1427,7 @@ class ProcessTracker {
       }
     }
 
-    // Notified after the loop, since an owner may unregister in response.
-    for (const info of rootsGone) {
-      try {
-        info.onRootGone?.();
-      } catch (error) {
-        logWarn('[Agent] Root-exit callback failed', {
-          errorName: error instanceof Error ? error.name : 'unknown',
-        });
-      }
-    }
-
-    return byPid;
+    return rootsGone;
   }
 
   private recordNestedRegistration(rootPid: number, nestedPid: number): void {
@@ -1267,57 +1440,9 @@ class ProcessTracker {
   }
 
   /**
-   * Starts the `cli_process_family_cleanup_*` report of one family cleanup.
-   * Every cleanup owner reports through it, so an outcome and a survivor
-   * count mean the same thing for every `processSource` and `context`.
-   *
-   * Survivor counts are recorded only for `terminated` (always zero) and for
-   * `survivors` (each verified count, split by `kind`). Escaped descendants
-   * are recorded only when some survive.
-   */
-  startFamilyCleanupReport(labels: {
-    processSource: ProcessSource;
-    context: ProcessCleanupTrigger;
-  }): FamilyCleanupReport {
-    Metrics.addToCounter(Metric.CLI_PROCESS_FAMILY_CLEANUP_COUNT, 1, {
-      ...labels,
-      outcome: 'attempted',
-    });
-    return {
-      finish: (outcome, survivors) => {
-        Metrics.addToCounter(Metric.CLI_PROCESS_FAMILY_CLEANUP_COUNT, 1, {
-          ...labels,
-          outcome,
-        });
-        const counts: FamilyCleanupSurvivors | undefined =
-          outcome === OwnedFamilyReapOutcome.Terminated
-            ? { targeted: 0 }
-            : outcome === OwnedFamilyReapOutcome.Survivors
-              ? survivors
-              : undefined;
-        if (counts?.targeted !== undefined) {
-          Metrics.recordHistogram(
-            Metric.CLI_PROCESS_FAMILY_CLEANUP_SURVIVOR_COUNT,
-            counts.targeted,
-            { ...labels, outcome, kind: FamilyCleanupSurvivorKind.Targeted }
-          );
-        }
-        if (counts?.escaped) {
-          Metrics.recordHistogram(
-            Metric.CLI_PROCESS_FAMILY_CLEANUP_SURVIVOR_COUNT,
-            counts.escaped,
-            { ...labels, outcome, kind: FamilyCleanupSurvivorKind.Escaped }
-          );
-        }
-        return outcome;
-      },
-    };
-  }
-
-  /**
-   * Terminates the descendants recorded for a root, whether or not the root
-   * itself is still alive. Only descendants whose recorded identity still
-   * matches the live process table are touched.
+   * Windows: terminates the descendants recorded for a root, whether or not
+   * the root itself is still alive. Only descendants whose recorded identity
+   * still matches the live process table are touched.
    */
   private async terminateOwnedFamily({
     rootPid,
@@ -1328,11 +1453,11 @@ class ProcessTracker {
     rootPid: number;
     signal: NodeJS.Signals;
     /** The registration this cleanup acts for, as it was when it started. */
-    registration: ProcessInfo | undefined;
+    registration: ProcessInfo;
     trigger: ProcessCleanupTrigger;
   }): Promise<OwnedFamilyReapOutcome> {
-    const report = this.startFamilyCleanupReport({
-      processSource: registration?.source ?? ProcessSource.Other,
+    const report = startFamilyCleanupReport({
+      processSource: registration.source ?? ProcessSource.Other,
       context: trigger,
     });
     const finish = (outcome: OwnedFamilyReapOutcome, targeted?: number) =>
@@ -1376,28 +1501,33 @@ class ProcessTracker {
         if (!stillOwned()) {
           return;
         }
-        await this.signalRespectingRegistrations(
+        let { failure } = await this.signalRespectingRegistrations(
           owned.pid,
           signal,
           liveProcesses,
           rootPid
         );
-        if (
-          (await this.waitForProcessExit(
+        const exited = await this.waitForProcessExit(
+          owned.pid,
+          GRACEFUL_SHUTDOWN_TIMEOUT_MS
+        );
+        if (!exited && stillOwned()) {
+          failure = (
+            await this.signalRespectingRegistrations(
+              owned.pid,
+              'SIGKILL',
+              liveProcesses,
+              rootPid
+            )
+          ).failure;
+          await this.waitForProcessExit(
             owned.pid,
             GRACEFUL_SHUTDOWN_TIMEOUT_MS
-          )) ||
-          !stillOwned()
-        ) {
-          return;
+          );
         }
-        await this.signalRespectingRegistrations(
-          owned.pid,
-          'SIGKILL',
-          liveProcesses,
-          rootPid
-        );
-        await this.waitForProcessExit(owned.pid, GRACEFUL_SHUTDOWN_TIMEOUT_MS);
+        if (failure && stillOwned() && !this.processMetadata.has(owned.pid)) {
+          reportFailedSignal(owned.pid, failure);
+        }
       })
     );
 
@@ -1436,8 +1566,8 @@ class ProcessTracker {
   }
 
   /**
-   * Signals one approved target without letting the signal cross into a
-   * separately registered subtree.
+   * Windows: signals one approved target without letting the signal cross
+   * into a separately registered subtree.
    *
    * tree-kill is kept whenever the target's live subtree holds no other
    * registration, because it also reaps descendants spawned since the last
@@ -1451,10 +1581,9 @@ class ProcessTracker {
     signal: NodeJS.Signals,
     liveProcesses: Map<number, ProcessTableEntry> | undefined,
     rootPid: number
-  ): Promise<void> {
+  ): Promise<SignalDelivery> {
     if (this.subtreeHasNoOtherRegistration(targetPid, liveProcesses, rootPid)) {
-      await sendTreeKillSignal(targetPid, signal);
-      return;
+      return sendTreeKillSignal(targetPid, signal);
     }
 
     try {
@@ -1480,6 +1609,7 @@ class ProcessTracker {
         );
       }
     }
+    return {};
   }
 
   /**
@@ -1512,32 +1642,6 @@ class ProcessTracker {
     );
   }
 
-  /**
-   * Whether a POSIX group signal on `rootPid` is known not to reach another
-   * registration. Group membership is read from the table rather than inferred
-   * from the parent chain: a reparented descendant keeps its process group.
-   */
-  private processGroupHasNoOtherRegistration(
-    rootPid: number,
-    liveProcesses: Map<number, ProcessTableEntry> | undefined
-  ): boolean {
-    const others = Array.from(this.processMetadata.keys()).filter(
-      (pid) => pid !== rootPid
-    );
-    if (others.length === 0) {
-      return true;
-    }
-
-    const group = liveProcesses?.get(rootPid)?.processGroupId;
-    if (group === undefined || group === UNKNOWN_PROCESS_GROUP) {
-      return false;
-    }
-
-    return !others.some(
-      (pid) => liveProcesses?.get(pid)?.processGroupId === group
-    );
-  }
-
   private isDescendantOf(
     pid: number,
     ancestorPid: number,
@@ -1566,47 +1670,61 @@ class ProcessTracker {
     liveProcesses: Map<number, ProcessTableEntry>,
     rootPid: number
   ): boolean {
-    if (owned.pid === process.pid || owned.pid === process.ppid) {
-      return false;
-    }
-
     // Ambiguous identity must never authorize a kill: the PID has to still be
     // held by the exact process that was observed as owned.
     const current = liveProcesses.get(owned.pid);
-    if (
-      !current ||
-      current.startToken === UNKNOWN_START_TOKEN ||
-      current.startToken !== owned.startToken
-    ) {
-      return false;
+    return (
+      current !== undefined &&
+      isRunningAs(owned, current) &&
+      !this.belongsToAnotherOwner(owned, liveProcesses, rootPid)
+    );
+  }
+
+  /**
+   * Whether `owned`, recorded below `rootPid`, belongs to another owner, who
+   * ends it itself.
+   */
+  private belongsToAnotherOwner(
+    owned: ProcessIdentity,
+    liveProcesses: Map<number, ProcessTableEntry> | undefined,
+    rootPid: number
+  ): boolean {
+    if (owned.pid === process.pid || owned.pid === process.ppid) {
+      return true;
     }
 
     // A separately registered process has its own owner and cleanup boundary.
     if (this.processMetadata.has(owned.pid)) {
-      return false;
+      return true;
     }
 
     // The parent chain loses a boundary once a nested registration's root
     // exits and the OS reparents its children, so ownership recorded by a
     // registration observed below this root is honored as a boundary too.
     // Only nested registrations count: this root's own pre-registration
-    // capture of a nested subtree must never block the nested owner.
-    for (const nestedPid of this.nestedRegistrations.get(rootPid) ?? []) {
+    // capture of a nested subtree must never block the nested owner. A root
+    // unregistered during its kill has lost which registrations were nested
+    // below it, so there every registration counts, which is only stricter.
+    const boundaries = this.processMetadata.has(rootPid)
+      ? (this.nestedRegistrations.get(rootPid) ?? [])
+      : this.processMetadata.keys();
+    for (const nestedPid of boundaries) {
       if (nestedPid === rootPid || !this.processMetadata.has(nestedPid)) {
         continue;
       }
       const recorded = this.ownedFamilies.get(nestedPid)?.get(owned.pid);
-      if (recorded?.startToken === current.startToken) {
-        return false;
+      if (recorded?.startToken === owned.startToken) {
+        return true;
       }
     }
 
     // The boundary covers the whole subtree below a separate registration,
     // including descendants recorded before that registration existed.
-    return !this.hasSeparatelyRegisteredAncestor(
-      current,
-      liveProcesses,
-      rootPid
+    if (!liveProcesses) return false;
+    const current = liveProcesses.get(owned.pid);
+    return (
+      current !== undefined &&
+      this.hasSeparatelyRegisteredAncestor(current, liveProcesses, rootPid)
     );
   }
 
@@ -1637,37 +1755,27 @@ class ProcessTracker {
     return false;
   }
 
-  /**
-   * Check if a process is still running
-   */
-  private isProcessRunning(pid: number, metadata?: ProcessInfo): boolean {
+  /** Windows: whether a process holds `pid`. */
+  private isProcessRunning(pid: number): boolean {
     try {
       // Sending signal 0 checks if process exists without actually sending a signal
-      process.kill(
-        metadata?.detachedProcessGroup && process.platform !== 'win32'
-          ? -pid
-          : pid,
-        0
-      );
+      process.kill(pid, 0);
       return true;
     } catch {
       return false;
     }
   }
 
-  /**
-   * Wait for a process to exit with timeout
-   */
+  /** Windows: waits for `pid` to exit, for at most `timeoutMs`. */
   private async waitForProcessExit(
     pid: number,
-    timeoutMs: number,
-    metadata?: ProcessInfo
+    timeoutMs: number
   ): Promise<boolean> {
     const startTime = Date.now();
     const checkInterval = 100; // Check every 100ms
 
     while (Date.now() - startTime < timeoutMs) {
-      if (!this.isProcessRunning(pid, metadata)) {
+      if (!this.isProcessRunning(pid)) {
         return true;
       }
       // eslint-disable-next-line no-promise-executor-return
@@ -1686,9 +1794,10 @@ class ProcessTracker {
     ownedDescendants: Map<number, number[]>;
   } {
     const toolProcesses = new Map<string, number[]>();
-
-    for (const [toolId, pids] of this.activeProcesses) {
-      toolProcesses.set(toolId, Array.from(pids));
+    for (const [pid, { toolId }] of this.processMetadata) {
+      const pids = toolProcesses.get(toolId);
+      if (pids) pids.push(pid);
+      else toolProcesses.set(toolId, [pid]);
     }
 
     const ownedDescendants = new Map<number, number[]>();
@@ -1713,11 +1822,18 @@ const processTrackerDescriptor = createAgentServiceDescriptor({
 });
 const processTrackerSingleton = ProcessTrackerClass.getInstance();
 
-function getProcessTracker(): ProcessTracker {
+/**
+ * The tracker of the current agent scope, for an owner whose process can
+ * outlive that scope's services: `processTracker` resolves on every call
+ * and throws once the scope is disposed.
+ */
+export function getProcessTracker(): ProcessTracker {
   return (
     getAgentScopedService(processTrackerDescriptor) ?? processTrackerSingleton
   );
 }
+
+export type { ProcessTracker };
 
 /**
  * `recordOwnership` on the process-wide tracker, for owners whose processes

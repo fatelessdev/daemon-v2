@@ -3,12 +3,15 @@ import { useContext, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
+  CUSTOM_MODEL_DEFAULT_OPTION,
   CustomModelAuthentication,
   CustomModelEditorGroup,
   CustomModelEditorMode,
 } from '@factory/common/settings';
+import { getModelConfig, parseBuiltInModelID } from '@factory/utils/llm';
 import {
   canUseCustomModelForm,
+  detectCustomModelBaseModelId,
   getCustomModelEditorFields,
   getCustomModelEditorSecrets,
   getWrappedCustomModel,
@@ -78,6 +81,9 @@ export function CustomModelsEditor({
   const { draft, view, busy, awaitingEditor, error } = snapshot;
   const state = draft?.editor;
   const fields = state ? getCustomModelEditorFields(state) : [];
+  const detectedBaseModelId = state
+    ? detectCustomModelBaseModelId(parseCustomModelObject(state.json)?.model)
+    : undefined;
   const field =
     typeof view === 'object'
       ? fields.find((item) => item.id === view.field)
@@ -102,12 +108,29 @@ export function CustomModelsEditor({
     option: { value: string; label: string },
     item: CustomModelEditorField
   ) => {
+    if (item.id === 'baseModelId') {
+      if (option.value !== CUSTOM_MODEL_DEFAULT_OPTION) {
+        // Built-in model names are product names, and their IDs contain
+        // dots that i18next would read as nested keys.
+        return option.label;
+      }
+      return detectedBaseModelId
+        ? t('common:customModels.options.baseModelAuto', {
+            model:
+              item.options.find(
+                (candidate) => candidate.value === detectedBaseModelId
+              )?.label ?? getModelConfig(detectedBaseModelId).displayName,
+          })
+        : t('common:customModels.options.baseModelAutoNoMatch');
+    }
     const group =
       item.id === 'reasoningEffort'
         ? 'reasoningEffort.'
         : item.id === 'bedrock.authMethod'
           ? 'bedrockAuth.'
-          : '';
+          : item.id === 'azure.authMethod'
+            ? 'azureAuth.'
+            : '';
     return t(`common:customModels.options.${group}${option.value}`, {
       defaultValue: option.label,
     });
@@ -372,9 +395,15 @@ export function CustomModelsEditor({
     : awaitingEditor
       ? t('common:customModels.editorPending')
       : field?.helper
-        ? t(`common:customModels.hints.${field.id}`, {
-            defaultValue: field.helper,
-          })
+        ? t(
+            `common:customModels.hints.${
+              field.id === 'baseModelId' &&
+              !(parseBuiltInModelID(field.value) ?? detectedBaseModelId)
+                ? 'baseModelIdNoMatch'
+                : field.id
+            }`,
+            { defaultValue: field.helper }
+          )
         : view === 'json'
           ? t('common:customModels.jsonHint')
           : t('common:customModels.personalHint');

@@ -1,8 +1,10 @@
 import { Text, Box } from 'ink';
 
+import { TOOL_LLM_ID_LS } from '@factory/droid-sdk-core/protocol/tools';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { renderToolPlainText } from '@/components/tools/implementations/DefaultTool';
 import { renderInputOnlyDetailedToolOutput } from '@/components/tools/InputOnlyDetailedToolOutput';
 import {
   ToolComponent,
@@ -10,12 +12,14 @@ import {
 } from '@/components/tools/registry/types';
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import type { TranscriptViewLevel } from '@/utils/enums';
 import { getToolErrorMessage } from '@/utils/error-messages';
+import { describeStoredSearchBody } from '@/utils/explorationResults';
+import { getOverflowHintKey } from '@/utils/transcriptView';
 import { truncateFilePath } from '@/utils/truncate';
 
 const MAX_PREVIEW_LINES = 8;
 
-// eslint-disable-next-line factory/constants-file-organization
 export const LSTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const directoryPath = input.directory_path as string;
@@ -44,30 +48,56 @@ export const LSTool: ToolComponent = {
     return label;
   },
 
-  renderDetailedView({ result, isError }: ToolComponentProps) {
-    return renderInputOnlyDetailedToolOutput({ result, isError });
+  renderDetailedView({
+    input,
+    result,
+    isError,
+    showInputOnlyResult,
+    isScriptOwned,
+    listAllResults,
+    contentWidth,
+  }: ToolComponentProps) {
+    return renderInputOnlyDetailedToolOutput({
+      result,
+      isError,
+      showResult: showInputOnlyResult,
+      describeResult: isScriptOwned
+        ? (text) =>
+            describeStoredSearchBody(TOOL_LLM_ID_LS, input, text, {
+              all: listAllResults,
+            })
+        : undefined,
+      contentWidth,
+    });
   },
 
-  getHeaderSuffix(result: ToolResultContent, isError: boolean) {
+  getHeaderSuffix(
+    result: ToolResultContent,
+    isError: boolean,
+    viewLevel?: TranscriptViewLevel
+  ) {
     if (isError || !result) return undefined;
     const resultText = toolResultDisplayText(result);
     if (!resultText) return undefined;
     const lines = resultText.split('\n').filter((l: string) => l.trim());
     if (lines.length <= MAX_PREVIEW_LINES) return undefined;
-    return getI18n().t('common:toolDisplay.ctrlOToViewAll');
+    return getI18n().t(
+      getOverflowHintKey('common:toolDisplay.ctrlOToViewAll', viewLevel)
+    );
   },
 
-  renderResult({ input: _input, result, isError }: ToolComponentProps) {
+  renderResult({
+    input: _input,
+    result,
+    isError,
+    contentWidth,
+  }: ToolComponentProps) {
     if (isError) {
-      const errorMessage = getToolErrorMessage(
-        'LS',
-        toolResultDisplayText(result)
-      );
-      return (
-        <Box flexDirection="column">
-          <Text color={COLORS.text.muted}>↳ {errorMessage}</Text>
-        </Box>
-      );
+      return renderToolPlainText({
+        text: getToolErrorMessage(toolResultDisplayText(result)),
+        mode: 'preview',
+        contentWidth,
+      });
     }
 
     const resultText = toolResultDisplayText(result);

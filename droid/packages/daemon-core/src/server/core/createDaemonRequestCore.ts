@@ -1,12 +1,18 @@
 import { DaemonDroidEvent } from '@factory/droid-sdk-core/protocol/daemon';
-import { logWarn } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import {
+  formatDroidCommandForShell,
+  resolveDroidCommand,
+} from '@factory/runtime/cli';
 
 import { DROID_METHOD_SET } from '../../capabilities/constants';
 import { DroidRegistry } from '../../droid/droid-registry';
+import { getMaxDaemonSessions } from '../../utils/settings';
 import {
   PENDING_DAEMON_REQUEST_MAX_RESEND_ATTEMPTS,
   PENDING_DAEMON_REQUEST_TTL_MS,
+  PENDING_ELICITATION_MAX_AGE_MS,
 } from '../constants/constants';
 import { DaemonConnectionHandler } from '../daemon-connection-handler';
 import { PendingDaemonRequestStore } from '../handlers/pending-daemon-request-store';
@@ -23,6 +29,30 @@ import type {
   DaemonRequestCoreEnv,
 } from './types';
 
+/**
+ * A turn waiting on the user's answer sends nothing, so the silence is the
+ * user's, not the session's: the session stays while its worker is blocked on
+ * a prompt that is still worth answering.
+ */
+function isWaitingOnUser(
+  pendingRequests: PendingDaemonRequestStore,
+  sessionId: string
+): boolean {
+  const waiting = pendingRequests.hasPromptBlockingWorker(
+    sessionId,
+    Date.now() - PENDING_ELICITATION_MAX_AGE_MS
+  );
+  if (waiting) {
+    logInfo(
+      '[Daemon] Retaining inactive session for a prompt waiting on the user',
+      {
+        sessionId,
+      }
+    );
+  }
+  return waiting;
+}
+
 function isDroidCapability(
   capability: DaemonCapability
 ): capability is DroidCapability {
@@ -37,20 +67,6 @@ export async function createDaemonRequestCore(
 }> {
   let connectionHandler: DaemonConnectionHandler | undefined;
 
-  const registry = new DroidRegistry(config.machineId, config.machineType, {
-    sessionTimeoutMsOverride: config.sessionTimeoutMsOverride,
-    shouldRetainSessionForCleanup: config.shouldRetainSessionForCleanup,
-    broadcastToAuthenticatedConnections: (message) => {
-      if (!connectionHandler) {
-        logWarn(
-          '[Daemon] Daemon connection handler not ready - skipping broadcast to authenticated connections'
-        );
-        return;
-      }
-      connectionHandler.broadcastToAuthenticatedConnections(message);
-    },
-  });
-
   const pendingRequests = new PendingDaemonRequestStore({
     defaultTtlMs: PENDING_DAEMON_REQUEST_TTL_MS,
     defaultMaxResendAttempts: PENDING_DAEMON_REQUEST_MAX_RESEND_ATTEMPTS,
@@ -59,6 +75,33 @@ export async function createDaemonRequestCore(
       DaemonDroidEvent.PICK_OPTIONS,
       DaemonDroidEvent.REQUEST_PERMISSION,
     ],
+  });
+
+  const canReclaim = config.canReclaimSession;
+  const registry = new DroidRegistry(config.machineId, config.machineType, {
+    readMaxSessions: () => getMaxDaemonSessions(config.maxSessions),
+    sessionHostLockDir: config.sessionHostLockDir,
+    sessionTimeoutMsOverride: config.sessionTimeoutMsOverride,
+    shouldRetainSessionForCleanup: async (params) =>
+      isWaitingOnUser(pendingRequests, params.sessionId) ||
+      ((await config.shouldRetainSessionForCleanup?.(params)) ?? false),
+    canReclaimSession:
+      canReclaim &&
+      (async (params) =>
+        !isWaitingOnUser(pendingRequests, params.sessionId) &&
+        canReclaim(params)),
+    broadcastToAuthenticatedConnections: (message, isRecipient) => {
+      if (!connectionHandler) {
+        logWarn(
+          '[Daemon] Daemon connection handler not ready - skipping broadcast to authenticated connections'
+        );
+        return;
+      }
+      connectionHandler.broadcastToAuthenticatedConnections(
+        message,
+        isRecipient
+      );
+    },
   });
 
   const env: DaemonRequestCoreEnv = {
@@ -80,8 +123,9 @@ export async function createDaemonRequestCore(
   };
 
   // Per-connection cleanup seam: the terminal capability installs a hook to
-  // release PTYs for a dropped connection. Reads `connectionHandler` at call time,
-  // after it is assigned below.
+  // release PTYs for a connection that dropped or that a re-verify left a
+  // viewer's. Reads `connectionHandler` at call time, after it is assigned
+  // below.
   const setConnectionCleanup = (hook: ConnectionCleanupHook): void => {
     if (!connectionHandler) {
       throw new MetaError(
@@ -123,11 +167,18 @@ export async function createDaemonRequestCore(
     droidHandler
   );
 
+  // The command sessions launch with, so clients can have an agent run this
+  // droid rather than whichever one is on PATH.
+  const droidCommand = config.droidExecPath
+    ? { execPath: config.droidExecPath, prefixArgs: [] }
+    : resolveDroidCommand(config.isDevelopment);
+
   connectionHandler = new DaemonConnectionHandler({
     droidRegistry: registry,
     droidHandler,
     requestDispatcher,
     cliVersion: config.cliVersion,
+    droidCommand: formatDroidCommandForShell(droidCommand),
     runtimeAuthConfig: config.runtimeAuthConfig,
     homeDir: config.homeDir,
     machineType: config.machineType,
@@ -160,18 +211,18 @@ export async function createDaemonRequestCore(
       droidHandler.isAutomationsProductEnabled(),
     getResumeSettleRemainingMs: () => droidHandler.getResumeSettleRemainingMs(),
     probeForDarkWake: () => droidHandler.probeForDarkWake(),
+    isSessionLoadedOrLoading: (sessionId) =>
+      registry.hasDroidClient(sessionId) ||
+      droidHandler.isSessionLoadPending(sessionId),
     shutdown: async () => {
       // Before the registry teardown closes sessions, so tracked automation
       // runs it kills stamp `daemon_restarted` (AUT-2068).
       droidHandler.notifyShutdownBegin();
-      // The restarted worker re-executes pending elicitation tool calls. An
-      // interrupt here would persist a user cancellation instead.
+      // An interrupt here would persist a pending prompt's call as a user
+      // cancellation. Without it, the restarted worker re-executes the calls
+      // it can resume, and the next owner records the others as interrupted.
       await registry.shutdown(
-        new Set(
-          pendingRequests
-            .getPendingElicitationRequests()
-            .map((request) => request.sessionId)
-        )
+        new Set(pendingRequests.getSessionIdsWithPendingRequests())
       );
       // The teardown stamped its close-time attributions fire-and-forget;
       // bound-wait for those terminal writes so this graceful shutdown does

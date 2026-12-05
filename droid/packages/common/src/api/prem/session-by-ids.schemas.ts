@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
-import { CloudSyncPinnedSessionsResponseSchema } from './schemas';
 import { MAX_SESSION_LIST_ITEMS_BY_IDS } from '../sessions/constants';
+import { CloudSyncPinnedSessionsResponseSchema } from './schemas';
 
 /** Both comma-separated and repeated IDs retain the caller's ranking. */
 export const CloudSyncSessionsByIdsQuerySchema = z.object({

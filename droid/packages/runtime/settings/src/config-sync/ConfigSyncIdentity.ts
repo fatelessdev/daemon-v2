@@ -9,19 +9,19 @@ import {
   ConfigSyncMarkerSchema,
 } from '@factory/common/api/config-sync';
 import { MetaError } from '@factory/common/errors';
+import { configPathKey } from '@factory/droid-sdk-core/protocol/shared';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { arePathsEqual } from '../../../shell/src/path-comparison';
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import { CONFIG_SYNC_MAX_MARKER_BYTES } from './constants';
 import {
   assertConfigDirectory,
   parseConfigDocument,
-  readConfigFile,
   readConfigFileSync,
   withConfigFileLock,
   writeConfigFile,
 } from './files';
-import { arePathsEqual } from '../../../shell/src/path-comparison';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 
 import type {
   ConfigIdentity,
@@ -47,24 +47,37 @@ function equalIdentity(
   );
 }
 
-function getBinding(
+function lookupBinding(
   marker: ConfigSyncMarker | undefined,
   location: ConfigIdentityLocation
-): ConfigIdentity | undefined {
-  if (!marker) return undefined;
+): { owner: ConfigIdentity | undefined } | { layoutError: string } {
+  if (!marker) return { owner: undefined };
   if ('itemId' in marker) {
     if (location.bindingPath !== undefined)
-      throw new MetaError('Directory already belongs to an item');
-    return { itemId: marker.itemId.toLowerCase(), category: marker.category };
+      return { layoutError: 'Directory already belongs to an item' };
+    return {
+      owner: { itemId: marker.itemId.toLowerCase(), category: marker.category },
+    };
   }
   if (location.bindingPath === undefined)
-    throw new MetaError('Directory contains loose-file bindings');
+    return { layoutError: 'Directory contains loose-file bindings' };
   const binding = Object.hasOwn(marker.items, location.bindingPath)
     ? marker.items[location.bindingPath]
     : undefined;
-  return binding
-    ? { itemId: binding.itemId.toLowerCase(), category: binding.category }
-    : undefined;
+  return {
+    owner: binding
+      ? { itemId: binding.itemId.toLowerCase(), category: binding.category }
+      : undefined,
+  };
+}
+
+function getBinding(
+  marker: ConfigSyncMarker | undefined,
+  location: ConfigIdentityLocation
+) {
+  const result = lookupBinding(marker, location);
+  if ('layoutError' in result) throw new MetaError(result.layoutError);
+  return result.owner;
 }
 
 function markerPath(location: ConfigIdentityLocation): string {
@@ -78,11 +91,11 @@ function markerPath(location: ConfigIdentityLocation): string {
   return path.join(location.directory, CONFIG_SYNC_MARKER_FILE_NAME);
 }
 
-async function readMarker(
+function readMarker(
   location: ConfigIdentityLocation
-): Promise<ConfigSyncMarker | undefined> {
+): ConfigSyncMarker | undefined {
   markerPath(location);
-  const file = await readConfigFile({
+  const file = readConfigFileSync({
     rootPath: location.directory,
     relativePath: CONFIG_SYNC_MARKER_FILE_NAME,
     maxBytes: CONFIG_SYNC_MAX_MARKER_BYTES,
@@ -91,6 +104,35 @@ async function readMarker(
   return file
     ? parseConfigDocument(file.bytes, ConfigSyncMarkerSchema)
     : undefined;
+}
+
+function nextMarker(
+  marker: ConfigSyncMarker | undefined,
+  location: ConfigIdentityLocation,
+  { itemId, category }: ConfigIdentity
+): ConfigSyncMarker {
+  const binding = { itemId: itemId.toLowerCase(), category };
+  return location.bindingPath === undefined
+    ? { schemaVersion: CONFIG_SYNC_MARKER_SCHEMA_VERSION, ...binding }
+    : {
+        schemaVersion: CONFIG_SYNC_MARKER_SCHEMA_VERSION,
+        items: {
+          ...(marker && 'items' in marker ? marker.items : {}),
+          [location.bindingPath]: binding,
+        },
+      };
+}
+
+function encodeMarker(
+  next: ConfigSyncMarker
+): { content: string } | { error: string } {
+  const parsed = ConfigSyncMarkerSchema.safeParse(next);
+  if (!parsed.success)
+    return { error: 'Configuration identity bindings conflict' };
+  const content = `${JSON.stringify(parsed.data, null, 2)}\n`;
+  return Buffer.byteLength(content) > CONFIG_SYNC_MAX_MARKER_BYTES
+    ? { error: 'Configuration identity marker is too large' }
+    : { content };
 }
 
 async function saveMarker({
@@ -104,17 +146,12 @@ async function saveMarker({
   expected: ConfigSyncMarker | undefined;
   guard?: ConfigCommitGuard;
 }): Promise<void> {
-  const parsed = ConfigSyncMarkerSchema.safeParse(next);
-  if (!parsed.success)
-    throw new MetaError('Configuration identity bindings conflict');
-  const content = `${JSON.stringify(parsed.data, null, 2)}\n`;
-  if (Buffer.byteLength(content) > CONFIG_SYNC_MAX_MARKER_BYTES) {
-    throw new MetaError('Configuration identity marker is too large');
-  }
+  const encoded = encodeMarker(next);
+  if ('error' in encoded) throw new MetaError(encoded.error);
   const prepare = async () => {
     await assertConfigDirectory(location.directory);
     await guard?.beforeCommit();
-    return await readMarker(location);
+    return readMarker(location);
   };
   const current = await (guard
     ? waitForCloudOperation(prepare(), guard.signal)
@@ -124,7 +161,7 @@ async function saveMarker({
   }
   await writeConfigFile(
     markerPath(location),
-    content,
+    encoded.content,
     guard?.assertCanCommit,
     guard?.signal
   );
@@ -151,11 +188,46 @@ export class ConfigSyncIdentity {
       throw new MetaError('Configuration identity changed before publication');
   }
 
+  /** An incompatible, but valid, marker still reserves the folder for its existing bindings. */
+  readImportBindings(
+    location: ConfigIdentityLocation,
+    identity: ConfigIdentity
+  ) {
+    const marker = readMarker(location);
+    const destination = lookupBinding(marker, location);
+    const entries = Object.entries(
+      marker && 'items' in marker ? marker.items : {}
+    );
+    const bindings = new Map(
+      entries.map(([bindingPath, binding]) => [
+        configPathKey(bindingPath),
+        { path: bindingPath, itemId: binding.itemId.toLowerCase() },
+      ])
+    );
+    const canRelink =
+      'owner' in destination &&
+      'content' in encodeMarker(nextMarker(marker, location, identity));
+    const previousPath = canRelink
+      ? undefined
+      : entries.find(
+          ([key, binding]) =>
+            key !== location.bindingPath &&
+            binding.itemId.toLowerCase() === identity.itemId.toLowerCase()
+        )?.[0];
+    return {
+      incompatible: 'layoutError' in destination,
+      owner: 'owner' in destination ? destination.owner : undefined,
+      canRelink,
+      previousPath,
+      bindingAt: (relative: string) => bindings.get(configPathKey(relative)),
+    };
+  }
+
   async read(
     location: ConfigIdentityLocation,
     category: ConfigItemCategory
   ): Promise<ConfigIdentity | undefined> {
-    const binding = getBinding(await readMarker(location), location);
+    const binding = getBinding(readMarker(location), location);
     if (binding && binding.category !== category) {
       throw new MetaError(
         'Configuration identity category does not match the loader'
@@ -199,26 +271,13 @@ export class ConfigSyncIdentity {
     await withConfigFileLock(
       target,
       async () => {
-        const pending = readMarker(location);
-        const marker = await (guard
-          ? waitForCloudOperation(pending, guard.signal)
-          : pending);
+        const marker = readMarker(location);
         if (!equalIdentity(getBinding(marker, location), expected)) {
           throw new MetaError(
             'Configuration identity changed; reload before relinking'
           );
         }
-        const binding = { itemId: id.data, category: identity.category };
-        const next: ConfigSyncMarker =
-          location.bindingPath === undefined
-            ? { schemaVersion: CONFIG_SYNC_MARKER_SCHEMA_VERSION, ...binding }
-            : {
-                schemaVersion: CONFIG_SYNC_MARKER_SCHEMA_VERSION,
-                items: {
-                  ...(marker && 'items' in marker ? marker.items : {}),
-                  [location.bindingPath]: binding,
-                },
-              };
+        const next = nextMarker(marker, location, identity);
         await saveMarker({ location, next, expected: marker, guard });
       },
       guard?.signal
@@ -241,7 +300,7 @@ export class ConfigSyncIdentity {
     await withConfigFileLock(
       target,
       async () => {
-        const marker = await readMarker(from);
+        const marker = readMarker(from);
         if (
           !marker ||
           !('items' in marker) ||

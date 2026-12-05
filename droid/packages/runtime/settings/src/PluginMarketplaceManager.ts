@@ -10,6 +10,7 @@ import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   GeneralSettingsSchema,
   InstalledPluginEntry,
+  KnownMarketplacePluginSourceSchema,
   MarketplaceEntry,
   MarketplaceSource,
   type MarketplaceListItem,
@@ -27,26 +28,10 @@ import {
   toClassifiedError,
 } from '@factory/utils/settings';
 
-import { ConfigSyncIdentity } from './config-sync/ConfigSyncIdentity';
-import { ConfigSyncError } from './config-sync/errors';
-import { ConfigPluginReferenceSchema } from './config-sync/schemas';
-import {
-  buildPluginEnablement,
-  getEnabledPluginIds,
-  getConfiguredMarketplaceByName,
-  isMarketplaceLocationPinned,
-  isScopeBelowPluginPolicy,
-  isStrictPluginEnforcementEnabled,
-  PluginSettingsLoader,
-  resolveConfiguredMarketplaces,
-  resolveEnabledPluginIdsByScope,
-  resolvePluginEnablementDecisions,
-} from './PluginSettingsLoader';
-import { SettingsManager } from './SettingsManager';
-import { SettingsPaths } from './SettingsPaths';
-import { withFileLock } from '../../auth/src/storage/common/fileLock';
 import { getFlag } from '../../feature-flags/src';
+import { withFileLock } from '../../file-lock/src';
 import {
+  MARKETPLACE_UPDATE_ERROR,
   PLUGIN_SCOPE_PRECEDENCE,
   PLUGIN_SCOPE_PRECEDENCE_RANK,
 } from '../../plugins/src/constants';
@@ -61,6 +46,8 @@ import {
   hasTrustedMarketplaceRegistration,
   isInstalledPluginProvenanceTrusted,
   isMarketplaceAutoUpdateDue,
+  isMarketplaceSourceAllowed,
+  isMarketplaceSourceAllowedBy,
   isStableLocalMarketplaceSource,
   MarketplaceService,
 } from '../../plugins/src/MarketplaceService';
@@ -69,13 +56,18 @@ import {
   withPluginAccess,
 } from '../../plugins/src/pluginAccess';
 import {
-  classifyPluginFailure,
+  getFailureReason,
   isDurablePluginFailure,
   strictPolicyDenial,
 } from '../../plugins/src/pluginFailureReason';
-import { parsePluginId } from '../../plugins/src/pluginId';
 import {
+  invalidPluginIdError,
+  parsePluginId,
+} from '../../plugins/src/pluginId';
+import {
+  getExternalPluginSource,
   getPluginVersion,
+  isRefreshSnapshotCurrent,
   PluginInstaller,
 } from '../../plugins/src/PluginInstaller';
 import {
@@ -83,20 +75,26 @@ import {
   PluginRegistry,
 } from '../../plugins/src/PluginRegistry';
 import { expandTilde } from '../../shell/src';
+import { waitForCloudOperation } from './cloudSync/CloudSyncAccess';
+import { ConfigSyncIdentity } from './config-sync/ConfigSyncIdentity';
+import { ConfigSyncError } from './config-sync/errors';
+import { ConfigPluginReferenceSchema } from './config-sync/schemas';
+import {
+  buildPluginEnablement,
+  getEnabledPluginIds,
+  getConfiguredMarketplaceByName,
+  indexMarketplaceManifest,
+  isMarketplaceLocationPinned,
+  isScopeBelowPluginPolicy,
+  isStrictPluginEnforcementEnabled,
+  PluginSettingsLoader,
+  resolveConfiguredMarketplaces,
+  resolveEnabledPluginIdsByScope,
+  resolvePluginEnablementDecisions,
+} from './PluginSettingsLoader';
+import { SettingsManager } from './SettingsManager';
+import { SettingsPaths } from './SettingsPaths';
 
-import type {
-  ConfigCommitGuard,
-  ConfigPluginReference,
-} from './config-sync/types';
-import type {
-  ConfiguredMarketplace,
-  MarketplaceSettingsLevel,
-  OrgPolicy,
-  PluginEnablement,
-  PluginEnablementDecision,
-  PluginMarketplaceSettingsProvider,
-  ResolvedMarketplaceConfiguration,
-} from './types';
 import type {
   FailedMarketplaceInstall,
   FailedPluginInstall,
@@ -106,6 +104,20 @@ import type {
   PluginInstallResult,
   PluginLoadWarning,
 } from '../../plugins/src/types';
+import type {
+  ConfigCommitGuard,
+  ConfigPluginReference,
+} from './config-sync/types';
+import type {
+  ConfiguredMarketplace,
+  MarketplaceManifestIndex,
+  MarketplaceSettingsLevel,
+  OrgPolicy,
+  PluginEnablement,
+  PluginEnablementDecision,
+  PluginMarketplaceSettingsProvider,
+  ResolvedMarketplaceConfiguration,
+} from './types';
 
 type InstalledPluginStatus = {
   id: string;
@@ -158,6 +170,42 @@ type PluginMarketplaceManagerOptions = {
   workingDirectory?: string;
 };
 
+type MarketplaceRefresh =
+  | {
+      marketplace: MarketplaceEntry;
+      version: string | null;
+      /** Whether the pass fetched the marketplace, rather than finding it fresh. */
+      fetched: boolean;
+    }
+  | { error: string; reason?: PluginFailureReason };
+/** Fetches each marketplace at most once; pass one instance to every step of a sync so none refetches. */
+type MarketplaceRefresher = (
+  marketplaceName: string,
+  options?: { automatic?: boolean }
+) => Promise<MarketplaceRefresh>;
+
+/** Whether the registration still serves `refreshed` from `source`, the snapshot a pass judged against. */
+async function isRefreshLive(
+  registry: PluginRegistry,
+  marketplaceName: string,
+  source: MarketplaceSource,
+  refreshed: Exclude<MarketplaceRefresh, { error: string }>
+): Promise<boolean> {
+  const current = await registry.getMarketplaceRegistration(marketplaceName);
+  return (
+    !!current &&
+    areMarketplaceSourcesEqual(current.entry.source, source) &&
+    areMarketplaceSourcesEqual(refreshed.marketplace.source, source) &&
+    isRefreshSnapshotCurrent({
+      refreshedMarketplace: refreshed.marketplace,
+      refreshedVersion: refreshed.version,
+      liveVersion: await getPluginVersion(current.entry.installLocation, {
+        format: 'full',
+      }),
+    })
+  );
+}
+
 const PLUGIN_SYNC_STAMP_FILE = 'sync_stamp.json';
 /**
  * How long any stamp suppresses the sync pass. For a `complete` stamp this
@@ -194,6 +242,38 @@ function isPinnedMarketplaceWithinPolicy(
     policy,
     policy.sha ? source : { ...source, sha: undefined }
   );
+}
+
+/**
+ * Whether the installed artifact did not come from the external source the
+ * manifest now resolves, while the allowlist admits that source: an install
+ * that predates external-source cloning copied the marketplace root and
+ * recorded no externalSource, and a manifest can move a plugin to another
+ * repository at the same commit, which the version compare cannot see. The
+ * update records the source it cloned, so each holds once per change. Delete
+ * the missing-record arm once the plugin registry requires externalSource on
+ * every git-sourced entry.
+ */
+async function needsExternalReclone(
+  entry: InstalledPluginEntry,
+  manifest: MarketplaceManifestIndex | null | undefined,
+  pluginName: string,
+  allowlist: readonly MarketplaceSource[] | undefined
+): Promise<boolean> {
+  const recorded = entry.externalSource;
+  if (!manifest || recorded === null) return false;
+  const known = KnownMarketplacePluginSourceSchema.safeParse(
+    manifest.plugins.get(pluginName)?.source
+  );
+  if (!known.success) return false;
+  const resolved = await getExternalPluginSource(
+    known.data,
+    manifest.marketplace
+  );
+  if (resolved === null || resolved.source === 'archive') return false;
+  if (recorded !== undefined && areMarketplaceSourcesEqual(recorded, resolved))
+    return false;
+  return isMarketplaceSourceAllowed(allowlist, resolved);
 }
 
 /**
@@ -428,13 +508,10 @@ export class PluginMarketplaceManager {
   private lastSyncComplete = true;
 
   /**
-   * Whether the current sync pass must withhold its stamp because a plugin
-   * status listing could not read enablement since the pass began. Set by
-   * listInstalledPluginStatuses, reset when a pass starts, and read when it
-   * ends. Ordinary auto-update skips those plugins (forced marketplace repair
-   * still re-adds them), so the next sync retries them. It leaves the forced
-   * refresh complete, which would otherwise hide installed project-plugin
-   * skills.
+   * Whether this sync pass must withhold its stamp for work the pending-work
+   * check cannot see: enablement a status listing could not read, or an update
+   * whose refreshed marketplace another sync rewrote first. Reset per pass.
+   * Unlike an incomplete forced refresh, it keeps project-plugin skills visible.
    */
   private shouldDeferSyncStamp = false;
 
@@ -490,6 +567,7 @@ export class PluginMarketplaceManager {
       persistToUserSettings?: boolean;
       workingDirectory?: string;
       policy: OrgPolicy;
+      declaredScope?: SettingsLevel;
     }
   ): Promise<MarketplaceOperationResult> {
     const startTime = performance.now();
@@ -506,25 +584,41 @@ export class PluginMarketplaceManager {
     const movedName = policy.error
       ? undefined
       : await this.findDeclaredRemoteMove(resolvedSource, options.name);
-    const result: MarketplaceOperationResult = policy.error
+    let result: MarketplaceOperationResult = policy.error
       ? { success: false, error: policy.error }
       : movedName
         ? await service.rebindRemoteMarketplace(movedName, resolvedSource)
-        : options.name
-          ? await service.addMarketplace(resolvedSource, options.name)
-          : await service.addMarketplace(resolvedSource);
+        : await service.addMarketplace(
+            resolvedSource,
+            options.name || undefined
+          );
+    // Another process can register a declared marketplace first; that counts
+    // as installed, so it must be decided before the add is recorded.
+    if (
+      !result.success &&
+      !policy.error &&
+      !movedName &&
+      options.name &&
+      options.declaredScope !== undefined &&
+      hasTrustedMarketplaceRegistration(await registry.listMarketplaces(), {
+        name: options.name,
+        source: resolvedSource,
+        scope: options.declaredScope,
+      })
+    ) {
+      result = { success: true, name: options.name };
+    }
     logInfo('[PluginMarketplaceManager] addMarketplace service result', {
       success: result.success,
       type: resolvedSource.source,
     });
-
     const latencyMs = performance.now() - startTime;
     const status = result.success ? 'success' : 'failure';
     const reason = result.success
       ? undefined
       : policy.error
         ? PluginFailureReason.SettingsUnavailable
-        : classifyPluginFailure(result.error);
+        : getFailureReason(result);
     Metrics.addToCounter(Metric.MARKETPLACE_OPERATION_COUNT, 1, {
       operation: 'add',
       status,
@@ -540,9 +634,18 @@ export class PluginMarketplaceManager {
     // A move leaves installed caches on the replaced source until a forced
     // refresh, which a retry is not followed by otherwise.
     if (result.success && movedName) {
+      const reboundName = result.name ?? movedName;
+      const rebound =
+        await this.getUserPluginRegistry().getMarketplaceRegistration(
+          reboundName
+        );
       await this.autoUpdateInstalledPlugins(
         policy,
-        new Set([result.name ?? movedName])
+        new Set([reboundName]),
+        await this.createMarketplaceRefreshPass(
+          policy,
+          new Map(rebound ? [[rebound.name, rebound.entry]] : [])
+        )
       );
     }
 
@@ -635,7 +738,7 @@ export class PluginMarketplaceManager {
     }
 
     const registry = this.getUserPluginRegistry();
-    const service = new MarketplaceService(registry);
+    const service = new MarketplaceService(registry, undefined);
     const result = await service.removeMarketplace(name);
 
     if (result.success) {
@@ -654,7 +757,7 @@ export class PluginMarketplaceManager {
     Metrics.addToCounter(Metric.MARKETPLACE_OPERATION_COUNT, 1, {
       operation: 'remove',
       status: result.success ? 'success' : 'failure',
-      reason: result.success ? undefined : classifyPluginFailure(result.error),
+      reason: result.success ? undefined : getFailureReason(result),
     });
 
     return result;
@@ -675,15 +778,35 @@ export class PluginMarketplaceManager {
     }
     const service = new MarketplaceService(registry, policy.allowlist);
     const results = await service.updateMarketplace(name);
+    await this.clearBackoffSyncStamps();
 
     for (const result of results) {
       Metrics.addToCounter(Metric.MARKETPLACE_OPERATION_COUNT, 1, {
         operation: 'update',
         status: result.success ? 'success' : 'failure',
-        reason: result.success
-          ? undefined
-          : classifyPluginFailure(result.error),
+        reason: result.success ? undefined : getFailureReason(result),
       });
+    }
+
+    // The fetch restamps the registration, so the next sync would find it
+    // fresh and leave its external plugins' upstreams unasked until the next
+    // due refresh. The plugin pass runs now against what was just fetched.
+    const acquired = new Map<string, MarketplaceEntry>();
+    for (const result of results) {
+      if (!result.success || !result.name) continue;
+      const registration = await registry.getMarketplaceRegistration(
+        result.name
+      );
+      if (registration) acquired.set(registration.name, registration.entry);
+    }
+    if (acquired.size > 0) {
+      await this.autoUpdateInstalledPlugins(
+        policy,
+        new Set(),
+        await this.createMarketplaceRefreshPass(policy, acquired, {
+          onlyAcquired: true,
+        })
+      );
     }
 
     return results;
@@ -694,13 +817,12 @@ export class PluginMarketplaceManager {
     enabled: boolean
   ): Promise<MarketplaceOperationResult> {
     const registry = this.getUserPluginRegistry();
-    const service = new MarketplaceService(registry);
+    const service = new MarketplaceService(registry, undefined);
     return service.setAutoUpdate(name, enabled);
   }
 
-  async autoUpdateMarketplaces(policy: OrgPolicy): Promise<void> {
+  async autoUpdateMarketplaces(refresh: MarketplaceRefresher): Promise<void> {
     const registry = this.getUserPluginRegistry();
-    const service = new MarketplaceService(registry, policy.allowlist);
 
     let active: MarketplaceRegistration[];
     try {
@@ -731,16 +853,13 @@ export class PluginMarketplaceManager {
 
     for (const { name, entry } of marketplacesToUpdate) {
       try {
-        const results = await service.updateMarketplace(name, {
-          automatic: true,
-        });
-        const result = results[0];
-        if (result && !result.success) {
+        const result = await refresh(name, { automatic: true });
+        if ('error' in result) {
           logWarn(
             '[PluginMarketplaceManager] Failed to auto-update marketplace',
             {
               type: entry.source.source,
-              reason: classifyPluginFailure(result.error),
+              reason: getFailureReason(result),
             }
           );
         }
@@ -762,7 +881,8 @@ export class PluginMarketplaceManager {
    */
   async autoUpdateInstalledPlugins(
     policy: OrgPolicy,
-    forceMarketplaces: ReadonlySet<string> = new Set()
+    forceMarketplaces: ReadonlySet<string>,
+    refreshMarketplace: MarketplaceRefresher
   ): Promise<{ forcedRefreshComplete: boolean }> {
     const shouldForceUpdate = (marketplaceName: string): boolean =>
       [...forceMarketplaces].some((name) =>
@@ -794,16 +914,29 @@ export class PluginMarketplaceManager {
     if (installedPlugins.length === 0) return { forcedRefreshComplete: true };
 
     const userRegistry = this.getUserPluginRegistry();
+    let installer: PluginInstaller | undefined;
+    const getInstaller = async (): Promise<PluginInstaller> => {
+      installer ??= await this.getPluginInstaller(policy);
+      return installer;
+    };
     const configured = await this.getConfiguredMarketplacesBestEffort();
     const marketplaceByName = new Map<string, MarketplaceEntry | null>();
-    const versionByMarketplace = new Map<string, string | null>();
+    const revalidatedMarketplaces = new Set<string>();
     const pluginsToUpdate: Array<{
       id: string;
+      marketplaceName: string;
+      source: MarketplaceSource;
       entry: InstalledPluginEntry;
       currentVersion: string;
       forced: boolean;
     }> = [];
     let forcedRefreshIncomplete = false;
+    let unlistedCount = 0;
+    // Indexed once per pass, after that marketplace's refresh.
+    const manifestByMarketplace = new Map<
+      string,
+      MarketplaceManifestIndex | null
+    >();
 
     for (const { id, entry } of installedPlugins) {
       try {
@@ -836,23 +969,101 @@ export class PluginMarketplaceManager {
 
         if (!forceUpdate && marketplace.autoUpdate === false) continue;
 
-        if (!versionByMarketplace.has(marketplaceName)) {
-          versionByMarketplace.set(
-            marketplaceName,
-            await getPluginVersion(marketplace.installLocation)
-          );
-        }
-        const currentVersion =
-          versionByMarketplace.get(marketplaceName) ?? null;
-        if (
-          !forceUpdate &&
-          (!currentVersion || currentVersion === entry.version)
-        ) {
-          continue;
+        // Staleness is judged against the pass's snapshot, the one the
+        // installer publishes from; the registry checkout may be older.
+        const refreshed = await refreshMarketplace(marketplaceName, {
+          automatic: !forceUpdate,
+        });
+        // Null when the refresh failed or the checkout has no commit.
+        // Installed plugins record the short commit.
+        let currentVersion =
+          'error' in refreshed
+            ? null
+            : (refreshed.version?.slice(0, 12) ?? null);
+        if (!forceUpdate) {
+          // A local folder has no commit, yet its external plugins still
+          // compare their upstream; a git checkout without one cannot publish.
+          if (
+            'error' in refreshed ||
+            (refreshed.version === null &&
+              marketplace.source.source !== 'local')
+          )
+            continue;
+          const registration =
+            await userRegistry.getMarketplaceRegistration(marketplaceName);
+          // Keyed by the registration's own name so plugin IDs that spell the
+          // marketplace differently share one index.
+          const manifestKey = registration?.name ?? marketplaceName;
+          if (!manifestByMarketplace.has(manifestKey)) {
+            manifestByMarketplace.set(
+              manifestKey,
+              await indexMarketplaceManifest(
+                new MarketplaceService(userRegistry, undefined),
+                registration
+              )
+            );
+          }
+          const manifest = manifestByMarketplace.get(manifestKey);
+          const listing = manifest?.plugins.get(parsed.pluginName);
+          // Either verdict below holds only against this pass's snapshot;
+          // another process may have moved the checkout since, so a complete
+          // stamp waits. Asked once per marketplace.
+          const revalidateSnapshot = async () => {
+            if (revalidatedMarketplaces.has(marketplaceName)) return;
+            revalidatedMarketplaces.add(marketplaceName);
+            this.shouldDeferSyncStamp ||= !(await isRefreshLive(
+              userRegistry,
+              marketplaceName,
+              marketplace.source,
+              refreshed
+            ));
+          };
+          // The marketplace moved on without this plugin, so the installer
+          // has nothing to publish and would fail the same way every pass.
+          // The installed copy stays as it is.
+          if (manifest && !listing) {
+            unlistedCount++;
+            await revalidateSnapshot();
+            continue;
+          }
+          const pluginSource = listing?.source;
+          // Only an external plugin has an upstream of its own to compare, and
+          // only a pass that fetched the marketplace asks it; one that found
+          // the marketplace fresh leaves an installed commit where it is.
+          const upstreamVersion =
+            manifest && typeof pluginSource === 'object'
+              ? refreshed.fetched
+                ? await (
+                    await getInstaller()
+                  ).readUpstreamVersion(
+                    manifest.marketplace,
+                    pluginSource,
+                    refreshed.version
+                  )
+                : entry.externalCommit === undefined
+                  ? undefined
+                  : entry.version
+              : undefined;
+          if (upstreamVersion !== undefined) currentVersion = upstreamVersion;
+          if (!currentVersion) continue;
+          if (
+            currentVersion === entry.version &&
+            !(await needsExternalReclone(
+              entry,
+              manifest,
+              parsed.pluginName,
+              policy.allowlist
+            ))
+          ) {
+            await revalidateSnapshot();
+            continue;
+          }
         }
 
         pluginsToUpdate.push({
           id,
+          marketplaceName,
+          source: marketplace.source,
           entry,
           currentVersion: currentVersion ?? entry.version,
           forced: forceUpdate,
@@ -868,6 +1079,12 @@ export class PluginMarketplaceManager {
       }
     }
 
+    if (unlistedCount > 0) {
+      logInfo(
+        '[PluginMarketplaceManager] Skipped auto-update of plugins their marketplace no longer lists',
+        { count: unlistedCount }
+      );
+    }
     if (pluginsToUpdate.length === 0) {
       return { forcedRefreshComplete: !forcedRefreshIncomplete };
     }
@@ -876,8 +1093,15 @@ export class PluginMarketplaceManager {
       count: pluginsToUpdate.length,
     });
 
-    const installer = await this.getPluginInstaller(policy);
-    for (const { id, entry, currentVersion, forced } of pluginsToUpdate) {
+    const updater = await getInstaller();
+    for (const {
+      id,
+      marketplaceName,
+      source,
+      entry,
+      currentVersion,
+      forced,
+    } of pluginsToUpdate) {
       try {
         // A plugin id is `<plugin>@<marketplace>`, so logging one names the
         // organization exactly as the marketplace name does. Same below.
@@ -886,15 +1110,32 @@ export class PluginMarketplaceManager {
           version: currentVersion,
         });
 
-        const result = await installer.update(id, entry.scope, {
-          shouldRepointSiblingScopes: forced,
-          automatic: !forced,
-        });
+        // A forced rebind skips the auto-update freshness window; the pass
+        // still fetches each marketplace at most once.
+        const { result, refreshed } = await this.updateFromRefresh(
+          updater,
+          refreshMarketplace,
+          id,
+          entry.scope,
+          {
+            automatic: !forced,
+            // Another directory's sync can rebind the name after the version check.
+            expectedSource: source,
+            shouldRepointSiblingScopes: forced,
+          }
+        );
         if (!result.success) {
           forcedRefreshIncomplete ||= forced;
+          if (refreshed)
+            this.shouldDeferSyncStamp ||= !(await isRefreshLive(
+              userRegistry,
+              marketplaceName,
+              source,
+              refreshed
+            ));
           logWarn('[PluginMarketplaceManager] Failed to auto-update plugin', {
             state: entry.scope,
-            reason: classifyPluginFailure(result.error),
+            reason: getFailureReason(result),
           });
         }
       } catch (error) {
@@ -1030,14 +1271,19 @@ export class PluginMarketplaceManager {
       ]);
       const didRebindAllMarketplaces =
         local.didRebindAllMarketplaces && moved.didRebindAllMarketplaces;
-      await this.autoUpdateMarketplaces(policy);
+      const refreshMarketplace = await this.createMarketplaceRefreshPass(
+        policy,
+        moved.acquired
+      );
+      await this.autoUpdateMarketplaces(refreshMarketplace);
       const { forcedRefreshComplete: didRefreshAllPlugins } =
         await this.autoUpdateInstalledPlugins(
           policy,
-          marketplacesNeedingRefresh
+          marketplacesNeedingRefresh,
+          refreshMarketplace
         );
       await this.autoInstallMissingMarketplaces(policy);
-      await this.autoInstallMissingPlugins(policy);
+      await this.autoInstallMissingPlugins(policy, refreshMarketplace);
       const forcedRefreshComplete =
         didRebindAllMarketplaces && didRefreshAllPlugins;
       this.lastSyncComplete = forcedRefreshComplete;
@@ -1119,7 +1365,7 @@ export class PluginMarketplaceManager {
       logWarn(
         '[PluginMarketplaceManager] Configured relative local marketplace could not be rebound',
         {
-          reason: classifyPluginFailure(result.error),
+          reason: getFailureReason(result),
           state: marketplace.scope,
         }
       );
@@ -1229,7 +1475,7 @@ export class PluginMarketplaceManager {
         registry.listMarketplaces(),
         registry.loadInstalledPlugins(),
       ]);
-      const service = new MarketplaceService(registry);
+      const service = new MarketplaceService(registry, undefined);
       for (const [name, marketplace] of configured) {
         const { source } = marketplace;
         const isLocal = source.source === 'local';
@@ -1281,15 +1527,17 @@ export class PluginMarketplaceManager {
   private async reconcileMovedRemoteMarketplaces(policy: OrgPolicy): Promise<{
     marketplacesNeedingRefresh: Set<string>;
     didRebindAllMarketplaces: boolean;
+    acquired: Map<string, MarketplaceEntry>;
   }> {
     const marketplacesNeedingRefresh = new Set<string>();
+    const acquired = new Map<string, MarketplaceEntry>();
     let didRebindAllMarketplaces = true;
     const { configured, global } = await this.getMarketplaceDeclarations();
     const remoteDeclarations = [...configured].filter(
       ([, marketplace]) => marketplace.source.source !== 'local'
     );
     if (remoteDeclarations.length === 0) {
-      return { marketplacesNeedingRefresh, didRebindAllMarketplaces };
+      return { marketplacesNeedingRefresh, didRebindAllMarketplaces, acquired };
     }
 
     const registry = this.getUserPluginRegistry();
@@ -1335,7 +1583,10 @@ export class PluginMarketplaceManager {
           };
         });
       if (result.success) {
-        marketplacesNeedingRefresh.add(result.name ?? registration.name);
+        const reboundName = result.name ?? registration.name;
+        marketplacesNeedingRefresh.add(reboundName);
+        const rebound = await registry.getMarketplaceRegistration(reboundName);
+        if (rebound) acquired.set(rebound.name, rebound.entry);
         this.clearFailedMarketplaceInstall(name);
         logInfo('[PluginMarketplaceManager] Rebound moved marketplace', {
           type: source.source,
@@ -1344,7 +1595,7 @@ export class PluginMarketplaceManager {
         continue;
       }
 
-      const reason = classifyPluginFailure(result.error);
+      const reason = getFailureReason(result);
       logWarn(
         '[PluginMarketplaceManager] Moved marketplace could not be rebound',
         { type: source.source, state: scope, reason }
@@ -1389,14 +1640,14 @@ export class PluginMarketplaceManager {
       }
     }
 
-    return { marketplacesNeedingRefresh, didRebindAllMarketplaces };
+    return { marketplacesNeedingRefresh, didRebindAllMarketplaces, acquired };
   }
 
   private async loadMarketplaceCatalog(
     configured?: ReadonlyMap<string, ConfiguredMarketplace> | null
   ): Promise<MarketplaceCatalogEntry[]> {
     const registry = this.getUserPluginRegistry();
-    const service = new MarketplaceService(registry);
+    const service = new MarketplaceService(registry, undefined);
     const marketplaces = this.filterActiveMarketplaces(
       await registry.listMarketplaces(),
       configured === undefined
@@ -1488,7 +1739,10 @@ export class PluginMarketplaceManager {
       const marketplace = await userRegistry.getMarketplace(marketplaceName);
 
       if (!marketplace) {
-        const error = `Marketplace "${marketplaceName}" not found. Run /marketplace add first.`;
+        const error = await userRegistry.getMarketplaceNotFoundError(
+          marketplaceName,
+          pluginName
+        );
         Metrics.addToCounter(Metric.PLUGIN_OPERATION_COUNT, 1, {
           operation: 'install',
           status: 'failure',
@@ -1521,10 +1775,7 @@ export class PluginMarketplaceManager {
 
       if (
         policy.error ||
-        !new MarketplaceService(
-          userRegistry,
-          policy.allowlist
-        ).isMarketplaceAllowed(marketplace.source)
+        !isMarketplaceSourceAllowed(policy.allowlist, marketplace.source)
       ) {
         Metrics.addToCounter(Metric.PLUGIN_OPERATION_COUNT, 1, {
           operation: 'install',
@@ -1572,20 +1823,25 @@ export class PluginMarketplaceManager {
       }
 
       const installer = await this.getPluginInstaller(policy);
+      // An automatic install acts on enablement already authored and has none
+      // to add. Asking for the enable write would put `true` into a settings
+      // file that does not hold it, such as one another process has since
+      // edited.
       const result = await installer.install(
         marketplaceName,
         pluginName,
         scope,
-        { expectedSource: marketplace.source }
+        {
+          expectedSource: marketplace.source,
+          updateEnabledPlugins: installType === 'manual',
+        }
       );
 
       status = result.success ? 'success' : 'failure';
       Metrics.addToCounter(Metric.PLUGIN_OPERATION_COUNT, 1, {
         operation: 'install',
         status,
-        reason: result.success
-          ? undefined
-          : classifyPluginFailure(result.error),
+        reason: result.success ? undefined : getFailureReason(result),
         settingsScope: scope,
         installType,
       });
@@ -1671,12 +1927,18 @@ export class PluginMarketplaceManager {
     await guard.beforeCommit();
     // Reading policy first waits out org hydration, so enablement below is
     // read from the same hydrated org level.
-    const { allowlist: allowed, error } = await this.readOrgPolicy();
-    const denial = await this.manualInstallDenial({
-      marketplaceName: id.marketplace,
-      pluginName: id.pluginName,
-      scope,
-    });
+    const { allowlist: allowed, error } = await waitForCloudOperation(
+      this.readOrgPolicy(),
+      guard.signal
+    );
+    const denial = await waitForCloudOperation(
+      this.manualInstallDenial({
+        marketplaceName: id.marketplace,
+        pluginName: id.pluginName,
+        scope,
+      }),
+      guard.signal
+    );
     if (denial && denial.reason !== PluginFailureReason.SettingsUnavailable)
       throw new ConfigSyncError(
         'Plugin policy does not allow this pinned plugin',
@@ -1688,7 +1950,10 @@ export class PluginMarketplaceManager {
         ConfigSyncFailureReason.SettingsUnavailable
       );
     const decisions = resolvePluginEnablementDecisions(
-      await this.getPluginEnablementByScope()
+      await waitForCloudOperation(
+        this.getPluginEnablementByScope(),
+        guard.signal
+      )
     );
     const explicitlyDisabled = [...decisions].some(([pluginId, decision]) => {
       const parsed = parsePluginId(pluginId);
@@ -1705,7 +1970,10 @@ export class PluginMarketplaceManager {
         ConfigSyncFailureReason.PolicyDenied
       );
     const configured = getConfiguredMarketplaceByName(
-      await this.getConfiguredMarketplaces(),
+      await waitForCloudOperation(
+        this.getConfiguredMarketplaces(),
+        guard.signal
+      ),
       id.marketplace
     );
     if (reference.source.source === 'npm') {
@@ -1725,7 +1993,7 @@ export class PluginMarketplaceManager {
       if (
         allowed &&
         !allowed.some((source) =>
-          isPinnedMarketplaceWithinPolicy(pinnedSource, source)
+          isMarketplaceSourceAllowedBy(source, pinnedSource)
         )
       )
         throw new MetaError(
@@ -1757,10 +2025,6 @@ export class PluginMarketplaceManager {
     const checkPolicy = () =>
       this.assertPinnedPluginAllowed({ reference, scope, guard });
     await checkPolicy();
-    const configured = getConfiguredMarketplaceByName(
-      await this.getConfiguredMarketplaces(),
-      id.marketplace
-    );
     const options = {
       signal: guard.signal,
       authorization: {
@@ -1768,32 +2032,72 @@ export class PluginMarketplaceManager {
         assertCurrent: guard.assertCanCommit,
       },
     };
-    const artifact = await PluginInstaller.materialize({
-      ...options,
-      ...reference,
-      scope,
-      directory,
-      allowDownload,
-      configuredSource: configured?.source,
-    });
-    const locallyEnabled =
-      (await this.getPluginEnablementByScope()).byScope
-        .get(scope)
-        ?.get(reference.pluginId) === true;
     const registry = new PluginRegistry(SettingsLevel.User, directory);
-    return await registry.updateInstalledPlugin(
-      reference.pluginId,
-      scope,
-      (previous) =>
-        withPluginAccess(
-          { ...artifact, scope },
-          pluginAccessAfterInstall({
-            previous,
-            origin: PluginInstallOrigin.CloudSync,
-            locallyEnabled,
-          })
-        ),
-      options
+    // `PluginInstaller.materialize` can return the installed record's files
+    // or install into this registry's shared cache, so no uninstall or update
+    // may run between that call and the publication. Its download runs inside
+    // the hold.
+    return await registry.withMarketplaceMutationLock(
+      id.marketplace,
+      async () => {
+        const { allowlist } = await waitForCloudOperation(
+          this.readOrgPolicy(),
+          guard.signal
+        );
+        const configured = getConfiguredMarketplaceByName(
+          await waitForCloudOperation(
+            this.getConfiguredMarketplaces(),
+            guard.signal
+          ),
+          id.marketplace
+        );
+        let artifact: Awaited<ReturnType<typeof PluginInstaller.materialize>>;
+        try {
+          artifact = await PluginInstaller.materialize({
+            ...options,
+            ...reference,
+            scope,
+            directory,
+            allowDownload,
+            configuredSource: configured?.source,
+            strictMarketplaces: allowlist,
+          });
+        } catch (error) {
+          if (
+            error instanceof MetaError &&
+            error.metadata?.reason === PluginFailureReason.OrgPolicyDenied
+          )
+            throw new ConfigSyncError(
+              'Pinned plugin external source is not allowed by organization policy',
+              ConfigSyncFailureReason.PluginUnavailable
+            );
+          throw error;
+        }
+        const locallyEnabled =
+          (
+            await waitForCloudOperation(
+              this.getPluginEnablementByScope(),
+              guard.signal
+            )
+          ).byScope
+            .get(scope)
+            ?.get(reference.pluginId) === true;
+        return await registry.updateInstalledPlugin(
+          reference.pluginId,
+          scope,
+          (previous) =>
+            withPluginAccess(
+              { ...artifact, scope },
+              pluginAccessAfterInstall({
+                previous,
+                origin: PluginInstallOrigin.CloudSync,
+                locallyEnabled,
+              })
+            ),
+          options
+        );
+      },
+      guard.signal
     );
   }
 
@@ -2026,16 +2330,20 @@ export class PluginMarketplaceManager {
       return [{ success: false, pluginId, error: policy.error }];
     }
     const installer = await this.getPluginInstaller(policy);
+    const refreshMarketplace = await this.createMarketplaceRefreshPass(policy);
     const results: PluginInstallResult[] = [];
 
     if (pluginId) {
-      const result = await installer.update(pluginId, scope);
+      const { result } = await this.updateFromRefresh(
+        installer,
+        refreshMarketplace,
+        pluginId,
+        scope
+      );
       Metrics.addToCounter(Metric.PLUGIN_OPERATION_COUNT, 1, {
         operation: 'update',
         status: result.success ? 'success' : 'failure',
-        reason: result.success
-          ? undefined
-          : classifyPluginFailure(result.error),
+        reason: result.success ? undefined : getFailureReason(result),
         settingsScope: scope ?? 'unknown',
         installType: 'manual',
       });
@@ -2072,13 +2380,16 @@ export class PluginMarketplaceManager {
 
       const updateResults = await Promise.all(
         uniquePlugins.map(async ({ id, scope: pluginScope }) => {
-          const result = await installer.update(id, pluginScope);
+          const { result } = await this.updateFromRefresh(
+            installer,
+            refreshMarketplace,
+            id,
+            pluginScope
+          );
           Metrics.addToCounter(Metric.PLUGIN_OPERATION_COUNT, 1, {
             operation: 'update',
             status: result.success ? 'success' : 'failure',
-            reason: result.success
-              ? undefined
-              : classifyPluginFailure(result.error),
+            reason: result.success ? undefined : getFailureReason(result),
             settingsScope: pluginScope,
             installType: 'manual',
           });
@@ -2113,7 +2424,19 @@ export class PluginMarketplaceManager {
   async listInstalledPluginStatuses(
     scope?: SettingsLevel
   ): Promise<InstalledPluginStatus[]> {
-    await this.refreshPluginLoadWarnings();
+    return (await this.listInstalledPluginsWithLoadWarnings(scope)).plugins;
+  }
+
+  /**
+   * Installed plugin statuses plus the load warnings this call collected.
+   * Concurrent listings share this manager, so a caller that needs both must
+   * take the warnings from here rather than from the shared field.
+   */
+  async listInstalledPluginsWithLoadWarnings(scope?: SettingsLevel): Promise<{
+    plugins: InstalledPluginStatus[];
+    loadWarnings: PluginLoadWarning[];
+  }> {
+    const loadWarnings = await this.refreshPluginLoadWarnings();
     const userRegistry = this.getUserPluginRegistry();
     const allPlugins = await userRegistry.loadInstalledPlugins();
     const enablementDecisions =
@@ -2157,7 +2480,12 @@ export class PluginMarketplaceManager {
         });
       }
     }
-    return scope ? results : this.deduplicateInstalledPluginStatuses(results);
+    return {
+      plugins: scope
+        ? results
+        : this.deduplicateInstalledPluginStatuses(results),
+      loadWarnings,
+    };
   }
 
   async getInstalledPlugin(
@@ -2440,6 +2768,7 @@ export class PluginMarketplaceManager {
           name,
           persistToUserSettings: false,
           policy,
+          declaredScope: scope,
         });
         if (result.success) {
           logInfo('[PluginMarketplaceManager] Auto-installed marketplace', {
@@ -2448,7 +2777,7 @@ export class PluginMarketplaceManager {
           });
           this.clearFailedMarketplaceInstall(name);
         } else {
-          const reason = classifyPluginFailure(result.error);
+          const reason = getFailureReason(result);
           logWarn(
             '[PluginMarketplaceManager] Failed to auto-install marketplace',
             {
@@ -2483,7 +2812,10 @@ export class PluginMarketplaceManager {
     }
   }
 
-  async autoInstallMissingPlugins(policy: OrgPolicy): Promise<void> {
+  async autoInstallMissingPlugins(
+    policy: OrgPolicy,
+    refresh?: MarketplaceRefresher
+  ): Promise<void> {
     let missing: MissingEnabledPlugin[];
     try {
       missing = await this.getMissingEnabledPlugins();
@@ -2500,6 +2832,7 @@ export class PluginMarketplaceManager {
     const installer = await this.getPluginInstaller(policy);
     const userRegistry = this.getUserPluginRegistry();
     let repairedAny = false;
+    let refreshMarketplace = refresh;
 
     for (const {
       pluginId,
@@ -2530,19 +2863,28 @@ export class PluginMarketplaceManager {
       }
 
       try {
-        const result: PluginInstallResult = !installedEntry
-          ? await this.installPluginUnderPolicy({
-              marketplaceName: marketplace,
-              pluginName,
-              scope,
-              installType: 'auto',
-              policy,
-            })
-          : policy.error
-            ? { success: false, pluginId, error: policy.error }
-            : await installer.update(pluginId, installedEntry.scope, {
-                automatic: true,
-              });
+        let result: PluginInstallResult;
+        if (!installedEntry) {
+          result = await this.installPluginUnderPolicy({
+            marketplaceName: marketplace,
+            pluginName,
+            scope,
+            installType: 'auto',
+            policy,
+          });
+        } else if (policy.error) {
+          result = { success: false, pluginId, error: policy.error };
+        } else {
+          refreshMarketplace ??=
+            await this.createMarketplaceRefreshPass(policy);
+          ({ result } = await this.updateFromRefresh(
+            installer,
+            refreshMarketplace,
+            pluginId,
+            installedEntry.scope,
+            { automatic: true }
+          ));
+        }
         if (result.success) {
           logInfo('[PluginMarketplaceManager] Auto-installed plugin', {
             state: scope,
@@ -2556,7 +2898,7 @@ export class PluginMarketplaceManager {
         } else {
           logWarn('[PluginMarketplaceManager] Failed to auto-install plugin', {
             state: scope,
-            reason: classifyPluginFailure(result.error),
+            reason: getFailureReason(result),
           });
           this.failedPluginInstalls.set(pluginId, {
             pluginId,
@@ -2621,7 +2963,13 @@ export class PluginMarketplaceManager {
       key === canonicalizeDirectory(this.paths.getAnchorDirectory());
     if (ownsDirectory) return this;
     const existing = this.scopedManagers.get(key);
-    if (existing) return existing;
+    if (existing) {
+      // Scoped settings managers never watch their files, and the daemon keeps
+      // them for its lifetime, so a reuse must reread local settings files or
+      // it serves whatever the first caller saw. Remote levels stay warm.
+      existing.settingsProvider.refresh({ scope: 'local' });
+      return existing;
+    }
     const manager = new PluginMarketplaceManager(
       SettingsManager.createForWorkingDirectory(key),
       { workingDirectory: key }
@@ -2797,6 +3145,37 @@ export class PluginMarketplaceManager {
   }
 
   /**
+   * Drops every `backoff` stamp so the next sync retries its failed installs.
+   * A failed install never registers, so an update changes no fingerprint
+   * input and could not otherwise end the window.
+   */
+  private async clearBackoffSyncStamps(): Promise<void> {
+    const hasBackoff = (stamps: PluginSyncStampFile | null) =>
+      Object.values(stamps ?? {}).some((stamp) => stamp.outcome === 'backoff');
+    if (!hasBackoff(this.readSyncStamps())) return;
+    const stampPath = this.getSyncStampPath();
+    try {
+      await withFileLock(`${stampPath}.lock`, async () => {
+        const stamps = this.readSyncStamps();
+        if (stamps === null || !hasBackoff(stamps)) return;
+        const kept = Object.fromEntries(
+          Object.entries(stamps).filter(
+            ([, stamp]) => stamp.outcome !== 'backoff'
+          )
+        );
+        await writeFileAtomic(stampPath, JSON.stringify(kept), {
+          mode: 0o600,
+        });
+      });
+    } catch (error) {
+      logWarn(
+        '[PluginMarketplaceManager] Failed to clear plugin sync backoff',
+        { cause: error }
+      );
+    }
+  }
+
+  /**
    * Observation of every fingerprint input other than install availability,
    * taken without reading any of them.
    */
@@ -2852,11 +3231,13 @@ export class PluginMarketplaceManager {
       }
       // Resolve marketplace configuration and enablement from the same
       // hierarchy snapshot.
-      const [{ hierarchy }, marketplaces, installed] = await Promise.all([
-        this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy(),
-        registry.listMarketplaces(),
-        registry.loadInstalledPlugins(),
-      ]);
+      const [{ hierarchy }, marketplaces, installed, allowlist] =
+        await Promise.all([
+          this.settingsProvider.getResolvedSettingsSnapshotWithHierarchy(),
+          registry.listMarketplaces(),
+          registry.loadInstalledPlugins(),
+          this.readOrgPolicy().then((policy) => policy.allowlist),
+        ]);
       const installPaths = [
         ...new Set(
           Object.values(installed.plugins)
@@ -2871,7 +3252,7 @@ export class PluginMarketplaceManager {
         [...map.entries()]
           .map(
             ([name, cfg]) =>
-              `${name}\u0000${cfg.scope}\u0000${JSON.stringify(cfg.source)}`
+              `${name}\u0000${cfg.scope}\u0000${cfg.hasStableSource}\u0000${JSON.stringify(cfg.source)}`
           )
           .sort();
       const parts = {
@@ -2881,6 +3262,10 @@ export class PluginMarketplaceManager {
           resolved.strictPolicyEnabled,
           resolved.strictPolicyUnresolvable,
         ],
+        // Install-time policy reads every allowlist entry, while the maps
+        // above keep only the first source per marketplace name.
+        allowlist:
+          allowlist?.map((source) => JSON.stringify(source)).sort() ?? null,
         provenanceEnforcement: observed.provenanceEnforcement,
         strictPolicyLevel: enablement.strictPolicyLevel ?? null,
         enablement: [...enablement.byScope.entries()]
@@ -3027,13 +3412,29 @@ export class PluginMarketplaceManager {
     return everyPendingExplained ? { outcome: 'backoff', failures } : undefined;
   }
 
+  /**
+   * Installs what `workingDirectory` configures, joining a pass already
+   * running for it. `retryBackoff` is for a caller that knows repository
+   * access changed, which no fingerprint input records: the pass drops every
+   * `backoff` stamp first. It joins no pass that began before the call, since
+   * that pass read its stamp, and may have cloned, with the old access, and
+   * it starts only once those passes have settled, since each would stamp
+   * its failure again after the stamps were dropped.
+   */
   async ensureInstalledForDirectory(
-    workingDirectory = process.cwd()
+    workingDirectory = process.cwd(),
+    { retryBackoff = false }: { retryBackoff?: boolean } = {}
   ): Promise<void> {
     const key = canonicalizeDirectory(workingDirectory);
+    if (retryBackoff) {
+      while (this.inFlightInstall.size > 0) {
+        await Promise.allSettled(this.inFlightInstall.values());
+      }
+    }
     const existing = this.inFlightInstall.get(key);
     if (existing) return existing;
     const run = (async () => {
+      if (retryBackoff) await this.clearBackoffSyncStamps();
       const manager = this.forWorkingDirectory(key);
       manager.lastSyncComplete = true;
       manager.shouldDeferSyncStamp = false;
@@ -3216,18 +3617,8 @@ export class PluginMarketplaceManager {
     return result;
   }
 
-  getPluginLoadWarnings(): PluginLoadWarning[] {
-    return [...this.pluginLoadWarnings];
-  }
-
   getPluginLoadWarningsByPlugin(): Map<string, PluginLoadWarning[]> {
-    const byPlugin = new Map<string, PluginLoadWarning[]>();
-    for (const warning of this.pluginLoadWarnings) {
-      const existing = byPlugin.get(warning.pluginId) ?? [];
-      existing.push(warning);
-      byPlugin.set(warning.pluginId, existing);
-    }
-    return byPlugin;
+    return Map.groupBy(this.pluginLoadWarnings, (warning) => warning.pluginId);
   }
 
   getFailedMarketplaceInstalls(): FailedMarketplaceInstall[] {
@@ -3346,33 +3737,25 @@ export class PluginMarketplaceManager {
     name: string,
     source: MarketplaceSource
   ): Promise<void> {
-    const settings = await this.settingsProvider.getLevelSettings(
-      SettingsLevel.User
-    );
-    const extraKnownMarketplaces = {
-      ...(settings.general?.extraKnownMarketplaces ?? {}),
-      [name]: { source },
-    };
-
     await this.settingsProvider.updateLevelSettings(SettingsLevel.User, {
-      general: { extraKnownMarketplaces },
+      general: { extraKnownMarketplaces: { [name]: { source } } },
     });
   }
 
+  /**
+   * The name is looked up in the settings the settings write validates from
+   * its own read of settings.json under its lock. An entry another process
+   * saved after this one last read its settings is still deleted; a name
+   * those settings do not hold is not written.
+   */
   private async removeMarketplaceFromUserSettings(name: string): Promise<void> {
-    const settings = await this.settingsProvider.getLevelSettings(
-      SettingsLevel.User
+    await this.settingsProvider.updateLevelSettings(
+      SettingsLevel.User,
+      (current) =>
+        Object.hasOwn(current.general?.extraKnownMarketplaces ?? {}, name)
+          ? { general: { extraKnownMarketplaces: { [name]: undefined } } }
+          : current
     );
-    const extraKnownMarketplaces = {
-      ...(settings.general?.extraKnownMarketplaces ?? {}),
-    };
-
-    if (!(name in extraKnownMarketplaces)) return;
-
-    delete extraKnownMarketplaces[name];
-    await this.settingsProvider.updateLevelSettings(SettingsLevel.User, {
-      general: { extraKnownMarketplaces },
-    });
   }
 
   private filterActiveMarketplaces(
@@ -3520,8 +3903,10 @@ export class PluginMarketplaceManager {
     enabled: boolean,
     level: SettingsLevel.User | SettingsLevel.Project
   ): Promise<void> {
-    const levelSettings = await this.settingsProvider.getLevelSettings(level);
-    if (levelSettings.general?.enabledPlugins?.[pluginId] === enabled) {
+    // The files, not the cached level: a copy from before another process's
+    // write would skip a toggle that has to land.
+    const { general } = this.settingsProvider.readSettingsFiles(level);
+    if (general?.enabledPlugins?.[pluginId] === enabled) {
       return;
     }
 
@@ -3543,14 +3928,150 @@ export class PluginMarketplaceManager {
     pluginId: string,
     level: SettingsLevel.User | SettingsLevel.Project
   ): Promise<void> {
-    const levelSettings = await this.settingsProvider.getLevelSettings(level);
-    if (!Object.hasOwn(levelSettings.general?.enabledPlugins ?? {}, pluginId)) {
+    // settings.json's own map as the file holds it now: the delete edits that
+    // file, whose key a settings.local.json map or a cached level can hide. A
+    // file that cannot be loaded shows no absence, so its delete goes to the
+    // write, which refuses the file.
+    const { settingsJson } = this.settingsProvider.readSettingsFiles(level);
+    if (
+      settingsJson &&
+      !Object.hasOwn(settingsJson.enabledPlugins ?? {}, pluginId)
+    ) {
       return;
     }
 
     await this.settingsProvider.updateLevelSettings(level, {
       general: { enabledPlugins: { [pluginId]: undefined } },
     });
+  }
+
+  /**
+   * Keyed by registered name so aliases share a fetch. A forced request reuses
+   * any earlier attempt that reached git. Resolves to the registration the
+   * fetch left, which the installer re-checks under its lock. `acquired`
+   * seeds checkouts this sync already fetched, keyed by registered name;
+   * with `onlyAcquired`, every other marketplace reads as an error and
+   * never reaches git.
+   */
+  async createMarketplaceRefreshPass(
+    policy: OrgPolicy,
+    acquired: ReadonlyMap<string, MarketplaceEntry> = new Map(),
+    { onlyAcquired = false }: { onlyAcquired?: boolean } = {}
+  ): Promise<MarketplaceRefresher> {
+    const registry = this.getUserPluginRegistry();
+    const service = new MarketplaceService(registry, policy.allowlist);
+    // Read once per refresh: the staleness check and the installer's
+    // under-lock comparison must see the same commit.
+    const snapshot = async (
+      marketplace: MarketplaceEntry,
+      fetched: boolean
+    ): Promise<MarketplaceRefresh> => ({
+      marketplace,
+      version: await getPluginVersion(marketplace.installLocation, {
+        format: 'full',
+      }),
+      fetched,
+    });
+    const refreshes = new Map<
+      string,
+      { automatic: boolean; refresh: Promise<MarketplaceRefresh> }
+    >(
+      [...acquired].map(([name, marketplace]) => [
+        name,
+        { automatic: false, refresh: snapshot(marketplace, true) },
+      ])
+    );
+    return async (marketplaceName, { automatic = false } = {}) => {
+      const registration =
+        await registry.getMarketplaceRegistration(marketplaceName);
+      // An unregistered name goes to the service too, which reports it.
+      const name = registration?.name ?? marketplaceName;
+      const cached = refreshes.get(name);
+      if (cached) {
+        const settled = await cached.refresh;
+        // A failed attempt reached git too, so a forced request reuses it.
+        if (
+          automatic ||
+          !cached.automatic ||
+          'error' in settled ||
+          settled.fetched
+        ) {
+          return settled;
+        }
+      }
+      if (onlyAcquired) {
+        return { error: 'Marketplace was not part of this update' };
+      }
+      // A successful fetch always restamps `lastUpdated`; an automatic skip of a
+      // fresh registration leaves it untouched.
+      const before = registration?.entry.lastUpdated;
+      const refresh = service
+        .updateMarketplace(name, { automatic })
+        .then(async ([result]): Promise<MarketplaceRefresh> => {
+          const refreshed = result?.success
+            ? await registry.getMarketplaceRegistration(name)
+            : null;
+          return refreshed
+            ? await snapshot(
+                refreshed.entry,
+                refreshed.entry.lastUpdated !== before
+              )
+            : {
+                error: result?.error ?? MARKETPLACE_UPDATE_ERROR,
+                reason: result?.reason,
+              };
+        });
+      refreshes.set(name, { automatic, refresh });
+      return await refresh;
+    };
+  }
+
+  private async updateFromRefresh(
+    installer: PluginInstaller,
+    refresh: MarketplaceRefresher,
+    pluginId: string,
+    scope: SettingsLevel | undefined,
+    options: {
+      automatic?: boolean;
+      expectedSource?: MarketplaceSource;
+      shouldRepointSiblingScopes?: boolean;
+    } = {}
+  ): Promise<{
+    result: PluginInstallResult;
+    refreshed?: Exclude<MarketplaceRefresh, { error: string }>;
+  }> {
+    const { automatic, ...updateOptions } = options;
+    const marketplaceName = parsePluginId(pluginId)?.marketplace;
+    if (marketplaceName === undefined) {
+      return {
+        result: {
+          success: false,
+          pluginId,
+          error: invalidPluginIdError(pluginId),
+        },
+      };
+    }
+    const notInstalled = await installer.checkInstalled(pluginId, scope);
+    if (notInstalled) return { result: notInstalled };
+    const refreshed = await refresh(marketplaceName, { automatic });
+    if ('error' in refreshed) {
+      return {
+        result: {
+          success: false,
+          pluginId,
+          error: refreshed.error,
+          reason: refreshed.reason,
+        },
+      };
+    }
+    return {
+      result: await installer.update(pluginId, scope, {
+        ...updateOptions,
+        refreshedMarketplace: refreshed.marketplace,
+        refreshedVersion: refreshed.version,
+      }),
+      refreshed,
+    };
   }
 
   private async getPluginInstaller(
@@ -3587,16 +4108,31 @@ export class PluginMarketplaceManager {
       }
     };
 
+    // Project settings come from the repository, so they cannot bind a token.
+    const getPluginTokenHosts = async () => {
+      const [user, org] = await Promise.all([
+        this.settingsProvider.getLevelSettings(SettingsLevel.User),
+        this.settingsProvider.getLevelSettings(SettingsLevel.Org),
+      ]);
+      return {
+        ...user.general?.pluginTokenHosts,
+        ...org.general?.pluginTokenHosts,
+      };
+    };
+
     return new PluginInstaller(
       userRegistry,
       projectRegistry,
       marketplaceService,
-      onPluginEnabled
+      onPluginEnabled,
+      getPluginTokenHosts
     );
   }
 
-  private async refreshPluginLoadWarnings(): Promise<void> {
-    this.pluginLoadWarnings = [];
+  private async refreshPluginLoadWarnings(): Promise<PluginLoadWarning[]> {
+    // Collected locally and published once: concurrent listings share this
+    // manager, so appending to the field across awaits would interleave them.
+    const warnings: PluginLoadWarning[] = [];
 
     let enabledPluginIdsByScope = new Map<SettingsLevel, Set<string>>();
     let configuredMarketplaces:
@@ -3604,11 +4140,13 @@ export class PluginMarketplaceManager {
       | undefined;
     let strictPolicyEnabled = false;
     let strictPolicyUnresolvable = false;
+    let allowedSources: MarketplaceSource[] | undefined;
     try {
       const configured = await this.getResolvedMarketplaceConfiguration();
       configuredMarketplaces = configured.sources;
       strictPolicyEnabled = configured.strictPolicyEnabled;
       strictPolicyUnresolvable = configured.strictPolicyUnresolvable;
+      allowedSources = configured.allowedSources;
     } catch (error) {
       logException(
         error,
@@ -3634,8 +4172,9 @@ export class PluginMarketplaceManager {
           configuredMarketplaces,
           strictPolicyEnabled,
           strictPolicyUnresolvable,
+          allowedSources,
         });
-        this.pluginLoadWarnings.push(...result.warnings);
+        warnings.push(...result.warnings);
       } catch (error) {
         logException(
           error,
@@ -3644,6 +4183,8 @@ export class PluginMarketplaceManager {
         );
       }
     }
+    this.pluginLoadWarnings = warnings;
+    return warnings;
   }
 
   /**

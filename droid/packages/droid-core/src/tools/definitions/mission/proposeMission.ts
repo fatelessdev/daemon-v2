@@ -3,9 +3,9 @@ import {
   TOOL_LLM_ID_PROPOSE_MISSION,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import { proposeMissionSchema, proposeMissionResultSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { proposeMissionSchema, proposeMissionResultSchema } from './schema';
 
 export const proposeMissionTool = createTool({
   id: 'propose-mission',

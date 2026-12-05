@@ -20,9 +20,9 @@ export const EXIT_SPOOL_CLAIM_LEASE_MS = 2 * EXIT_COURIER_RUN_MS;
 export const EXIT_SPOOL_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Undelivered work a courier requeues, newest first, up to this many body
- * bytes: every courier rereads the spool, so an unreachable backend or
- * collector must not grow it with each exit.
+ * Undelivered work a courier requeues, newest first, up to this many bytes
+ * as the spool saves it: every courier rereads the spool, so an unreachable
+ * backend or collector must not grow it with each exit.
  */
 export const EXIT_SPOOL_REQUEUE_MAX_BYTES = 16 * 1024 * 1024;
 

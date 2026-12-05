@@ -8,7 +8,6 @@ import type {
   OfferedLoad,
   SseJsonRecordReaderOptions,
 } from './types';
-import type { ZodError } from 'zod';
 
 /**
  * API response wrapper with metadata
@@ -293,7 +292,9 @@ type OfferedOutcome<T> =
  * body may carry user-authored content, and a Zod message can quote the
  * value it refused, so neither goes into a log.
  */
-export function redactedZodIssues(error: ZodError): string[] {
+export function redactedZodIssues(error: {
+  issues: ReadonlyArray<{ path: ReadonlyArray<string | number>; code: string }>;
+}): string[] {
   return error.issues.map(
     (issue) => `${issue.path.join('.') || '<root>'}: ${issue.code}`
   );

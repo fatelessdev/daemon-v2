@@ -10,11 +10,7 @@ import { SESSION_ROSTER_POLL_INTERVAL_MS } from '@/hooks/constants';
 import type { MissionRosterModel } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { EMPTY_PREVIEW } from '@/services/droids-view/constants';
-import {
-  readSessionPreview,
-  toPreviewText,
-} from '@/services/droids-view/droidState';
+import { readSessionPreview } from '@/services/droids-view/droidState';
 import type { DroidPreview } from '@/services/droids-view/types';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import type { MachineEntry } from '@/services/machines/types';
@@ -38,7 +34,6 @@ import {
   usePacedStore,
 } from '@/utils/changeSignal';
 import {
-  getRemoteTaskFinalOutput,
   getTaskRosterLeadId,
   isLoadedTaskStateCurrent,
   listSessionTaskAgents,
@@ -69,6 +64,7 @@ const NO_MACHINES: readonly MachineEntry[] = [];
 const NO_MACHINES_BY_ID: ReadonlyMap<string, MachineEntry> = new Map();
 const noRelease = () => {};
 const holdNothing = () => noRelease;
+const NO_LISTED_AGENTS: MissionRosterModel['listedAgents'] = new Map();
 
 type SessionRosterControls = Pick<
   MissionRosterModel,
@@ -169,6 +165,7 @@ function buildSessionRosterModel(
     previews,
     activityAt: new Map(),
     machines,
+    subagents: [],
   });
   return {
     identity: null,
@@ -185,24 +182,25 @@ function buildSessionRosterModel(
     holdMachines: holdNothing,
     holdPullRequests: holdNothing,
     pullRequestStatus: null,
+    listedAgents: NO_LISTED_AGENTS,
+    listedLeadCredits: undefined,
+    listedLeadCreatedAt: undefined,
   };
 }
 
 /**
- * The subagents' last replies, each read once per ledger update: a remote
- * one's from its ledger record as the roster reads, a finished local one's
- * from this machine's daemon, at most {@link PREVIEW_READS_AT_ONCE} in
- * flight and one at a time per subagent.
+ * The subagents' last replies, each read once per ledger update: a finished
+ * local one's from this machine's daemon, at most
+ * {@link PREVIEW_READS_AT_ONCE} in flight and one at a time per subagent.
  */
 interface SubagentPreviews {
   /** Last replies read, by subagent. */
   readonly shown: ReadonlyMap<string, DroidPreview>;
-  readonly readRemote: (agent: MissionAgentRosterEntry) => void;
   /**
    * Reads the finished local subagents' replies that are due, the latest
    * updated first; `onLanded` runs as each lands. A loaded subagent's row
-   * reads its live state, and a remote one's reply comes from its ledger
-   * record, so neither is read here.
+   * reads its live state, and one on another machine has no reply here, so
+   * neither is read here.
    */
   readonly readLocal: (read: SessionRosterRead, onLanded: () => void) => void;
 }
@@ -224,13 +222,6 @@ function createSubagentPreviews(): SubagentPreviews {
   };
   return {
     shown: replies,
-    readRemote: (agent) => {
-      if (isReadAt(agent)) return;
-      land(agent, {
-        ...EMPTY_PREVIEW,
-        text: toPreviewText(getRemoteTaskFinalOutput(agent.sessionId)),
-      });
-    },
     readLocal: ({ agents, liveIds }, onLanded) => {
       if (reading.size >= PREVIEW_READS_AT_ONCE) return;
       const due = agents
@@ -268,8 +259,7 @@ function createSubagentPreviews(): SubagentPreviews {
 
 /**
  * The roster of `sessionId`'s Task subagents, or of its parent's while a
- * subagent is on screen. A remote subagent's reply lands in `previews` as it
- * reads; a local one's shows once it has landed.
+ * subagent is on screen. A local subagent's reply shows once it has landed.
  */
 function readSessionRoster(
   ssm: MultiSessionStateManager,
@@ -289,7 +279,6 @@ function readSessionRoster(
       ? readMissionLiveSession(ssm, agent.sessionId, true)
       : null;
     if (session) live.set(agent.sessionId, session);
-    else if (agent.computerId) previews.readRemote(agent);
   }
   const remoteMachineId = getTuiDaemonAdapter().findRemoteMachineId(leadId);
   const remote =

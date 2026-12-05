@@ -1,7 +1,7 @@
-/** Who can read a private dataset and publish new versions of it. */
+/** Who can read a dataset and change its tasks. */
 export enum DatasetVisibility {
-  /** Only the publisher can see, run, and publish versions */
+  /** Only the publisher can see, run, and change it */
   Private = 'private',
-  /** Every organization member can see, run, and publish versions */
+  /** Every organization member can see, run, and change it */
   Organization = 'organization',
 }

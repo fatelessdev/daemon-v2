@@ -113,7 +113,10 @@ export function segmentToolUsesForExecution(toolUses: ToolUseItem[]) {
 // The tail is per session, as direct calls serialize per turn, so sessions
 // hosted by one daemon do not wait on each other's edits. Direct and Script
 // file edits share the tail, so neither can race the other on one file, even
-// across a switch of tool execution mode.
+// across a switch of tool execution mode. A direct edit holds the tail only
+// while it runs: its prompt came before. A nested write holds it from when it
+// starts, its start-time prompt included, so that prompt previews every
+// earlier edit; the cost is that any edit queued behind it waits on the user.
 const fileMutationTails = new Map<string, Promise<unknown>>();
 
 function serializeFileMutation<T>(

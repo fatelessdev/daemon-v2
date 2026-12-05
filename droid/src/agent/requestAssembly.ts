@@ -7,61 +7,54 @@ import {
   MessageRole,
   MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { parseAskUserAnswerMessageId } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  isChatMessageId,
+  isChatThreadHumanMessage,
+  sanitizeChatReplyTo,
+} from '@factory/utils/session';
 
 import {
+  catalogLedgerOf,
+  isToolCatalogReminder,
   isUnifiedToolsDeltaReminder,
   isUnifiedToolsReminder,
 } from '@/agent/deferredTools';
-import { CONTEXT_MESSAGE_ID_PREFIX } from '@/constants/constants';
+import { isTodoWriteReminder } from '@/core/todoReminders';
 import {
   attachExistingSummary,
   isInjectedSummaryMessage,
   resolveSummarySuffixStart,
 } from '@/hooks/compaction/CompactionManager';
 import type { LastSummaryMeta } from '@/hooks/compaction/types';
-import { TODO_WRITE_NOT_CALLED_REMINDER_LEAD } from '@/hooks/constants';
+import { getEffectiveToolExecutionMode } from '@/repl/settings';
+import { isSessionMembersNoteText } from '@/services/agentMessageMentions';
+import { isMessageReactionNoteText } from '@/services/messageReactionNote';
 import { isAvailableSkillsReminder } from '@/skills/availableSkillsReminder';
 import { isAvailableSubagentsReminder } from '@/tools/descriptions/taskToolDescription';
 import { isUnifiedToolGatewayActive } from '@/tools/executors/client/connectors/connector-gateway';
 import { isConnectorInstructionsReminder } from '@/tools/executors/client/connectors/format';
 import { stripLegacyDynamicGuidelinesFromToolResults } from '@/utils/dynamicContextReminderSanitizer';
+import { isPromptContextRow } from '@/utils/messageUtils';
 import { applyOutputTransforms } from '@/utils/outputTransform';
+import { isVisibleUserMessage } from '@/utils/sessionTitleSource';
 import { isStandaloneWorkspaceStateReminder } from '@/utils/systemInfo';
 import {
+  getOpenFileReminderRowText,
   isCurrentDateReminderForDate,
   isCurrentDateReminderText,
   isIdeContextReminderText,
-  isReminderScopedMessage,
+  isTrustedReminderMessage,
   reminderTextsMatching,
 } from '@/utils/systemReminderUtils';
 import { isTodoWriteEnabledForSession } from '@/utils/toolAvailability';
 import { generateUUID } from '@/utils/uuid';
 
-// Every caller is a reminder scan, so this primitive only considers
-// user/system messages: assistant- or tool-authored text byte-shaped like a
-// reminder must not satisfy, suppress, or resurrect one.
-function messageTextMatches(
+export function messageTextMatches(
   message: FactoryDroidMessage,
   predicate: (text: string) => boolean
 ): boolean {
-  if (!isReminderScopedMessage(message)) {
-    return false;
-  }
-  const content: unknown = message.content;
-  if (typeof content === 'string') {
-    return predicate(content);
-  }
-
-  return (
-    Array.isArray(content) &&
-    content.some((block) => {
-      const contentBlock = block as ContentBlock;
-      return (
-        contentBlock.type === MessageContentBlockType.Text &&
-        predicate(contentBlock.text)
-      );
-    })
-  );
+  return reminderTextsMatching([message], predicate).length > 0;
 }
 
 export function messageContainsText(
@@ -108,6 +101,26 @@ export function historyEndsWithLlmOnlyText(
   );
 }
 
+/**
+ * The latest open-file reminder (IDE or Factory app) the CLI persisted in the
+ * history retained after the latest summary, or null. A new open-file
+ * reminder is emitted only when its text differs from this one, so an
+ * unchanged file is announced once per transcript, not once per AgentLoop.
+ */
+export function findLatestOpenFileReminderAfterSummary(
+  messages: FactoryDroidMessage[],
+  lastSummary: LastSummaryMeta | null | undefined
+): string | null {
+  const retained = messages.slice(
+    resolveSummarySuffixStart(messages, lastSummary)
+  );
+  for (let index = retained.length - 1; index >= 0; index--) {
+    const reminder = getOpenFileReminderRowText(retained[index]);
+    if (reminder !== null) return reminder;
+  }
+  return null;
+}
+
 export function historyContainsCurrentDateReminderAfterSummary(
   messages: FactoryDroidMessage[],
   lastSummary: LastSummaryMeta | null | undefined,
@@ -122,7 +135,7 @@ export function historyContainsCurrentDateReminderAfterSummary(
 }
 
 function createReminderContextMessage(
-  reminders: string[]
+  reminders: readonly string[]
 ): FactoryDroidMessage {
   return {
     id: `per-turn-reminders-${generateUUID()}`,
@@ -145,7 +158,7 @@ function removeReminderBlocksMatching(
   matches: (text: string) => boolean
 ): FactoryDroidMessage[] {
   return messages.flatMap((message) => {
-    if (!isReminderScopedMessage(message) || !Array.isArray(message.content)) {
+    if (!isTrustedReminderMessage(message) || !Array.isArray(message.content)) {
       return [message];
     }
     const hasMatch = message.content.some(
@@ -163,32 +176,68 @@ function removeReminderBlocksMatching(
   });
 }
 
+/**
+ * The retained suffix as a request shows it behind the summary's reminder
+ * slot: copies of slot reminders are dropped and, when the slot lists skills,
+ * so is every retained full skills listing. The slot's listing is the
+ * compaction checkpoint's consolidated baseline; later changes reach the model
+ * only as deltas.
+ */
+function projectSuffixBehindReminderSlot(
+  suffix: FactoryDroidMessage[],
+  slotReminders: readonly string[]
+): FactoryDroidMessage[] {
+  const slotReminderSet = new Set(slotReminders);
+  const slotListsSkills = slotReminders.some(isAvailableSkillsReminder);
+  return removeReminderBlocksMatching(
+    suffix,
+    (text) =>
+      slotReminderSet.has(text) ||
+      (slotListsSkills && isAvailableSkillsReminder(text))
+  );
+}
+
+/**
+ * The retained history as a request built on `lastSummary` shows its skills
+ * reminders: the listing saved with the summary, which leads the reminder
+ * slot, then the suffix projected behind it. The live listing the slot can
+ * also carry is left out; it is what a caller decides whether to announce.
+ */
+export function projectRetainedSkillsReminders(
+  history: FactoryDroidMessage[],
+  lastSummary: LastSummaryMeta | undefined
+): FactoryDroidMessage[] {
+  const retained = history.slice(
+    resolveSummarySuffixStart(history, lastSummary)
+  );
+  const savedListing = lastSummary?.skillsListingText;
+  return savedListing
+    ? [
+        createReminderContextMessage([savedListing]),
+        ...projectSuffixBehindReminderSlot(retained, [savedListing]),
+      ]
+    : retained;
+}
+
+/**
+ * Whether the history already shows the model a full skills listing. The
+ * listing drifts with session tags mid-session, so any copy counts: a live
+ * listing re-attached beside one would rewrite the prefix that deltas extend.
+ */
+function carriesSkillsListing(messages: FactoryDroidMessage[]): boolean {
+  return messages.some((msg) =>
+    messageTextMatches(msg, isAvailableSkillsReminder)
+  );
+}
+
 function ensureRemindersVisible(
   messages: FactoryDroidMessage[],
-  reminders: string[]
+  reminders: readonly string[],
+  keepHistoryReminders: boolean,
+  savedSkillsListing: string | undefined
 ): FactoryDroidMessage[] {
-  const currentSkillsReminder = reminders.find(isAvailableSkillsReminder);
-  const visibleMessages = currentSkillsReminder
-    ? messages.flatMap((message) => {
-        if (
-          !isReminderScopedMessage(message) ||
-          !Array.isArray(message.content)
-        ) {
-          return [message];
-        }
-        const content = message.content.filter(
-          (block) =>
-            !(
-              block.type === MessageContentBlockType.Text &&
-              isAvailableSkillsReminder(block.text) &&
-              block.text !== currentSkillsReminder
-            )
-        );
-        return content.length > 0 ? [{ ...message, content }] : [];
-      })
-    : messages;
   const hasInjectedSummary =
-    visibleMessages.length > 0 && isInjectedSummaryMessage(visibleMessages[0]);
+    messages.length > 0 && isInjectedSummaryMessage(messages[0]);
 
   if (hasInjectedSummary) {
     // Keep every stable reminder in one canonical slot after the summary.
@@ -196,78 +245,88 @@ function ensureRemindersVisible(
     // the suffix on the next turn and rewrite the provider's cached prefix.
     // Dynamic catalogs keep their first announced baseline, not today's
     // larger listing, so catalog growth remains append-only.
-    const canonicalReminders = reminders.flatMap((reminder) => {
+    const suffix = messages.slice(1);
+    const slotReminders = reminders.flatMap((reminder) => {
       if (!reminder) return [];
       if (isUnifiedToolsReminder(reminder)) {
         return [
-          reminderTextsMatching(visibleMessages, isUnifiedToolsReminder)[0] ??
+          reminderTextsMatching(messages, isUnifiedToolsReminder)[0] ??
             reminder,
         ];
       }
       if (isAvailableSubagentsReminder(reminder)) {
         return [
-          reminderTextsMatching(
-            visibleMessages,
-            isAvailableSubagentsReminder
-          )[0] ?? reminder,
+          reminderTextsMatching(messages, isAvailableSubagentsReminder)[0] ??
+            reminder,
         ];
+      }
+      // Without a saved listing, the live one fills the slot only while the
+      // retained history shows none, as without a summary: once a prompt turn
+      // persists the listing, the slot empties and growth is a delta. A
+      // replayed prefix never gains a live listing.
+      if (
+        isAvailableSkillsReminder(reminder) &&
+        (savedSkillsListing ||
+          keepHistoryReminders ||
+          carriesSkillsListing(suffix))
+      ) {
+        return [];
       }
       return [reminder];
     });
+    // The listing saved with the summary is part of the summary, so it leads
+    // the slot whatever the live or pinned reminders carry: a pin captured
+    // when main had no listing cannot hide it.
+    const canonicalReminders = savedSkillsListing
+      ? [savedSkillsListing, ...slotReminders]
+      : slotReminders;
     if (canonicalReminders.length === 0) {
-      return visibleMessages;
+      return messages;
     }
-    const canonicalReminderSet = new Set(canonicalReminders);
-    const suffixWithoutCanonicalCopies = removeReminderBlocksMatching(
-      visibleMessages.slice(1),
-      (text) => canonicalReminderSet.has(text)
-    );
     return [
-      visibleMessages[0],
+      messages[0],
       createReminderContextMessage(canonicalReminders),
-      ...suffixWithoutCanonicalCopies,
+      ...projectSuffixBehindReminderSlot(suffix, canonicalReminders),
     ];
   }
 
+  if (keepHistoryReminders) {
+    return messages;
+  }
   const missing = reminders.filter((reminder) => {
     if (!reminder) return false;
     // Once the append-only catalog has grown, the current full text no longer
     // byte-matches any persisted copy, so any persisted copy satisfies
     // visibility; only re-attach when compaction dropped every copy.
     if (isUnifiedToolsReminder(reminder)) {
-      return !visibleMessages.some((msg) =>
+      return !messages.some((msg) =>
         messageTextMatches(msg, isUnifiedToolsReminder)
       );
     }
-    // The skills listing drifts with session tags mid-session; any persisted
-    // copy satisfies visibility, otherwise a byte-mismatch would force a
-    // prefix-breaking re-insert. Changed listings are announced append-only
-    // at the first-message/resume/refresh trigger points instead.
+    // Any copy satisfies visibility; changed listings go out as deltas.
     if (isAvailableSkillsReminder(reminder)) {
-      return !visibleMessages.some((msg) =>
-        messageTextMatches(msg, isAvailableSkillsReminder)
-      );
+      return !carriesSkillsListing(messages);
     }
     // The subagent catalog drifts with custom-droid changes and mission state;
     // any persisted copy satisfies visibility, so only re-attach when
     // compaction dropped every copy (append-only refreshes go out at the
     // first-message/resume/refresh trigger points instead).
     if (isAvailableSubagentsReminder(reminder)) {
-      return !visibleMessages.some((msg) =>
+      return !messages.some((msg) =>
         messageTextMatches(msg, isAvailableSubagentsReminder)
       );
     }
-    return !visibleMessages.some((msg) => messageContainsText(msg, reminder));
+    return !messages.some((msg) => messageContainsText(msg, reminder));
   });
   if (missing.length === 0) {
-    return visibleMessages;
+    return messages;
   }
-  return [createReminderContextMessage(missing), ...visibleMessages];
+  return [createReminderContextMessage(missing), ...messages];
 }
 
 /**
  * The volatile tail of the first-turn context message: per-session bytes the
- * assembler appends AFTER the pinned block. It also recognizes legacy IDE
+ * assembler appends AFTER the pinned block, a reaction note included. It also recognizes legacy IDE
  * reminders persisted in context messages before those reminders moved onto
  * the associated user turn. Otherwise a resumed session's inferred pin can
  * drift onto a volatile block and fork the shared cache prefix.
@@ -275,6 +334,7 @@ function ensureRemindersVisible(
 const isVolatileContextBlockText = (text: string): boolean =>
   isCurrentDateReminderText(text) ||
   isStandaloneWorkspaceStateReminder(text) ||
+  isMessageReactionNoteText(text) ||
   isIdeContextReminderText(text);
 
 /**
@@ -307,68 +367,71 @@ export function assembleContextMessageContent(
 }
 
 /**
+ * The block of a context message that anchors the pinned prompt-cache
+ * prefix: its tagged block, else its last stable block (the last one before
+ * the volatile tail). -1 when every block is volatile.
+ */
+function cachePinBlockIndex(blocks: readonly ContentBlock[]): number {
+  const tagged = blocks.findIndex((block) => block.id === CACHE_PIN_BLOCK_ID);
+  if (tagged >= 0) return tagged;
+  const isVolatile = (block: ContentBlock): boolean =>
+    block.type === MessageContentBlockType.Text &&
+    isVolatileContextBlockText(block.text);
+  let index = blocks.length - 1;
+  while (index >= 0 && isVolatile(blocks[index])) index--;
+  return index >= 0 && blocks[index].type === MessageContentBlockType.Text
+    ? index
+    : -1;
+}
+
+/**
  * Re-derive the prompt-cache pin for histories rebuilt from disk. The
  * CACHE_PIN_BLOCK_ID tag is in-memory only — persistence deliberately drops
  * block ids — so a resumed, reloaded, or rewind-forked session arrives
  * untagged and droid-core would fall back to pinning the first message's
  * last block, dragging the frozen volatile tail into the shared prefix.
- * When no tag exists in the leading pre-assistant run, find the session-start
- * context message by its structural id prefix and tag its last stable block
- * (the last block before the volatile tail). Ids never reach the provider
- * wire, so tagging a rebuilt history changes no request bytes.
+ * The pin belongs to the last session-start context message that has a
+ * stable block: a first prompt retried after an interruption delivers its
+ * environment under a later context row while the earlier, all-volatile one
+ * stays in view ahead of it. Ids never reach the provider wire, so tagging a
+ * rebuilt history changes no request bytes.
  */
-function ensureCachePinTag(
-  messages: FactoryDroidMessage[]
-): FactoryDroidMessage[] {
-  let contextIndex = -1;
-  let blocks: ContentBlock[] | undefined;
-  for (
-    let index = 0;
-    index < messages.length && messages[index].role !== MessageRole.Assistant;
-    index++
-  ) {
-    const message = messages[index];
-    const { content } = message;
-    if (!Array.isArray(content)) {
-      continue;
-    }
-    if (content.some((block) => block.id === CACHE_PIN_BLOCK_ID)) {
-      return messages;
-    }
-    if (contextIndex < 0 && message.id.startsWith(CONTEXT_MESSAGE_ID_PREFIX)) {
-      contextIndex = index;
-      blocks = content;
-    }
-  }
-  if (contextIndex < 0 || blocks === undefined) {
-    return messages;
-  }
-  const contextBlocks = blocks;
-
-  let pinIndex = contextBlocks.length - 1;
-  while (pinIndex >= 0) {
-    const block = contextBlocks[pinIndex];
+function ensureCachePinTag<Messages extends readonly FactoryDroidMessage[]>(
+  messages: Messages
+): Messages | FactoryDroidMessage[] {
+  let pin:
+    | {
+        messageIndex: number;
+        blocks: readonly ContentBlock[];
+        blockIndex: number;
+      }
+    | undefined;
+  for (const [messageIndex, message] of messages.entries()) {
     if (
-      block.type !== MessageContentBlockType.Text ||
-      !isVolatileContextBlockText(block.text)
+      message.role === MessageRole.Assistant ||
+      isVisibleUserMessage(message)
     ) {
       break;
     }
-    pinIndex--;
+    const blocks = message.content;
+    if (!isPromptContextRow(message) || !Array.isArray(blocks)) continue;
+    const blockIndex = cachePinBlockIndex(blocks);
+    if (blockIndex >= 0) pin = { messageIndex, blocks, blockIndex };
   }
   if (
-    pinIndex < 0 ||
-    contextBlocks[pinIndex].type !== MessageContentBlockType.Text
+    pin === undefined ||
+    pin.blocks[pin.blockIndex].id === CACHE_PIN_BLOCK_ID
   ) {
     return messages;
   }
+  const { messageIndex, blocks, blockIndex } = pin;
 
   return messages.map((message, index) =>
-    index === contextIndex
+    index === messageIndex
       ? {
           ...message,
-          content: contextBlocks.map((block, blockIndex) =>
-            blockIndex === pinIndex
+          content: blocks.map((block, candidate) =>
+            candidate === blockIndex
               ? { ...block, id: CACHE_PIN_BLOCK_ID }
               : block
           ),
@@ -377,32 +440,32 @@ function ensureCachePinTag(
   );
 }
 
-function isTodoWriteReminder(text: string): boolean {
+/**
+ * Whether `text` is a catalog block outside the ledger of the tool execution
+ * mode the request runs in. The transcript keeps one ledger per mode, each
+ * listing tools as its mode calls them, so a request carries only the ledger
+ * of the mode it runs in, in its history and in the reminders re-attached to
+ * it.
+ */
+function listsToolsForAnotherMode(text: string): boolean {
   return (
-    text.includes(TODO_WRITE_NOT_CALLED_REMINDER_LEAD) ||
-    text.includes(
-      "IMPORTANT: Your todo list has pending items but hasn't been updated"
-    ) ||
-    text.includes(
-      'IMPORTANT: It looks like you may have completed the user-facing turn, but the current TodoWrite plan still has pending or in-progress items.'
-    ) ||
-    (text.includes(
-      'Do NOT call ToolSearch for tools that are already present in the current tool list'
-    ) &&
-      text.includes('TodoWrite'))
+    isToolCatalogReminder(text) &&
+    catalogLedgerOf(text) !== getEffectiveToolExecutionMode()
   );
 }
 
 /**
  * Strip reminders orphaned by the active tool gateway mode: outside airgap the
  * legacy connector instructions reminder (from older transcripts) is stale;
- * in airgap mode persisted unified catalog copies are stale. This is the only
- * reminder pruning left — everything else is superseded append-only, keeping
- * cached prefix bytes untouched. Copies rather than mutates; emptied messages
- * are dropped.
+ * in airgap mode persisted unified catalog copies are stale. A catalog block
+ * of another tool execution mode's ledger is orphaned the same way. This is
+ * the only reminder pruning left: everything else is superseded append-only,
+ * keeping cached prefix bytes untouched. Copies rather than mutates; emptied
+ * messages are dropped.
  */
 function pruneStalePerTurnReminders(
-  messages: FactoryDroidMessage[]
+  messages: FactoryDroidMessage[],
+  mentionsMembers: boolean
 ): FactoryDroidMessage[] {
   const unifiedGatewayActive = isUnifiedToolGatewayActive();
   // TodoWrite reminders are orphaned the same way when the tool is disabled
@@ -410,21 +473,105 @@ function pruneStalePerTurnReminders(
   // exists here.
   const pruneTodoWriteReminders = !isTodoWriteEnabledForSession();
   const isStaleReminder = (text: string): boolean =>
-    (pruneTodoWriteReminders && isTodoWriteReminder(text)) ||
+    listsToolsForAnotherMode(text) ||
+    (!mentionsMembers && isSessionMembersNoteText(text)) ||
+    (pruneTodoWriteReminders &&
+      (isTodoWriteReminder(text) ||
+        // Catalogs from older CLIs name TodoWrite among the core tools.
+        (isToolCatalogReminder(text) &&
+          text.includes(
+            'Do NOT call ToolSearch for tools that are already present in the current tool list'
+          ) &&
+          text.includes('TodoWrite')))) ||
     (unifiedGatewayActive
       ? isConnectorInstructionsReminder(text)
       : isUnifiedToolsReminder(text) || isUnifiedToolsDeltaReminder(text));
 
-  // Only strip stale reminders the CLI authored; assistant/tool text that
-  // merely looks like a catalog/connector reminder is preserved verbatim.
+  // Only strip stale reminders the CLI authored; assistant, tool, and
+  // visible user text that merely looks like one is preserved verbatim.
   return removeReminderBlocksMatching(messages, isStaleReminder);
 }
 
+/** The thread a chat message or call is in, by its id; undefined when not placed. */
+type ChatThreadLookup = (id: string) => string | undefined;
+
+/** What a request's user-message headers show beside the attribution. */
+interface UserMessageHeaderOptions {
+  /** Open each human message with its id, for sessions that reply with MessageUser. */
+  includeUserMessageIds?: boolean;
+  /**
+   * With `includeUserMessageIds`, also name each message's thread, so the
+   * model posts by thread id. A message's thread must not change between
+   * requests, or the cached prefix breaks.
+   */
+  chatThreadOf?: ChatThreadLookup;
+}
+
+/** ` thread=<id>` for a header, or nothing when `id` is in no known thread. */
+function formatThreadField(
+  id: string,
+  chatThreadOf: ChatThreadLookup | undefined
+): string {
+  const thread = chatThreadOf?.(id);
+  return thread && isChatMessageId(thread) ? `thread=${thread}` : '';
+}
+
+function formatUserMessageIdHeader(
+  message: FactoryDroidMessage,
+  chatThreadOf: ChatThreadLookup | undefined
+): string | undefined {
+  if (!isChatMessageId(message.id)) return undefined;
+  const replyTo = sanitizeChatReplyTo(message.replyTo);
+  return `[${[
+    `id=${message.id}`,
+    formatThreadField(message.id, chatThreadOf),
+    replyTo ? `reply-to=${replyTo.join(',')}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')}]`;
+}
+
+/**
+ * The header of a queued AskUser answer, which is no chat message but
+ * follows its question: the question's thread, where what follows from the
+ * answer is posted.
+ */
+function formatAskUserAnswerThreadHeader(
+  message: FactoryDroidMessage,
+  chatThreadOf: ChatThreadLookup | undefined
+): string | undefined {
+  const callId = parseAskUserAnswerMessageId(message.id);
+  const thread =
+    callId === undefined ? '' : formatThreadField(callId, chatThreadOf);
+  return thread ? `[${thread}]` : undefined;
+}
+
+/**
+ * The request-only header a user-role message opens with: its attribution
+ * (mission sender or shared-session member) and, with `includeUserMessageIds`,
+ * a human message's id, its thread and the message it replies to above it,
+ * so the model can name the thread in a MessageUser post.
+ */
+function formatRequestUserMessageHeader(
+  message: FactoryDroidMessage,
+  { includeUserMessageIds = false, chatThreadOf }: UserMessageHeaderOptions
+): string | undefined {
+  const attribution = formatUserMessageAttributionHeader(message);
+  const id = !includeUserMessageIds
+    ? undefined
+    : isChatThreadHumanMessage(message)
+      ? formatUserMessageIdHeader(message, chatThreadOf)
+      : formatAskUserAnswerThreadHeader(message, chatThreadOf);
+  if (!id) return attribution;
+  return attribution ? `${id}\n${attribution}` : id;
+}
+
 function projectMessageAttribution(
-  message: FactoryDroidMessage
+  message: FactoryDroidMessage,
+  options: UserMessageHeaderOptions
 ): FactoryDroidMessage {
   if (message.role !== MessageRole.User) return message;
-  const header = formatUserMessageAttributionHeader(message);
+  const header = formatRequestUserMessageHeader(message, options);
   if (!header) return message;
 
   const firstTextIndex = message.content.findIndex(
@@ -453,16 +600,19 @@ function projectMessageAttribution(
 }
 
 /**
- * Remove request-only attribution headers (mission sender or shared-session
- * author) before signature-recovery serialization, whose transcript formatter
- * renders the attribution from metadata itself.
+ * Remove request-only attribution headers (mission sender, shared-session
+ * author, and with `includeUserMessageIds` a human message's id and thread)
+ * before signature-recovery serialization, whose transcript formatter renders
+ * the attribution from metadata itself. `options` are the ones the request
+ * was assembled with, so each header is the one the request carried.
  */
 export function stripMessageAttributionHeaders(
-  messages: readonly FactoryDroidMessage[]
+  messages: readonly FactoryDroidMessage[],
+  options: UserMessageHeaderOptions = {}
 ): FactoryDroidMessage[] {
   return messages.map((message) => {
     if (message.role !== MessageRole.User) return message;
-    const header = formatUserMessageAttributionHeader(message);
+    const header = formatRequestUserMessageHeader(message, options);
     if (!header) return message;
 
     const firstTextIndex = message.content.findIndex(
@@ -501,17 +651,47 @@ export function stripMessageAttributionHeaders(
  * prefix. Caching and request-only suffixes deliberately stay with the caller.
  */
 export function assembleRequestHistory(params: {
-  rawHistory: FactoryDroidMessage[];
+  rawHistory: readonly FactoryDroidMessage[];
   lastSummary?: LastSummaryMeta;
-  reminders: string[];
+  reminders: readonly string[];
+  /**
+   * Send the stable reminders history already holds, without re-attaching or
+   * replacing any, for a request that replays another session's prefix and
+   * must keep its history bytes.
+   */
+  keepHistoryReminders?: boolean;
+  /**
+   * Keep a trailing assistant reply, for measuring the window between turns:
+   * the next request carries it once the user's next prompt follows.
+   */
+  preserveTrailingAssistantMessages?: boolean;
+  /** Open each human message with its id, for sessions that reply with MessageUser. */
+  includeUserMessageIds?: boolean;
+  /** With `includeUserMessageIds`, the thread each header names. */
+  chatThreadOf?: ChatThreadLookup;
+  /**
+   * False for a request whose reply mentions nobody, a side chat's or a
+   * subagent's, which drops the members note its history inherited.
+   */
+  mentionsMembers?: boolean;
 }): FactoryDroidMessage[] {
-  const { rawHistory, lastSummary, reminders } = params;
+  const {
+    rawHistory,
+    lastSummary,
+    reminders,
+    includeUserMessageIds = false,
+    chatThreadOf,
+    mentionsMembers = true,
+  } = params;
   const history = ensureCachePinTag(
     ensureRemindersVisible(
       pruneStalePerTurnReminders(
         attachExistingSummary({
           messages: stripLegacyDynamicGuidelinesFromToolResults(
-            applyOutputTransforms(rawHistory)
+            applyOutputTransforms(rawHistory, {
+              preserveTrailingAssistantMessages:
+                params.preserveTrailingAssistantMessages,
+            })
           ),
           lastSummary: lastSummary && {
             text: lastSummary.text,
@@ -522,11 +702,17 @@ export function assembleRequestHistory(params: {
             summaryKind: lastSummary.summaryKind,
             retainedSkills: lastSummary.retainedSkills,
             retainedImages: lastSummary.retainedImages,
+            retainedSpec: lastSummary.retainedSpec,
           },
-        })
+        }),
+        mentionsMembers
       ),
-      reminders
+      reminders.filter((reminder) => !listsToolsForAnotherMode(reminder)),
+      params.keepHistoryReminders ?? false,
+      lastSummary?.skillsListingText
     )
   );
-  return history.map(projectMessageAttribution);
+  return history.map((message) =>
+    projectMessageAttribution(message, { includeUserMessageIds, chatThreadOf })
+  );
 }

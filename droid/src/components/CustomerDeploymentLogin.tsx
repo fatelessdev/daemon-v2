@@ -5,7 +5,6 @@ import { useTranslation } from 'react-i18next';
 import { logException } from '@factory/logging';
 import {
   getValidAuthedUser,
-  logout,
   PremCredentialStore,
   startPremDeviceAuthorization,
   type AuthedUser,
@@ -25,7 +24,8 @@ import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useMountEffect } from '@/hooks/useMountEffect';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey } from '@/keyboard/keyEventMatcher';
-import { assertAuthChangesAllowed } from '@/services/auth/deployment';
+import { assertAuthChangesAllowed, signOut } from '@/services/auth/deployment';
+import { makeUrlHyperlink } from '@/utils/hyperlinks';
 import { openBrowser } from '@/utils/openBrowser';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
@@ -69,7 +69,7 @@ export function CustomerDeploymentLogin({
   const [state, setState] = useState<LoginState>('menu');
   const [authedUser, setAuthedUser] = useState<AuthedUser | null>(null);
   const [challenge, setChallenge] = useState<
-    Pick<PremDeviceAuthorization, 'userCode' | 'verificationUri'> | undefined
+    { userCode: string; url: string } | undefined
   >();
   const [errorMessage, setErrorMessage] = useState('');
   const [confirmingLogin, setConfirmingLogin] = useState(false);
@@ -114,14 +114,11 @@ export function CustomerDeploymentLogin({
       'userCode' | 'verificationUri' | 'verificationUriComplete'
     >
   ) => {
-    setChallenge(authorization);
+    const url =
+      authorization.verificationUriComplete ?? authorization.verificationUri;
+    setChallenge({ userCode: authorization.userCode, url });
     setState('waiting_for_browser');
-    void openBrowser(
-      authorization.verificationUriComplete ?? authorization.verificationUri,
-      {
-        sensitive: true,
-      }
-    );
+    void openBrowser(url, { sensitive: true });
   };
   const saveCustomerLogin = async (
     attempt: LoginAttempt,
@@ -243,7 +240,7 @@ export function CustomerDeploymentLogin({
               void (async () => {
                 try {
                   assertAuthChangesAllowed();
-                  await logout(config);
+                  await signOut(config);
                   onClose();
                 } catch (error) {
                   logException(error, 'Failed to log out');
@@ -369,9 +366,7 @@ export function CustomerDeploymentLogin({
           <>
             <Text>
               {t('common:deploymentLogin.open', {
-                url: sanitizeTerminalDisplayText(challenge.verificationUri, {
-                  stripSgr: true,
-                }),
+                url: makeUrlHyperlink(challenge.url),
               })}
             </Text>
             <Text>

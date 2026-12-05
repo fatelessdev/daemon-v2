@@ -2,12 +2,14 @@ import { blake2b } from '@noble/hashes/blake2b';
 import { bytesToHex } from '@noble/hashes/utils';
 import { z } from 'zod';
 
+import { HostIdSchema } from '../protocol/host';
+import { tolerantPinnedOptional } from '../protocol/shared/schemas';
 import {
   ComputerProviderStatus,
   ComputerSource,
   ComputerStatus,
+  DiskBand,
 } from './enums';
-import { HostIdSchema } from '../protocol/host';
 
 /**
  * Internal-only shape of a single provisioning step. Used by backend
@@ -22,8 +24,14 @@ export const ProvisioningStepSchema = z.object({
   name: z.string(),
   status: z.string(),
   error: z.string().optional(),
-  startedAt: z.number().optional(),
-  completedAt: z.number().optional(),
+  startedAt: z
+    .number()
+    .optional()
+    .describe('Unix timestamp, in milliseconds, when the step started.'),
+  completedAt: z
+    .number()
+    .optional()
+    .describe('Unix timestamp, in milliseconds, when the step finished.'),
   installSessionId: z.string().optional(),
 });
 
@@ -64,8 +72,11 @@ const identityFingerprintError = {
 export const ComputerIdentitySchema = z
   .object({
     ...ComputerIdentityFields,
-    /** Backend-assigned publication time in epoch milliseconds. */
-    updatedAt: z.number(),
+    updatedAt: z
+      .number()
+      .describe(
+        'Unix timestamp, in milliseconds, when the backend published this identity.'
+      ),
   })
   .strict()
   .refine(hasMatchingIdentityFingerprint, identityFingerprintError);
@@ -78,6 +89,47 @@ export const ComputerIdentityUpdateSchema = z
   .object(ComputerIdentityFields)
   .strict()
   .refine(hasMatchingIdentityFingerprint, identityFingerprintError);
+
+/**
+ * One `statfs` reading of the filesystem a daemon writes to. Inodes are
+ * reported because a `node_modules`-heavy workload exhausts them while bytes
+ * remain free. A filesystem reports 0 total of a resource it does not account,
+ * such as inodes on btrfs.
+ */
+export const DiskSampleSchema = z.object({
+  availBytes: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  availInodes: z.number().int().nonnegative(),
+  totalInodes: z.number().int().nonnegative(),
+});
+
+/**
+ * A disk sample and the band its daemon derived from it. The daemon is the one
+ * band authority: it samples far more often than it heartbeats, and the band's
+ * hysteresis depends on every sample, so no reader re-derives it.
+ */
+export const DiskReportSchema = DiskSampleSchema.extend({
+  band: z.nativeEnum(DiskBand),
+});
+
+/** The disk report from a computer's latest heartbeat, as stored. */
+export const ComputerDiskSchema = DiskReportSchema.extend({
+  sampledAt: z
+    .number()
+    .describe(
+      'Unix timestamp, in milliseconds, when the backend received this report.'
+    ),
+});
+
+/**
+ * A stored or returned size. No upper bounds or refinements, so a size a newer
+ * writer accepts still reads; requests use `ComputerResourcesRequestSchema`.
+ */
+export const ComputerResourcesSchema = z.object({
+  cpuMillis: z.number().positive().optional().describe('CPU in millicores.'),
+  memoryMiB: z.number().positive().optional().describe('Memory in MiB.'),
+  diskGiB: z.number().positive().optional().describe('Disk in GiB.'),
+});
 
 export const ComputerSchema = z.object({
   id: z.string(),
@@ -102,15 +154,33 @@ export const ComputerSchema = z.object({
    * or terminated computer. Null for BYOM computers, which report no
    * lifecycle; absent from older servers or for values this reader does not know.
    */
-  providerStatus: z
-    .nativeEnum(ComputerProviderStatus)
-    .nullable()
+  providerStatus: tolerantPinnedOptional(
+    z.nativeEnum(ComputerProviderStatus).nullable().optional()
+  ).describe(
+    'Last known sandbox lifecycle state; null for BYOM computers. More states may be added, so treat a value you do not know as unknown.'
+  ),
+  /**
+   * Epoch ms of the daemon's last heartbeat, which managed lifecycle events
+   * can also advance. Absent when none is recorded, from servers that do not
+   * track heartbeats, and from older servers.
+   */
+  lastSeenAt: z
+    .number()
+    .nonnegative()
     .optional()
-    .catch(undefined)
     .describe(
-      'Last known sandbox lifecycle state; null for BYOM computers. More states may be added, so treat a value you do not know as unknown.'
+      "Epoch milliseconds of this computer's last daemon heartbeat. Managed lifecycle events, such as a sandbox starting or pausing, can also advance it, so a recent value alone does not mean the daemon is running. Absent when none is recorded."
     ),
-  createdAt: z.number(),
+  /**
+   * Absent when no daemon has reported a sample, or when the band is one this
+   * reader does not know; either way the disk state is unknown, never ok.
+   */
+  disk: tolerantPinnedOptional(ComputerDiskSchema.optional()),
+  createdAt: z
+    .number()
+    .describe(
+      'Unix timestamp, in milliseconds, when the computer was created.'
+    ),
   provisioningSteps: z.array(ProvisioningStepSchema).optional(),
   relayClientUrl: z.string().url().optional(),
   relayAgentUrl: z.string().url().optional(),
@@ -127,6 +197,8 @@ export const ComputerSchema = z.object({
   /** Absent → human-owned. Typed as `z.string()` so pinned older clients tolerate future principal-kind additions. */
   ownerPrincipalKind: z.string().optional(),
   ownerId: z.string().optional(),
+  /** Whether the caller may restart this Computer. Absent reads as false. */
+  viewerCanRestart: z.boolean().optional(),
   /**
    * Provenance for Computers created from another source. Absent means the
    * Computer was created from scratch.
@@ -147,6 +219,11 @@ export const ComputerSchema = z.object({
       }),
     ])
     .optional(),
+  effectiveResources: tolerantPinnedOptional(
+    ComputerResourcesSchema.optional()
+  ).describe(
+    'Exact resources the computer was created with: CPU, memory, and disk when recorded. Absent for computers created before sizes were recorded.'
+  ),
 });
 
 /**
@@ -191,3 +268,61 @@ export function relayComputerTunnelUrl({
   url.searchParams.set('port', String(port));
   return url.toString();
 }
+
+/** Size for a new computer: a named preset, or exact values on compute that accepts them. */
+export const ComputerResourcesRequestSchema = z
+  .object({
+    preset: z
+      .string()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        'Size preset, such as `small`, `medium`, or `large` on Factory-managed compute, or an operator preset on OpenCompute.'
+      ),
+    cpuMillis: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Exact CPU in millicores. Not allowed with `preset`.'),
+    memoryMiB: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Exact memory in MiB. Not allowed with `preset`.'),
+    diskGiB: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Exact disk in GiB. Not allowed with `preset`.'),
+  })
+  .superRefine((val, ctx) => {
+    const hasExact =
+      val.cpuMillis !== undefined ||
+      val.memoryMiB !== undefined ||
+      val.diskGiB !== undefined;
+    if (val.preset !== undefined && hasExact) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['preset'],
+        message: 'Use either preset or exact resources, not both.',
+      });
+    }
+    if (val.preset === undefined && !hasExact) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Specify a preset or exact resources.',
+      });
+    } else if (
+      val.preset === undefined &&
+      (val.cpuMillis === undefined || val.memoryMiB === undefined)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Exact resources need both cpuMillis and memoryMiB.',
+      });
+    }
+  });

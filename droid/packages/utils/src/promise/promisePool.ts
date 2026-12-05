@@ -1,7 +1,12 @@
 import { MetaError } from '@factory/common/errors';
 import { logWarn } from '@factory/logging';
 
-import { ConcurrencyLimiter, PromisePoolOptions, TaskResult } from './types';
+import {
+  ConcurrencyLimiter,
+  PreemptingConcurrencyLimiter,
+  PromisePoolOptions,
+  TaskResult,
+} from './types';
 
 /**
  * Selects the error for the first-submitted failing task (lowest `index`)
@@ -134,4 +139,134 @@ export function createConcurrencyLimiter(
       }
     }
   };
+}
+
+/**
+ * Runs tasks submitted at any time, at most `concurrency` at once and the
+ * rest in submission order, like {@link createConcurrencyLimiter}, but only
+ * while they are wanted. A task that is unwanted when its turn comes never
+ * starts, and once a wanted task waits, running tasks that are no longer
+ * wanted are aborted, newest first, to free a slot for each waiting one. An
+ * aborted task keeps its slot until it settles, so the bound holds. Each
+ * task's `isWanted` is read whenever the limiter schedules.
+ */
+export function createPreemptingConcurrencyLimiter(
+  concurrency: number
+): PreemptingConcurrencyLimiter {
+  type Entry = {
+    controller: AbortController;
+    isWanted: () => boolean;
+    onDrop: (() => void) | undefined;
+    start: () => void;
+    reject: (reason: unknown) => void;
+  };
+  /** In the order they started. */
+  const running: Entry[] = [];
+  const waiting: Entry[] = [];
+  const drop = (entry: Entry): void => {
+    entry.controller.abort();
+    entry.onDrop?.();
+  };
+  const preempt = (): void => {
+    let needed =
+      waiting.filter((entry) => entry.isWanted()).length -
+      running.filter((entry) => entry.controller.signal.aborted).length;
+    for (let index = running.length - 1; needed > 0 && index >= 0; index -= 1) {
+      const entry = running[index];
+      if (entry && !entry.controller.signal.aborted && !entry.isWanted()) {
+        drop(entry);
+        needed -= 1;
+      }
+    }
+  };
+  const startWaiting = (): void => {
+    while (running.length < concurrency) {
+      const next = waiting.shift();
+      if (!next) break;
+      if (next.isWanted()) {
+        // Taken here rather than once the task resumes, so a submission in
+        // between cannot take the same slot.
+        running.push(next);
+        next.start();
+      } else {
+        drop(next);
+        next.reject(next.controller.signal.reason);
+      }
+    }
+    preempt();
+  };
+  return async ({ isWanted, onDrop, run }) => {
+    const entry: Entry = {
+      controller: new AbortController(),
+      isWanted,
+      onDrop,
+      start: () => {},
+      reject: () => {},
+    };
+    if (!isWanted()) {
+      drop(entry);
+      preempt();
+      throw entry.controller.signal.reason;
+    }
+    if (running.length < concurrency) {
+      running.push(entry);
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        entry.start = resolve;
+        entry.reject = reject;
+        waiting.push(entry);
+        preempt();
+      });
+    }
+    try {
+      return await run(entry.controller.signal);
+    } finally {
+      running.splice(running.indexOf(entry), 1);
+      startWaiting();
+    }
+  };
+}
+
+/**
+ * Maps `items` through `task`, at most `concurrency` at once, and returns the
+ * results in the items' order. When a task fails, items after it that have
+ * not started are skipped, and the earliest item's error is thrown as it was
+ * thrown, as mapping them one at a time would.
+ */
+export async function mapConcurrently<TItem, TResult>(
+  items: readonly TItem[],
+  concurrency: number,
+  task: (item: TItem) => Promise<TResult>
+): Promise<TResult[]> {
+  const limit = createConcurrencyLimiter(concurrency);
+  let earliestFailedIndex = items.length;
+  const skipped = Symbol('skipped');
+  const settled = await Promise.allSettled(
+    items.map(
+      async (item, index) =>
+        await limit(async () => {
+          if (index > earliestFailedIndex) return skipped;
+          let succeeded = false;
+          try {
+            const value = await task(item);
+            succeeded = true;
+            return value;
+          } finally {
+            if (!succeeded) {
+              earliestFailedIndex = Math.min(earliestFailedIndex, index);
+            }
+          }
+        })
+    )
+  );
+  const results: TResult[] = [];
+  for (const outcome of settled) {
+    if (outcome.status === 'rejected') {
+      throw outcome.reason instanceof Error
+        ? outcome.reason
+        : new MetaError('Concurrent task failed', { cause: outcome.reason });
+    }
+    if (outcome.value !== skipped) results.push(outcome.value);
+  }
+  return results;
 }

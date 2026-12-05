@@ -17,6 +17,7 @@ import { FactoryEnv } from '@factory/common/environment';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { MetaError } from '@factory/logging/errors';
 import {
+  getAcceptedRegion,
   getAuthIdentity,
   getInferenceRegion,
   getRegion,
@@ -61,18 +62,22 @@ import {
   WorkerSpawnError,
 } from '@/entrypoints/doctor/errors';
 import {
+  BundledBinaryProbeLive,
   InstallationProbeLive,
   CustomModelProbeLive,
+  GitProbeLive,
   killProcessFamily,
   UpdatePolicyProbeLive,
 } from '@/entrypoints/doctor/installationLayers';
 import { errorCode } from '@/entrypoints/doctor/probe';
 import {
   AuthProbe,
+  BundledBinaryProbe,
   DoctorChecks,
   DoctorHost,
   ExecWorker,
   FactoryBackend,
+  GitProbe,
   ManagedLlmAccess,
   McpProbe,
   NetworkProbe,
@@ -92,12 +97,12 @@ import type {
   TlsHandshakeInfo,
   WorkerEvent,
 } from '@/entrypoints/doctor/types';
-import { McpStdioProcessRole } from '@/mcp/enums';
+import { MCP_SERVER_TEARDOWN_BOUND_MS } from '@/mcp/constants';
 import { getMcpToolListRejection } from '@/mcp/utils';
 import { OwnedFamilyReapOutcome } from '@/services/enums';
-import type { TrackedProcessRegistration } from '@/services/types';
 import { getCertificateCachePath } from '@/utils/certificates/getCertificateCachePath';
 import { getUserFactoryDir } from '@/utils/factoryPaths';
+import { isExitShown, readChildStartToken } from '@/utils/processTable';
 import type { WindowsProcessIdentity } from '@/utils/types';
 
 import type * as Context from 'effect/Context';
@@ -111,23 +116,23 @@ const WINDOWS_REG_PATH = 'C:\\Windows\\System32\\reg.exe';
 const WINDOWS_INTERNET_SETTINGS_KEY =
   'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
 const MAX_WORKER_STDOUT_BYTES = 2 * 1024 * 1024;
-/** Doctor bounds its wait; the shared hub keeps its normal close lifecycle. */
-const MCP_CLOSE_TIMEOUT_MS = 7_000;
-const MCP_FAMILY_CLEANUP_TIMEOUT_MS = 2_000;
+/**
+ * Doctor bounds its wait; the shared hub keeps its normal close lifecycle. A
+ * stdio close settles within the teardown bound even when its root has not
+ * exited, so a wait past it means the hub itself is stuck.
+ */
+const MCP_CLOSE_TIMEOUT_MS = MCP_SERVER_TEARDOWN_BOUND_MS + 1_000;
 
 /**
  * How a stdio connect, and the cleanup after it, fit inside `budgetMs`. The
  * connect (its `server/discover` probe and every attempt) must finish by
- * `connectDeadline`, which leaves a reserve for the cleanup after it. Attempts
- * run one at a time, each child released before the next starts, so at the
- * deadline at most one child is still to be released, plus the disconnect
- * reap: the reserve covers three family cleanups, each a process-table read
- * however quickly the server answers. The reserve is at most a quarter of the
- * budget so a short budget still goes mostly to the connect. Below 24s the
- * three cleanups may not fit: the check then reports its own timeout, and the
- * bounded cleanup can finish after the budget. The probe is bounded by the
- * same deadline, so a fast or skipped probe leaves its unused time to the
- * session.
+ * `connectDeadline`, which leaves a reserve for closing the server after it:
+ * one teardown bound, as attempts run one at a time and each child is closed
+ * before the next starts. The reserve is at most a quarter of the budget so a
+ * short budget still goes mostly to the connect. Below 24s the close may not
+ * fit: the check then reports its own timeout, and the bounded close can
+ * finish after the budget. The probe is bounded by the same deadline, so a
+ * fast or skipped probe leaves its unused time to the session.
  */
 function stdioConnectWithinMs(
   budgetMs: number,
@@ -135,13 +140,12 @@ function stdioConnectWithinMs(
 ): { connectTimeout: number; connectDeadline: number } {
   const available = Math.max(
     1,
-    budgetMs -
-      Math.min(3 * MCP_FAMILY_CLEANUP_TIMEOUT_MS, Math.floor(budgetMs / 4))
+    budgetMs - Math.min(MCP_SERVER_TEARDOWN_BOUND_MS, Math.floor(budgetMs / 4))
   );
   return { connectTimeout: available, connectDeadline: now + available };
 }
 
-const DoctorHostLive = Layer.succeed(
+export const DoctorHostLive = Layer.succeed(
   DoctorHost,
   DoctorHost.of({
     env: Effect.sync(() => process.env),
@@ -153,6 +157,8 @@ const DoctorHostLive = Layer.succeed(
         ? `bun ${process.versions.bun}`
         : `node ${process.versions.node}`,
       cliVersion: process.env.CLI_VERSION ?? 'dev',
+      uid: process.getuid?.(),
+      cwd: process.cwd(),
       factoryDir: getUserFactoryDir(),
       certificateCachePath: getCertificateCachePath(),
     })),
@@ -171,6 +177,30 @@ const DoctorHostLive = Layer.succeed(
           fsPromises.readFile(filePath, { encoding: 'utf-8', signal }),
         catch: (cause) =>
           new FileReadError({ path: filePath, code: errorCode(cause), cause }),
+      }),
+    ownerUid: (filePath) =>
+      Effect.tryPromise({
+        try: async () => (await fsPromises.lstat(filePath)).uid,
+        catch: (cause) =>
+          new FileReadError({ path: filePath, code: errorCode(cause), cause }),
+      }),
+    readable: (filePath) =>
+      Effect.tryPromise({
+        try: () => fsPromises.access(filePath, fsPromises.constants.R_OK),
+        catch: (cause) =>
+          new FileReadError({ path: filePath, code: errorCode(cause), cause }),
+      }),
+    readLink: (filePath) =>
+      Effect.tryPromise({
+        try: () => fsPromises.readlink(filePath),
+        catch: (cause) =>
+          new FileReadError({ path: filePath, code: errorCode(cause), cause }),
+      }),
+    listDirectory: (directory) =>
+      Effect.tryPromise({
+        try: () => fsPromises.readdir(directory),
+        catch: (cause) =>
+          new FileReadError({ path: directory, code: errorCode(cause), cause }),
       }),
   })
 );
@@ -402,6 +432,11 @@ const AuthProbeLive = Layer.succeed(
         try: () => getAuthIdentity(config),
         catch: (cause) => new AuthVerificationError({ cause }),
       }),
+    acceptedRegion: (config, deadline) =>
+      Effect.tryPromise({
+        try: () => getAcceptedRegion(config, deadline),
+        catch: (cause) => new AuthVerificationError({ cause }),
+      }),
   })
 );
 
@@ -534,7 +569,6 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
       { McpOAuthCredentialStore },
       { getFactoryHome },
       { getFactoryDirName },
-      { processTracker },
     ] = await Promise.all([
       import('@/mcp/McpHub'),
       import('@/mcp/utils'),
@@ -542,7 +576,6 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
       import('@factory/runtime/auth'),
       import('@factory/runtime/cli'),
       import('@factory/utils/environment'),
-      import('@/services/ProcessTracker'),
     ]);
     return {
       McpHub,
@@ -552,7 +585,6 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
       McpOAuthCredentialStore,
       getFactoryHome,
       getFactoryDirName,
-      processTracker,
     };
   };
   let initialization: ReturnType<typeof initializeProbe> | undefined;
@@ -634,7 +666,6 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
           McpOAuthCredentialStore,
           getFactoryHome,
           getFactoryDirName,
-          processTracker,
         } = yield* Effect.tryPromise({
           try: () => {
             initialization ??= initializeProbe();
@@ -649,15 +680,6 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
             cause: new MetaError('MCP initialization exceeded its deadline'),
           });
         }
-        const families: Array<{
-          pid: number;
-          registration: TrackedProcessRegistration;
-          rootGone: () => boolean;
-          rootExitExpected: () => boolean;
-          expectRootExit: () => void;
-        }> = [];
-        let disconnectRequested = false;
-        let cleanupUnconfirmed = false;
         const connectAbort = new AbortController();
         return yield* Effect.acquireRelease(
           Effect.try({
@@ -679,91 +701,6 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
                 clientInfo: getMcpClientInfo(),
                 connectSignal: connectAbort.signal,
                 connectDeadline,
-                onStdioProcessStarted: (pid, role) => {
-                  try {
-                    // A probe process exits once the era is known unless it
-                    // is kept as the live connection; only a session root, or
-                    // a kept probe root, that exits is an unexpected loss.
-                    let rootExpected = role === McpStdioProcessRole.Session;
-                    let rootGone = false;
-                    const registration = processTracker.registerProcess(
-                      `doctor-mcp:${pid}`,
-                      pid,
-                      {
-                        command: 'MCP diagnostic',
-                        cwd: process.cwd(),
-                        startTime: Date.now(),
-                        releasedByOwner: true,
-                        sampleFamilyPromptly: true,
-                        onRootGone: () => {
-                          rootGone = true;
-                          if (rootExpected) cleanupUnconfirmed = true;
-                        },
-                      }
-                    );
-                    families.push({
-                      pid,
-                      registration,
-                      rootGone: () => rootGone,
-                      rootExitExpected: () => !rootExpected,
-                      expectRootExit: () => {
-                        rootExpected = false;
-                      },
-                    });
-                    if (disconnectRequested) {
-                      cleanupUnconfirmed = true;
-                      void withTimeout(
-                        registration.kill('SIGKILL'),
-                        MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                      )
-                        .catch(() => {
-                          cleanupUnconfirmed = true;
-                        })
-                        .finally(() => registration.unregister());
-                      return;
-                    }
-                    // The client awaits release before it stops a probe, or a
-                    // session whose connect failed, so the family is read
-                    // while its root can still name its children, however
-                    // quickly the probe was answered.
-                    return {
-                      keep: () => {
-                        // Its exit was already reported while it was still
-                        // expected, and a later table may show a reused PID.
-                        if (rootGone) cleanupUnconfirmed = true;
-                        rootExpected = true;
-                      },
-                      release: async () => {
-                        try {
-                          const table = await withTimeout(
-                            processTracker.refreshOwnedFamilies(),
-                            MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                          );
-                          const outcome = table
-                            ? await withTimeout(
-                                registration.reapOwnedFamily(),
-                                MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                              )
-                            : OwnedFamilyReapOutcome.InspectionFailed;
-                          // A child the root has exited but not yet reaped
-                          // still reads as a survivor here, so survivors are
-                          // left to the reap after close, which covers this
-                          // family.
-                          if (
-                            outcome === OwnedFamilyReapOutcome.InspectionFailed
-                          )
-                            cleanupUnconfirmed = true;
-                        } catch {
-                          cleanupUnconfirmed = true;
-                        }
-                        // The client stops the root next.
-                        rootExpected = false;
-                      },
-                    };
-                  } catch {
-                    cleanupUnconfirmed = true;
-                  }
-                },
                 getOAuthDriver: (serverName, serverConfig) =>
                   createNonInteractiveOAuthDriver({
                     serverName,
@@ -776,96 +713,24 @@ export const McpProbeLive = Layer.sync(McpProbe, () => {
               const disconnect = Effect.tryPromise({
                 try: () => {
                   cleanup ??= (async () => {
-                    disconnectRequested = true;
                     // A connect still in flight must end as cancelled, so a
-                    // probe stopped by the reap below cannot read as a legacy
-                    // verdict and start a session process.
+                    // probe stopped by the close below cannot read as a
+                    // legacy verdict and start a session process.
                     connectAbort.abort();
-                    try {
-                      if (families.length > 0) {
-                        try {
-                          const table = await withTimeout(
-                            processTracker.refreshOwnedFamilies(),
-                            MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                          );
-                          if (
-                            !table ||
-                            families.some(
-                              ({ pid, rootExitExpected }) =>
-                                !rootExitExpected() && !table.has(pid)
-                            )
-                          )
-                            cleanupUnconfirmed = true;
-                          const outcomes = await Promise.all(
-                            families.map(({ registration }) =>
-                              withTimeout(
-                                registration.reapOwnedFamily(),
-                                MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                              )
-                            )
-                          );
-                          if (
-                            outcomes.includes(
-                              OwnedFamilyReapOutcome.InspectionFailed
-                            )
-                          )
-                            cleanupUnconfirmed = true;
-                        } catch {
-                          cleanupUnconfirmed = true;
-                        }
-                        for (const family of families) family.expectRootExit();
-                      }
-                      await withTimeout(
-                        hub.closeAllServers(),
-                        MCP_CLOSE_TIMEOUT_MS
-                      );
-                      await withTimeout(reload, MCP_CLOSE_TIMEOUT_MS).catch(
-                        (error: unknown) => {
-                          if (isTimeoutError(error)) cleanupUnconfirmed = true;
-                        }
-                      );
-                    } finally {
-                      const outcomes = await Promise.all(
-                        families.map(
-                          async ({ pid, registration, rootGone }) => {
-                            try {
-                              const outcome = await withTimeout(
-                                registration.reapOwnedFamily(),
-                                MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                              );
-                              const table = await withTimeout(
-                                processTracker.refreshOwnedFamilies(),
-                                MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                              );
-                              if (!table)
-                                return OwnedFamilyReapOutcome.InspectionFailed;
-                              if (!rootGone() && table.has(pid)) {
-                                // A pending handshake does not yet belong to the hub's
-                                // server map. Doctor, not the shared transport, reaps it.
-                                await withTimeout(
-                                  registration.kill('SIGKILL'),
-                                  MCP_FAMILY_CLEANUP_TIMEOUT_MS
-                                );
-                                return OwnedFamilyReapOutcome.InspectionFailed;
-                              }
-                              return outcome;
-                            } catch {
-                              return OwnedFamilyReapOutcome.InspectionFailed;
-                            } finally {
-                              registration.unregister();
-                            }
-                          }
-                        )
-                      );
-                      cleanupUnconfirmed ||= outcomes.some(
-                        (outcome) =>
-                          outcome === OwnedFamilyReapOutcome.Survivors ||
-                          outcome === OwnedFamilyReapOutcome.InspectionFailed
-                      );
-                    }
-                    if (cleanupUnconfirmed) {
+                    await withTimeout(
+                      hub.closeAllServers(),
+                      MCP_CLOSE_TIMEOUT_MS
+                    );
+                    const reloadSettled = await withTimeout(
+                      reload,
+                      MCP_CLOSE_TIMEOUT_MS
+                    ).then(
+                      () => true,
+                      (error: unknown) => !isTimeoutError(error)
+                    );
+                    if (!reloadSettled) {
                       throw new MetaError(
-                        'MCP cleanup of observed processes could not be confirmed'
+                        'MCP servers did not finish closing in time'
                       );
                     }
                   })();
@@ -970,9 +835,9 @@ export function spawnDiagnosticWorker({
         async () => (await import('@/services/ProcessTracker')).processTracker
       );
       const startedAtMs = Date.now();
-      const child = yield* Effect.try({
-        try: () =>
-          spawn(
+      const { child, startToken } = yield* Effect.try({
+        try: () => {
+          const spawned = spawn(
             command.execPath,
             [
               ...command.prefixArgs,
@@ -988,7 +853,11 @@ export function spawnDiagnosticWorker({
               windowsHide: true,
               detached: process.platform !== 'win32',
             }
-          ),
+          );
+          // Read in the spawn's own task: the fiber can yield to the
+          // scheduler between steps.
+          return { child: spawned, startToken: readChildStartToken(spawned) };
+        },
         catch: (cause) => new WorkerSpawnError({ cause }),
       });
       const { stdin, stdout, stderr } = child;
@@ -1004,8 +873,11 @@ export function spawnDiagnosticWorker({
               command: command.execPath,
               cwd,
               startTime: startedAtMs,
+              startToken,
+              exitShown: () => isExitShown(child),
               releasedByOwner: true,
               sampleFamilyPromptly: true,
+              keepsIntervalSample: true,
               detachedProcessGroup: process.platform !== 'win32',
             })
           : undefined;
@@ -1014,15 +886,16 @@ export function spawnDiagnosticWorker({
         rootExited: false,
       };
       child.once('spawn', () => emit({ type: 'spawned' }));
-      child.once('error', () => emit({ type: 'failed', source: 'process' }));
+      child.once('error', () => emit({ type: 'failed' }));
       child.once('exit', (code, signal) => {
         identity.rootExited = true;
-        identity.rootExitedAtMs = Date.now();
+        // A kill that already succeeded bounds the end earlier.
+        identity.rootExitedAtMs ??= Date.now();
         emit({ type: 'exit', code, signal });
       });
-      stdin.on('error', () => emit({ type: 'failed', source: 'stdin' }));
-      stdout.on('error', () => emit({ type: 'failed', source: 'stdout' }));
-      stderr.on('error', () => emit({ type: 'failed', source: 'stderr' }));
+      // A stream error without a listener is thrown. A pipe error is not a
+      // verdict: the worker's exit, its output or the deadline decides.
+      for (const pipe of [stdin, stdout, stderr]) pipe.on('error', () => {});
       stderr.resume();
       let stdoutBytes = 0;
       stdout.on('data', (data: Buffer) => {
@@ -1137,6 +1010,8 @@ type CheckServices = Context.Service.Identifier<
   | typeof InstallationProbe
   | typeof CustomModelProbe
   | typeof UpdatePolicyProbe
+  | typeof BundledBinaryProbe
+  | typeof GitProbe
   | typeof HttpClient.HttpClient
 >;
 
@@ -1166,10 +1041,25 @@ const DoctorChecksLive = Layer.effect(
           () => import('@/entrypoints/doctor/checks/installation'),
           (checks) => provideServices(checks.runSystemChecks(ctx))
         ),
+      binaries: (ctx) =>
+        fromCheckModule(
+          () => import('@/entrypoints/doctor/checks/binaries'),
+          (checks) => provideServices(checks.runBundledBinaryChecks(ctx))
+        ),
       updates: (ctx) =>
         fromCheckModule(
           () => import('@/entrypoints/doctor/checks/installation'),
           (checks) => provideServices(checks.runUpdateChecks(ctx))
+        ),
+      filesystem: (ctx) =>
+        fromCheckModule(
+          () => import('@/entrypoints/doctor/checks/filesystem'),
+          (checks) => provideServices(checks.runFilesystemChecks(ctx))
+        ),
+      git: (ctx) =>
+        fromCheckModule(
+          () => import('@/entrypoints/doctor/checks/git'),
+          (checks) => provideServices(checks.runGitChecks(ctx))
         ),
       customModels: (ctx) =>
         fromCheckModule(
@@ -1188,11 +1078,10 @@ const DoctorChecksLive = Layer.effect(
         () => import('@/entrypoints/doctor/checks/certificates'),
         (checks) => provideServices(checks.runCertificateChecks())
       ),
-      connectivity: (targets, ctx) =>
+      connectivity: (ctx) =>
         fromCheckModule(
           () => import('@/entrypoints/doctor/checks/connectivity'),
-          (checks) =>
-            provideServices(checks.runConnectivityChecks(targets, ctx))
+          (checks) => provideServices(checks.runConnectivityChecks(ctx))
         ),
       streaming: (ctx) =>
         fromCheckModule(
@@ -1241,6 +1130,8 @@ const CapabilitiesLive = Layer.mergeAll(
   InstallationProbeLive,
   CustomModelProbeLive,
   UpdatePolicyProbeLive,
+  BundledBinaryProbeLive,
+  GitProbeLive,
   FetchHttpClient.layer
 );
 

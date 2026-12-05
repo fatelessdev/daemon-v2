@@ -43,8 +43,7 @@ export enum ProcessCompliance {
 
 /**
  * Severity of a friction finding. Mirrors the classical (server-side) friction
- * signal's `severity` (see `signal-core/src/signals/friction.ts`) so the local
- * and warehouse friction values line up.
+ * signal's `severity` so the local and warehouse friction values line up.
  */
 export enum FrictionSeverity {
   High = 'High',
@@ -54,9 +53,8 @@ export enum FrictionSeverity {
 
 /**
  * Primary cause of a friction finding. Values must stay exactly equal to the
- * classical (server-side) friction signal's `FRICTION_CATEGORIES` (see
- * `signal-core/src/signals/friction.ts`) so local and warehouse friction
- * categories line up.
+ * classical (server-side) friction signal's `FRICTION_CATEGORIES` so local and
+ * warehouse friction categories line up.
  */
 export enum FrictionCategory {
   UsageLimitBilling = 'usage_limit_billing',

@@ -3,6 +3,16 @@ export const AGENTS_DIR_NAME = '.agents';
 export const SETTINGS_FILE_NAME = 'settings.json';
 export const SETTINGS_LOCAL_FILE_NAME = 'settings.local.json';
 export const INVALID_SETTINGS_FILE_REASON = 'invalid-settings-file';
+/** Reason on the error that refuses to overwrite a hooks file that has invalid entries. */
+export const INVALID_HOOKS_FILE_REASON = 'invalid-hooks-file';
+/** Hook settings keys that are preferences rather than event handlers; a new preference in `HookSettings` is added here. */
+export const HOOK_PREFERENCE_KEYS = [
+  'hooksDisabled',
+  'showHookOutput',
+] as const;
+/** Reason on the error that refuses a hooks write spanning settings files a folder cannot write together. */
+export const CROSS_FILE_HOOK_WRITE_UNSUPPORTED_REASON =
+  'cross-file-hook-write-unsupported';
 export const HOOKS_FILE_NAME = 'hooks.json';
 export const MCP_FILE_NAME = 'mcp.json';
 /** The org's last authoritative auto-update decision; survives logout. */
@@ -24,6 +34,7 @@ export const PENDING_ELICITATION_REQUESTS_FILE_NAME =
  */
 export const USER_SETTINGS_FILE_NAMES = [
   SETTINGS_FILE_NAME,
+  SETTINGS_LOCAL_FILE_NAME,
   HOOKS_FILE_NAME,
   MCP_FILE_NAME,
   UPDATE_POLICY_FILE_NAME,
@@ -53,8 +64,11 @@ export const ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS = [
 ] as const;
 
 /**
- * Previous org managed-settings snapshot paths, retained only as the persisted
- * migration source adopted by the canonical disk-cache reader.
+ * Where the org managed-settings snapshot pair lived before it moved to the
+ * factory dir root. Nothing reads these paths. The cache's clear removes
+ * them, because an older build run on the same home still adopts a pair left
+ * here. This constant and the clear's removals of these paths can be deleted
+ * once no build that adopts a pair left here is still in use.
  */
 export const LEGACY_ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS = [
   ['cache', 'org-managed-settings.json'],
@@ -86,8 +100,20 @@ export const ORG_SETTINGS_COLD_WAIT_MS = 3_000;
  * refetch storm while the endpoint is unreachable.
  */
 export const ORG_SETTINGS_FAILED_LOAD_RETRY_MS = 30_000;
-/** Maximum age of an authoritative API policy reused by a new manager. */
+/**
+ * Age below which the shared API policy is served as fresh. A load that
+ * finds it older starts one revalidating request.
+ */
 export const ORG_SETTINGS_SHARED_CACHE_TTL_MS = 60_000;
+/**
+ * Age below which the shared owner still serves its cached API policy,
+ * marked stale, while the request revalidating it runs: to the load that
+ * starts the request, to a load whose own wait on it ends first, and in
+ * place of a failed request's answer. One turn can run on policy this old;
+ * the revalidated answer applies to the next. Older policy holds every load
+ * until the request answers.
+ */
+export const ORG_SETTINGS_SHARED_STALE_MS = 15 * 60_000;
 
 /**
  * Root-level settings.json session keys from before sessionDefaultSettings

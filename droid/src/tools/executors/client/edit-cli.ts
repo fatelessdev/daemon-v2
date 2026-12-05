@@ -8,12 +8,14 @@ import {
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
 import { ToolAbortError } from '@factory/logging/errors';
-import { getDiffLineStats } from '@factory/utils/text';
 
 import { editFileWithDiff } from '@/agent/file-edit/edit';
 import { FileEditFailureKind } from '@/agent/file-edit/enums';
-import { failureKindToErrorType } from '@/agent/file-edit/utils';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  approvedWriteFor,
+  failureKindToErrorType,
+  resolveAgentPath,
+} from '@/agent/file-edit/utils';
 import { getFileSnapshotService } from '@/services/snapshots/FileSnapshotService';
 import {
   compareDiagnostics,
@@ -25,10 +27,10 @@ import {
   CliClientToolDependencies,
   CliClientSpecificToolDependencies,
 } from '@/tools/types';
+import { toFileDiffResult } from '@/utils/diffLinePayload';
 import { queueDynamicContext } from '@/utils/dynamicContextDiscovery';
 import { validateMissionFileContent } from '@/utils/missionFileValidation';
-
-import type { EditToolResult } from '@factory/droid-sdk-core/protocol/tools';
+import { formatEditChangedSinceReadReminder } from '@/utils/systemReminderUtils';
 
 export class EditCliExecutor implements ClientToolExecutor<
   CliClientSpecificToolDependencies,
@@ -62,7 +64,7 @@ export class EditCliExecutor implements ClientToolExecutor<
       return;
     }
 
-    const filePath = path.resolve(getAgentWorkingDirectory(), inputFilePath);
+    const filePath = resolveAgentPath(inputFilePath);
 
     if (oldStr === undefined || oldStr === null) {
       yield {
@@ -114,6 +116,7 @@ export class EditCliExecutor implements ClientToolExecutor<
         newStr,
         changeAll,
         toolCallId: dependencies.toolCallId,
+        approved: approvedWriteFor(dependencies.approvedConfirmation, filePath),
         // Schema-gate edits targeting known mission artifacts (features.json,
         // handoffs/*.json, etc.) so a malformed edit cannot corrupt the
         // scheduler's on-disk view. Non-mission paths pass through.
@@ -130,12 +133,15 @@ export class EditCliExecutor implements ClientToolExecutor<
         // - `'validation'`: mission-artifact schema rejection.
         // - `'encoding'`: new_str has characters not representable in the
         //   file's original charset (the LLM-facing message says how to fix).
+        // - `'approval'`: the write is not what the user approved.
         const userError =
           result.failureKind === FileEditFailureKind.Validation
             ? 'Mission artifact validation failed'
             : result.failureKind === FileEditFailureKind.Encoding
               ? "Edit contains characters not supported by the file's encoding"
-              : 'Failed to edit file';
+              : result.failureKind === FileEditFailureKind.Approval
+                ? 'Not applied: differs from what was approved'
+                : 'Failed to edit file';
         yield {
           type: DraftToolFeedbackType.Result,
           isError: true,
@@ -160,6 +166,7 @@ export class EditCliExecutor implements ClientToolExecutor<
           .captureToolFileChange({
             filePath,
             content: snapshotContent,
+            target: result.target,
             toolCallId: dependencies.toolCallId || 'unknown',
             operation: 'edit',
           })
@@ -183,33 +190,26 @@ export class EditCliExecutor implements ClientToolExecutor<
         diagnosticsAfter
       );
 
-      // Format system reminder if there are new errors
       const systemReminder = formatDiagnosticsForSystemReminder(
         newDiagnostics,
         filePath
       );
 
-      const { diffLines } = result;
-      // Persist authoritative counts alongside the preview: the UI's stored
-      // result is a compacted preview that may lose changed entries, so the
-      // summary must never be re-derived from diffLines alone.
-      const { additions, deletions } = getDiffLineStats(diffLines);
-
-      const resultValue: EditToolResult = {
-        success: true,
-        file_path: filePath,
-        diffLines,
-        linesAdded: additions,
-        linesRemoved: deletions,
-      };
-      if (systemReminder) {
-        resultValue.systemReminder = systemReminder;
-      }
-
       yield {
         type: DraftToolFeedbackType.Result,
         isError: false,
-        value: JSON.stringify(resultValue),
+        value: JSON.stringify(
+          toFileDiffResult({
+            filePath,
+            diffLines: result.diffLines,
+            systemReminder,
+          })
+        ),
+        // Beside the result rather than in it, so a Script that discards the
+        // Edit's value still surfaces it.
+        ...(result.appliedAfterExternalChange && {
+          llmReminders: [formatEditChangedSinceReadReminder()],
+        }),
       };
     } catch (error) {
       const errorMessage =

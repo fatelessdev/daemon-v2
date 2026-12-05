@@ -3,12 +3,12 @@ import * as path from 'node:path';
 
 import { getFactoryDirName } from '@factory/utils/environment/factory-dir-name';
 
+import { getFactoryHome } from '../../../cli/src/home';
 import {
   KEYRING_CREDENTIALS_FILE,
   PLAINTEXT_CREDENTIALS_FILE,
   SECURITY_CLI_CREDENTIALS_FILE,
 } from './constants';
-import { getFactoryHome } from '../../../cli/src/home';
 
 import type { CredentialsStorageConfig } from '../storage/common/types';
 

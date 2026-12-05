@@ -296,8 +296,9 @@ export function loadSkillFromContent(
   filePath: string,
   lastModified: number
 ): Skill {
-  const { frontmatter, systemPrompt } = parseSkillFrontmatter(content, {
+  const { frontmatter, systemPrompt, issues } = parseSkillFrontmatter(content, {
     dedupeKey: filePath,
+    location,
   });
 
   const metadata: SkillMetadata = {
@@ -319,7 +320,11 @@ export function loadSkillFromContent(
     location,
     filePath,
     lastModified,
-    validationResult: validateSkillDefinition(metadata, systemPrompt),
+    validationResult: validateSkillDefinition({
+      metadata,
+      systemPrompt,
+      frontmatterIssues: issues,
+    }),
   };
 }
 

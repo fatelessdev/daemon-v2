@@ -8,9 +8,9 @@ import {
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logWarn } from '@factory/logging';
 
-import { editCliSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { editCliSchema } from './schema';
 
 const TOOL_DESCRIPTION = `Performs exact string replacement in a file.
 

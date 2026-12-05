@@ -15,6 +15,7 @@ import {
   ChatGptPlanApiErrorCode,
   getChatGptPlanApiErrorCode,
 } from '@factory/droid-core/llms/provider/openai/chatgpt-plan';
+import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 import { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 
 import { getByokProviderMismatchGuidance } from '@/utils/byokValidation';
@@ -109,6 +110,24 @@ const IMAGE_UNSUPPORTED_PATTERNS = [
   /\b(?:image(?:s|\s+inputs?)?|vision|multimodal)\s+(?:is|are)\s+not\s+supported\b/i,
   /\bunsupported\s+(?:image\s+inputs?|images|vision|multimodal)\b/i,
 ];
+
+/** Azure AI Foundry failures whose fix is specific to Azure configuration. */
+function getAzureErrorKey(
+  statusCode: string | undefined,
+  failureText: string,
+  provider: ModelProvider
+): string | undefined {
+  if (statusCode === '403') return 'errors:agent.byokErrorAzurePermission';
+  if (statusCode === '404') return 'errors:agent.byokErrorAzureNotFound';
+  if (
+    statusCode === '400' &&
+    provider === ModelProvider.OPENAI &&
+    /model (?:is )?not supported/i.test(failureText)
+  ) {
+    return 'errors:agent.byokErrorAzureResponsesUnsupported';
+  }
+  return undefined;
+}
 
 /**
  * Map a failed BYOK custom-model request to the i18n key + params used to
@@ -254,6 +273,16 @@ export function selectByokErrorMessage(args: {
         detailSuffix,
         guidance: mismatchGuidance,
       },
+    };
+  }
+
+  const azureErrorKey = customModel?.azure
+    ? getAzureErrorKey(statusCode, failureText, customModel.provider)
+    : undefined;
+  if (azureErrorKey) {
+    return {
+      key: azureErrorKey,
+      params: { message: errorMessage, detailSuffix },
     };
   }
 

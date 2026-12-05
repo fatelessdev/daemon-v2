@@ -8,7 +8,10 @@ import { logWarn } from '@factory/logging';
 import { getFactoryDirName } from '@factory/utils/environment';
 
 import { getFactoryHome } from '../../cli/src';
-import { isMissingFileError } from '../../json-store/src';
+import {
+  isMissingFileError,
+  readRegularFileTextSync,
+} from '../../json-store/src';
 import {
   parseCustomModelsFromSettings,
   parseJsoncObjectFile,
@@ -373,7 +376,7 @@ function countHooks(hooks: unknown): number {
   return count;
 }
 
-export async function parseUserSettings(): Promise<UserSettings> {
+export function parseUserSettings(): UserSettings {
   const settingsPath = join(getFactoryDir(), 'settings.json');
   const defaults: UserSettings = {
     model: null,
@@ -388,7 +391,7 @@ export async function parseUserSettings(): Promise<UserSettings> {
   };
 
   try {
-    const content = await readFile(settingsPath, 'utf-8');
+    const content = readRegularFileTextSync(settingsPath);
     const settings = parseJsoncObjectFile(
       content,
       settingsPath,

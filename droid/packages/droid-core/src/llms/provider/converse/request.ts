@@ -28,6 +28,7 @@ import {
   getLLMConfig,
   resolveCustomModelCapabilityId,
 } from '@factory/utils/llm';
+import { isHiddenSystemMessage } from '@factory/utils/messages';
 import { getCustomModelSupportedEfforts } from '@factory/utils/models';
 
 import { PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH } from '../../client/constants';
@@ -120,8 +121,10 @@ function toolResultContent(content: unknown): ToolResultContentBlock[] {
  * - tool_result / tool  -> `{ toolResult }`         (user)
  * - thinking (replay)   -> `{ reasoningContent }`   (assistant)
  *
- * System messages are not emitted here — they are hoisted to the
- * top-level `system` blocks by {@link buildConverseRequest}.
+ * Hidden history System messages (background Task and Script results) go out
+ * as user content in their place, as on the native Anthropic route. Other
+ * System messages, such as harness notices, are not emitted; the top-level
+ * `system` blocks carry only the request's system prompt.
  *
  * Consecutive messages that resolve to the same Converse role are merged
  * into a single message so the strict user/assistant alternation Converse
@@ -153,7 +156,8 @@ function convertDroidToConverseMessages(
   };
 
   for (const message of messages) {
-    if (message.role === MessageRole.System) continue;
+    if (message.role === MessageRole.System && !isHiddenSystemMessage(message))
+      continue;
 
     const content: DroidContentBlock[] =
       typeof message.content === 'string'
@@ -162,7 +166,8 @@ function convertDroidToConverseMessages(
 
     if (
       message.role === MessageRole.User ||
-      message.role === MessageRole.Tool
+      message.role === MessageRole.Tool ||
+      message.role === MessageRole.System
     ) {
       // Tool results must be emitted as their own user content blocks.
       const toolResults: ConverseContentBlock[] = [];
@@ -285,6 +290,7 @@ function shouldSendThinkingConfig({
     reasoningEffort: customModel?.reasoningEffort,
     model: customModel?.model ?? modelId,
     baseModelId: customModel?.baseModelId,
+    provider: customModel?.provider,
   });
   return supportedEfforts.includes(effectiveReasoningEffort);
 }
@@ -303,6 +309,7 @@ function shouldIncludeReasoningReplay({
     reasoningEffort: customModel?.reasoningEffort,
     model: customModel?.model ?? modelId,
     baseModelId: customModel?.baseModelId,
+    provider: customModel?.provider,
   });
   return supportedEfforts.some((effort) => !isThinkingDisabled(effort));
 }

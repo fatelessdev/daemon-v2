@@ -2,10 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { logWarn } from '@factory/logging';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
 
+import { isPathOutsideCwd } from '../canonical-path-safety';
 import { MAX_PROFILES_PER_PROJECT, REPOSITORY_PROFILE_DIR } from './constants';
 import {
   deriveProfileId,
+  getErrorName,
   listProfileFileNames,
   readProfileFile,
 } from './profile-files';
@@ -16,21 +19,6 @@ import type { WorktreeSetupProfileFile } from '@factory/droid-sdk-core/protocol/
 interface RepositoryProfileLocation {
   profileDir: string;
   repoRoot: string;
-}
-
-function getErrorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String(error.code)
-    : undefined;
-}
-
-function isContainedPath(candidate: string, parent: string): boolean {
-  const relative = path.relative(parent, candidate);
-  return (
-    relative !== '..' &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  );
 }
 
 /**
@@ -48,7 +36,7 @@ function resolveRepositoryProfileLocation(
     );
     if (
       !fs.statSync(profileDir).isDirectory() ||
-      !isContainedPath(profileDir, canonicalRepoRoot)
+      isPathOutsideCwd(canonicalRepoRoot, profileDir)
     ) {
       logWarn('[Daemon] Rejected worktree setup profile directory', {
         reason: 'profile_directory_outside_repository',
@@ -62,7 +50,7 @@ function resolveRepositoryProfileLocation(
       logWarn('[Daemon] Could not resolve worktree setup profile directory', {
         reason: 'profile_directory_resolution_failed',
         errnoCode: errorCode,
-        errorName: error instanceof Error ? error.name : typeof error,
+        errorName: getErrorName(error),
       });
     }
     return undefined;

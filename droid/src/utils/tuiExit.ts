@@ -8,6 +8,7 @@ import { processTracker } from '@/services/ProcessTracker';
 import { getSessionService } from '@/services/SessionService';
 import { getTerminalService } from '@/services/TerminalService';
 import { ExitStage, ShutdownPhase, ShutdownTrigger } from '@/utils/enums';
+import { endProgramResume } from '@/utils/programResume';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import type { TuiExit } from '@/utils/types';
 
@@ -24,10 +25,11 @@ function keepsRunningElsewhere(sessionId: string): boolean {
 }
 
 /**
- * Starts the steps every TUI exit owes before teardown, whichever way the
- * user left. The running turn is interrupted before anything it runs is
- * killed, so it records a cancellation rather than a tool that died under
- * it, and the exit holds for that record into the turn-cancellation stage.
+ * Starts the steps a TUI exit owes before teardown, whichever way the user
+ * left, unless the process is already committed to exiting. The running
+ * turn is interrupted before anything it runs is killed, so it records a
+ * cancellation rather than a tool that died under it, and the exit holds
+ * for that record into the turn-cancellation stage.
  * SessionEnd hooks and the mission pause are promises made to the user, so
  * both outlast the owner stage: the hooks hold the exit until they finish,
  * the pause until the handoff stage ends.
@@ -37,16 +39,23 @@ export function startTuiExit(
   { sessionId, turnRunning }: { sessionId: string | null; turnRunning: boolean }
 ): void {
   const shutdownCoordinator = getShutdownCoordinator();
-  shutdownCoordinator.markExitTriggered(trigger, triggeredAtMs);
   const ctrlC = trigger === ShutdownTrigger.CtrlC;
   // Two Ctrl+C presses demand a stop: output that a stalled reader never
   // takes gets the grace period, not an open-ended wait.
   if (ctrlC) shutdownCoordinator.requestTermination();
-
+  // Once the process is committed to exiting, by this function or by another
+  // path, a TUI exit adds only the termination demand above. Starting the
+  // steps below then would interrupt the turn and kill its tools a second
+  // time, or race the shutdown already running.
+  if (shutdownCoordinator.exitSignal.aborted) return;
+  shutdownCoordinator.markExitTriggered(trigger, triggeredAtMs);
+  // The user ended this Droid, so the terminal must not bring it back. Exits
+  // the terminal causes never get here: the record is what they need.
+  endProgramResume();
   const interrupted =
     sessionId && turnRunning && !keepsRunningElsewhere(sessionId)
       ? getTuiDaemonAdapter()
-          .interruptSession(sessionId)
+          .interruptSessionForExit(sessionId)
           .catch((error: unknown) => {
             logWarn('[TuiExit] Could not interrupt the running session', {
               sessionId,
@@ -76,7 +85,7 @@ export function startTuiExit(
       // courier, after the turn recorded its cancellation.
       interrupted.then(() =>
         Promise.allSettled([
-          processTracker.killAllProcesses(),
+          processTracker.killForExit(),
           backgroundProcessTracker.killAllProcesses(),
           getTerminalService().releaseAll(),
         ])

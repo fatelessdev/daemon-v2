@@ -73,7 +73,8 @@ export function isTranscriptTurnAnchor(
  */
 function isTurnSpanFullyProjected(
   projected: (FactoryDroidMessage | null)[],
-  turnMessageId: string
+  turnMessageId: string,
+  coalescedTurnIds: ReadonlySet<string>
 ): boolean {
   const anchorIndex = projected.findIndex(
     (message) => message?.id === turnMessageId
@@ -81,7 +82,12 @@ function isTurnSpanFullyProjected(
   if (anchorIndex === -1) return true;
   for (const message of projected.slice(anchorIndex + 1)) {
     if (message === null) return false;
-    if (isSessionTurnUserMessage(message)) return true;
+    if (
+      isSessionTurnUserMessage(message) &&
+      !coalescedTurnIds.has(message.id)
+    ) {
+      return true;
+    }
   }
   return true;
 }
@@ -94,7 +100,8 @@ function isTurnSpanFullyProjected(
  * turn: its prompt is not in the transcript, or a message inside the turn
  * could not be read, so its boundary or final text is unknown. An empty
  * string is a turn that genuinely answered with nothing. The turn ends at the
- * next real prompt, so a later resume of the same session cannot supply this
+ * next real prompt, other than a message folded into the turn while it ran,
+ * whose receipt was written alongside the turn's own, so a later resume of the same session cannot supply this
  * turn's report.
  *
  * Throws {@link SessionPathReadError} for malformed or conflicting receipts,
@@ -109,10 +116,11 @@ export async function readSessionTurnFromTail(
   outcome: AgentTurnOutcomeRecord | null;
   finalOutput: string | null;
 }> {
-  const { messages, outcome } = await readTurnMessagesAndOutcomeFromTail({
-    ...params,
-    isTurnAnchor: isTranscriptTurnAnchor,
-  });
+  const { messages, outcome, coalescedTurnIds } =
+    await readTurnMessagesAndOutcomeFromTail({
+      ...params,
+      isTurnAnchor: isTranscriptTurnAnchor,
+    });
   // An unreadable line projects like an unprojectable message: it must not be
   // dropped from the span, or the next answer could be read as this one.
   const projected = messages.map((record) =>
@@ -122,9 +130,11 @@ export async function readSessionTurnFromTail(
     projected.filter(
       (message): message is FactoryDroidMessage => message !== null
     ),
-    params.turnMessageId
+    params.turnMessageId,
+    { coalescedTurnIds }
   );
   const verified =
-    anchored && isTurnSpanFullyProjected(projected, params.turnMessageId);
+    anchored &&
+    isTurnSpanFullyProjected(projected, params.turnMessageId, coalescedTurnIds);
   return { outcome, finalOutput: verified ? text : null };
 }

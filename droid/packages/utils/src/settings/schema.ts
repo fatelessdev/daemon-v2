@@ -1,15 +1,44 @@
-import { CUSTOM_MODEL_PROVIDER_PRESETS } from '@factory/common/settings';
 import {
+  CUSTOM_MODEL_PROVIDER_PRESETS,
   CustomModelConfigurationSchema,
+} from '@factory/common/settings';
+import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
+import {
   ModelProviderAuthoringSchema,
   ByokProviderType,
 } from '@factory/droid-sdk-core/protocol/settings';
 
-import { PROVIDER_ID_PATTERN } from './constants';
 import { isConnectedModelProvider } from '../integrations/modelProviders';
+import { PROVIDER_ID_PATTERN } from './constants';
 
 import type { ConnectedModelProviderType } from '@factory/common/integrations';
 import type { z } from 'zod';
+
+/**
+ * The `azure` custom model every row of an Azure provider derives from, for
+ * checking a provider against the canonical Azure authoring rules.
+ */
+export function getAzureProviderModelCandidate(
+  provider: Pick<
+    Extract<
+      z.infer<typeof ModelProviderAuthoringSchema>,
+      { type: ByokProviderType.Azure }
+    >,
+    'azure' | 'apiKey' | 'apiKeyHelper' | 'apiKeyHelperTtlMs' | 'extraHeaders'
+  >
+) {
+  const { azure, apiKey, apiKeyHelper, apiKeyHelperTtlMs, extraHeaders } =
+    provider;
+  return {
+    model: 'provider',
+    provider: ModelProvider.ANTHROPIC,
+    azure,
+    apiKey,
+    apiKeyHelper,
+    apiKeyHelperTtlMs,
+    extraHeaders,
+  };
+}
 
 export const ModelProviderEditorSchema = ModelProviderAuthoringSchema.refine(
   (provider) => PROVIDER_ID_PATTERN.test(provider.id),
@@ -38,6 +67,16 @@ export const ModelProviderEditorSchema = ModelProviderAuthoringSchema.refine(
       isConnectedModelProvider(provider)
     )
       return;
+    if (provider.type === ByokProviderType.Azure) {
+      // The rows it derives must be valid Azure custom models.
+      report(
+        CustomModelConfigurationSchema.safeParse(
+          getAzureProviderModelCandidate(provider)
+        ),
+        []
+      );
+      return;
+    }
     for (const field of [
       'apiKey',
       'apiKeyHelper',

@@ -1,6 +1,6 @@
 import { MetaError } from '../errors';
+import { ConnectionFailureReason } from './enums';
 
-import type { ConnectionFailureReason } from './enums';
 import type { JsonRpcError } from '@factory/droid-sdk-core/protocol/shared';
 
 // ---------------------------------------------------------------------------
@@ -18,15 +18,32 @@ export class ConnectionFailureError extends MetaError {
 
   readonly originalError?: Error;
 
+  /**
+   * The reason is a guess made when retries ran out without a classified
+   * answer, not something the relay or the daemon reported.
+   */
+  readonly inferred: boolean;
+
+  /** Per-attempt correlation id logged with secure-channel telemetry, when available. */
+  readonly attemptId?: string;
+
   constructor(
     reason: ConnectionFailureReason,
-    opts: { retryable: boolean; cause?: Error; message: string }
+    opts: {
+      retryable: boolean;
+      cause?: Error;
+      message: string;
+      inferred?: boolean;
+      attemptId?: string;
+    }
   ) {
     super(opts.message, { cause: opts.cause });
     this.name = 'ConnectionFailureError';
     this.reason = reason;
     this.retryable = opts.retryable;
+    this.inferred = opts.inferred ?? false;
     this.originalError = opts.cause;
+    this.attemptId = opts.attemptId;
     Object.setPrototypeOf(this, ConnectionFailureError.prototype);
   }
 }
@@ -81,6 +98,19 @@ export class SessionNotFoundError extends SessionError {
     super('Session not found', 'SESSION_NOT_FOUND');
     this.name = 'SessionNotFoundError';
     Object.setPrototypeOf(this, SessionNotFoundError.prototype);
+  }
+}
+
+/**
+ * The session's machine holds it archived, so it refuses loads and messages
+ * until it is unarchived there. A not-found to callers that do not ask why.
+ */
+export class SessionArchivedError extends SessionNotFoundError {
+  constructor() {
+    super();
+    this.message = 'Session is archived';
+    this.name = 'SessionArchivedError';
+    Object.setPrototypeOf(this, SessionArchivedError.prototype);
   }
 }
 

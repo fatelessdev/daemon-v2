@@ -2,8 +2,8 @@ import path from 'path';
 
 import { getFactoryDirName } from '@factory/utils/environment';
 
-import { HostIdentityService } from './HostIdentityService';
 import { getFactoryHome } from '../../cli/src';
+import { HostIdentityService } from './HostIdentityService';
 
 import type { HostIdentityAuthContext } from './types';
 import type { ResolvedHostIdentity } from '@factory/droid-sdk-core/protocol/host';

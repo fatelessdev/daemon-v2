@@ -1,7 +1,11 @@
 import { Argument, Command, Option } from 'commander';
 
 import { addFlagGatedCommand } from '@/entrypoints/bootstrap/gatedCommand';
-import { markLaunchPath, readResolvedPath } from '@/utils/commanderParsers';
+import {
+  markLaunchPath,
+  parsePositiveInt,
+  readResolvedPath,
+} from '@/utils/commanderParsers';
 
 // Machine-driven, feature-gated surface: the built-in dataset skills drive
 // these subcommands and read only their JSON output, so it is not localized.
@@ -30,7 +34,7 @@ export function registerCommand(program: Command): void {
   command
     .command('verify')
     .description(
-      'Run the reference solution and an empty attempt in the hosted eval sandboxes until they pass, plus each --solution script in place of the reference'
+      "Run each task's reference solution and an empty attempt in the hosted eval sandboxes until they pass, plus each solution script in place of the reference"
     )
     .addArgument(
       markLaunchPath(
@@ -38,13 +42,36 @@ export function registerCommand(program: Command): void {
         readResolvedPath
       )
     )
-    .requiredOption('--task <name>', 'Task to verify')
+    .option('--task <name...>', 'Tasks to verify', [])
+    .option('--all', 'Verify every task')
+    .option(
+      '--sample <count>',
+      'Verify this many tasks chosen by --seed from --task, or from every task',
+      parsePositiveInt
+    )
+    .option('--seed <seed>', 'Seed that chooses the --sample tasks', '0')
     .option('--tasks-dir <dir>', 'Directory that holds the tasks', 'tasks')
     .addOption(
       markLaunchPath(
         new Option(
           '--solution <script...>',
-          'Scripts to run as solve.sh'
+          'Scripts to run as solve.sh and report; a directory runs its <task>.sh for each task'
+        ).default([])
+      )
+    )
+    .addOption(
+      markLaunchPath(
+        new Option(
+          '--expect-pass <script...>',
+          'Like --solution, but each must score 1'
+        ).default([])
+      )
+    )
+    .addOption(
+      markLaunchPath(
+        new Option(
+          '--expect-fail <script...>',
+          'Like --solution, but each must score 0'
         ).default([])
       )
     )
@@ -53,8 +80,17 @@ export function registerCommand(program: Command): void {
       await runVerify({
         repo,
         tasksDir: options.tasksDir,
-        task: options.task,
-        solutions: options.solution,
+        selection: {
+          tasks: options.task,
+          all: options.all,
+          sample: options.sample,
+          seed: options.seed,
+        },
+        scripts: {
+          solutions: options.solution,
+          expectPass: options.expectPass,
+          expectFail: options.expectFail,
+        },
       });
     });
 }

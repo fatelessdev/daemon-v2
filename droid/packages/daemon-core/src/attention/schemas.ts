@@ -27,7 +27,9 @@ export const AttentionSnapshotResponseClientSchema =
 /**
  * On-disk shape of one principal's attention outbox. `revisions` keeps the
  * last `sourceRevision` issued per `${requestKind}:${sessionId}:${requestId}`
- * so revisions stay monotonic across daemon restarts.
+ * so revisions stay monotonic across daemon restarts. Events are written
+ * without `actor` (see `AttentionOutbox`), so a core from before the field
+ * still reads the file; the schema accepts it for the in-memory shape.
  */
 export const AttentionOutboxFileSchema = z
   .object({

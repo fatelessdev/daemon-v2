@@ -8,8 +8,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
-
 import {
   ManagedSettingsSchema,
   type TelemetrySettings,
@@ -22,10 +20,14 @@ import { getErrorCode } from '@factory/utils/errors';
 import { isRecord } from '@factory/utils/json';
 
 import { getFactoryHome } from '../../../cli/src';
-import { getProcessEnvironmentVariable } from '../../../environment/src';
-import { readRegularFileTextSync } from '../../../json-store/src';
+import {
+  getProcessEnvironmentVariable,
+  getRuntimeSettingsPathFromEnv,
+} from '../../../environment/src';
+import { readRegularFileBytesSync } from '../../../json-store/src';
 import { getSystemManagedSettingsPath } from '../../../managed-settings/src';
 import { SETTINGS_FILE_NAME, SETTINGS_LOCAL_FILE_NAME } from '../constants';
+import { parseJsoncText, parseManagedSettingsBytes } from '../jsonc';
 import { loadCachedOrgTelemetrySettings } from '../orgSettingsDiskCache';
 import { UserTelemetryEnabledSchema } from '../schemas';
 
@@ -84,18 +86,34 @@ interface StartupTelemetrySettings {
    * identity check and may belong to another principal.
    */
   orgFromSnapshot: boolean;
-  /** `telemetry.enabled` from the user's `settings.json` / `settings.local.json`. */
+  /**
+   * `telemetry.enabled` from the user's `settings.json` /
+   * `settings.local.json`, or `false` when the launch settings overlay
+   * (`FACTORY_RUNTIME_SETTINGS_PATH`, from `--settings`, a parent CLI or the
+   * daemon) opts out.
+   */
   userEnabled: boolean | undefined;
 }
 
+type ParseSettingsBytes = (bytes: Buffer) => { value: unknown; error?: string };
+
+/** User files load as UTF-8; only managed files are decoded by their BOM. */
+const parseUserSettingsBytes: ParseSettingsBytes = (bytes) =>
+  parseJsoncText(bytes.toString('utf-8'));
+
 /**
  * The parsed object, or `null` for a missing, unreadable, or malformed file;
- * callers decide what an absent file means for their level.
+ * callers decide what an absent file means for their level. `parseBytes`
+ * must decode the file as the settings load does, so consent and the load
+ * agree on it.
  */
-function readJsoncObject(filePath: string): Record<string, unknown> | null {
-  let content: string;
+function readJsoncObject(
+  filePath: string,
+  parseBytes: ParseSettingsBytes
+): Record<string, unknown> | null {
+  let bytes: Buffer;
   try {
-    content = readRegularFileTextSync(filePath);
+    bytes = readRegularFileBytesSync(filePath);
   } catch (error) {
     const code = getErrorCode(error);
     if (code !== 'ENOENT') {
@@ -108,20 +126,19 @@ function readJsoncObject(filePath: string): Record<string, unknown> | null {
     }
     return null;
   }
-  const errors: ParseError[] = [];
-  const parsed: unknown = parseJsonc(content, errors);
-  if (errors.length === 0 && isRecord(parsed)) return parsed;
-  // No content or path: either can carry user data.
+  const { value, error } = parseBytes(bytes);
+  if (!error && isRecord(value)) return value;
+  // No content or path: either can carry user data. The reason is only a
+  // position and an error code.
   logWarnOnce(
-    'startup-telemetry-parse',
+    `startup-telemetry-parse:${error ?? 'not-an-object'}`,
     '[startupTelemetry] Ignoring a telemetry settings file that is not a JSON object',
-    { errorCount: errors.length }
+    { reason: error }
   );
   return null;
 }
-
 function readOrgFileTelemetry(filePath: string): TelemetrySettings | null {
-  const raw = readJsoncObject(filePath);
+  const raw = readJsoncObject(filePath, parseManagedSettingsBytes);
   if (!raw) return null;
   const validated = ManagedSettingsSchema.safeParse(raw);
   if (validated.success) return validated.data.telemetry ?? {};
@@ -136,7 +153,8 @@ function readOrgFileTelemetry(filePath: string): TelemetrySettings | null {
 function isSystemManagedFilePresent(systemPath: string | null): boolean {
   if (!systemPath) return false;
   try {
-    return fs.statSync(systemPath, { throwIfNoEntry: false }) !== undefined;
+    // lstat: a link whose target is missing is still a provisioned entry.
+    return fs.lstatSync(systemPath, { throwIfNoEntry: false }) !== undefined;
   } catch (error) {
     // Present but not inspectable: fail closed, as the settings resolver does.
     logWarnOnce(
@@ -179,19 +197,32 @@ function readStartupOrgTelemetry(
   }
 }
 
+function readTelemetryEnabled(filePath: string): boolean | undefined {
+  const telemetry = UserTelemetryEnabledSchema.safeParse(
+    readJsoncObject(filePath, parseUserSettingsBytes)?.telemetry
+  );
+  return telemetry.success ? telemetry.data.enabled : undefined;
+}
+
 function readUserTelemetryEnabled(): boolean | undefined {
   const userDir = path.join(getFactoryHome(), getFactoryDirName());
   let enabled: boolean | undefined;
   // settings.local.json overrides settings.json, as in the resolver.
   for (const fileName of [SETTINGS_FILE_NAME, SETTINGS_LOCAL_FILE_NAME]) {
-    const telemetry = UserTelemetryEnabledSchema.safeParse(
-      readJsoncObject(path.join(userDir, fileName))?.telemetry
-    );
-    if (telemetry.success && telemetry.data.enabled !== undefined) {
-      enabled = telemetry.data.enabled;
-    }
+    enabled = readTelemetryEnabled(path.join(userDir, fileName)) ?? enabled;
   }
+  const overlayPath = getRuntimeSettingsPathFromEnv();
+  // The launch overlay can only opt out, so reading it without the daemon's
+  // sha256 authorization cannot release anything the user files withhold.
+  if (overlayPath && readTelemetryEnabled(overlayPath) === false) return false;
   return enabled;
+}
+
+/** Where this process's org settings come from, checking the system-managed file. */
+export function resolveStartupOrgSettingsSource(): OrgSettingsSource {
+  return resolveOrgSettingsSource(
+    isSystemManagedFilePresent(getSystemManagedSettingsPath())
+  );
 }
 
 /**
@@ -204,9 +235,7 @@ export function readStartupTelemetrySettings({
 }: {
   hasCredential: boolean;
 }): StartupTelemetrySettings {
-  const source = resolveOrgSettingsSource(
-    isSystemManagedFilePresent(getSystemManagedSettingsPath())
-  );
+  const source = resolveStartupOrgSettingsSource();
   const org = readStartupOrgTelemetry(source, hasCredential);
   return {
     org,

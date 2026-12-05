@@ -2,14 +2,19 @@ import { SlashCommandName } from '@factory/common/slash-commands';
 
 import { accountCommand } from '@/commands/account';
 import { agentEffectivenessReportCommand } from '@/commands/agent-effectiveness-report';
+import { answerCommand } from '@/commands/answer';
 import { archiveCommand } from '@/commands/archive';
 import { automationsCommand } from '@/commands/automations';
 import { billingCommand } from '@/commands/billing';
-import { btwCommand } from '@/commands/btw';
+import { btwCommand, sideCommand } from '@/commands/btw';
 import { bugCommand } from '@/commands/bug';
 import { clearCommand } from '@/commands/clear';
 import { commandsManagerCommand } from '@/commands/commands-manager';
-import { compactCommand, handoffCommand } from '@/commands/compact';
+import {
+  compactCommand,
+  compressCommand,
+  handoffCommand,
+} from '@/commands/compact';
 import { contextCommand } from '@/commands/context';
 import { copyCommand } from '@/commands/copy';
 import { costCommand } from '@/commands/cost';
@@ -17,7 +22,7 @@ import { createSkillCommand } from '@/commands/create-skill';
 import { cdCommand, cwdCommand } from '@/commands/cwd';
 import { diagnosticsCommand } from '@/commands/diagnostics';
 import { droidsCommand } from '@/commands/droids';
-import { experimentsCommand } from '@/commands/experiments';
+import { SlashCommandSessionScope } from '@/commands/enums';
 import { fastCommand } from '@/commands/fast';
 import { favoriteCommand, pinCommand } from '@/commands/favorite';
 import { forkCommand } from '@/commands/fork';
@@ -54,6 +59,7 @@ import { statuslineCommand } from '@/commands/statusline';
 import { terminalSetupCommand } from '@/commands/terminal-setup';
 import { themeCommand } from '@/commands/theme';
 import { treeCommand } from '@/commands/tree';
+import { tuiCommand } from '@/commands/tui';
 import type { SlashCommand, SlashCommandBusyBehavior } from '@/commands/types';
 import { vimCommand } from '@/commands/vim';
 
@@ -79,6 +85,7 @@ const BUILTIN_COMMANDS = {
   // Account / billing / settings nav
   [SlashCommandName.Account]: accountCommand,
   [SlashCommandName.AgentEffectivenessReport]: agentEffectivenessReportCommand,
+  [SlashCommandName.Answer]: answerCommand,
   [SlashCommandName.Archive]: archiveCommand,
   [SlashCommandName.Automations]: automationsCommand(),
   [SlashCommandName.Billing]: billingCommand,
@@ -118,7 +125,8 @@ const BUILTIN_COMMANDS = {
   [SlashCommandName.Missions]: missionsCommand,
   [SlashCommandName.Workstreams]: workstreamsCommand,
   [SlashCommandName.Model]: modelCommand,
-  [SlashCommandName.Compress]: compactCommand,
+  [SlashCommandName.Compact]: compactCommand,
+  [SlashCommandName.Compress]: compressCommand,
   [SlashCommandName.Handoff]: handoffCommand,
   [SlashCommandName.Context]: contextCommand,
   [SlashCommandName.New]: newCommand,
@@ -128,13 +136,13 @@ const BUILTIN_COMMANDS = {
   [SlashCommandName.Rename]: renameCommand,
   [SlashCommandName.Quit]: quitCommand,
   [SlashCommandName.Exit]: exitCommand,
-  [SlashCommandName.Experiments]: experimentsCommand,
   [SlashCommandName.ReadinessReport]: readinessReportCommand,
   [SlashCommandName.ReadinessFix]: readinessFixCommand,
   [SlashCommandName.RewindConversation]: rewindCommand,
   [SlashCommandName.Sessions]: sessionsCommand,
   [SlashCommandName.Resume]: resumeCommand,
   [SlashCommandName.Share]: shareCommand,
+  [SlashCommandName.Side]: sideCommand,
   [SlashCommandName.Settings]: settingsCommand,
   [SlashCommandName.Stats]: statsCommand,
   [SlashCommandName.SettingsDebug]: settingsDebugCommand,
@@ -143,6 +151,7 @@ const BUILTIN_COMMANDS = {
   [SlashCommandName.TerminalSetup]: terminalSetupCommand,
   [SlashCommandName.Themes]: themeCommand,
   [SlashCommandName.Tree]: treeCommand,
+  [SlashCommandName.Tui]: tuiCommand,
   [SlashCommandName.Vim]: vimCommand,
   [SlashCommandName.Commands]: commandsManagerCommand(),
 } as const satisfies Record<SlashCommandName, SlashCommand>;
@@ -157,8 +166,8 @@ const BUILTIN_COMMANDS = {
  *
  * The state/conversation mutators split into two classes mid-run (§4.1):
  * `confirm-interrupt` is the seven conversation-coupled mutators (`new`,
- * `clear`, `compress`, `handoff`, `rewind-conversation`, `cwd`, `logout`) plus `cd`
- * (a pure alias of `cwd`): submitted mid-run they ask before interrupting the
+ * `clear`, `compact`, `handoff`, `rewind-conversation`, `cwd`, `logout`) plus `cd`
+ * and `compress` (pure aliases of `cwd` and `compact`): submitted mid-run they ask before interrupting the
  * turn, then run on the now-idle agent. `idle-only` covers `fast`, `tree`, and
  * `archive`: `/tree` must snapshot a stable fork family before it offers
  * branch-changing selections. `settings`, `model`, and `limits` are `immediate`
@@ -178,6 +187,7 @@ const BUSY_BEHAVIOR: Record<SlashCommandName, SlashCommandBusyBehavior> = {
   // Conversation/session mutators — ask before interrupting the turn, then run.
   [SlashCommandName.New]: 'confirm-interrupt',
   [SlashCommandName.Clear]: 'confirm-interrupt',
+  [SlashCommandName.Compact]: 'confirm-interrupt',
   [SlashCommandName.Compress]: 'confirm-interrupt',
   [SlashCommandName.Handoff]: 'confirm-interrupt',
   [SlashCommandName.RewindConversation]: 'confirm-interrupt',
@@ -214,6 +224,7 @@ const BUSY_BEHAVIOR: Record<SlashCommandName, SlashCommandBusyBehavior> = {
   // §5.1–§5.4 read-only views, pickers, managers, tiny side effects — execute
   // now over the live stream (never queued).
   [SlashCommandName.Account]: 'immediate',
+  [SlashCommandName.Answer]: 'immediate',
   [SlashCommandName.Automations]: 'immediate',
   [SlashCommandName.Billing]: 'immediate',
   [SlashCommandName.Btw]: 'immediate',
@@ -226,7 +237,6 @@ const BUSY_BEHAVIOR: Record<SlashCommandName, SlashCommandBusyBehavior> = {
   [SlashCommandName.CreateSkill]: 'immediate',
   [SlashCommandName.Diagnostics]: 'immediate',
   [SlashCommandName.Droids]: 'immediate',
-  [SlashCommandName.Experiments]: 'immediate',
   [SlashCommandName.Favorite]: 'immediate',
   // `/fork` copies the session on disk and stays on the current session, so
   // mid-run it neither interrupts nor steers — it just prints the fork's ID.
@@ -254,12 +264,110 @@ const BUSY_BEHAVIOR: Record<SlashCommandName, SlashCommandBusyBehavior> = {
   [SlashCommandName.SettingsDebug]: 'immediate',
   [SlashCommandName.SetupIncidentResponse]: 'steer-or-queue',
   [SlashCommandName.Share]: 'immediate',
+  [SlashCommandName.Side]: 'immediate',
   [SlashCommandName.Skills]: 'immediate',
   [SlashCommandName.Stats]: 'immediate',
   [SlashCommandName.Status]: 'immediate',
   [SlashCommandName.TerminalSetup]: 'immediate',
   [SlashCommandName.Themes]: 'immediate',
+  [SlashCommandName.Tui]: 'immediate',
   [SlashCommandName.Vim]: 'immediate',
+};
+
+/**
+ * Which session each builtin acts on (`SlashCommandSessionScope`). A host
+ * showing a session other than the main chat's, such as a Workstream Control
+ * tab, routes a command from it: `Session` runs against that session and
+ * `App` runs in the host, both through the chat's own handlers with their
+ * panes drawn in the host; `Conversation` closes the host and runs in the
+ * main chat; `MainChat` is refused there. Like `BUSY_BEHAVIOR`, leaving a
+ * builtin out is a compile error.
+ */
+const SESSION_SCOPE: Record<SlashCommandName, SlashCommandSessionScope> = {
+  // The session the composer belongs to.
+  [SlashCommandName.Answer]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Archive]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Bug]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Cd]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Compact]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Compress]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Connectors]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Context]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Cost]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Cwd]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Fast]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Favorite]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Fork]: SlashCommandSessionScope.Session,
+  [SlashCommandName.LinkWork]: SlashCommandSessionScope.Session,
+  // `/loop <prompt>` is a prompt the session expands; its other forms read
+  // or change the session's schedule.
+  [SlashCommandName.Loop]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Mcp]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Model]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Pin]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Rename]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Review]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Settings]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Share]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Status]: SlashCommandSessionScope.Session,
+  // The session's transcript, its side chat, its fork family, and a skill
+  // forked from it.
+  [SlashCommandName.Btw]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Copy]: SlashCommandSessionScope.Session,
+  [SlashCommandName.CreateSkill]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Side]: SlashCommandSessionScope.Session,
+  [SlashCommandName.Tree]: SlashCommandSessionScope.Session,
+
+  // This app or account, whichever session shows.
+  [SlashCommandName.Account]: SlashCommandSessionScope.App,
+  [SlashCommandName.Automations]: SlashCommandSessionScope.App,
+  [SlashCommandName.Billing]: SlashCommandSessionScope.App,
+  [SlashCommandName.Commands]: SlashCommandSessionScope.App,
+  [SlashCommandName.Diagnostics]: SlashCommandSessionScope.App,
+  [SlashCommandName.Droids]: SlashCommandSessionScope.App,
+  [SlashCommandName.Help]: SlashCommandSessionScope.App,
+  [SlashCommandName.Hooks]: SlashCommandSessionScope.App,
+  [SlashCommandName.Ide]: SlashCommandSessionScope.App,
+  [SlashCommandName.InstallSlackApp]: SlashCommandSessionScope.App,
+  [SlashCommandName.Language]: SlashCommandSessionScope.App,
+  [SlashCommandName.Limits]: SlashCommandSessionScope.App,
+  [SlashCommandName.Login]: SlashCommandSessionScope.App,
+  [SlashCommandName.Plugins]: SlashCommandSessionScope.App,
+  [SlashCommandName.SettingsDebug]: SlashCommandSessionScope.App,
+  [SlashCommandName.Skills]: SlashCommandSessionScope.App,
+  [SlashCommandName.Stats]: SlashCommandSessionScope.App,
+  [SlashCommandName.TerminalSetup]: SlashCommandSessionScope.App,
+  [SlashCommandName.Themes]: SlashCommandSessionScope.App,
+  [SlashCommandName.Vim]: SlashCommandSessionScope.App,
+  // Pickers whose pick opens in the main chat, which the host gives way to.
+  [SlashCommandName.Missions]: SlashCommandSessionScope.App,
+  [SlashCommandName.Resume]: SlashCommandSessionScope.App,
+  [SlashCommandName.Sessions]: SlashCommandSessionScope.App,
+  [SlashCommandName.Workstreams]: SlashCommandSessionScope.App,
+
+  // Starts or replaces the main chat's conversation.
+  [SlashCommandName.Clear]: SlashCommandSessionScope.Conversation,
+  [SlashCommandName.Logout]: SlashCommandSessionScope.Conversation,
+  [SlashCommandName.New]: SlashCommandSessionScope.Conversation,
+
+  // Rewinding a workstream's session would put its tasks and agents out of
+  // step with it, and handing it off would close it for a new session the
+  // workstream doesn't know.
+  [SlashCommandName.Handoff]: SlashCommandSessionScope.MainChat,
+  [SlashCommandName.RewindConversation]: SlashCommandSessionScope.MainChat,
+  // Workstream Control's screen covers the display, which drops a switch.
+  [SlashCommandName.Tui]: SlashCommandSessionScope.MainChat,
+  // Exiting prints the main chat's transcript, which leaves out what was
+  // sent from Workstream Control's tabs.
+  [SlashCommandName.Exit]: SlashCommandSessionScope.MainChat,
+  [SlashCommandName.Quit]: SlashCommandSessionScope.MainChat,
+
+  // Resolve to a prompt the session expands itself.
+  [SlashCommandName.AgentEffectivenessReport]: SlashCommandSessionScope.Prompt,
+  [SlashCommandName.ReadinessFix]: SlashCommandSessionScope.Prompt,
+  [SlashCommandName.ReadinessReport]: SlashCommandSessionScope.Prompt,
+  [SlashCommandName.SetupIncidentResponse]: SlashCommandSessionScope.Prompt,
+  [SlashCommandName.Statusline]: SlashCommandSessionScope.Prompt,
 };
 
 export function getBuiltinCommands(): Record<SlashCommandName, SlashCommand> {
@@ -268,7 +376,11 @@ export function getBuiltinCommands(): Record<SlashCommandName, SlashCommand> {
       Object.entries(BUILTIN_COMMANDS) as [SlashCommandName, SlashCommand][]
     ).map(([name, command]) => [
       name,
-      { ...command, busyBehavior: BUSY_BEHAVIOR[name] },
+      {
+        ...command,
+        busyBehavior: BUSY_BEHAVIOR[name],
+        sessionScope: SESSION_SCOPE[name],
+      },
     ])
   ) as Record<SlashCommandName, SlashCommand>;
 }

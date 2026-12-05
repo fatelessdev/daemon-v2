@@ -13,10 +13,8 @@ import {
 } from '@/components/tools/registry/types';
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
-import { fileReadRecordLineCount } from '@/repl/ScriptRunPolicy';
 import { truncateFilePath } from '@/utils/truncate';
 
-// eslint-disable-next-line factory/constants-file-organization
 export const ReadTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const filePath = input.file_path as string | undefined;
@@ -63,8 +61,18 @@ export const ReadTool: ToolComponent = {
     return undefined;
   },
 
-  renderDetailedView({ result, isError }: ToolComponentProps) {
-    return renderInputOnlyDetailedToolOutput({ result, isError });
+  renderDetailedView({
+    result,
+    isError,
+    showInputOnlyResult,
+    contentWidth,
+  }: ToolComponentProps) {
+    return renderInputOnlyDetailedToolOutput({
+      result,
+      isError,
+      showResult: showInputOnlyResult,
+      contentWidth,
+    });
   },
 
   renderResult({ input: _input, result, isError }: ToolComponentProps) {
@@ -76,24 +84,12 @@ export const ReadTool: ToolComponent = {
       );
     }
 
-    if (Array.isArray(result)) {
-      return (
-        <Box flexDirection="column">
-          <Text color={COLORS.text.muted}>
-            {'↳ '}
-            {getI18n().t('common:toolDisplay.read.imageSuccess')}
-          </Text>
-        </Box>
-      );
-    }
-
     const resultText = toolResultLineText(result);
     if (!resultText.trim()) {
       return null;
     }
 
-    const lines =
-      fileReadRecordLineCount(resultText) ?? resultText.split('\n').length;
+    const lines = resultText.split('\n').length;
 
     return (
       <Box flexDirection="column">
@@ -124,23 +120,6 @@ export const ReadTool: ToolComponent = {
       return errorStr;
     }
 
-    // Handle image results
-    if (Array.isArray(result)) {
-      // Extract filename from the first text block if available
-      const textBlock = result.find((block) => block.type === 'text');
-      if (textBlock && 'text' in textBlock) {
-        // Try to extract filename from text like "Image file: photo.jpg (1.0 KB)"
-        const match = textBlock.text.match(/Image file: ([^\s]+)/);
-        if (match) {
-          return getI18n().t('common:toolDisplay.read.summaryImageFile', {
-            filename: match[1],
-          });
-        }
-      }
-      return 'Image file read successfully';
-    }
-
-    // Handle text results
     const text = toolResultLineText(result);
     // Check if output was truncated - now includes line count information
     const truncatedMatch = text.match(
@@ -163,7 +142,7 @@ export const ReadTool: ToolComponent = {
       });
     }
 
-    const lines = fileReadRecordLineCount(text) ?? text.split('\n').length;
+    const lines = text.split('\n').length;
     return getI18n().t('common:toolDisplay.read.summaryLines', {
       count: lines,
     });

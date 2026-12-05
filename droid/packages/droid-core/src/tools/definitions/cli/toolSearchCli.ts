@@ -1,18 +1,36 @@
 import { z } from 'zod';
 
-import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  DROID_TOOL_NAMES,
+  ToolExecutionLocation,
+} from '@factory/droid-sdk-core/protocol/tools';
 
-import { TOOL_SEARCH_QUERY_GUIDANCE } from './constants';
-import { toolSearchSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { Toolkit, ToolUIGroupId } from '../../enums';
+import { TOOL_NAME_LISTING_WORDING } from './constants';
+import { toolSearchSchema } from './schema';
+
+import type { ToolListingWording } from './types';
+
+/**
+ * What ToolSearch is for and what its query takes, in the words of the
+ * listing the model reads. Each surface adds its own rule for a tool already
+ * loaded, because the loaded tool is called differently there.
+ */
+export function toolSearchQueryGuidance({
+  one,
+  many,
+  keywordScope,
+}: ToolListingWording): string {
+  return `Load schemas for deferred tools so they can be called. Two query forms: "select:<${one}>[,<${one}>...]" loads the exact ${many} from the "Deferred tools:" system reminder; a keyword query (e.g. "linear issue", or "+slack send" to require "slack" in the tool ${one}) matches words in tool ${many} and auto-loads the best matches. Prefer "select:" when you know the exact ${one}; keywords match ${many} only, never descriptions, so a capability no listed ${one} suggests cannot be found by searching.${keywordScope}`;
+}
 
 export const toolSearchCliTool = createTool({
   id: 'tool-search-cli',
-  llmId: 'ToolSearch',
+  llmId: DROID_TOOL_NAMES.ToolSearch,
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
   displayName: 'ToolSearch',
-  description: `${TOOL_SEARCH_QUERY_GUIDANCE} Never call ToolSearch for a tool that already appears in your current tool list, including one you loaded earlier this session; call it directly instead.`,
+  description: `${toolSearchQueryGuidance(TOOL_NAME_LISTING_WORDING)} Never call ToolSearch for a tool that already appears in your current tool list, including one you loaded earlier this session; call it directly instead.`,
   executionLocation: ToolExecutionLocation.Client,
   inputSchema: toolSearchSchema,
   outputSchemas: {
@@ -35,21 +53,27 @@ const KEYWORD_LOADED_SUFFIX =
   'These are in your tool list now; call them directly.';
 
 /**
- * Suffix of either loaded line for tools the execution mode exposes only
- * inside Script. The declarations are not repeated here: one system reminder
- * per turn carries them.
+ * Suffixes earlier CLIs wrote after a loaded line of names for tools bound
+ * only inside Script, still found in persisted transcripts.
  */
-const LOADED_SCRIPT_SUFFIX =
-  'Call them from a later Script at the `tools.<path>` shown in their declarations, which follow in a system reminder. A path can differ from the listed name; for example, `server__tool` becomes `tools.server.tool`.';
-
-/** Earlier wording of {@link LOADED_SCRIPT_SUFFIX}, still found in persisted transcripts. */
-const LEGACY_LOADED_SCRIPT_SUFFIX =
-  'Call them inside Script as `tools.<name>(input)`; their declarations follow in a system reminder.';
+const LEGACY_LOADED_SCRIPT_SUFFIXES = [
+  'Call them from a later Script at the `tools.<path>` shown in their declarations, which follow in a system reminder.',
+  'Call them from a later Script at the `tools.<path>` shown in their declarations, which follow in a system reminder. A path can differ from the listed name; for example, `server__tool` becomes `tools.server.tool`.',
+  'Call them inside Script as `tools.<name>(input)`; their declarations follow in a system reminder.',
+];
 
 /**
- * Format one entry of a `Loaded N tool(s)` line. When the model requested the
- * tool under an alias, the canonical name leads and the requested name is
- * echoed so the model learns the exact name.
+ * Text the model wrote, as a ToolSearch answer quotes it: on one line, so a
+ * quoted line break can never start a line of the answer.
+ */
+export function toolSearchEcho(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Format one entry of a loaded line. When the model requested the tool under
+ * another spelling, the listed one leads and the requested one is echoed so
+ * the model learns the exact text.
  */
 export function formatToolSearchLoadedEntry(
   requestedName: string,
@@ -57,52 +81,65 @@ export function formatToolSearchLoadedEntry(
 ): string {
   return requestedName === canonicalName
     ? canonicalName
-    : `${canonicalName} (requested as ${requestedName})`;
+    : `${canonicalName} (requested as ${toolSearchEcho(requestedName)})`;
 }
 
 /**
- * Format the `select:`-path loaded line of a ToolSearch result.
- * `entries` come from {@link formatToolSearchLoadedEntry}.
+ * Format the `select:`-path loaded line of a ToolSearch result, for tools
+ * the model now calls by name. `entries` come from
+ * {@link formatToolSearchLoadedEntry}.
  */
-export function formatToolSearchLoadedMessage(
-  entries: string[],
-  { scriptOnly = false }: { scriptOnly?: boolean } = {}
-): string {
-  const line = `Loaded ${entries.length} tool(s): ${entries.join(', ')}`;
-  return scriptOnly ? `${line}. ${LOADED_SCRIPT_SUFFIX}` : line;
+export function formatToolSearchLoadedMessage(entries: string[]): string {
+  return `Loaded ${entries.length} tool(s): ${entries.join(', ')}`;
 }
 
 /**
- * Format the keyword-path loaded line of a ToolSearch result.
+ * Format the keyword-path loaded line of a ToolSearch result, for tools the
+ * model now calls by name.
  */
 export function formatToolSearchKeywordLoadedMessage(
   query: string,
-  names: string[],
-  { scriptOnly = false }: { scriptOnly?: boolean } = {}
+  names: string[]
 ): string {
-  // The echoed query must not break the line: the loaded line is parsed back
-  // out of tool_result text by the line-anchored pattern below.
-  const normalizedQuery = query.replace(/\s+/g, ' ').trim();
-  const suffix = scriptOnly ? LOADED_SCRIPT_SUFFIX : KEYWORD_LOADED_SUFFIX;
-  return `Loaded ${names.length} tool(s) matching "${normalizedQuery}": ${names.join(', ')}. ${suffix}`;
+  return `Loaded ${names.length} tool(s) matching "${toolSearchEcho(query)}": ${names.join(', ')}. ${KEYWORD_LOADED_SUFFIX}`;
 }
 
 /**
- * One regex per formatter above. The keyword variant's `".*"` is greedy so a
- * quote inside the echoed query cannot end the match early; loaded names
- * contain neither commas nor spaces (provider tool-name charset), so the
- * `, `-joined list and the ` (requested as ...)` suffix parse back
- * unambiguously.
+ * Format the loaded sentence for tools a Script calls at the listed
+ * `tools.<path>`, after a `select:` or, with `query`, a keyword search. It
+ * is deliberately not a `Loaded N tool(s)` line: those name tools the
+ * provider request can offer by name, and a path is not such a name.
+ */
+export function formatToolSearchScriptLoadedMessage(
+  entries: string[],
+  query?: string
+): string {
+  const matching =
+    query === undefined ? '' : ` matching "${toolSearchEcho(query)}"`;
+  return `Loaded ${entries.length} Script tool(s)${matching}: ${entries.join(', ')}. Call them at these paths from a later Script; their declarations follow in a system reminder.`;
+}
+
+/** The lines of a ToolSearch result that report what a `select:` loaded. */
+export function findToolSearchSelectLoadedLines(resultText: string): string[] {
+  return resultText.match(/^Loaded \d+ (?:Script )?tool\(s\):.*$/gm) ?? [];
+}
+
+/**
+ * One regex for both loaded lines of names. The keyword variant's `".*"` is
+ * greedy so a quote inside the echoed query cannot end the match early;
+ * loaded names contain neither commas nor spaces (provider tool-name
+ * charset), so the `, `-joined list and the ` (requested as ...)` suffix
+ * parse back unambiguously.
  */
 const LOADED_LINE_PATTERN = new RegExp(
-  `^Loaded \\d+ tool\\(s\\)(?: matching ".*")?: (.+?)(?:\\. (?:${[KEYWORD_LOADED_SUFFIX, LOADED_SCRIPT_SUFFIX, LEGACY_LOADED_SCRIPT_SUFFIX].map((suffix) => suffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')}))?$`,
+  `^Loaded \\d+ tool\\(s\\)(?: matching ".*")?: (.+?)(?:\\. (?:${[KEYWORD_LOADED_SUFFIX, ...LEGACY_LOADED_SCRIPT_SUFFIXES].map((suffix) => suffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')}))?$`,
   'gm'
 );
 
 /**
- * Parse the canonical tool names a ToolSearch result reports as newly loaded
- * (both formats above); the transcript-derived record of when each deferred
- * tool was loaded. Returns `[]` for results that loaded nothing.
+ * Parse the tool names a ToolSearch result reports as newly loaded and
+ * callable by name; the provider request shapers place schemas from them.
+ * Returns `[]` for results that loaded nothing by name.
  */
 export function parseToolSearchLoadedToolNames(resultText: string): string[] {
   const names: string[] = [];

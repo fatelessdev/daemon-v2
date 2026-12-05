@@ -1,3 +1,5 @@
+import { DESKTOP_AUTH_CALLBACK_PATH } from '@factory/common/workos';
+
 import type { DraftGlyph, DraftPoint, LoaderTip } from './types.ts';
 import type {
   GitHubConnectOutcome,
@@ -161,6 +163,13 @@ export const DRAFT_GLYPH_MS = Math.round(
 export const DRAFT_CYCLE_MS = DRAFT_GLYPH_MS * DRAFT_GLYPHS.length;
 
 /**
+ * The sessionStorage key the app sets before the desktop app reloads to
+ * finish a sign-in. fillInitialLoader injects it into the static loader, which
+ * reads it to keep saying "Signing in".
+ */
+export const SIGN_IN_RELOAD_STORAGE_KEY = 'factory:signInReload';
+
+/**
  * Which URLs are a step of an integration connect, and the loading stage each
  * shows. The app resolves stages from it (@factory/utils/integrations), and
  * fillInitialLoader injects it as JSON into the static loader, which cannot
@@ -171,6 +180,8 @@ export const INTEGRATION_FLOW_LOADING_ROUTES = {
   closePath: '/close',
   oauthParam: 'oauth',
   handoffPath: '/integrations/handoff',
+  /** The sign-in relay that opens the desktop app; not a connect step. */
+  desktopCallbackPath: DESKTOP_AUTH_CALLBACK_PATH,
   /** Matches /settings/integrations/<integration>/<start|callback>. */
   flowPathPattern: '^/settings/integrations/([^/]+)/(start|callback)/?$',
   githubIntegrations: [
@@ -182,7 +193,6 @@ export const INTEGRATION_FLOW_LOADING_ROUTES = {
   outcomeStages: {
     connected: 'githubConnected',
     'install-requested': 'githubInstallRequested',
-    'install-cancelled': 'githubInstallCancelled',
     'org-install-required': 'githubOrgInstallRequired',
   } satisfies Record<
     `${GitHubConnectOutcome}`,

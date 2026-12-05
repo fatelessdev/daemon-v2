@@ -10,6 +10,7 @@ import { clampAutonomyLevelToMax, isAutonomyLevelAllowed } from './helpers';
 
 export { getNextAutonomyLevelInCycle } from './cycleAutonomyLevel';
 export {
+  autonomyAllows,
   autonomyLevelToNumber,
   clampAutonomyLevelToMax,
   getAllowedAutonomyLevels,
@@ -150,32 +151,51 @@ export function hasDecoupledInteractionSettings(settings: {
   return hasDecoupledInteractionSettingsImpl(settings);
 }
 
-export function resolveInteractionSettingsWithLegacyFallback(settings: {
-  interactionMode?: DroidInteractionMode;
-  autonomyLevel?: AutonomyLevel;
-  autonomyMode?: AutonomyMode;
-}): {
+/**
+ * Resolves an interaction trio, reading the legacy autonomyMode for an unset
+ * half, and caps the level to `maxAutonomyLevel`. Callers that resolve the
+ * default sessions start from pass the org maximum, so every surface shows
+ * the level sessions start at while storage keeps the user's own level. Every
+ * other caller passes undefined: writers, because a capped write would
+ * replace that level; callers that resolve a session's own trio, which
+ * session enforcement caps; and the org policy editor, which shows the
+ * default the policy holds.
+ */
+export function resolveInteractionSettingsWithLegacyFallback(
+  settings: {
+    interactionMode?: DroidInteractionMode;
+    autonomyLevel?: AutonomyLevel;
+    autonomyMode?: AutonomyMode;
+  },
+  maxAutonomyLevel: AutonomyLevel | undefined
+): {
   interactionMode?: DroidInteractionMode;
   autonomyLevel?: AutonomyLevel;
 } {
   const { interactionMode, autonomyLevel, autonomyMode } = settings;
+  const parsedLegacy = autonomyMode ? parseAutonomyMode(autonomyMode) : null;
 
   if (hasDecoupledInteractionSettings({ interactionMode, autonomyLevel })) {
-    const parsedLegacy = autonomyMode ? parseAutonomyMode(autonomyMode) : null;
+    const level = autonomyLevel ?? parsedLegacy?.level;
     return {
       interactionMode: interactionMode ?? parsedLegacy?.mode,
-      autonomyLevel: autonomyLevel ?? parsedLegacy?.level,
+      autonomyLevel:
+        level === undefined
+          ? undefined
+          : clampAutonomyLevelToMax(level, maxAutonomyLevel),
     };
   }
 
-  if (!autonomyMode) {
+  if (!parsedLegacy) {
     return {};
   }
 
-  const parsed = parseAutonomyMode(autonomyMode);
   return {
-    interactionMode: parsed.mode,
-    autonomyLevel: parsed.level,
+    interactionMode: parsedLegacy.mode,
+    autonomyLevel: clampAutonomyLevelToMax(
+      parsedLegacy.level,
+      maxAutonomyLevel
+    ),
   };
 }
 
@@ -206,6 +226,22 @@ export function isNewSessionOutcome(outcome: ToolConfirmationOutcome): boolean {
     outcome === ToolConfirmationOutcome.ProceedNewSessionMedium ||
     outcome === ToolConfirmationOutcome.ProceedNewSessionHigh
   );
+}
+
+/** The autonomy mode an auto-run outcome sets; undefined for any other outcome. */
+export function autoRunOutcomeToAutonomyMode(
+  outcome: ToolConfirmationOutcome
+): AutonomyMode | undefined {
+  switch (outcome) {
+    case ToolConfirmationOutcome.ProceedAutoRunLow:
+      return AutonomyMode.AutoLow;
+    case ToolConfirmationOutcome.ProceedAutoRunMedium:
+      return AutonomyMode.AutoMedium;
+    case ToolConfirmationOutcome.ProceedAutoRunHigh:
+      return AutonomyMode.AutoHigh;
+    default:
+      return undefined;
+  }
 }
 
 /** Map a new-session outcome to its autonomy level (Off for the base variant). */

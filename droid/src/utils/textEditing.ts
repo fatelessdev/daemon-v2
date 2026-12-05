@@ -2,13 +2,8 @@ import { NamedKey, TextEditingIntent } from '@/keyboard/enums';
 import { matchKeyboardChord } from '@/keyboard/keyboardChords';
 import { isKey } from '@/keyboard/keyEventMatcher';
 import type { KeyEvent } from '@/keyboard/types';
+import { cleanPastedText } from '@/utils/pasteHandler';
 import type { TextEditResult } from '@/utils/types';
-
-const ESC = String.fromCharCode(0x1b);
-const CSI_ESCAPE_SEQUENCE_PATTERN = new RegExp(
-  `${ESC}\\[[0-?]*[ -/]*[@-~]`,
-  'g'
-);
 
 /**
  * Check if a character is a CJK (Chinese/Japanese/Korean) character.
@@ -203,6 +198,8 @@ export function applyTextEditingIntent(
       return { value, cursorOffset: findLineStart(value, cursorOffset) };
     case TextEditingIntent.MoveLineEnd:
       return { value, cursorOffset: findLineEnd(value, cursorOffset) };
+    case TextEditingIntent.MoveInputStart:
+      return { value, cursorOffset: 0 };
     case TextEditingIntent.MoveInputEnd:
       return { value, cursorOffset: value.length };
     case TextEditingIntent.MoveCharLeft:
@@ -282,24 +279,6 @@ export function applyEnterNewline(
   return undefined;
 }
 
-export function filterControlChars(text: string): string {
-  let result = '';
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-    // Allow tab (9), newline (10), carriage return (13), and all printable chars (>= 32)
-    // Reject other control chars (0-8, 11-12, 14-31) and DEL (127)
-    if (
-      code === 9 ||
-      code === 10 ||
-      code === 13 ||
-      (code >= 32 && code !== 127)
-    ) {
-      result += char;
-    }
-  }
-  return result;
-}
-
 export function filterInputChars(text: string): string {
   let result = '';
   for (const char of text) {
@@ -312,20 +291,17 @@ export function filterInputChars(text: string): string {
   return result;
 }
 
-/** The text a paste inserts: every line break as LF, other control bytes dropped. */
+/**
+ * The text a paste inserts: every line break as LF, escape sequences and other
+ * control bytes dropped.
+ */
 export function normalizePasteText(text: string): string {
-  return filterControlChars(
+  return cleanPastedText(
     text
       .replace(/\r\n/g, '\n')
       .replace(/\r/g, '\n')
       .replace(/\u2028/g, '\n')
-      .replace(/\u2029/g, '\n')
+      .replace(/\u2029/g, '\n'),
+    { keepLineBreaks: true }
   );
-}
-
-/**
- * Removes complete ANSI CSI escape sequences while preserving printable text.
- */
-export function stripAnsiEscapeSequences(text: string): string {
-  return text.replace(CSI_ESCAPE_SEQUENCE_PATTERN, '');
 }

@@ -1,6 +1,8 @@
 import { randomUUID } from 'crypto';
 import * as path from 'path';
 
+import shellQuote from 'shell-quote';
+
 import {
   CONTEXT_FILE_EXTENSIONS,
   contextFilePathMatchesType,
@@ -17,6 +19,7 @@ import {
 import { SharedDocWriteError } from '@/services/space-sync/errors';
 import {
   discardFile,
+  errorMessage,
   uploadFile,
   ensurePrivateDirectory,
   resolveInside,
@@ -48,7 +51,7 @@ interface BaseDocument {
   documentId: string;
   version: string;
   body: string;
-  /** Set for an image or PDF, which has no text to edit. */
+  /** Set for an image, PDF or ZIP, which has no text to edit. */
   contentType?: string;
 }
 
@@ -105,24 +108,92 @@ const REREAD_FOR_MERGE =
   'read it with droid space doc get <spaceId> --path <path>, merge your content into that body, and run doc write with --document-id and --expected-version set to the id and version of that read.';
 
 /**
+ * The command that reads a document's published version. It ends the
+ * message it is in, with no punctuation after it, so it runs as printed.
+ */
+function docGetCommand(spaceId: string, docPath: string): string {
+  return `droid space doc get ${shellQuote.quote([spaceId])} --path ${shellQuote.quote([docPath])}`;
+}
+
+type CopyState = Pick<
+  SharedDocWriteResult,
+  'localCopyPath' | 'localCopyStale' | 'localCopyError'
+>;
+
+/**
  * Where the local copy of a just-published document is, and whether it still
  * holds an older version: applying waits a bounded time for a concurrent
- * sync, which may still hold the copy's lock.
+ * sync, which may still hold the copy's lock; `refreshError` says why
+ * applying failed; and a copy that can never hold the path says why. The
+ * outcome is settled, so failing to inspect the copy is reported the same way
+ * rather than thrown.
  */
 async function copyState(
   copy: SpaceDocCopy,
-  published: { id: string; path: string; version: string }
-): Promise<{ localCopyPath?: string; localCopyStale?: true }> {
-  const copied = await copy.read(published.path);
-  if (!copied) {
-    return (await copy.isSynced()) ? { localCopyStale: true } : {};
+  published: Pick<ContextDocumentMetadata, 'id' | 'path' | 'version' | 'file'>,
+  refreshError?: string
+): Promise<CopyState> {
+  const stale = (cause: {
+    refreshError?: string;
+    unstorable?: string;
+  }): CopyState => {
+    const { refreshError: failed, unstorable } = cause;
+    if (failed === undefined && unstorable === undefined) {
+      return { localCopyStale: true };
+    }
+    const why =
+      unstorable === undefined
+        ? `This machine's copy was not updated (${failed})`
+        : `This machine's copy can't hold this path (${unstorable}), and a later sync won't bring it here either`;
+    // `doc get` refreshes an image's copy the same way, so it can't help.
+    return {
+      localCopyStale: true,
+      localCopyError: published.file
+        ? `${why}, so the published file is not on this machine.`
+        : `${why}. To read this version, run: ${docGetCommand(copy.spaceId, published.path)}`,
+    };
+  };
+  let copied: CopiedDocument | undefined;
+  try {
+    copied = await copy.read(published.path);
+    if (!copied) {
+      if (!(await copy.isSynced())) return {};
+      return refreshError === undefined
+        ? stale({ unstorable: copy.unstorableReason(published.path) })
+        : stale({ refreshError });
+    }
+  } catch (error) {
+    return stale({ refreshError: errorMessage(error) });
   }
   const current =
     copied.documentId === published.id &&
     BigInt(copied.version) >= BigInt(published.version);
   return current
     ? { localCopyPath: copied.filePath }
-    : { localCopyPath: copied.filePath, localCopyStale: true };
+    : { localCopyPath: copied.filePath, ...stale({ refreshError }) };
+}
+
+/**
+ * How a rejected edit tells the caller to read the version it lost to: the
+ * copy's file only when the copy holds that version, and `doc get` with why
+ * the copy is behind otherwise.
+ */
+async function latestVersionHint(
+  copy: SpaceDocCopy,
+  latest: Pick<ContextDocumentMetadata, 'id' | 'path' | 'version'>,
+  refreshError: string | undefined
+): Promise<{ hint: string; state: CopyState }> {
+  const state = await copyState(copy, latest, refreshError);
+  if (state.localCopyPath !== undefined && !state.localCopyStale) {
+    return {
+      hint: `Read the latest version at ${state.localCopyPath}, then redo your edit on top of it.`,
+      state,
+    };
+  }
+  return {
+    hint: `Redo your edit on top of the latest version. ${state.localCopyError ?? `To read it, run: ${docGetCommand(copy.spaceId, latest.path)}`}`,
+    state,
+  };
 }
 
 /**
@@ -161,33 +232,39 @@ async function readLatest(
 }
 
 /**
- * Brings the copy up to a version read after a rejected change was saved.
- * The outcome is settled by then, so a failed refresh, such as a failed image
- * download, is left for the next sync.
+ * Brings the copy up to a version the server already holds. The outcome is
+ * settled by then, so a failed refresh, such as a failed image download or a
+ * path the disk can't hold, is left for the next sync and returned for the
+ * result instead of failing the command.
  */
 async function refreshCopy(
   copy: SpaceDocCopy,
-  document: ContextDocument
-): Promise<void> {
+  document: ContextDocument,
+  options?: { bytes?: Buffer }
+): Promise<string | undefined> {
   try {
-    await copy.apply(document);
+    await copy.apply(document, options);
+    return undefined;
   } catch (error) {
     // A file system error's message names the document's path.
     logWarn('[SpaceSync] Failed to refresh a copied document', {
       errorName: error instanceof Error ? error.name : 'unknown',
     });
+    return errorMessage(error);
   }
 }
 
 async function fetchLatestByPath(
   { api, copy }: DocEditContext,
   docPath: string
-): Promise<BaseDocument | undefined> {
+): Promise<{ base: BaseDocument; refreshError?: string } | undefined> {
   try {
     const document = await api.getDocumentByPath(docPath);
-    // An image or PDF cannot be edited as text, so its file is not downloaded.
-    if (!document.file) await copy.apply(document);
-    return toBase(document);
+    // An image, PDF or ZIP cannot be edited as text, so its file is not downloaded.
+    const refreshError = document.file
+      ? undefined
+      : await refreshCopy(copy, document);
+    return { base: toBase(document), refreshError };
   } catch (error) {
     if (isNotFound(error)) return undefined;
     throw error;
@@ -240,7 +317,7 @@ function binaryDocumentError(
   savedEditPath?: string
 ): SharedDocWriteError {
   return new SharedDocWriteError(
-    `${docPath} is an image or PDF (${base.contentType}), and doc edit only replaces text, so nothing was published.${savedEditPath ? ` Your edited text was saved to ${savedEditPath}.` : ''} To replace the file, run droid space doc write <spaceId> ${docPath} --document-id ${base.documentId} --expected-version ${base.version} --file <file>.`,
+    `${docPath} is a binary file (${base.contentType}), and doc edit only replaces text, so nothing was published.${savedEditPath ? ` Your edited text was saved to ${savedEditPath}.` : ''} To replace the file, run droid space doc write <spaceId> ${docPath} --document-id ${base.documentId} --expected-version ${base.version} --file <file>.`,
     {
       reason: 'binary_document',
       path: docPath,
@@ -269,6 +346,7 @@ export async function editSharedDocument(
   const { api, copy } = context;
   const docPath = params.path;
   let base: BaseDocument | undefined = await copy.read(docPath);
+  let refreshError: string | undefined;
   // The copy can lag the server; confirm a miss against the latest version
   // before rejecting an edit that may apply there.
   if (
@@ -276,7 +354,9 @@ export async function editSharedDocument(
     'matches' in
       replaceText(base.body, params.oldText, params.newText, params.replaceAll)
   ) {
-    base = await fetchLatestByPath(context, docPath);
+    const latest = await fetchLatestByPath(context, docPath);
+    base = latest?.base;
+    refreshError = latest?.refreshError;
   }
   if (!base) throw await documentNotFoundError(context, docPath);
   if (base.contentType) throw binaryDocumentError(docPath, base);
@@ -290,7 +370,11 @@ export async function editSharedDocument(
       params.replaceAll
     );
     if ('matches' in replaced) {
-      const filePath = await localCopyPath(copy, docPath);
+      const latest = await latestVersionHint(
+        copy,
+        { id: base.documentId, path: docPath, version: base.version },
+        refreshError
+      );
       if (intended === undefined) {
         throw new SharedDocWriteError(
           replaced.matches === 0
@@ -303,13 +387,13 @@ export async function editSharedDocument(
                 : 'old_text_ambiguous',
             path: docPath,
             version: base.version,
-            localCopyPath: filePath,
+            ...latest.state,
           }
         );
       }
       const savedEditPath = await saveRejected(copy, docPath, intended);
       throw new SharedDocWriteError(
-        `${docPath} changed from version ${readVersion} to ${base.version} while you worked, and your edit no longer applies to it. Nothing was published. Your intended version was saved to ${savedEditPath}. Read the latest version${filePath ? ` at ${filePath}` : ''}, then redo your edit on top of it.`,
+        `${docPath} changed from version ${readVersion} to ${base.version} while you worked, and your edit no longer applies to it. Nothing was published. Your intended version was saved to ${savedEditPath}. ${latest.hint}`,
         {
           reason: 'revision_conflict',
           path: docPath,
@@ -317,7 +401,7 @@ export async function editSharedDocument(
           baseVersion: readVersion,
           currentVersion: base.version,
           savedEditPath,
-          localCopyPath: filePath,
+          ...latest.state,
         }
       );
     }
@@ -330,11 +414,11 @@ export async function editSharedDocument(
         previousVersion: base.version,
         created: false,
         changed: false,
-        ...(await copyState(copy, {
-          id: base.documentId,
-          path: docPath,
-          version: base.version,
-        })),
+        ...(await copyState(
+          copy,
+          { id: base.documentId, path: docPath, version: base.version },
+          refreshError
+        )),
       };
     }
     try {
@@ -342,7 +426,10 @@ export async function editSharedDocument(
       const updated = await runWrite('reread', () =>
         api.updateDocument(target.documentId, target.version, replaced.body)
       );
-      await copy.apply({ ...updated, body: replaced.body });
+      refreshError = await refreshCopy(copy, {
+        ...updated,
+        body: replaced.body,
+      });
       return {
         path: docPath,
         documentId: updated.id,
@@ -351,7 +438,7 @@ export async function editSharedDocument(
         created: false,
         changed: true,
         ...(base.version !== readVersion ? { rebasedFrom: readVersion } : {}),
-        ...(await copyState(copy, updated)),
+        ...(await copyState(copy, updated, refreshError)),
       };
     } catch (error) {
       if (isNotFound(error)) {
@@ -367,7 +454,7 @@ export async function editSharedDocument(
         await refreshCopy(copy, latest);
         throw binaryDocumentError(docPath, base, savedEditPath);
       }
-      await copy.apply(latest);
+      refreshError = await refreshCopy(copy, latest);
     }
   }
   const savedEditPath = await saveRejected(copy, docPath, intended ?? '');
@@ -396,7 +483,11 @@ interface PublishedContent {
     documentId: string,
     expectedVersion: string
   ): Promise<ContextDocument>;
-  apply(copy: SpaceDocCopy, document: ContextDocument): Promise<boolean>;
+  /** Refreshes the copy; returns why that failed, if it did. */
+  apply(
+    copy: SpaceDocCopy,
+    document: ContextDocument
+  ): Promise<string | undefined>;
   /** What is saved aside when the server does not accept the content. */
   saved: string | Uint8Array;
   /** Set when publishing first uploads the content. */
@@ -417,7 +508,7 @@ function textContent(body: string): PublishedContent {
       )),
       body,
     }),
-    apply: async (copy, document) => copy.apply(document),
+    apply: async (copy, document) => refreshCopy(copy, document),
     saved: body,
   };
 }
@@ -434,8 +525,15 @@ async function uploadForWrite(
   try {
     return await uploadFile(api, content);
   } catch (error) {
+    // A server older than this client names only the types it knows.
+    if (hasErrorCode(error, 'unsupported_content_type')) {
+      throw new SharedDocWriteError(
+        `This shared folder's server does not take ${content.contentType} files yet, so ${docPath} was not published.`,
+        { reason: 'unsupported_content_type', path: docPath }
+      );
+    }
     throw new SharedDocWriteError(
-      `The file for ${docPath} was not uploaded, so nothing was published: ${error instanceof Error ? error.message : String(error)}`,
+      `The file for ${docPath} was not uploaded, so nothing was published: ${errorMessage(error)}`,
       {
         reason:
           error instanceof ContextApiError && error.code
@@ -479,7 +577,7 @@ function binaryContent(
         api.replaceWithFile(documentId, expectedVersion, fileId)
       ),
     apply: async (copy, document) =>
-      copy.apply(document, { bytes: content.bytes }),
+      refreshCopy(copy, document, { bytes: content.bytes }),
     saved: content.bytes,
     uploads: true,
   };
@@ -492,10 +590,12 @@ interface WriteParams {
 
 async function unchangedResult(
   copy: SpaceDocCopy,
+  content: PublishedContent,
   docPath: string,
-  document: ContextDocumentMetadata,
+  document: ContextDocument,
   previousVersion?: string
 ): Promise<SharedDocWriteResult> {
+  const refreshError = await content.apply(copy, document);
   return {
     path: docPath,
     documentId: document.id,
@@ -503,7 +603,7 @@ async function unchangedResult(
     ...(previousVersion ? { previousVersion } : {}),
     created: false,
     changed: false,
-    ...(await copyState(copy, document)),
+    ...(await copyState(copy, document, refreshError)),
   };
 }
 
@@ -517,8 +617,7 @@ async function staleContentError(
 ): Promise<SharedDocWriteError> {
   // Refreshing the copy can download a file, which can fail, so the content is saved first.
   const savedEditPath = await saveRejected(copy, docPath, saved);
-  await refreshCopy(copy, latest);
-  const filePath = await localCopyPath(copy, docPath);
+  const refreshError = await refreshCopy(copy, latest);
   return new SharedDocWriteError(
     `${docPath} changed from version ${base.version} to ${latest.version} after the version your content is based on. Publishing it would discard those changes, so it was not published. Your content was saved to ${savedEditPath}. ${REREAD_FOR_REPLACEMENT}`,
     {
@@ -528,7 +627,7 @@ async function staleContentError(
       baseVersion: base.version,
       currentVersion: latest.version,
       savedEditPath,
-      localCopyPath: filePath,
+      ...(await copyState(copy, latest, refreshError)),
     }
   );
 }
@@ -557,14 +656,14 @@ async function writeContent(
     if (!existing) {
       try {
         const created = await content.create(api, docPath);
-        await content.apply(copy, created);
+        const refreshError = await content.apply(copy, created);
         return {
           path: docPath,
           documentId: created.id,
           version: created.version,
           created: true,
           changed: true,
-          ...(await copyState(copy, created)),
+          ...(await copyState(copy, created, refreshError)),
         };
       } catch (error) {
         if (!hasErrorCode(error, 'path_exists')) throw error;
@@ -572,13 +671,13 @@ async function writeContent(
       existing = await readExisting();
     }
     if (existing && content.matches(existing)) {
-      await content.apply(copy, existing);
-      return await unchangedResult(copy, docPath, existing);
+      return await unchangedResult(copy, content, docPath, existing);
     }
     // Refreshing the copy can download a file, which can fail, so the content is saved first.
     const savedEditPath = await saveRejected(copy, docPath, content.saved);
-    if (existing) await refreshCopy(copy, existing);
-    const filePath = await localCopyPath(copy, docPath);
+    const state = existing
+      ? await copyState(copy, existing, await refreshCopy(copy, existing))
+      : { localCopyPath: await localCopyPath(copy, docPath) };
     throw new SharedDocWriteError(
       `A document already exists at ${docPath}${existing ? ` (version ${existing.version})` : ''}, so yours was not published. Without --document-id and --expected-version, doc write only creates documents. Your content was saved to ${savedEditPath}. Use droid space doc edit, or ${REREAD_FOR_MERGE}`,
       {
@@ -587,7 +686,7 @@ async function writeContent(
         documentId: existing?.id,
         currentVersion: existing?.version,
         savedEditPath,
-        localCopyPath: filePath,
+        ...state,
       }
     );
   }
@@ -615,8 +714,13 @@ async function writeContent(
     // The read is the only way to see that the content is already there
     // before uploading it again.
     if (content.matches(current)) {
-      await content.apply(copy, current);
-      return await unchangedResult(copy, docPath, current, base.version);
+      return await unchangedResult(
+        copy,
+        content,
+        docPath,
+        current,
+        base.version
+      );
     }
     // A strict replacement of a newer version is refused, so nothing is uploaded.
     if (current.version !== base.version) {
@@ -632,8 +736,13 @@ async function writeContent(
     const latest = await readLatest(api, base.documentId);
     if (!latest) throw await deletedError(context, docPath, content.saved);
     if (content.matches(latest)) {
-      await content.apply(copy, latest);
-      return await unchangedResult(copy, docPath, latest, base.version);
+      return await unchangedResult(
+        copy,
+        content,
+        docPath,
+        latest,
+        base.version
+      );
     }
     if (latest.version !== base.version) {
       throw await staleContentError(copy, docPath, base, latest, content.saved);
@@ -641,7 +750,7 @@ async function writeContent(
   }
   try {
     const updated = await content.replace(api, base.documentId, base.version);
-    await content.apply(copy, updated);
+    const refreshError = await content.apply(copy, updated);
     return {
       path: docPath,
       documentId: updated.id,
@@ -649,7 +758,7 @@ async function writeContent(
       previousVersion: base.version,
       created: false,
       changed: true,
-      ...(await copyState(copy, updated)),
+      ...(await copyState(copy, updated, refreshError)),
     };
   } catch (error) {
     if (isNotFound(error)) {
@@ -660,8 +769,7 @@ async function writeContent(
   const latest = await readLatest(api, base.documentId);
   if (!latest) throw await deletedError(context, docPath, content.saved);
   if (content.matches(latest)) {
-    await content.apply(copy, latest);
-    return await unchangedResult(copy, docPath, latest, base.version);
+    return await unchangedResult(copy, content, docPath, latest, base.version);
   }
   throw await staleContentError(copy, docPath, base, latest, content.saved);
 }
@@ -681,7 +789,7 @@ export async function writeSharedDocument(
 }
 
 /**
- * `writeSharedDocument` for an image or PDF: the bytes are uploaded as a
+ * `writeSharedDocument` for an image, PDF or ZIP: the bytes are uploaded as a
  * file, which the document write then commits.
  */
 export async function writeSharedBinaryDocument(
@@ -691,8 +799,13 @@ export async function writeSharedBinaryDocument(
   const { contentType } = params.content;
   if (!contextFilePathMatchesType(params.path, contentType)) {
     const extensions = CONTEXT_FILE_EXTENSIONS[contentType].join(' or ');
+    // Office documents, JARs and the like are ZIPs under their own extension.
+    const remedy =
+      contentType === 'application/zip'
+        ? 'If it is a ZIP archive, write it to a .zip path; otherwise put it in a ZIP archive and publish the .zip.'
+        : 'Write it to a path with that extension.';
     throw new SharedDocWriteError(
-      `${params.path} must end with ${extensions} to hold a ${contentType} file, so nothing was published. Write it to a path with that extension.`,
+      `${params.path} holds ${contentType} bytes, which must be at a path ending with ${extensions}, so nothing was published. ${remedy}`,
       { reason: 'file_extension_mismatch', path: params.path }
     );
   }

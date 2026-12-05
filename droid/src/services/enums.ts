@@ -15,16 +15,6 @@ export enum VSCodeExtensionPromptState {
   ERROR = 'error',
 }
 
-export enum JetBrainsExtensionStatus {
-  CHECKING = 'checking',
-  CONNECTED = 'connected',
-  NOT_CONNECTED = 'not-connected',
-  CONNECTING = 'connecting',
-  UNAVAILABLE = 'unavailable',
-  SHOULD_PROMPT = 'should-prompt',
-  SKIP = 'skip',
-}
-
 export enum PrProvider {
   GitHub = 'github',
   GitLab = 'gitlab',
@@ -91,12 +81,6 @@ export enum OwnedFamilyReapOutcome {
   Terminated = 'terminated',
   Survivors = 'survivors',
   InspectionFailed = 'inspection-failed',
-  /**
-   * The family cannot be proven to be the owner's (a recycled leader PID or
-   * a foreign member), so cleanup deliberately sent no signal. Only POSIX
-   * terminal cleanup reports it; tracker reaps never return it.
-   */
-  Ambiguous = 'ambiguous',
 }
 
 /** The `kind` label of a family cleanup's survivor count. */
@@ -122,12 +106,26 @@ export enum OwedCompletionWakeState {
   Queued = 'queued',
 }
 
+/**
+ * What brought a session its one still-running reminder about an owed
+ * command: a reminder interval without activity, its keep-alive budget
+ * running out while active, or a held turn reaching a reminder interval
+ * after it tried to end, whatever the command did.
+ */
+export enum OwedCompletionReminderCause {
+  Quiet = 'quiet',
+  Budget = 'budget',
+  HeldTurn = 'held_turn',
+}
+
 /** Why a session transcript append wrote nothing. */
 export enum SessionAppendDropReason {
   /** The transcript is frozen, so every later write is dropped by design. */
   TranscriptFrozen = 'transcript_frozen',
   /** The transcript already holds this id with the same content and parent. */
   AlreadyPersisted = 'already_persisted',
+  /** No transcript holds the session, so there is nothing to append to. */
+  NoTranscript = 'no_transcript',
 }
 
 export enum ProcessExitReason {
@@ -228,6 +226,17 @@ export enum CloudSyncOperation {
   Message = 'message',
   MessageReplay = 'message-replay',
   PrAutofixSubscription = 'pr-autofix-subscription',
+  PullRequestLinks = 'pull-request-links',
+}
+
+/**
+ * What a courier did with a handed-off state write a refusal found still
+ * its process's: resent it once, against the version the refusal reported,
+ * then, refused again, handed it on unsent to the next courier.
+ */
+export enum CloudSyncRefusal {
+  Resent = 'resent',
+  HandedOn = 'handed_on',
 }
 
 /**
@@ -248,4 +257,32 @@ export enum CloudSessionDefaultsSettlement {
   Settled = 'settled',
   TimedOut = 'timed_out',
   Failed = 'failed',
+}
+
+/** Which hooks run; only the effective scope reports organization-only. */
+export enum HookAvailability {
+  Enabled = 'enabled',
+  Disabled = 'disabled',
+  OrganizationOnly = 'organization-only',
+}
+
+/**
+ * Whose settings configure a hook: an organization level's, or any other
+ * level's. The hook policy switches each side on its own.
+ */
+export enum HookSide {
+  Org = 'org',
+  Member = 'member',
+}
+
+/** Why an automatic session title response failed validation. */
+export enum SessionTitleRejectionReason {
+  Empty = 'empty',
+  TooLong = 'too_long',
+  TooManyWords = 'too_many_words',
+  Placeholder = 'placeholder',
+  AssistantIntro = 'assistant_intro',
+  Truncated = 'truncated',
+  Refusal = 'refusal',
+  CodeBlock = 'code_block',
 }

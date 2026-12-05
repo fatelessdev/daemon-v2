@@ -3,9 +3,9 @@ import {
   TOOL_LLM_ID_GREP,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import { grepSearchCliToolSchema, grepSearchResultSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { grepSearchCliToolSchema, grepSearchResultSchema } from './schema';
 
 export const grepSearchCliTool = createTool({
   id: 'grep_tool_cli',

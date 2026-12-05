@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 export const TODO_MAX_ITEMS_LENGTH = 50;
 export const TODO_ITEM_MAX_CHAR_LENGTH = 500;
+export const TODO_STATUSES = ['pending', 'in_progress', 'completed'] as const;
 
 const _todoItemSchema = z.object({
   content: z
@@ -10,7 +11,7 @@ const _todoItemSchema = z.object({
     .max(TODO_ITEM_MAX_CHAR_LENGTH)
     .describe('The content of the todo item'),
   status: z
-    .enum(['pending', 'in_progress', 'completed'])
+    .enum(TODO_STATUSES)
     .describe(
       'The status of the todo item: pending (not started), in_progress (currently working on), or completed (finished)'
     ),

@@ -3,12 +3,12 @@ import {
   TOOL_LLM_ID_INTERRUPT_AGENT,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import {
   InterruptAgentInputSchema,
   InterruptAgentResultSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 export const interruptAgentTool = createTool({
   id: 'interrupt-agent',

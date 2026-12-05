@@ -51,16 +51,29 @@ interface ClassifiedShellSearch {
 
 // Execute appends "[Process exited with code N]" to every result and prefixes
 // failed commands with "Command failed (exit code: N)"; both are stripped when
-// mapping a search command onto the dedicated tool renderers.
-const PROCESS_EXIT_SUFFIX = /\n*\[Process exited with code (\d+)\]\s*$/i;
+// mapping a search command onto the dedicated tool renderers. The suffix
+// starts at the literal marker: a leading `\n*` backtracks quadratically over
+// a long run of blank lines that the marker does not follow, and
+// stripExecuteExitSuffix trims the newlines before it anyway.
+const PROCESS_EXIT_SUFFIX = /\[Process exited with code (\d+)\]\s*$/i;
 const COMMAND_FAILED_LINE = /^Command failed \(exit code: \d+\)\s*/i;
 
-function getExecuteExitCode(text: string): number | null {
+export function getExecuteExitCode(text: string): number | null {
   const match = text.match(PROCESS_EXIT_SUFFIX);
   return match ? Number(match[1]) : null;
 }
 
-function stripExecuteExitSuffix(text: string): string {
+/** The output after the "Command failed (exit code: N)" line a failed command's result opens with. */
+export function stripExecuteFailedLine(text: string): string {
+  return text.replace(COMMAND_FAILED_LINE, '');
+}
+
+/**
+ * The output without the exit marker Execute appended at its end, whatever
+ * the code, and without trailing whitespace even when there is no marker. To
+ * hide only a successful command's marker, check `getExecuteExitCode()` first.
+ */
+export function stripExecuteExitSuffix(text: string): string {
   return text.replace(PROCESS_EXIT_SUFFIX, '').trimEnd();
 }
 
@@ -363,6 +376,14 @@ function toNumber(value: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** The paths a grep-like search reads: every positional after the pattern. */
+function grepSearchRoots(flags: ParsedFlags): string[] {
+  return hasBool(flags, '--files') ||
+    allValues(flags, '-e', '--regexp').length > 0
+    ? flags.positionals
+    : flags.positionals.slice(1);
+}
+
 function classifyGrepLike(args: string[]): ClassifiedShellSearch | null {
   const flags = parseFlags(
     args,
@@ -393,10 +414,7 @@ function classifyGrepLike(args: string[]): ClassifiedShellSearch | null {
   const pattern = explicitPatterns[0] ?? flags.positionals[0];
   if (!pattern) return null;
 
-  const pathPositionals =
-    explicitPatterns.length > 0
-      ? flags.positionals
-      : flags.positionals.slice(1);
+  const pathPositionals = grepSearchRoots(flags);
 
   const input: Record<string, unknown> = { pattern };
   // Grep's display contract has one optional path. Omit it rather than
@@ -1141,8 +1159,48 @@ function isPowerShellNativeArgumentSafe(value: string): boolean {
   );
 }
 
+/** WSL's file share, which a Windows session uses to reach a WSL workspace. */
+const WSL_UNC_HOSTS: ReadonlySet<string> = new Set(['wsl.localhost', 'wsl$']);
+
+/**
+ * The NT object-manager prefix, which reaches a network share without a UNC
+ * prefix: `\??\UNC\host\share` goes to CreateFileW unchanged.
+ */
+const NT_OBJECT_PATH = /^[\\/]\?\?[\\/]/;
+
+/**
+ * The `GLOBALROOT` link as a device path's root, which reaches `\Device\Mup`
+ * (`\\?\GLOBALROOT\Device\Mup\host\share`): right after a device prefix
+ * (`\\?\`, `\\.\`, `\??\`, either slash), or after a `..` that can climb to
+ * one (`\\.\C:\..\GLOBALROOT` normalizes to `\\.\GLOBALROOT`, and a relative
+ * path resolves against the current directory). A file or folder that is
+ * merely named `globalroot` stays local.
+ */
+const GLOBALROOT_DEVICE_PATH =
+  /(?:^(?:[\\/]{2}[?.]|[\\/]\?\?)|(?:^|[\\/])\.\.)[\\/]globalroot(?:[\\/]|$)/i;
+
+/**
+ * Whether reading `path` on Windows may go through the network: a UNC path
+ * with either slash (`\\?\UNC\host` included), an NT object-manager path, or
+ * a PowerShell provider-qualified path such as `FileSystem::\\host\share`.
+ * Reading one contacts the named host over SMB, which can send it the user's
+ * Windows credentials. WSL's share is local.
+ */
+export function isWindowsNetworkPath(path: string): boolean {
+  if (
+    path.includes('::') ||
+    NT_OBJECT_PATH.test(path) ||
+    GLOBALROOT_DEVICE_PATH.test(path)
+  ) {
+    return true;
+  }
+  const host = /^[\\/]{2}([^\\/]*)/.exec(path)?.[1];
+  return host !== undefined && !WSL_UNC_HOSTS.has(host.toLowerCase());
+}
+
 function classifyPowerShellRipgrep(
-  args: string[]
+  args: string[],
+  localOnly: boolean
 ): ClassifiedShellSearch | null {
   if (
     !args.every(
@@ -1154,7 +1212,20 @@ function classifyPowerShellRipgrep(
   // The values are already literal argv entries (PowerShell does not expand
   // globs for native commands). Single-quote them so the shared rg flag
   // parser's dequoting returns each value unchanged.
-  return classifyGrepLike(args.map((value) => `'${value}'`));
+  const quoted = args.map((value) => `'${value}'`);
+  if (localOnly) {
+    const flags = parseFlags(
+      quoted,
+      GREP_VALUE_LONG,
+      GREP_BOOL_LONG,
+      GREP_VALUE_SHORT,
+      GREP_BOOL_SHORT
+    );
+    if (flags && grepSearchRoots(flags).some(isWindowsNetworkPath)) {
+      return null;
+    }
+  }
+  return classifyGrepLike(quoted);
 }
 
 const POWERSHELL_LIST_SWITCHES = new Set([
@@ -1166,7 +1237,10 @@ const POWERSHELL_LIST_SWITCHES = new Set([
 ]);
 const POWERSHELL_LIST_PATH_PARAMETERS = new Set(['-path', '-literalpath']);
 
-function classifyPowerShellList(args: string[]): ClassifiedShellSearch | null {
+function classifyPowerShellList(
+  args: string[],
+  localOnly: boolean
+): ClassifiedShellSearch | null {
   const paths: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const argument = args[i];
@@ -1183,6 +1257,7 @@ function classifyPowerShellList(args: string[]): ClassifiedShellSearch | null {
     paths.push(argument);
   }
   if (paths.length > 1) return null;
+  if (localOnly && paths.some(isWindowsNetworkPath)) return null;
   return {
     toolName: TOOL_LLM_ID_LS,
     input: paths.length === 1 ? { directory_path: paths[0] } : {},
@@ -1209,7 +1284,8 @@ function isPowerShellRowLimit(stage: string[]): boolean {
  * -First/-Last/-Skip N`.
  */
 function classifyPowerShellSearchOps(
-  command: string
+  command: string,
+  localOnly: boolean
 ): ClassifiedShellSearch[] | null {
   const stages = tokenizePowerShellPipeline(command);
   if (!stages) return null;
@@ -1221,9 +1297,9 @@ function classifyPowerShellSearchOps(
 
   const commandName = name.toLowerCase();
   const op = POWERSHELL_RIPGREP_COMMANDS.has(commandName)
-    ? classifyPowerShellRipgrep(args)
+    ? classifyPowerShellRipgrep(args, localOnly)
     : POWERSHELL_LIST_COMMANDS.has(commandName)
-      ? classifyPowerShellList(args)
+      ? classifyPowerShellList(args, localOnly)
       : null;
   return op ? [op] : null;
 }
@@ -1269,17 +1345,19 @@ function sameOp(a: ClassifiedShellSearch, b: ClassifiedShellSearch): boolean {
 /**
  * Classify a shell command string into an ordered list of Grep/Glob/LS ops.
  * Returns null when the command is not fully recognized (any unknown or unsafe
- * stage collapses the whole command) or reduces to no ops.
+ * stage collapses the whole command) or reduces to no ops. `localOnly` also
+ * returns null for a PowerShell search of a network path.
  */
 function classifyShellSearchCommandOps(
   command: unknown,
-  dialect: ShellSearchDialect = ShellSearchDialect.Posix
+  dialect: ShellSearchDialect = ShellSearchDialect.Posix,
+  localOnly = false
 ): ClassifiedShellSearch[] | null {
   if (typeof command !== 'string') return null;
   const trimmed = command.trim();
   if (!trimmed) return null;
   if (dialect === ShellSearchDialect.PowerShell)
-    return classifyPowerShellSearchOps(trimmed);
+    return classifyPowerShellSearchOps(trimmed, localOnly);
   if (hasDialectDivergentQuoting(trimmed)) return null;
 
   let stripped = stripShellWrapper(trimmed);
@@ -1384,6 +1462,18 @@ export function isReadOnlyShellSearchCommand(
   return classifyShellSearchCommandOps(command, dialect) !== null;
 }
 
+/**
+ * {@link isReadOnlyShellSearchCommand} for a caller that may admit only
+ * local reads: a PowerShell search of a UNC or provider-qualified path does
+ * not qualify. POSIX shells read `//host/share` as a local path.
+ */
+export function isLocalReadOnlyShellSearchCommand(
+  command: unknown,
+  dialect: ShellSearchDialect = ShellSearchDialect.Posix
+): boolean {
+  return classifyShellSearchCommandOps(command, dialect, true) !== null;
+}
+
 interface ShellSearchDisplayOp {
   toolName: ClassifiedSearchToolName;
   input: Record<string, unknown>;
@@ -1428,7 +1518,7 @@ export function resolveShellSearchDisplayOverrides({
     isError &&
     exitCode === 1 &&
     ops[0]?.treatsExitCodeOneAsNoMatches === true &&
-    cleanedResult.replace(COMMAND_FAILED_LINE, '').trim() === '';
+    stripExecuteFailedLine(cleanedResult).trim() === '';
 
   return {
     ops: ops.map((op) => ({ toolName: op.toolName, input: op.input })),

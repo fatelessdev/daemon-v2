@@ -31,7 +31,10 @@ import {
   parseModelPolicy,
   serializeModelPolicy,
 } from '../../policy';
-import { resolveAutoModelCandidates } from '../../settings/factoryRouterRules';
+import {
+  getIndependentCustomCandidates,
+  resolveAutoModelCandidates,
+} from '../../settings/factoryRouterRules';
 import {
   AIRGAP_MODEL_BLOCKED_ERROR,
   CUSTOM_MODEL_BASE_URL_BLOCKED_MESSAGE,
@@ -42,6 +45,7 @@ import {
 import {
   findCustomModel as findConfiguredCustomModel,
   getCustomModelPolicyBaseUrl,
+  getCustomModelRequestId,
   isCustomModelBaseUrlAllowed,
 } from '../customModels';
 import { FactoryRouterInferenceCoverage } from './enums';
@@ -632,13 +636,9 @@ export function resolveByokSessionModel({
   ...options
 }: ByokCandidateOptions & { pin: string }): string | undefined {
   if (findEligibleCustomModelId(pin, options)) return pin;
-  // A legacy row keeps its unprefixed id; only its upstream-name id resolves.
   return options.customModels
     .map((model) =>
-      findEligibleCustomModelId(
-        isCustomModelID(model.id) ? model.id : `custom:${model.model}`,
-        options
-      )
+      findEligibleCustomModelId(getCustomModelRequestId(model), options)
     )
     .find((id) => id !== undefined);
 }
@@ -786,6 +786,7 @@ function mergeUserPolicy(
     isFastModelsAllowed: resolved.isFastModelsAllowed,
     requireExplicitOptInModelIds,
     allowFactoryRouterByok: resolved.allowFactoryRouterByok,
+    disabledReasoningEfforts: resolved.disabledReasoningEfforts,
   };
 }
 
@@ -842,7 +843,10 @@ export function resolveEffectiveModelPolicy(
   );
 }
 
-type RouterByokCustomModelFields = Pick<CustomModel, 'baseUrl' | 'bedrock'> &
+type RouterByokCustomModelFields = Pick<
+  CustomModel,
+  'baseUrl' | 'bedrock' | 'model'
+> &
   Partial<Pick<CustomModel, 'id' | 'provider' | 'baseModelId' | 'useInRouter'>>;
 
 // Lenient @factory/common/settings ModelPolicy shape, like parseModelPolicy:
@@ -1146,25 +1150,37 @@ export function computeFactoryRouterInferenceCoverage({
 
   const poolModelIds =
     resolveFactoryRouterConfiguredCandidateIds(candidateModelIds);
-  const candidateIds: readonly ConcreteModelID[] =
+  const resolved =
     organizationCandidates === undefined
-      ? poolModelIds
+      ? undefined
       : resolveAutoModelCandidates({
           poolModelIds,
           organizationCandidates,
+          findCustomModel,
           // Built-in policy is applied through `resolveSlot` below, per
           // served member; a custom candidate is judged by its own id here.
           isModelAllowed: (modelId) =>
             !isCustomModelID(modelId) || isCustomCandidateAllowed(modelId),
-        })
+        });
+  const candidateIds: readonly ConcreteModelID[] =
+    resolved === undefined
+      ? poolModelIds
+      : resolved
           .filter((candidate) => candidate.enabled)
           .map((candidate) => candidate.modelId);
-  const customCandidateCount = candidateIds.filter(isCustomModelID).length;
-  const servedCandidateIds = candidateIds.flatMap((modelId) => {
+  const servedSlots = candidateIds.flatMap((modelId) => {
     if (isCustomModelID(modelId)) return [];
     const served = resolveSlot(modelId);
-    return served === undefined ? [] : [served.modelId];
+    return served === undefined ? [] : [served];
   });
+  const servedCandidateIds = servedSlots.map((served) => served.modelId);
+  const customCandidateCount =
+    resolved === undefined
+      ? 0
+      : getIndependentCustomCandidates(
+          resolved,
+          servedSlots.map((served) => served.byokModel?.id)
+        ).length;
   const eligibleCandidateCount =
     servedCandidateIds.length + customCandidateCount;
   if (eligibleCandidateCount === 0) {

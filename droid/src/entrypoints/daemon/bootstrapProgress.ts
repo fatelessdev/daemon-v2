@@ -1,3 +1,5 @@
+import { isDiskFullErrno } from '@factory/utils/errors';
+
 import { DaemonListenMode } from '@/entrypoints/daemon/enums';
 import type { DaemonOptions } from '@/entrypoints/daemon/types';
 import { isBrokenTerminalWriteError } from '@/utils/terminalWriteErrors';
@@ -10,8 +12,12 @@ let failHost: (error: unknown) => void = (error) => {
   throw error;
 };
 
+// A closed pipe or a disk too full to hold the stream costs only the lost
+// line, so the daemon outlives both, before the host is bound as after. Neither
+// is logged: the log and its console echo can need the same stream or disk.
 function onStderrError(error: unknown): void {
-  if (!isBrokenTerminalWriteError(error)) failHost(error);
+  if (isBrokenTerminalWriteError(error) || isDiskFullErrno(error)) return;
+  failHost(error);
 }
 
 /**

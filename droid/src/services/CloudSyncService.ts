@@ -1,4 +1,5 @@
 import {
+  CLOUD_SYNC_MESSAGE_REACTIONS_MAX,
   CLOUD_SYNC_SESSION_METADATA_MAX_TAGS,
   CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES,
   CloudSyncBatchOperationType,
@@ -21,10 +22,16 @@ import { logException, logInfo, logWarn } from '@factory/logging';
 import { FetchError } from '@factory/logging/errors';
 import { OtelTracing, SpanAttribute } from '@factory/logging/tracing';
 import { getIdentityAnswer } from '@factory/runtime/auth';
+import { sanitizeSessionTitle } from '@factory/utils/session';
+import { toPullRequestLinkArtifacts } from '@factory/utils/sessionArtifacts';
 import { getCloudSessionSettings } from '@factory/utils/settings';
 
 import { BackendClient } from '@/api/BackendClient';
-import { upsertPrAutofixSubscription } from '@/api/prAutofix';
+import {
+  findPrAutofixBranchPullRequests,
+  subscribePrAutofixForWrite,
+  upsertPrAutofixSubscription,
+} from '@/api/prAutofix';
 import { isAirgapEnabled } from '@/environment';
 import { CloudSyncCoordinator } from '@/services/cloud-sync/CloudSyncCoordinator';
 import {
@@ -39,13 +46,21 @@ import type {
 } from '@/services/cloud-sync/types';
 import { CloudSyncOperation } from '@/services/enums';
 import { ExitEnvelopeKind } from '@/services/exitCourier/enums';
-import { ExitSpool, getExitSpool } from '@/services/exitCourier/ExitSpool';
-import type { CloudSyncRequest } from '@/services/exitCourier/types';
+import {
+  ExitSpool,
+  dispatchExitEnvelopes,
+  getExitSpool,
+} from '@/services/exitCourier/ExitSpool';
+import type {
+  CloudSyncRequest,
+  ExitEnvelopeInput,
+} from '@/services/exitCourier/types';
 import { stripPdfDataFromMessage } from '@/services/message-converters';
 import { getSettingsService } from '@/services/SettingsService';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
+import type { PrAutofixBranchPullRequestsRequest } from '@factory/common/api/pr-autofix';
 import type {
   DroidExecutionStatus,
   FactoryMissionArtifactMetadata,
@@ -55,6 +70,7 @@ import type {
   SessionArtifact,
   SessionTag,
 } from '@factory/droid-sdk-core/protocol/session';
+import type { MessageReaction } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 /**
  * The same message-sync rule gates the cloud search side. Mission sessions
@@ -86,6 +102,21 @@ const SESSION_CREATED_LOCATIONS = new Map<string, SessionCreatedLocation>(
 const SESSION_PRIVACY_LEVELS = new Map<string, SessionPrivacyLevel>(
   Object.values(SessionPrivacyLevel).map((level) => [level, level])
 );
+
+/**
+ * The tag without the workstream setup older clients kept on a mission tag:
+ * it holds the user's goal, and tags leave the CLI as session metadata.
+ */
+function withoutWorkstreamSetup(tag: SessionTag): SessionTag {
+  if (
+    tag.name !== MISSION_V2_SESSION_TAG ||
+    tag.metadata?.setup === undefined
+  ) {
+    return tag;
+  }
+  const { setup: _setup, ...metadata } = tag.metadata;
+  return { ...tag, metadata };
+}
 
 /**
  * The tag as a registration accepts it. A metadata entry past its bounds, such
@@ -147,7 +178,7 @@ function registrationTags(
   tags: SessionTag[],
   session: { sessionId: string; callingSessionId: string | undefined }
 ): SessionTag[] {
-  const bounded = tags.map(boundedRegistrationTag);
+  const bounded = tags.map(withoutWorkstreamSetup).map(boundedRegistrationTag);
   const keepsMission = hasRegistrableMissionIdentity(bounded, session);
   const indexes = tags.map((_tag, index) => index);
   const isMission = (index: number) =>
@@ -188,7 +219,7 @@ function createOperation(
     type: CloudSyncBatchOperationType.Create,
     session: {
       id: params.sessionId,
-      title: params.title,
+      title: sanitizeSessionTitle(params.title),
       isStarted: false,
       version: 2,
       machineConnectionType: params.machineConnectionType,
@@ -201,7 +232,7 @@ function createOperation(
         ? SESSION_CREATED_LOCATIONS.get(params.sessionLocation)
         : undefined,
       sessionSource: params.sessionSource,
-      tags: params.tags,
+      tags: params.tags?.map(withoutWorkstreamSetup),
       privacyLevel: params.privacyLevel
         ? SESSION_PRIVACY_LEVELS.get(params.privacyLevel)
         : undefined,
@@ -230,6 +261,9 @@ export class CloudSyncService {
   private readonly coordinator = new CloudSyncCoordinator();
 
   private readonly client = new BackendClient();
+
+  /** Sessions already warned that their reactions exceed the sync limit. */
+  private readonly overReactionCapSessionIds = new Set<string>();
 
   /** PR auto-fix subscriptions not yet answered, which a flush waits for. */
   private readonly pendingSubscriptions = new Set<Promise<void>>();
@@ -288,18 +322,45 @@ export class CloudSyncService {
   /** Spools what the backend has not acknowledged instead of waiting on it. */
   handOff(spool: ExitSpool): void {
     this.annotatePendingSyncs();
+    for (const envelope of this.exitEnvelopes()) spool.append(envelope);
+  }
+
+  /**
+   * Sends every queued write, waits as `flush` does, and on an exit no spool
+   * collects, hands a courier whatever the backend has still not
+   * acknowledged. A handoff that fails is logged, not thrown: it must not
+   * turn an otherwise successful exit into a failed one.
+   */
+  async deliverOrHandOff(): Promise<void> {
+    await this.flush();
+    const envelopes = this.exitEnvelopes();
+    if (envelopes.length === 0) return;
+    try {
+      await dispatchExitEnvelopes(envelopes);
+    } catch (error) {
+      logException(
+        error,
+        '[CloudSync] Could not hand off unacknowledged writes'
+      );
+    }
+  }
+
+  /** What the backend has not acknowledged, as a courier's envelopes. */
+  private exitEnvelopes(): ExitEnvelopeInput[] {
     const whoami = getIdentityAnswer()?.whoami;
+    const envelopes: ExitEnvelopeInput[] = [];
     for (const [
       organizationId,
       requests,
     ] of this.coordinator.snapshotByOrganization()) {
-      spool.append({
+      envelopes.push({
         kind: ExitEnvelopeKind.CloudSync,
         requests,
         whoami,
         ...(organizationId !== undefined && { organizationId }),
       });
     }
+    return envelopes;
   }
 
   /**
@@ -321,29 +382,40 @@ export class CloudSyncService {
   }
 
   /**
-   * Subscribes a PR the session opened so the backend forwards its GitHub
-   * events back to the session, once the session's create has settled, unless
-   * `consent` was revoked by then. The backend decides whether the PR starts
-   * enabled, from the mission's and the owner's defaults. Never rejects: the backend declines (4xx)
+   * Subscribes a PR the session opened or wrote to so the backend forwards its
+   * GitHub events back to the session, once the session's create has settled,
+   * unless `consent` was revoked by then. A PR that already has a
+   * subscription keeps it. The backend decides whether a PR the session
+   * opened starts enabled, from the mission's and the owner's defaults; one
+   * with `startsOff`, which the session only wrote to, starts off, through a
+   * route an older backend does not serve, so it never starts one from the
+   * defaults. Never rejects: the backend declines (4xx)
    * sessions or orgs that are not eligible, which is an expected outcome.
    */
   subscribePrAutofix(
     sessionId: string,
     prUrl: string,
-    { consent }: CloudSyncConsentOptions
+    {
+      consent,
+      startsOff = false,
+    }: CloudSyncConsentOptions & { startsOff?: boolean }
   ): Promise<void> {
     if (isAirgapEnabled()) return Promise.resolve();
     const subscription: Promise<void> = this.coordinator
       .whenCreateSettles(sessionId)
       .then(async () => {
         if (!consent.enabled) return;
-        await upsertPrAutofixSubscription(this.client, {
-          sessionId,
-          prUrl,
-          // Older backends ignore `initial` and subscribe the PR as enabled.
-          enabled: true,
-          initial: true,
-        });
+        if (startsOff) {
+          await subscribePrAutofixForWrite(this.client, { sessionId, prUrl });
+        } else {
+          await upsertPrAutofixSubscription(this.client, {
+            sessionId,
+            prUrl,
+            // Older backends ignore `initial` and subscribe the PR as enabled.
+            enabled: true,
+            initial: true,
+          });
+        }
         logInfo('Subscribed pull request to PR auto-fix', { sessionId });
       })
       .catch((error: unknown) => {
@@ -367,6 +439,35 @@ export class CloudSyncService {
       });
     this.pendingSubscriptions.add(subscription);
     return subscription;
+  }
+
+  /**
+   * The open PRs whose head is a branch the session pushed, once the
+   * session's create has settled, unless `consent` was revoked by then.
+   * Never rejects: a lookup the backend declines or cannot answer finds none.
+   */
+  findPrAutofixBranchPullRequests(
+    request: PrAutofixBranchPullRequestsRequest,
+    { consent }: CloudSyncConsentOptions
+  ): Promise<string[]> {
+    if (isAirgapEnabled()) return Promise.resolve([]);
+    const { sessionId } = request;
+    return this.coordinator
+      .whenCreateSettles(sessionId)
+      .then(() =>
+        consent.enabled
+          ? findPrAutofixBranchPullRequests(this.client, request)
+          : []
+      )
+      .catch((error: unknown) => {
+        logWarn('Failed to find pull requests for a pushed branch', {
+          cause: error,
+          sessionId,
+          statusCode:
+            error instanceof FetchError ? error.response.status : undefined,
+        });
+        return [];
+      });
   }
 
   syncSessionCreate(
@@ -411,6 +512,10 @@ export class CloudSyncService {
     sessionSource,
     createOnSync,
     isCreateOnSyncHosted,
+    expedite,
+    title,
+    titleManuallySet,
+    titleUpdatedAt,
     ...metadata
   }: SessionMetadataRegistrationParams): Promise<boolean> {
     if (isAirgapEnabled()) return Promise.resolve(false);
@@ -421,27 +526,40 @@ export class CloudSyncService {
         isCreateOnSyncHosted
       );
     }
-    // A delegated source carries thread, issue and user identifiers the
-    // content-free record does not hold, so only a surface-only one is sent.
+    // Parsing strips readable fields (issue URLs, keys) older sources still
+    // carry, and drops a malformed source instead of the whole registration.
     const registrationSource =
       CloudSyncSessionMetadataSourceSchema.safeParse(sessionSource);
-    return this.coordinator.enqueueLane({
-      sessionId,
-      type: CloudSyncBatchOperationType.RegisterMetadata,
-      metadata: {
-        ...metadata,
-        ...(registrationSource.success && {
-          sessionSource: registrationSource.data,
-        }),
-        ...(tags && {
-          tags: registrationTags(tags, {
-            sessionId,
-            callingSessionId: metadata.callingSessionId,
+    const sentTitle = title && sanitizeSessionTitle(title);
+    return this.coordinator.enqueueLane(
+      {
+        sessionId,
+        type: CloudSyncBatchOperationType.RegisterMetadata,
+        metadata: {
+          ...metadata,
+          ...(sentTitle && { title: sentTitle }),
+          // The flag rides on every title, so the backend can tell this
+          // client's automatic titles from an older client's renames.
+          ...(sentTitle && {
+            titleManuallySet: titleManuallySet === true,
+            ...(titleManuallySet === true &&
+              titleUpdatedAt !== undefined && { titleUpdatedAt }),
           }),
-        }),
-        privacyLevel: privacyLevel && SESSION_PRIVACY_LEVELS.get(privacyLevel),
+          ...(registrationSource.success && {
+            sessionSource: registrationSource.data,
+          }),
+          ...(tags && {
+            tags: registrationTags(tags, {
+              sessionId,
+              callingSessionId: metadata.callingSessionId,
+            }),
+          }),
+          privacyLevel:
+            privacyLevel && SESSION_PRIVACY_LEVELS.get(privacyLevel),
+        },
       },
-    });
+      { expedite }
+    );
   }
 
   /** Whether the backend refused the session's content for its organization. */
@@ -478,13 +596,16 @@ export class CloudSyncService {
     attention?: MissionAgentAttention | null;
   }): Promise<boolean> {
     if (isAirgapEnabled()) return Promise.resolve(false);
-    return this.coordinator.enqueueLane({
-      sessionId,
-      type: CloudSyncBatchOperationType.UpdateDroidStatus,
-      droidStatus: status,
-      droidProcessId: processId,
-      ...(attention !== undefined && { attention }),
-    });
+    return this.coordinator.enqueueLane(
+      {
+        sessionId,
+        type: CloudSyncBatchOperationType.UpdateDroidStatus,
+        droidStatus: status,
+        droidProcessId: processId,
+        ...(attention !== undefined && { attention }),
+      },
+      { expedite: true }
+    );
   }
 
   syncSessionTitle(
@@ -501,10 +622,10 @@ export class CloudSyncService {
         {
           sessionId,
           type: CloudSyncBatchOperationType.UpdateTitle,
-          title,
+          title: sanitizeSessionTitle(title),
           ...(isManuallySet === true ? { isManuallySet: true } : {}),
         },
-        { consent }
+        { consent, expedite: isManuallySet }
       )
       .then(() => undefined);
   }
@@ -520,7 +641,10 @@ export class CloudSyncService {
         {
           sessionId,
           type: CloudSyncBatchOperationType.UpdateSettings,
-          sessionSettings: getCloudSessionSettings(settings),
+          sessionSettings: getCloudSessionSettings({
+            ...settings,
+            tags: settings.tags?.map(withoutWorkstreamSetup),
+          }),
         },
         { consent }
       )
@@ -542,8 +666,32 @@ export class CloudSyncService {
           ? { syncMode: UpdateSessionMissionSyncMode.Backfill }
           : {}),
       },
-      { consent }
+      // Callers coalesce mission snapshots themselves and wait on the upload.
+      { consent, expedite: true }
     );
+  }
+
+  /**
+   * Records the pull request links among the session's artifacts on its
+   * record while its contents aren't synced: links are session metadata, kept
+   * to their provider, URL, repository and number, action and time. Like the
+   * registration, they need no content consent, and they follow a queued
+   * registration so a sync-off record exists first.
+   */
+  syncSessionPullRequestLinks(
+    sessionId: string,
+    artifacts: readonly SessionArtifact[]
+  ): Promise<void> {
+    if (isAirgapEnabled()) return Promise.resolve();
+    const links = toPullRequestLinkArtifacts(artifacts);
+    if (links.length === 0) return Promise.resolve();
+    return this.coordinator
+      .enqueueLane({
+        sessionId,
+        type: CloudSyncBatchOperationType.UpdatePullRequestLinks,
+        artifacts: links,
+      })
+      .then(() => undefined);
   }
 
   /**
@@ -563,6 +711,42 @@ export class CloudSyncService {
           sessionId,
           type: CloudSyncBatchOperationType.UpdateArtifacts,
           artifacts: [...artifacts],
+        },
+        { consent }
+      )
+      .then(() => undefined);
+  }
+
+  /**
+   * Replaces the session's cloud reactions with its full list, so an empty
+   * list clears them. Queued writes coalesce to the newest list, and the
+   * write is dropped when Cloud Sync is off by the time it is sent. A backend
+   * without the batch operation drops it; there is no single-operation route.
+   * A list longer than the backend accepts is not sent, so the cloud copy
+   * keeps its last list until the session is back under the limit.
+   */
+  syncMessageReactions(
+    sessionId: string,
+    messageReactions: readonly MessageReaction[],
+    { consent }: CloudSyncConsentOptions
+  ): Promise<void> {
+    if (isAirgapEnabled() || !consent.enabled) return Promise.resolve();
+    if (messageReactions.length > CLOUD_SYNC_MESSAGE_REACTIONS_MAX) {
+      if (!this.overReactionCapSessionIds.has(sessionId)) {
+        this.overReactionCapSessionIds.add(sessionId);
+        logWarn('Cloud sync skipped reactions over the session limit', {
+          sessionId,
+          count: messageReactions.length,
+        });
+      }
+      return Promise.resolve();
+    }
+    return this.coordinator
+      .enqueueLane(
+        {
+          sessionId,
+          type: CloudSyncBatchOperationType.UpdateMessageReactions,
+          messageReactions: [...messageReactions],
         },
         { consent }
       )
@@ -616,7 +800,7 @@ function registerCloudSyncShutdownHook(): void {
     CLOUD_SYNC_SHUTDOWN_HOOK_NAME,
     async () => {
       // A handed-off exit spools what is unacknowledged when it dispatches.
-      if (!getExitSpool()) await cloudSyncServiceInstance?.flush();
+      if (!getExitSpool()) await cloudSyncServiceInstance?.deliverOrHandOff();
     },
     {
       priority: SHUTDOWN_HOOK_PRIORITY.Default,

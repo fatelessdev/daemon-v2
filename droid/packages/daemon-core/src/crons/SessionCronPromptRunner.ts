@@ -3,10 +3,14 @@ import { randomUUID } from 'crypto';
 import {
   type DroidClient,
   DroidClientEvent,
-  isDroidClientSendFailure,
+  isDroidConnectionEnded,
+  isDroidRefusingMessages,
   type SessionNotificationEvent,
 } from '@factory/droid-sdk';
-import { SessionNotificationType } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  getHandedBackRequestIds,
+  SessionNotificationType,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
 import { logInfo, logWarn } from '@factory/logging';
 
@@ -14,6 +18,7 @@ import type { CronRecord } from '@factory/droid-sdk-core/protocol/daemon';
 
 interface SessionCronPromptRunnerOptions {
   getDroidClient: (sessionId: string) => DroidClient | undefined;
+  openSession?: (sessionId: string) => Promise<boolean>;
 }
 
 interface PendingPrompt {
@@ -45,65 +50,85 @@ export class SessionCronPromptRunner {
     this.options = options;
   }
 
-  async runSessionPrompt(cron: CronRecord): Promise<boolean> {
-    if (cron.kind !== 'session_prompt' || cron.scope.type !== 'session') {
-      return false;
+  async runSessionPrompt(
+    cron: CronRecord,
+    { canOpen = true }: { canOpen?: boolean } = {}
+  ): Promise<boolean> {
+    return await this.runPrompt({
+      key: cron.id,
+      sessionId: cron.scope.sessionId,
+      prompt: cron.payload.prompt,
+      canOpen,
+    });
+  }
+
+  /**
+   * Hands `prompt` to the session, opening it first when it is not loaded,
+   * `canOpen` allows it and the runner can open sessions. `key` names the
+   * schedule the prompt came from; while its previous prompt is still queued,
+   * the next is refused. `admit`, asked right before the hand-off, can still
+   * refuse it once the session is open.
+   */
+  async runPrompt({
+    key,
+    sessionId,
+    prompt,
+    canOpen = true,
+    admit,
+  }: {
+    key: string;
+    sessionId: string;
+    prompt: string;
+    canOpen?: boolean;
+    admit?: () => boolean;
+  }): Promise<boolean> {
+    let client = this.options.getDroidClient(sessionId);
+    if (!client && canOpen && this.options.openSession) {
+      if (!(await this.options.openSession(sessionId))) return false;
+      client = this.options.getDroidClient(sessionId);
     }
-    const sessionId = cron.scope.sessionId;
-    const client = this.options.getDroidClient(sessionId);
     if (!client) {
       logWarn('[Automation] Skipping tick: no live client', {
-        externalId: cron.id,
+        externalId: key,
         sessionId,
       });
       return false;
     }
 
-    const previous = this.pending.get(cron.id);
+    const previous = this.pending.get(key);
     if (previous) {
       // A prompt accepted by a worker that has since been replaced can never
       // be consumed; only a copy still queued in this client blocks the tick.
       if (previous.client === client) {
         logInfo('[Automation] Skipping tick: prompt still queued', {
-          externalId: cron.id,
+          externalId: key,
           sessionId,
         });
         return false;
       }
-      this.settle(cron.id);
+      this.settle(key);
     }
+    if (admit && !admit()) return false;
 
     const requestId = randomUUID();
+    // The worker names the request in whatever settles it: the message it
+    // became, the notice a state-only command left, or its hand-back.
     const handleNotification = (event: SessionNotificationEvent): void => {
       const { notification } = event.params;
-      if (notification.type === SessionNotificationType.CREATE_MESSAGE) {
-        if (notification.requestId === requestId) this.settle(cron.id);
-        return;
-      }
-      if (
-        notification.type === SessionNotificationType.QUEUED_MESSAGES_DISCARDED
-      ) {
-        // An interrupt that drained several steering messages reports them
-        // as one notice without a request id: every copy this client held
-        // is gone.
-        if (notification.requestId === undefined) {
-          this.forgetClient(client);
-        } else if (notification.requestId === requestId) {
-          this.settle(cron.id);
-        }
-        return;
-      }
-      // A turn ends only after the queue it was holding has been drained, so
-      // every copy accepted before this point was consumed, including a
-      // state-only command the worker applied without creating a message.
-      if (notification.type === SessionNotificationType.AGENT_TURN_COMPLETED) {
-        this.forgetClient(client);
-      }
+      const consumed =
+        notification.type === SessionNotificationType.CREATE_MESSAGE
+          ? notification.requestId === requestId
+          : (notification.type ===
+              SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK ||
+              notification.type ===
+                SessionNotificationType.QUEUED_MESSAGES_DISCARDED) &&
+            getHandedBackRequestIds(notification).includes(requestId);
+      if (consumed) this.settle(key);
     };
     // Subscribed before the hand-off: an idle session creates the message
     // before the acceptance response arrives.
     client.on(DroidClientEvent.SESSION_NOTIFICATION, handleNotification);
-    this.pending.set(cron.id, {
+    this.pending.set(key, {
       sessionId,
       requestId,
       client,
@@ -114,18 +139,19 @@ export class SessionCronPromptRunner {
     try {
       await client.addUserMessage(
         {
-          text: cron.payload.prompt,
+          text: prompt,
           userMessageSource: SessionOrigin.Automation,
         },
         requestId
       );
     } catch (error) {
-      this.settle(cron.id);
-      // The worker exited, or the daemon unloaded it and closed its client
-      // while the hand-off was pending: the session is gone, not broken.
-      if (isDroidClientSendFailure(error)) {
+      this.settle(key);
+      // The worker exited, the daemon unloaded it and closed its client
+      // while the hand-off was pending, or it refused the prompt because it
+      // is closing or unloading: the session is gone, not broken.
+      if (isDroidConnectionEnded(error) || isDroidRefusingMessages(error)) {
         logWarn('[Automation] Skipping tick: worker gone', {
-          externalId: cron.id,
+          externalId: key,
           sessionId,
           cause: error,
         });
@@ -157,12 +183,6 @@ export class SessionCronPromptRunner {
   forgetSession(sessionId: string): void {
     for (const [cronId, entry] of this.pending) {
       if (entry.sessionId === sessionId) this.settle(cronId);
-    }
-  }
-
-  private forgetClient(client: DroidClient): void {
-    for (const [cronId, entry] of this.pending) {
-      if (entry.client === client) this.settle(cronId);
     }
   }
 

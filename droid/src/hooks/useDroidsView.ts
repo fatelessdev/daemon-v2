@@ -4,8 +4,8 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 
 import { type SandboxEnvironment } from '@factory/common/api/v0/environments';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { MissionV2SessionKind } from '@factory/common/session';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
 import { DroidInteractionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { logWarn } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
@@ -27,6 +27,7 @@ import type { ChatFileSearch, ChatInputApi } from '@/components/chat/types';
 import {
   DroidsViewFocus,
   DroidsWorktreeSupport,
+  MachinePickerCreateKind,
 } from '@/components/droids-view/enums';
 import type {
   ConversationDraft,
@@ -46,6 +47,7 @@ import {
   createDroidsListState,
   errorMessage,
   findListedRoot,
+  foldsIdleGroup,
   getDroidComputerName,
   getDroidMachineName,
   getFirstDroidNeedingAttention,
@@ -63,9 +65,11 @@ import {
   resolveNewDroidModelOnMachine,
   safeDroidText,
   withDroidExpanded,
+  withGroupCollapsed,
 } from '@/components/droids-view/utils';
 import { shortenHomePath } from '@/components/plugin/pluginDisplay';
 import { getRuntimeAuthConfig } from '@/environment';
+import { createComposerStore } from '@/hooks/composerStore';
 import type { DroidsViewEntryOptions, HeldMissionAgents } from '@/hooks/types';
 import {
   readHeldMissionAgents,
@@ -86,8 +90,8 @@ import {
   connectRemoteMachine,
   prepareDroidToOpen,
   recordDroidOpen,
+  searchLocalDroids,
 } from '@/services/droids-view/droidActions';
-import { DroidScreenSwitches } from '@/services/droids-view/DroidScreenSwitches';
 import { getDroidSeenStore } from '@/services/droids-view/DroidSeenStore';
 import {
   buildDroidTree,
@@ -102,6 +106,7 @@ import {
 } from '@/services/droids-view/droidState';
 import {
   DroidExecutionLocation,
+  DroidGroup,
   DroidOpenOutcome,
   DroidOpenPhase,
 } from '@/services/droids-view/enums';
@@ -120,6 +125,7 @@ import type {
   DroidPreview,
   DroidSeenSnapshot,
   DroidSwitchPreparation,
+  DroidToOpen,
   FileSearchParams,
 } from '@/services/droids-view/types';
 import { MACHINE_HOME_FOLDER } from '@/services/machines/constants';
@@ -135,21 +141,15 @@ import type {
   MachineInventoryState,
 } from '@/services/machines/types';
 import { isKnownStopped } from '@/services/machines/utils';
-import { isMissionsV2TuiFlagEnabled } from '@/services/mission/missionV2Access';
+import { isMissionsV2TuiEnabled } from '@/services/mission/missionV2Access';
 import { getListedMissionAgents } from '@/services/mission-v2/listedAgents';
 import { getMissionRosterStore } from '@/services/mission-v2/rosterStores';
-import type {
-  ChatDraftAttachments,
-  ChatSubmitOptions,
-  ImageAttachment,
-} from '@/types/types';
+import type { ChatSubmitOptions, ImageAttachment } from '@/types/types';
 import { usePacedStore } from '@/utils/changeSignal';
-import { createEmptyChatDraftAttachments } from '@/utils/chatDraftAttachments';
 import { resolveWorkingDirectoryPath } from '@/utils/sessionCwd';
 import { generateUUID } from '@/utils/uuid';
 
 import type { DaemonSessionController } from '@factory/daemon-sdk';
-import type { SetStateAction } from 'react';
 
 const noopSubscribe = () => () => {};
 // Building inventory state reads this machine's name, which can spawn
@@ -173,10 +173,6 @@ const getAllSeen = () => ALL_SEEN;
 const isNeverOffline = () => false;
 
 const TEMPLATE_CATALOG_FRESH_MS = 30_000;
-// The environment list often takes several seconds from far-off regions. A
-// slower answer is better than losing environment names for the whole visit,
-// though a hung request now holds a forced refresh for this long.
-const TEMPLATE_CATALOG_TIMEOUT_MS = 30_000;
 
 /** A template computer's folder doesn't exist until it starts. */
 const searchNoFiles: ChatFileSearch = () => Promise.resolve([]);
@@ -348,18 +344,23 @@ async function prepareRemoteStart(
 }
 
 /**
- * The inventory entry for `machineId`, kept current as machines change.
- * Follows the inventory only while a machine is asked for, so a session on
- * this machine leaves it untouched.
+ * The inventory's machines, kept current as they change, while `follow`;
+ * none otherwise, so a caller with no machine to ask about leaves the
+ * inventory untouched.
  */
+export function useMachineEntries(follow: boolean): readonly MachineEntry[] {
+  const inventory = getMachineInventory();
+  return usePacedStore(
+    follow ? inventory.subscribe : noopSubscribe,
+    follow ? inventory.getState : getDisabledInventoryState
+  ).machines;
+}
+
+/** The inventory entry for `machineId`; see {@link useMachineEntries}. */
 export function useMachineEntry(
   machineId: string | undefined
 ): MachineEntry | undefined {
-  const inventory = getMachineInventory();
-  const { machines } = usePacedStore(
-    machineId ? inventory.subscribe : noopSubscribe,
-    machineId ? inventory.getState : getDisabledInventoryState
-  );
+  const machines = useMachineEntries(machineId !== undefined);
   return machineId ? machines.find(({ id }) => id === machineId) : undefined;
 }
 
@@ -385,7 +386,7 @@ export function useDroidsView() {
   // New Mission offers template computers as leads whether or not the
   // Droids view is on.
   const missionTemplatesEnabled =
-    isMissionsV2TuiFlagEnabled() && templatesLaunchable;
+    isMissionsV2TuiEnabled() && templatesLaunchable;
   const [templateCatalog, setTemplateCatalog] = useState<DroidTemplateCatalog>({
     templates: [],
     loading: false,
@@ -419,7 +420,7 @@ export function useDroidsView() {
       !environmentsAvailable ||
       (!isDroidsViewEnabled() &&
         !(
-          isMissionsV2TuiFlagEnabled() &&
+          isMissionsV2TuiEnabled() &&
           !getFlag(FactoryFeatureFlags.ExecutionTemplatesComputersOnly)
         ))
     )
@@ -442,9 +443,7 @@ export function useDroidsView() {
     }));
     templateLoadRef.current = (async () => {
       try {
-        const templates = await listSandboxEnvironments({
-          timeoutMs: TEMPLATE_CATALOG_TIMEOUT_MS,
-        });
+        const templates = await listSandboxEnvironments();
         templateLoadedAt.current = Date.now();
         setTemplateCatalog({
           templates: templates.sort((a, b) => a.name.localeCompare(b.name)),
@@ -477,9 +476,15 @@ export function useDroidsView() {
     });
     return templateLoadRef.current;
   };
+  // Set once a create row opened the web app, which may have added a target
+  // the fresh catalog lacks. It lives here, not in the view, so returning to
+  // the view relists too.
+  const targetsStaleRef = useRef(false);
   /** View entry and manual refresh share one non-blocking catalog load. */
   const refreshTargets = async (force = false): Promise<void> => {
-    await Promise.all([inventory.refresh(), loadTemplates(force)]);
+    const stale = targetsStaleRef.current;
+    targetsStaleRef.current = false;
+    await Promise.all([inventory.refresh(), loadTemplates(force || stale)]);
   };
   const ownedDroids = usePacedStore(
     adapter.subscribeToDroids,
@@ -600,10 +605,6 @@ export function useDroidsView() {
   const [state, setState] = useState<DroidsViewState>(() => ({
     ...createDroidsListState(),
     focus: DroidsViewFocus.Composer,
-    draft: {
-      text: '',
-      attachments: createEmptyChatDraftAttachments(),
-    },
     cwd: undefined,
     target: LOCAL_TARGET,
     pickedFolders: new Map(),
@@ -710,15 +711,21 @@ export function useDroidsView() {
   stateRef.current = state;
   /**
    * The droid the user came from while it isn't listed, and the selection
-   * and focus entering left; see `expandLateEntry`.
+   * and focus entering left, or no focus once the user moved it; see
+   * `expandLateEntry`.
    */
   const pendingEntryRef = useRef<{
     sessionId: string;
     selectedId: string | undefined;
-    focus: DroidsViewFocus;
+    focus: DroidsViewFocus | undefined;
     draftText: string;
     expandMission: boolean;
   } | null>(null);
+  /**
+   * Set while Idle stays folded as entering left it, untouched by the user,
+   * with the droid the user came from; see `revealIdle`.
+   */
+  const idleFoldRef = useRef<{ fromSessionId: string | null } | null>(null);
   const contextRef = useRef(context);
   contextRef.current = context;
   const droidsRef = useRef(droids);
@@ -733,12 +740,12 @@ export function useDroidsView() {
   );
   const inputApiRef = useRef<ChatInputApi | null>(null);
   const conversationDrafts = useRef(new Map<string, ConversationDraft>());
-  const [screenSwitches] = useState(() => new DroidScreenSwitches());
+  const { screenSwitches } = adapter;
   /** Droids from elsewhere joined for a pick, until one opens or none may. */
   const joinedForPicks = useRef(new Set<string>());
   const submittingRef = useRef(false);
-  /** Read when the composer mounts; tracking it needs no re-render. */
-  const draftCursorRef = useRef(0);
+  /** The composer's draft, kept while the composer unmounts. */
+  const [composerStore] = useState(createComposerStore);
   /** Tasks of droids starting on other machines, kept for retry and removal. */
   const remoteTasks = useRef(new Map<string, DroidTask>());
   const [preInit] = useState(
@@ -851,7 +858,9 @@ export function useDroidsView() {
    * machine's folder while armed: opening a droid to approve an action and
    * coming back would otherwise drop the isolation and adopt that droid's
    * checkout for the next one. Idle droids revealed during the last visit
-   * are held back again, except up to the focused one.
+   * are held back again, except up to the focused one. Idle is folded
+   * unless it lists an unseen droid or the droid the user came from; see
+   * `revealIdle`.
    */
   const enter = (
     cwd: string,
@@ -874,16 +883,18 @@ export function useDroidsView() {
             sessionId: fromSessionId,
             selectedId: focusId ?? stateRef.current.selectedId,
             focus: focusId ? DroidsViewFocus.List : DroidsViewFocus.Composer,
-            draftText: stateRef.current.draft.text,
+            draftText: composerStore.getState().active.text,
             expandMission,
           }
         : null;
     const worktree = contextRef.current?.worktree;
+    const foldIdle = foldsIdleGroup(sections, unseenIds, fromSessionId);
+    idleFoldRef.current = foldIdle ? { fromSessionId } : null;
     folderChoiceRef.current += 1;
     forgetWorktreeChecks();
     preInitArmed.current = false;
     setState((previous) => ({
-      ...previous,
+      ...withGroupCollapsed(previous, DroidGroup.Ready, foldIdle),
       cwd: worktree ? (previous.cwd ?? cwd) : cwd,
       contextOverrides: worktree ? { worktree } : {},
       feedback: undefined,
@@ -920,11 +931,14 @@ export function useDroidsView() {
     if (!root) return;
     pendingEntryRef.current = null;
     const rootId = root.droid.sessionId;
+    const draftUntouched =
+      composerStore.getState().active.text === pending.draftText;
     setState((previous) => {
       const untouched =
+        pending.focus !== undefined &&
         previous.selectedId === pending.selectedId &&
         previous.focus === pending.focus &&
-        previous.draft.text === pending.draftText;
+        draftUntouched;
       return {
         ...previous,
         expandedDroids: isMissionLeadNode(root)
@@ -938,6 +952,24 @@ export function useDroidsView() {
         }),
       };
     });
+  };
+
+  /**
+   * Called after each render of the view. Entering folds Idle when it lists
+   * no unseen droid and not the droid the user came from. Until the user
+   * folds or unfolds Idle themselves, it unfolds as soon as it lists one:
+   * a droid that finishes, or lists late on a later backend page. Nothing
+   * folds it after entering.
+   */
+  const revealIdle = (): void => {
+    const fold = idleFoldRef.current;
+    if (!fold || foldsIdleGroup(sections, unseenIds, fold.fromSessionId)) {
+      return;
+    }
+    idleFoldRef.current = null;
+    setState((previous) =>
+      withGroupCollapsed(previous, DroidGroup.Ready, false)
+    );
   };
 
   /** Called after each render of the view: loads the target machine's models once it connects. */
@@ -978,45 +1010,38 @@ export function useDroidsView() {
     else void inventory.ensureLoaded().then(dial);
   };
 
-  const setDraftText = (text: string): void => {
-    // Only typing arms; the composer also reports the committed draft it
-    // mounted with, so the committed draft is the comparison. Which report
-    // changes state is decided against the pending draft in the updater.
-    if (text.trim() && text !== stateRef.current.draft.text) {
-      preInitArmed.current = true;
-      preInitRenew.current = true;
-    }
-    setState((previous) =>
-      previous.draft.text === text
-        ? previous
-        : { ...previous, draft: { ...previous.draft, text } }
-    );
-  };
-
-  const setDraftCursor = (cursor: number): void => {
-    draftCursorRef.current = cursor;
-  };
-
-  const setDraftAttachments = (
-    value: SetStateAction<ChatDraftAttachments>
-  ): void => {
-    setState((previous) => {
-      const attachments =
-        typeof value === 'function' ? value(previous.draft.attachments) : value;
-      return attachments === previous.draft.attachments
-        ? previous
-        : { ...previous, draft: { ...previous.draft, attachments } };
-    });
-  };
-
   const setFeedback = (feedback: string | undefined): void => {
     setState((previous) =>
       previous.feedback === feedback ? previous : { ...previous, feedback }
     );
   };
 
+  /**
+   * Searches the catalog and, with its first page, this machine's session
+   * index, which the catalog leaves out. The index is read whole, so its
+   * matches come with the first page and still show when the backend can't
+   * be read. An index that can't be read only loses its own matches.
+   */
   const searchDroids: DroidsSearchReader | undefined = catalog
-    ? (query, options) => catalog.search(query, options)
+    ? async (query, options) => {
+        if (options.cursors) return await catalog.search(query, options);
+        const localMatches = searchLocalDroids(query);
+        let page: Awaited<ReturnType<typeof catalog.search>>;
+        try {
+          page = await catalog.search(query, options);
+        } catch (error) {
+          const local = await localMatches;
+          if (!local) throw error;
+          catalog.addLocalMatches(local);
+          return { droids: local, failed: true };
+        }
+        const listed = new Set(page.droids.map((droid) => droid.sessionId));
+        const local = ((await localMatches) ?? []).filter(
+          (droid) => !listed.has(droid.sessionId)
+        );
+        catalog.addLocalMatches(local);
+        return { ...page, droids: [...page.droids, ...local] };
+      }
     : undefined;
 
   /** Loads droids older than the window; a failure goes in the notice line. */
@@ -1564,21 +1589,15 @@ export function useDroidsView() {
       }
     }
     adapter.forgetFailedDroid(sessionId);
-    const current = stateRef.current.draft;
+    const current = composerStore.getState().active;
     const text = current.text.trim()
       ? `${current.text}\n\n${task.text}`
       : task.text;
-    const attachments: ChatDraftAttachments = {
-      images: [...current.attachments.images, ...(task.images ?? [])],
-      files: [...current.attachments.files, ...(task.files ?? [])],
-    };
-    const api = inputApiRef.current;
-    if (api) {
-      api.setInput(text);
-      api.setDraftAttachments(attachments);
-    }
-    draftCursorRef.current = text.length;
-    setState((previous) => ({ ...previous, draft: { text, attachments } }));
+    composerStore.setText(text, text.length);
+    composerStore.setAttachments((attachments) => ({
+      images: [...attachments.images, ...(task.images ?? [])],
+      files: [...attachments.files, ...(task.files ?? [])],
+    }));
   };
 
   /**
@@ -1607,7 +1626,7 @@ export function useDroidsView() {
 
   /** The listed droids above `droid`, nearest first, from `parents`. */
   const parentsOf = (
-    droid: Droid,
+    droid: Pick<Droid, 'sessionId' | 'parentSessionId'>,
     parents: ReadonlyMap<string, string | null>
   ): string[] => {
     const found: string[] = [];
@@ -1622,21 +1641,34 @@ export function useDroidsView() {
   /**
    * Opens a droid with `open`, which ranks it among picks and first runs
    * the preparation given to it: connecting to the droid's remote machine,
-   * then joining a droid another client started. A joined droid that
-   * doesn't open, and that no later pick may still open, is listed from the
-   * catalog again. Its session is never closed here.
+   * then readying the droid to load there. Resolves true once the droid is
+   * on screen. A joined droid that doesn't open, and that no later pick may
+   * still open, is listed from the catalog again. Its session is never
+   * closed here.
+   *
+   * A caller outside the view passes `say`, which hears that the machine
+   * connects and, in place of the view's feedback, why the droid didn't
+   * open. Once its `stillWanted` returns false, the open is called off.
    */
   const openDroid = async (
-    droid: Droid,
+    droid: DroidToOpen,
     open: (
       sessionId: string,
       prepare: DroidSwitchPreparation,
-      onFailed: (error: unknown) => void
-    ) => Promise<boolean>
-  ): Promise<void> => {
+      onFailed: (error: unknown) => void,
+      stillWanted?: () => boolean
+    ) => Promise<boolean>,
+    outside?: { say: (line: string) => void; stillWanted?: () => boolean }
+  ): Promise<boolean> => {
+    const t = getI18n().t;
     const startedAt = performance.now();
     const { sessionId } = droid;
     const remoteMachineId = getRemoteDaemonMachineId(droid.machineId);
+    const say = outside?.say ?? setFeedback;
+    // Read from the inventory: the view's own machines are unset while it
+    // is off.
+    const findMachine = () =>
+      inventory.getState().machines.find(({ id }) => id === remoteMachineId);
     const pick = {};
     // Picking a droid still opening joins its switch, which the first pick counts.
     const joinsPick = screenSwitches.isPending(sessionId);
@@ -1664,40 +1696,63 @@ export function useDroidsView() {
         if (isNewest()) showLine();
       }, DROIDS_VIEW_LOADING_SESSION_DELAY_MS);
       if (remoteMachineId) {
+        const machine = findMachine();
+        if (outside && machine?.state !== MachineState.Connected) {
+          say(
+            t('common:newMission.progressConnecting', {
+              machine: getDroidMachineName(
+                remoteMachineId,
+                machine,
+                templateNames
+              ),
+            })
+          );
+        }
         tookLong = setTimeout(() => {
           stillTrying = true;
           if (openingPick.current === pick) showLine();
         }, DROIDS_VIEW_OPEN_STILL_TRYING_MS);
-        const unreachable = await connectMachine(remoteMachineId);
+        const unreachable = await connectMachine(remoteMachineId, machine);
         // A droid picked while this machine connected wins the screen.
         if (!isNewest()) return false;
         if (unreachable) {
           outcome = DroidOpenOutcome.Unreachable;
-          setFeedback(unreachable);
+          say(unreachable);
           return false;
         }
         phase = DroidOpenPhase.Loading;
         if (openingPick.current === pick) showLine();
       }
-      if (prepareDroidToOpen(droid)) joinedForPicks.current.add(sessionId);
+      if (await prepareDroidToOpen(droid, isNewest)) {
+        joinedForPicks.current.add(sessionId);
+      }
       return true;
     };
     try {
-      const opened = await open(sessionId, prepare, (error) => {
-        outcome = DroidOpenOutcome.Error;
-        if (
-          remoteMachineId &&
-          adapter.isConnectionLossFailure(error, remoteMachineId)
-        ) {
-          const machine = machinesRef.current.get(remoteMachineId);
-          const name = getDroidMachineName(
-            remoteMachineId,
-            machine,
-            templateNames
+      const opened = await open(
+        sessionId,
+        prepare,
+        (error) => {
+          outcome = DroidOpenOutcome.Error;
+          if (
+            remoteMachineId &&
+            adapter.isConnectionLossFailure(error, remoteMachineId)
+          ) {
+            const machine = findMachine();
+            const name = getDroidMachineName(
+              remoteMachineId,
+              machine,
+              templateNames
+            );
+            say(getMachineOfflineMessage(machine?.kind, name, error));
+            return;
+          }
+          say(
+            t('common:droidsView.openFailed', { error: errorMessage(error) })
           );
-          setFeedback(getMachineOfflineMessage(machine?.kind, name, error));
-        }
-      });
+        },
+        outside?.stillWanted
+      );
       if (opened) outcome = DroidOpenOutcome.Opened;
       const parents = new Map(
         droidsRef.current.map((listed) => [
@@ -1726,6 +1781,7 @@ export function useDroidsView() {
         joinedForPicks.current.delete(id);
         adapter.forgetJoinedDroid(id);
       }
+      return opened;
     } catch (error) {
       outcome = DroidOpenOutcome.Error;
       throw error;
@@ -1826,6 +1882,15 @@ export function useDroidsView() {
     preInit.ensure(preInitTarget, { retry, renew });
   };
 
+  /** Only typing arms: a draft the app puts back is no sign of a new droid. */
+  const onDraftEdited = (): void => {
+    if (!composerStore.getState().active.text.trim()) return;
+    preInitArmed.current = true;
+    preInitRenew.current = true;
+    // Typing redraws only the composer, not the view that syncs after it.
+    syncPreInit();
+  };
+
   const targetMachineName = context
     ? getDroidMachineName(context.machineId, targetMachine)
     : '';
@@ -1896,6 +1961,14 @@ export function useDroidsView() {
         }))
       : []),
   ];
+  // Droid Computers and environments are created in the Factory-hosted web
+  // app, so only CLIs that can reach it offer to.
+  const machinePickerCreates: MachinePickerCreateKind[] = [
+    ...(enabled && environmentsAvailable
+      ? [MachinePickerCreateKind.Computer]
+      : []),
+    ...(templatesEnabled ? [MachinePickerCreateKind.Environment] : []),
+  ];
 
   return {
     droids,
@@ -1921,6 +1994,8 @@ export function useDroidsView() {
     /** Machines new droids can be pointed at, in `machines` order. */
     targetMachines,
     targets,
+    /** The machine picker's rows that open the web app to create a target. */
+    machinePickerCreates,
     templateCatalog,
     /** Template names by id, which template computers go by. */
     templateNames,
@@ -1928,6 +2003,12 @@ export function useDroidsView() {
     /** Whether New Mission offers template computers as mission leads. */
     missionTemplatesEnabled,
     refreshTargets: refreshTargetsAndWorktrees,
+    /** Makes the next target refresh fetch even a fresh catalog. */
+    markTargetsStale: () => {
+      targetsStaleRef.current = true;
+    },
+    /** Whether a target refresh is owed since {@link markTargetsStale}. */
+    areTargetsStale: () => targetsStaleRef.current,
     /**
      * Loads the template catalog behind `templateNames`, unless it is fresh
      * and not `force`d.
@@ -1943,7 +2024,7 @@ export function useDroidsView() {
     conversationDrafts,
     /** Switches the conversation on screen between droids. */
     screenSwitches,
-    draftCursorRef,
+    composerStore,
     enter,
     /**
      * Starts a folder choice, dropping any still pending. The check stays
@@ -1985,12 +2066,26 @@ export function useDroidsView() {
       return () => {
         // A droid listing after the visit ends doesn't expand.
         pendingEntryRef.current = null;
+        idleFoldRef.current = null;
         releaseCatalog?.();
         releaseConnections();
         releaseReachability();
       };
     },
     expandLateEntry,
+    revealIdle,
+    /** The user folded or unfolded Idle, so it stays as they left it. */
+    keepIdleFold: () => {
+      idleFoldRef.current = null;
+    },
+    /**
+     * Stops the droid the user came from taking focus once it lists, for
+     * focus the user moved even if it comes back to where entering left it.
+     */
+    releaseEntryFocus: () => {
+      const pending = pendingEntryRef.current;
+      if (pending) pendingEntryRef.current = { ...pending, focus: undefined };
+    },
     /**
      * Lists the agents of these leads' missions from their listings, so a
      * folded lead reads as its agents do, until the returned release runs or
@@ -2004,7 +2099,7 @@ export function useDroidsView() {
      */
     holdMissions: (leads: readonly Droid[]) => {
       const releases = leads.flatMap((lead) => {
-        if (lead.mission?.kind !== MissionV2SessionKind.Orchestrator) return [];
+        if (!isMissionV2Lead(lead.mission)) return [];
         const store = getMissionRosterStore(lead.mission.missionId);
         return [store.hold(lead.mission, lead.machineId), store.holdPanel()];
       });
@@ -2048,9 +2143,7 @@ export function useDroidsView() {
      */
     opening,
     forceRebootMachine,
-    setDraftText,
-    setDraftCursor,
-    setDraftAttachments,
+    onDraftEdited,
     setFeedback,
     updateContext,
     setTarget,

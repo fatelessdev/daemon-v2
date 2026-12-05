@@ -23,6 +23,8 @@ import {
   type SettingsProvenanceFact,
 } from '@factory/utils/settings';
 
+import { getFlag } from '../../../feature-flags/src';
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import { RawSettingsMutationRejection } from '../enums';
 import { isInvalidSettingsFileError } from '../FactorySettingsFolder';
 import {
@@ -50,16 +52,14 @@ import {
   projectUserPreferences,
   readPullRelevantSettings,
 } from './UserPreferencesStore';
-import { getFlag } from '../../../feature-flags/src';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 
+import type { RuntimeAuthConfig } from '../../../auth/src';
 import type { SettingsManager } from '../SettingsManager';
 import type {
   ApplyUserPreferencesOptions,
   CloudUserPreferencesPullResult,
   UserPreferencesAccessOptions,
 } from './types';
-import type { RuntimeAuthConfig } from '../../../auth/src';
 import type { GetUserPreferencesResponse } from '@factory/common/api/prem';
 import type { Settings } from '@factory/common/settings';
 import type {

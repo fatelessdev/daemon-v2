@@ -1,9 +1,12 @@
 import {
   MessageRole,
   MessageVisibility,
+  isSystemNotice,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { isForkSidebandMessage } from '@factory/runtime/session-paths/fork';
 
 import {
+  SESSION_TREE_LABEL_MAX_LENGTH,
   SESSION_TREE_PREVIEW_LENGTH,
   SESSION_TREE_TOOL_ARGS_PREVIEW_LENGTH,
   SESSION_TREE_TOOL_PREVIEW_KEYS,
@@ -53,6 +56,12 @@ function normalizePreview(text: string): string {
     .replace(/\s+/g, ' ')
     .trim();
   return truncateWithEllipsis(normalized, SESSION_TREE_PREVIEW_LENGTH);
+}
+
+/** One display line for a user-assigned row label; empty clears the label. */
+export function normalizeLabel(text: string): string {
+  const normalized = sanitizeForDisplay(text).replace(/\s+/g, ' ').trim();
+  return truncateWithEllipsis(normalized, SESSION_TREE_LABEL_MAX_LENGTH);
 }
 
 function extractText(message: LocallyPersistedDroidMessage): string {
@@ -141,7 +150,7 @@ function classifyMessageEvent(
     }
     const rawText = extractText(message);
     const textPreview = normalizePreview(rawText);
-    if (isLlmOnly(message)) {
+    if (isSystemNotice(message) || isLlmOnly(message)) {
       return {
         kind: SessionTreeNodeKind.ToolActivity,
         textPreview,
@@ -202,7 +211,8 @@ function createNode(event: SessionTreeEvent): SessionTreeNode {
  * the next user-visible message. LLM-only messages (injected context such as
  * `context-…` events) are skipped so the cut lands on the same id a classic
  * /rewind would use — the snapshot manifest only knows user-visible boundaries,
- * and the LLM-only event rides inside the copy either way.
+ * and the LLM-only event rides inside the copy either way. Transcript-only
+ * notices are skipped too, since a fork cannot cut before one.
  */
 function findForkBoundary(
   member: SessionFamilyMember,
@@ -210,7 +220,11 @@ function findForkBoundary(
 ): string | null {
   for (let i = eventIndex + 1; i < member.events.length; i++) {
     const event = member.events[i];
-    if (event.type === 'message' && !isLlmOnly(event.message)) {
+    if (
+      event.type === 'message' &&
+      !isLlmOnly(event.message) &&
+      !isForkSidebandMessage(event.message)
+    ) {
       return event.id;
     }
   }
@@ -253,6 +267,10 @@ export function buildSessionTree(params: BuildSessionTreeParams): SessionTree {
     let previous: SessionTreeNode | null = null;
     for (let index = 0; index < member.events.length; index++) {
       const event = member.events[index];
+      // A rename notice is not a turn and no fork can cut at it.
+      if (event.type === 'message' && event.message.sessionRename) {
+        continue;
+      }
       let node = nodesById.get(event.id);
       if (!node) {
         node = createNode(event);
@@ -314,11 +332,14 @@ export function buildSessionTree(params: BuildSessionTreeParams): SessionTree {
     (member) => member.sessionId === currentSessionId
   );
   // The current position is a conversational position: a trailing meta event
-  // (e.g. an appended compaction_state) must not un-mark the last message,
-  // or the real tip would stay selectable and Enter would clone the session.
+  // (e.g. an appended compaction_state or its saved notice) must not un-mark
+  // the last message, or the real tip would stay selectable and Enter would
+  // clone the session.
   const currentLeafEvent =
-    currentMember?.events.findLast((event) => event.type === 'message') ??
-    currentMember?.events.at(-1);
+    currentMember?.events.findLast(
+      (event) =>
+        event.type === 'message' && !isForkSidebandMessage(event.message)
+    ) ?? currentMember?.events.at(-1);
   const currentPositionNodeId = currentLeafEvent?.id ?? null;
   if (currentPositionNodeId) {
     const node = nodesById.get(currentPositionNodeId);
@@ -345,10 +366,20 @@ export function buildSessionTree(params: BuildSessionTreeParams): SessionTree {
   return { roots, nodesById, sessions, currentPositionNodeId };
 }
 
-function isNodeVisible(
+/**
+ * Translates a filter mode into a visibility predicate for
+ * projectVisibleTree. LabeledOnly is strict membership in `labeledIds`,
+ * matching pi: no kind set and no tip override, so an empty label set renders
+ * the empty state rather than the tree skeleton.
+ */
+export function isNodeVisible(
   node: SessionTreeNode,
-  mode: SessionTreeFilterMode
+  mode: SessionTreeFilterMode,
+  labeledIds: ReadonlySet<string>
 ): boolean {
+  if (mode === SessionTreeFilterMode.LabeledOnly) {
+    return labeledIds.has(node.id);
+  }
   if (SESSION_TREE_VISIBLE_KINDS[mode].has(node.kind)) {
     return true;
   }
@@ -395,29 +426,52 @@ export function resolveNodeSelection(
 }
 
 /**
- * Projects the tree for a filter mode: hidden nodes are spliced out and
- * their visible descendants are promoted to the nearest visible ancestor.
+ * Projects the tree for a visibility predicate: hidden nodes are spliced out
+ * and their visible descendants are promoted to the nearest visible ancestor.
+ * Iterative post-order: tree depth equals the event count on long sessions,
+ * so a recursive projection can overflow the call stack.
+ * Callers derive the predicate from UI state — see isNodeVisible for the
+ * filter-mode translation.
  */
 export function projectVisibleTree(
   roots: readonly SessionTreeNode[],
-  mode: SessionTreeFilterMode
+  isVisible: (node: SessionTreeNode) => boolean
 ): SessionTreeVisibleNode[] {
   const byNodeTimestamp = (
     a: SessionTreeVisibleNode,
     b: SessionTreeVisibleNode
   ): number => byTimestamp(a.node, b.node);
 
-  const projectNode = (node: SessionTreeNode): SessionTreeVisibleNode[] => {
+  // Pre-order collection; processing it in reverse visits children before
+  // their parents, which is all the post-order guarantee the splice needs.
+  const ordered: SessionTreeNode[] = [];
+  const collectStack: SessionTreeNode[] = [];
+  for (let index = roots.length - 1; index >= 0; index--) {
+    collectStack.push(roots[index]);
+  }
+  while (collectStack.length > 0) {
+    const node = collectStack.pop()!;
+    ordered.push(node);
+    for (let index = node.children.length - 1; index >= 0; index--) {
+      collectStack.push(node.children[index]);
+    }
+  }
+
+  const projectedById = new Map<string, SessionTreeVisibleNode[]>();
+  for (let index = ordered.length - 1; index >= 0; index--) {
+    const node = ordered[index];
     // Re-sort after promotion: a promoted grandchild should order by its own
     // timestamp, not by its hidden parent's position among the siblings.
     const children = node.children
-      .flatMap((child) => projectNode(child))
+      .flatMap((child) => projectedById.get(child.id) ?? [])
       .sort(byNodeTimestamp);
-    if (isNodeVisible(node, mode)) {
-      return [{ node, children }];
-    }
-    return children;
-  };
+    projectedById.set(
+      node.id,
+      isVisible(node) ? [{ node, children }] : children
+    );
+  }
 
-  return roots.flatMap((root) => projectNode(root)).sort(byNodeTimestamp);
+  return roots
+    .flatMap((root) => projectedById.get(root.id) ?? [])
+    .sort(byNodeTimestamp);
 }

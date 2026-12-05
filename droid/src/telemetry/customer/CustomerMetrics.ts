@@ -6,6 +6,7 @@
 import { RoutingReason } from '@factory/common/api/analytics';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { logWarn } from '@factory/logging';
+import { getCachedIsEnterprise } from '@factory/runtime/auth';
 import { getFlag } from '@factory/runtime/feature-flags';
 
 import {
@@ -15,6 +16,7 @@ import {
 import { CustomerOtelClient } from '@/telemetry/customer/CustomerOtelClient';
 import { getCustomerTelemetrySessionId } from '@/telemetry/customer/CustomerTelemetryContext';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
+import { SkillActivationSource } from '@/telemetry/enums';
 
 import type { Attributes, Counter, Gauge, Histogram } from '@opentelemetry/api';
 
@@ -112,6 +114,45 @@ export class CustomerMetrics {
     }
   }
 
+  /** Fail closed while the managed telemetry policy is not initialized. */
+  public static getTelemetryGranularity(): 'aggregate' | 'user' {
+    return !this.client || this.client.isAggregateGranularity()
+      ? 'aggregate'
+      : 'user';
+  }
+
+  /**
+   * Records a successful skill activation, including its slash invocation when
+   * user-triggered. Capture sessionId before deferring embedded prompt metrics:
+   * it is an aggregation key, not an export-time identity stamp.
+   */
+  public static recordSkillInvocation(input: {
+    skillName: string;
+    pluginId?: string;
+    activationSource: SkillActivationSource;
+    sessionId: string | null;
+  }): void {
+    const context: Attributes = {
+      [AttributeName.SKILL_ACTIVATION_SOURCE]: input.activationSource,
+      ...(input.sessionId && {
+        [AttributeName.SESSION_ID]: input.sessionId,
+      }),
+    };
+    this.addToCounter(MetricName.SKILL_INVOCATIONS, 1, {
+      [AttributeName.SKILL_NAME]: input.skillName,
+      ...(input.pluginId && {
+        [AttributeName.SKILL_PLUGIN_ID]: input.pluginId,
+      }),
+      ...context,
+    });
+    if (input.activationSource === SkillActivationSource.SlashCommand) {
+      this.addToCounter(MetricName.SLASH_COMMAND_INVOCATIONS, 1, {
+        [AttributeName.SLASH_COMMAND_NAME]: input.skillName,
+        ...context,
+      });
+    }
+  }
+
   /**
    * Count one router-served assistant message under the reason Auto served
    * it on that model. Admin analytics joins the counts to the persisted
@@ -137,9 +178,11 @@ export class CustomerMetrics {
    * assigns wholesale to whichever session is active at export time. Without
    * a session there is nothing to join the count to, so nothing is emitted.
    *
-   * The flag is read per call: it arrives from the remote fetch after
-   * telemetry starts, and the org's telemetry opt-in is enforced by the
-   * client guard in `addToCounter`.
+   * The flag and the enterprise entitlement are read per call: both arrive
+   * after telemetry starts (the flag from the remote fetch, the entitlement
+   * from whoami), and the org's telemetry opt-in is enforced by the client
+   * guard in `addToCounter`. Router transparency analytics is enterprise-only,
+   * so an unresolved entitlement emits nothing.
    */
   public static recordRouterReason(args: {
     servedModelId: string;
@@ -147,6 +190,7 @@ export class CustomerMetrics {
     servedByFallbackModel: boolean;
   }): void {
     if (!getFlag(FactoryFeatureFlags.RouterTransparencyAnalytics)) return;
+    if (!getCachedIsEnterprise()) return;
     const reason = args.servedByFallbackModel
       ? RoutingReason.ModelUnavailable
       : args.pickReason;

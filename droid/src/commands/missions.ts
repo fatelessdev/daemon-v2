@@ -1,7 +1,6 @@
 import path from 'path';
 
 import { MissionV2SessionKind } from '@factory/common/session';
-import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { getFactoryHome } from '@factory/runtime/cli';
@@ -17,31 +16,37 @@ import {
   hasMissionV2SessionTag,
 } from '@factory/utils/session';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { defineCommand } from '@/commands/defineCommand';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
+import { areMissionsHidden } from '@/feature-flags/service';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { MissionErrorType } from '@/services/mission/enums';
 import {
-  getMissionV2EntryAvailability,
-  isMissionsV2TuiFlagEnabled,
+  MissionErrorType,
+  MissionV2EntryAvailability,
+} from '@/services/mission/enums';
+import {
+  checkMissionV2EntryAvailability,
+  isMissionsV2TuiEnabled,
 } from '@/services/mission/missionV2Access';
 import type {
   MissionMetadata,
   MissionV2SessionMetadata,
 } from '@/services/mission/types';
 import {
+  daemonListedMissionAgent,
   listAllAvailableSessions,
   listDaemonMissionV2Sessions,
   listMissionAgentTargets,
   listRemoteMissionV2Leads,
-  readBackendArchivedSessionIds,
 } from '@/services/mission-v2/agents';
 import { canListMissionSessionsElsewhere } from '@/services/mission-v2/mode';
 import {
   getListedMissionStatus,
   isListedMissionAgentActive,
+  isListedMissionAgentInTurn,
   pickMissionSessionTitle,
 } from '@/services/mission-v2/roster';
 import { isMultiMachineMission } from '@/services/mission-v2/session';
@@ -261,8 +266,12 @@ async function listMissions(): Promise<MissionMetadata[]> {
   }
 }
 
-function isListedLead({ identity, archived }: ListedMissionV2Session): boolean {
-  return !archived && identity?.kind !== MissionV2SessionKind.Agent;
+/** A lead's row, live or archived; a bare tag is a lead still starting. */
+function isLead({ identity }: ListedMissionV2Session): boolean {
+  return (
+    identity === undefined ||
+    identity.kind === MissionV2SessionKind.Orchestrator
+  );
 }
 
 interface ListedMissionV2Leads {
@@ -276,53 +285,35 @@ interface ListedMissionV2Leads {
 
 interface MissionV2Listing extends ListedMissionV2Leads {
   /**
-   * The listed leads on this machine the backend has archived, which settles
-   * after the listing; empty when it can't tell.
-   */
-  backendArchivedLeadIds: Promise<ReadonlySet<string>>;
-  /**
    * Set when the computer list hadn't loaded: the leads listed again once it
    * has, adding those known only by their host.
    */
   placed?: Promise<ListedMissionV2Leads>;
+  /**
+   * Set when the backend is read: the leads listed again once its archived
+   * leads arrive, adding them.
+   */
+  archived?: Promise<ListedMissionV2Leads>;
 }
 
-const NO_LEAD_IDS: ReadonlySet<string> = new Set();
 const NO_COUNTED_LEADS: ReadonlyMap<string, MissionV2SessionMetadata> =
   new Map();
 const NO_REMOTE_LEADS: RemoteMissionV2Leads = { leads: [] };
 
-/**
- * The listed leads on this machine archived from another client. A failed
- * read leaves every lead listed.
- */
-async function readArchivedLocalLeadIds(
-  leads: readonly ListedMissionV2Session[]
-): Promise<ReadonlySet<string>> {
-  if (leads.length === 0) return NO_LEAD_IDS;
-  try {
-    return await readBackendArchivedSessionIds(leads.map(({ entry }) => entry));
-  } catch (error) {
-    logWarn('[missions] Could not read which mission leads are archived', {
-      errorName: error instanceof Error ? error.name : 'UnknownError',
-    });
-    return NO_LEAD_IDS;
-  }
-}
-
 function toListedLead(
-  { entry }: ListedMissionV2Session,
+  { entry, archivedAt }: ListedMissionV2Session,
   agents: readonly MissionAgentRosterEntry[] | undefined
 ): MissionV2SessionMetadata {
   return {
     sessionId: entry.sessionId,
     ...(entry.computerId ? { machineId: entry.computerId } : {}),
+    ...(archivedAt ? { archivedAt: new Date(archivedAt) } : {}),
     title: entry.title ?? '',
     ...(entry.cwd ? { workingDirectory: entry.cwd } : {}),
     createdAt: new Date(entry.createdAt ?? entry.updatedAt ?? 0),
     updatedAt: new Date(entry.updatedAt ?? 0),
     status: getListedMissionStatus(entry, agents ?? []),
-    orchestratorWorking: isListedMissionAgentActive(entry),
+    orchestratorWorking: isListedMissionAgentInTurn(entry),
     ...(agents
       ? {
           agentCount: agents.length,
@@ -337,12 +328,8 @@ function toListedLead(
  * machine's daemon and the leads on other machines.
  */
 async function listMissionV2Sessions(): Promise<MissionV2Listing> {
-  if (!isMissionsV2TuiFlagEnabled()) {
-    return {
-      leads: [],
-      backendArchivedLeadIds: Promise.resolve(NO_LEAD_IDS),
-      countedLeads: Promise.resolve(NO_COUNTED_LEADS),
-    };
+  if (!isMissionsV2TuiEnabled()) {
+    return { leads: [], countedLeads: Promise.resolve(NO_COUNTED_LEADS) };
   }
   const readsBackend = canListMissionSessionsElsewhere();
   const [sessions, remote] = await Promise.all([
@@ -363,23 +350,18 @@ async function listMissionV2Sessions(): Promise<MissionV2Listing> {
       : NO_REMOTE_LEADS,
   ]);
   const missionAgents = new Map<string, MissionAgentRosterEntry[]>();
-  for (const { identity, entry } of sessions) {
+  for (const session of sessions) {
+    const { identity } = session;
     if (identity?.kind === MissionV2SessionKind.Agent) {
       const agents = missionAgents.get(identity.missionId) ?? [];
-      agents.push(entry);
+      agents.push(daemonListedMissionAgent(session));
       missionAgents.set(identity.missionId, agents);
     }
   }
   const remoteTitles = new Map(
     remote.leads.map(({ entry }) => [entry.sessionId, entry.title])
   );
-  // A lead archived from another client leaves the list once the backend
-  // says so; the listing doesn't wait for that.
-  const unarchivedLocalLeads = sessions.filter(isListedLead);
-  const backendArchivedLeadIds = readsBackend
-    ? readArchivedLocalLeadIds(unarchivedLocalLeads)
-    : Promise.resolve(NO_LEAD_IDS);
-  const localLeads = unarchivedLocalLeads.map((lead) => {
+  const localLeads = sessions.filter(isLead).map((lead) => {
     const { sessionId } = lead.entry;
     const title = pickMissionSessionTitle(
       lead.entry.title,
@@ -424,24 +406,36 @@ async function listMissionV2Sessions(): Promise<MissionV2Listing> {
   const listLeads = (
     remoteLeads: readonly ListedMissionV2Session[]
   ): ListedMissionV2Leads => {
+    // The daemon knows only the archives made through it: a local lead the
+    // backend lists as archived was archived from another client.
+    const remoteArchivedAt = new Map(
+      remoteLeads.map(({ entry, archivedAt }) => [entry.sessionId, archivedAt])
+    );
     const leads = [
-      ...localLeads,
+      ...localLeads.map((lead) => ({
+        ...lead,
+        archivedAt:
+          lead.archivedAt ?? remoteArchivedAt.get(lead.entry.sessionId) ?? null,
+      })),
       ...remoteLeads.filter(({ entry }) => !localIds.has(entry.sessionId)),
     ];
     // A multi-machine mission's agents, and a remote lead's, run on other
     // machines, so only its agent listing sees them all; the local ones stand
-    // in when that listing fails.
-    const countedElsewhere = new Set<string>();
+    // in when that listing fails. An archived mission's agents there are not
+    // counted, as its listing is read for the lead alone, so its count is
+    // left blank rather than shown as the none listed here.
+    const agentsElsewhere = new Set<string>();
     const countedLeads = Promise.all(
       leads.flatMap((lead) => {
-        const { identity, entry } = lead;
+        const { identity, entry, archivedAt } = lead;
         if (
           identity?.kind !== MissionV2SessionKind.Orchestrator ||
           (!isMultiMachineMission(identity) && !entry.computerId)
         ) {
           return [];
         }
-        countedElsewhere.add(entry.sessionId);
+        agentsElsewhere.add(entry.sessionId);
+        if (archivedAt !== null) return [];
         return [
           listAgentsElsewhere(identity).then((agents) =>
             toListedLead(lead, agents ?? localAgents(lead))
@@ -449,24 +443,25 @@ async function listMissionV2Sessions(): Promise<MissionV2Listing> {
         ];
       })
     ).then((counted) => new Map(counted.map((lead) => [lead.sessionId, lead])));
+    // Match the timestamp displayed in each row's Updated column.
+    const displayTime = (lead: MissionV2SessionMetadata) =>
+      (lead.archivedAt ?? lead.updatedAt).getTime();
     const listed = leads
       .map((lead) =>
         toListedLead(
           lead,
-          countedElsewhere.has(lead.entry.sessionId)
+          agentsElsewhere.has(lead.entry.sessionId)
             ? undefined
             : localAgents(lead)
         )
       )
-      .sort(
-        (left, right) => right.updatedAt.getTime() - left.updatedAt.getTime()
-      );
+      .sort((left, right) => displayTime(right) - displayTime(left));
     return { leads: listed, countedLeads };
   };
   return {
     ...listLeads(remote.leads),
-    backendArchivedLeadIds,
     ...(remote.placed ? { placed: remote.placed.then(listLeads) } : {}),
+    ...(remote.archived ? { archived: remote.archived.then(listLeads) } : {}),
   };
 }
 function fromEpochSeconds(seconds: number | undefined): Date | null {
@@ -530,58 +525,77 @@ export const missionsCommand: SlashCommand = {
       const remote = remoteDroid
         ? { machineId: remoteDroid.machineId, machine: remoteDroid.machine }
         : undefined;
-      const missionsV2Availability = getMissionV2EntryAvailability();
-      const [missions, missionsV2] = await Promise.all([
-        remote ? listRemoteMissions(remote.machineId) : listMissions(),
-        listMissionV2Sessions(),
+      // Listed alongside the policy check so an allowed user doesn't wait for
+      // the check first. A user Workstream Access leaves out never waits for
+      // the listing, which they don't see.
+      const missionsV2Listing = listMissionV2Sessions();
+      missionsV2Listing.catch(() => undefined);
+      const [missions, missionsV2Availability] = await Promise.all([
+        areMissionsHidden()
+          ? []
+          : remote
+            ? listRemoteMissions(remote.machineId)
+            : listMissions(),
+        checkMissionV2EntryAvailability(),
       ]);
+      const isMissionV2Restricted =
+        missionsV2Availability === MissionV2EntryAvailability.Restricted;
+
+      // Workstream Access hides the Workstreams tabs; with Missions hidden too,
+      // the picker would have no tab left, so say why instead.
+      if (isMissionV2Restricted && areMissionsHidden()) {
+        addEphemeralSystemMessage(
+          getI18n().t('common:missions.missionV2Restricted'),
+          {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          }
+        );
+        return { handled: true };
+      }
 
       logInfo('Missions retrieved', {
         totalCount: missions.length,
         errorCount: missions.filter((m) => m.hasError).length,
       });
 
-      // Determine current mission for the unified menu
-      const sessionService = getSessionService();
-      const isInMission =
-        sessionService.getDecompSessionType() ===
-        DecompSessionType.Orchestrator;
-      const remoteSessionId = remoteDroid?.sessionId;
-      const currentMissionId = remoteSessionId
-        ? missions.some((m) => m.baseSessionId === remoteSessionId)
-          ? remoteSessionId
+      // Determine current mission for the unified menu: the session on
+      // screen's, a remote droid's or else the one the command acts on.
+      const session = getCommandSession(context);
+      const onScreenSessionId = remoteDroid?.sessionId ?? session.sessionId;
+      const currentMissionId = remoteDroid
+        ? missions.some((m) => m.baseSessionId === remoteDroid.sessionId)
+          ? remoteDroid.sessionId
           : null
-        : isInMission
-          ? (sessionService.getDecompMissionId() ??
-            sessionService.getCurrentSessionId())
-          : null;
+        : session.getOrchestratedMissionId();
       // From an agent, the mission is its lead's row.
-      const onScreenTags = remoteSessionId
+      const onScreenTags = remoteDroid
         ? (getTuiDaemonAdapter()
             .getSessionStateManager()
-            .getSessionManager(remoteSessionId)
+            .getSessionManager(remoteDroid.sessionId)
             ?.getStore()
             .getTags() ?? undefined)
-        : sessionService.getCurrentSessionTags();
+        : session.getTags();
       const currentMissionV2Id = hasMissionV2SessionTag(onScreenTags)
         ? (getMissionV2SessionTagPointer(onScreenTags)?.missionId ??
-          remoteSessionId ??
-          sessionService.getCurrentSessionId())
+          onScreenSessionId)
         : null;
 
       // Show the missions picker UI (including for empty state)
       // The picker handles empty state with an in-picker message for consistent UX
       if (showMissionsPicker) {
+        const missionsV2: MissionV2Listing = isMissionV2Restricted
+          ? { leads: [], countedLeads: Promise.resolve(NO_COUNTED_LEADS) }
+          : await missionsV2Listing;
         let listedLeads = missionsV2.leads;
-        let archivedLeadIds = NO_LEAD_IDS;
         let countedLeads = NO_COUNTED_LEADS;
         const placedLeads = missionsV2.placed?.then(({ leads }) => leads);
         const pickerState = () => ({
           currentMissionId,
           currentMissionV2Id,
-          missionsV2: listedLeads
-            .filter(({ sessionId }) => !archivedLeadIds.has(sessionId))
-            .map((lead) => countedLeads.get(lead.sessionId) ?? lead),
+          missionsV2: listedLeads.map(
+            (lead) => countedLeads.get(lead.sessionId) ?? lead
+          ),
           missionsV2Availability,
           ...(placedLeads ? { missionsV2Placed: placedLeads } : {}),
           ...(remote ? { remote } : {}),
@@ -606,18 +620,18 @@ export const missionsCommand: SlashCommand = {
           });
         };
         showCounts(missionsV2);
-        void missionsV2.placed?.then((placed) => {
-          listedLeads = placed.leads;
-          // Counted rows name the computers the first listing placed them on.
+        // Each listing again holds every lead known when it settles, so the
+        // later of the two is complete.
+        const relist = (listing: ListedMissionV2Leads) => {
+          listedLeads = listing.leads;
+          // Counted rows name the computers, and the archives, of the listing
+          // that counted them.
           countedLeads = NO_COUNTED_LEADS;
           updatePicker();
-          showCounts(placed);
-        });
-        void missionsV2.backendArchivedLeadIds.then((archivedIds) => {
-          if (archivedIds.size === 0) return;
-          archivedLeadIds = archivedIds;
-          updatePicker();
-        });
+          showCounts(listing);
+        };
+        void missionsV2.placed?.then(relist);
+        void missionsV2.archived?.then(relist);
         return { handled: true };
       }
 
@@ -646,7 +660,7 @@ export const missionsCommand: SlashCommand = {
 };
 
 // Registered only while the Workstreams picker tab exists (see
-// `registerMissionsSlashCommand`); typing the product name otherwise matches
+// `registerFlagGatedSlashCommands`); typing the product name otherwise matches
 // unrelated commands and skills by fuzzy rank.
 export const workstreamsCommand: SlashCommand = defineCommand({
   ...missionsCommand,

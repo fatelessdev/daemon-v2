@@ -27,15 +27,17 @@ function buildSkillCreationTitle(
 }
 
 /**
- * Creates a new session for skill creation by forking the current session
- * and enabling spec mode. Returns the skill creator message to be sent via runAgent.
+ * Creates a new session for skill creation by forking `sessionId`, or else
+ * the current session, and enabling spec mode. Returns the skill creator
+ * message to be sent via runAgent.
  */
 export async function createSkillSession(
   params: CreateSkillSessionParams
 ): Promise<CreateSkillSessionResult> {
   const { description } = params;
   const sessionService = getSessionService();
-  const currentSessionId = sessionService.getCurrentSessionId();
+  const currentSessionId =
+    params.sessionId ?? sessionService.getCurrentSessionId();
 
   if (!currentSessionId) {
     throw new Error('No active session. Start a conversation first.');
@@ -46,7 +48,9 @@ export async function createSkillSession(
   });
 
   // Fork the entire session
-  const newTitle = buildSkillCreationTitle(sessionService.getSessionTitle());
+  const newTitle = buildSkillCreationTitle(
+    sessionService.getSessionTitle(currentSessionId)
+  );
   const newSessionId = await sessionService.forkSession(
     currentSessionId,
     { kind: 'wholeTranscript' },

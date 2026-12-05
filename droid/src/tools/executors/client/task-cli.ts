@@ -4,14 +4,11 @@ import path from 'path';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   AgentTurnResultKind,
+  SESSION_TAG_AUTOMATION_RUN_CONTEXT,
   SESSION_TAG_LOCAL_ONLY,
   SESSION_TAG_MISSION_V2_SUBAGENT,
   SESSION_TAG_REMOTE_DELEGATIONS,
-  SESSION_TAG_SOFTWARE_FACTORY_CHAT,
-  SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION,
-  SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT,
-  SESSION_TAG_SOFTWARE_FACTORY_WORKER,
-  SESSION_TAG_SOFTWARE_FACTORY_WORKSTREAM_CREATION,
+  SESSION_TAG_READ_ONLY,
   SESSION_TAG_SUBAGENT,
   ToolExecutionErrorType,
   type AgentTurnOutcomeEvent,
@@ -21,13 +18,12 @@ import {
   type CustomDroid,
   type DroidModel,
 } from '@factory/common/settings';
-import { DroidSubMode } from '@factory/common/shared';
 import { SessionNotFoundError } from '@factory/daemon-sdk/session';
 import {
+  AUTOMATION_WRITE_TOOL_IDS,
+  connectAppTool,
   HUMAN_INPUT_TOOL_IDS,
-  taskCliTool,
 } from '@factory/droid-core/tools/definitions';
-import { MISSION_V2_LOCAL_TASK_GUIDANCE } from '@factory/droid-core/tools/definitions/cli/constants';
 import {
   DraftToolFeedbackType,
   type ComplexityTier,
@@ -45,10 +41,10 @@ import {
   type ToolStreamingUpdate,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
-  SESSION_TAG_TASK_SUBAGENT_PROCESS,
   type SessionLocation,
   type SessionSource,
   type SessionTag,
+  type SessionTagPatch,
   type SystemPromptConfig,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
@@ -61,10 +57,15 @@ import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { clampAutonomyLevelToMax } from '@factory/utils/autonomy';
-import { getDefaultComputerWorkingDirectory } from '@factory/utils/computers';
 import { getFactoryDirName } from '@factory/utils/environment';
 import {
+  buildAutomationRunContextTag,
   buildSubagentSessionTitle,
+  FUSION_BRIEF_BEGIN_MARKER,
+  FUSION_BRIEF_END_MARKER,
+  getAutomationRunContext,
+  getSessionWorkstreamId,
+  isDaemonSessionLimitRefusal,
   isInMissionV2Session,
   TASK_INVOCATION_PROMPT_HEADING,
   TASK_PROMPT_BEGIN_MARKER,
@@ -73,18 +74,41 @@ import {
   TASK_RESULT_SESSION_ID_PREFIX,
 } from '@factory/utils/session';
 
-import { listComputers } from '@/api/computer';
+import { getClientRequestAttribution } from '@/api/config';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import type { TurnCompletion } from '@/exec/types';
+import { resolveSystemPromptOverride } from '@/hooks/buildSystemMessageBlocks';
+import {
+  FUSION_CHECK_LINE_PRECEDENCE_NOTE,
+  FUSION_SIDEKICK_RULES_WAIT_BY_REPLY,
+  FUSION_SIDEKICK_RULES_WAIT_IN_FOREGROUND,
+  FUSION_TASK_RESULT_TRAILER,
+  FUSION_WORKER_BRIEF_NOTE,
+  FUSION_WORKER_CONTRACT,
+  SKILL_FIRST_GUIDANCE,
+} from '@/hooks/constants';
 import { FILE_MOD_TOOL_IDS } from '@/hooks/segmentToolUsesByConcurrency';
 import { getI18n } from '@/i18n';
-import { getAllowedModelIds } from '@/models/availability';
+import { settleUnlessAborted } from '@/mcp/utils';
+import { getRunnableModelIds } from '@/models/availability';
+import { isOwnerFusionActive } from '@/models/fusion';
+import {
+  getFusionHelperModelId,
+  getFusionHelperSelection,
+  isFusionHelperSystemPrompt,
+  isOwnerFusionContext,
+} from '@/models/fusionSidekick';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { DISK_CLEANUP_ADVICE } from '@/runtime/agent/constants';
 import { TOOL_EXECUTION_HEARTBEAT_INTERVAL_MS } from '@/services/constants';
-import { ChildSessionInactivityError } from '@/services/daemon/errors';
-import { getRemoteComputerDaemonService } from '@/services/daemon/RemoteComputerDaemonService';
+import { getHostResourceFailureMessage } from '@/services/daemon/daemonErrorMessages';
+import {
+  ChildSessionInactivityError,
+  SubagentTurnFailedError,
+  TaskModelRefusalError,
+} from '@/services/daemon/errors';
 import { SessionBackedChildRunner } from '@/services/daemon/SessionBackedChildRunner';
-import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { READ_ONLY_SESSION_TAG } from '@/services/delegatedSession/constants';
+import type { ChildTurnResult } from '@/services/daemon/types';
 import { hasReadOnlySessionTag } from '@/services/delegatedSession/detection';
 import { DelegationCore } from '@/services/delegation/DelegationCore';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
@@ -96,48 +120,58 @@ import {
 } from '@/services/droids/BuiltInDroidConfigs';
 import { getDroidLoaderSingleton } from '@/services/droids/CustomDroidRegistry';
 import { DroidValidator } from '@/services/droids/DroidValidator';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { emitSubagentStopHook } from '@/services/hook-utils';
+import { getMcpServiceIfCreated } from '@/services/mcp/McpService';
 import {
   getDecompSessionTypeFromTags,
   isDroidAvailableInSession,
   isDelegatedTurnExitSession,
 } from '@/services/mission/sessionTags';
-import { schedulePromptCachePromotion } from '@/services/promptCachePromotion';
+import { holdIdlePromptCachePrefix } from '@/services/promptCacheLifetime';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { getBackgroundTaskCompletionInjector } from '@/services/task-invocations/BackgroundTaskCompletionInjector';
 import {
   buildTaskBackgroundLaunchResult,
   describeAgentTurnCompletionReason,
+  describeStoppedScriptCalls,
   getCompletionReasonFromFinalOutput,
 } from '@/services/task-invocations/completion';
-import { TASK_INVOCATION_BACKGROUND_COMPLETION_VERSION } from '@/services/task-invocations/constants';
 import {
-  NestedTaskScopeViolation,
-  TaskInvocationRejectionReason,
-  TaskOutcomeRecoveryPolicy,
-} from '@/services/task-invocations/enums';
-import {
-  evaluateNestedTaskScopeViolation,
-  getNestedTaskInvocationLimits,
-} from '@/services/task-invocations/nestedTaskPolicy';
+  FUSION_WORKER_DEFAULT_TIME_LIMIT_MINUTES,
+  TASK_INVOCATION_BACKGROUND_COMPLETION_VERSION,
+  TASK_INVOCATION_HANDOFF_GRACE_MS,
+  TASK_TIME_LIMIT_GRACE_MS,
+} from '@/services/task-invocations/constants';
+import { TaskInvocationRejectionReason } from '@/services/task-invocations/enums';
 import { cancelActiveTaskDescendants } from '@/services/task-invocations/taskCancellation';
 import { getTaskInvocationOutcomeService } from '@/services/task-invocations/TaskInvocationOutcomeService';
 import {
+  announceTaskChildSettled,
+  assertTaskDepthLimit,
   closeFailedTaskLaunchIfLatest,
   getTaskInvocationById,
   getTaskInvocationByChildSessionId,
+  getTaskInvocationForChildTurn,
   getTaskInvocation,
   isResumableTaskInvocationStatus,
   markTaskInvocationDaemonReaped,
   markTaskInvocationPromptAccepted,
   markTaskInvocationProcessObserved,
-  reconcileTaskInvocationOutcome,
-  updateTaskInvocationResultById,
-  reserveTaskInvocation,
+  endTaskInvocation,
   upsertTaskInvocation,
 } from '@/services/task-invocations/taskInvocationStore';
+import {
+  describeInvalidTaskTimeLimit,
+  formatTaskElapsedLine,
+  getTaskTimeLimitMetadataPatch,
+  withTaskTimeLimitMetadata,
+} from '@/services/task-invocations/timeLimit';
+import type {
+  TaskInvocationAdmissionContext,
+  TaskInvocationState,
+} from '@/services/task-invocations/types';
+import { loadLeadConversationSection } from '@/tools/executors/client/taskForkContext';
 import type {
   CliClientToolDependencies,
   CliClientSpecificToolDependencies,
@@ -153,10 +187,14 @@ import {
 } from '@/utils/sessionStateProgress';
 import { generateUUID } from '@/utils/uuid';
 
+import type { SessionTagsUpdate } from '@factory/daemon-sdk';
 import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 
-const MISSION_V2_REMOTE_TASK_USER_ERROR =
-  'Workstreams run Task subagents on this computer only';
+/**
+ * The Task call each child session is running in this process. A second call
+ * on a running child would cancel the first, so it is refused instead.
+ */
+const runningTaskCallIdByChildSession = new Map<string, string>();
 
 interface TaskToolParams {
   subagent_type: string;
@@ -165,10 +203,13 @@ interface TaskToolParams {
   image_paths?: string[];
   complexity?: ComplexityTier;
   resume?: string;
-  machine_name?: string;
+  time_limit_minutes?: number;
   /** Internal program-only contract produced from a REPL-authored Zod schema. */
   outputFormat?: OutputFormat;
 }
+
+const FUSION_BACKGROUND_WORKER_ERROR =
+  'In Fusion, a worker Task must be awaited: its time limit, elapsed line and report check apply only to an awaited worker. Inside a Script, use await tools.Task(...).';
 
 /**
  * Every foreground/background branch derives from this single predicate. A
@@ -179,13 +220,20 @@ interface TaskToolParams {
  * grandchild would be reaped with the exiting host and its promised
  * completion report could never be delivered. Only a direct call reads the
  * ambient session tags, and it runs inside the session that owns them.
+ *
+ * A Fusion lead's direct worker call also runs in the foreground: its time
+ * limit, elapsed line and report trailer exist only there.
  */
 function shouldRunInBackground(
-  dependencies: CliClientToolDependencies
+  dependencies: CliClientToolDependencies,
+  fusionWorker: boolean
 ): boolean {
-  return (
-    dependencies.runTaskInBackground ??
-    !isDelegatedTurnExitSession(getSessionService().getCurrentSessionTags())
+  if (dependencies.runTaskInBackground !== undefined) {
+    return dependencies.runTaskInBackground;
+  }
+  if (fusionWorker) return false;
+  return !isDelegatedTurnExitSession(
+    getSessionService().getCurrentSessionTags()
   );
 }
 
@@ -222,23 +270,6 @@ function findReattachableInvocation({
     : undefined;
 }
 
-/**
- * The delegation client and persisted machine identity for a remote child.
- */
-interface RemoteChildTarget {
-  delegation: DelegationCore;
-  machineId: string;
-}
-
-/**
- * A resolved remote execution target for a new subagent: the child target
- * plus the identity/cwd needed to build the remote session.
- */
-interface RemoteExecutionTarget extends RemoteChildTarget {
-  machineName: string;
-  cwd: string;
-}
-
 // Returned to the parent agent when a subagent finishes successfully but
 // produces no textual output. Handing back an empty string can cause the
 // parent model to spiral on zero information, so always surface something
@@ -259,6 +290,8 @@ type SubagentDefinition =
   | { type: 'built_in'; config: BuiltInDroidConfig }
   | { type: 'custom'; droid: CustomDroid };
 
+type ModelRefusal = TaskModelRefusalError['refusal'];
+
 interface SubagentModelSelection {
   modelId?: string;
   reasoningEffort?: ReasoningEffort;
@@ -267,6 +300,8 @@ interface SubagentModelSelection {
 
 interface StreamJsonRpcTaskConfig {
   sessionId: string;
+  /** Whether the child is a worker for an owner session in Fusion. */
+  fusionWorker: boolean;
   prompt: string;
   /** Absent when resuming: the persisted session settings already carry it. */
   systemPrompt?: SystemPromptConfig;
@@ -291,9 +326,14 @@ interface StreamJsonRpcTaskConfig {
   title?: string;
   parentIsInSpecMode: boolean;
   parentAutonomyLevel: AutonomyLevel;
+  /**
+   * Whether the child runs with confirmations skipped. Sent on both init and
+   * load so a resumed child follows the parent's current run, not the run
+   * that created it.
+   */
+  skipPermissionsUnsafe: boolean;
   isResume: boolean;
   cwd: string;
-  machineId?: string;
   subagentSource: 'built_in' | 'custom';
   /** Tier that shaped the child's model and reasoning; built-ins only. */
   complexity?: ComplexityTier;
@@ -301,6 +341,17 @@ interface StreamJsonRpcTaskConfig {
   sessionSource?: SessionSource;
   sessionLocation?: SessionLocation;
   structuredOutputFormat?: OutputFormat;
+  /**
+   * Why no child may be created for this launch: the droid's pinned model and
+   * its configured fallback are both unavailable. A replay re-attaching to its
+   * child keeps the model the child launched on, so it is not refused.
+   */
+  modelRefusal?: ModelRefusal;
+  /**
+   * The droid's pinned model, when a child created for this launch runs on
+   * the pin's configured fallback instead.
+   */
+  replacedPinnedModel?: string;
 }
 
 // Fallback activity-silence watchdog for foreground subagents. Used only when
@@ -309,11 +360,14 @@ const FOREGROUND_SUBAGENT_INACTIVITY_TIMEOUT_MS = 15 * 60 * 1000;
 const SUBAGENT_DISABLED_TOOL_IDS = [...HUMAN_INPUT_TOOL_IDS];
 const SUBAGENT_STOPPED_BY_USER_RESULT =
   'The subagent was stopped by the user before it finished.';
+const SUBAGENT_STOPPED_AT_LIMIT_NO_REPORT =
+  'The subagent was stopped at its time limit before it wrote a report.';
 
 const SUBAGENT_SESSION_CONTRACT = `Subagent contract:
 - Treat parent-supplied context as authoritative; do not repeat completed exploration without a reason.
 - Re-read a file when the parent asks for a fresh read, when its contents may have changed, or to validate a result; always read a file fresh before editing it.
 - Complete only the assigned work, then stop. Do not pursue tangents.
+- ${SKILL_FIRST_GUIDANCE}
 - If blocked or uncertain, report the concrete gap instead of guessing or expanding scope.
 - Return exactly what the caller requested, in the requested format.
 - Use absolute paths when reporting paths.
@@ -330,28 +384,32 @@ const RESUME_IMAGE_GUIDANCE =
 
 function buildSubagentSystemPrompt(
   droidSystemPrompt: string,
+  contract: string,
   parentIsInSpecMode: boolean,
-  remote?: { machineName: string; cwd: string }
+  parentSystemPrompt: SystemPromptConfig | undefined
 ): string {
-  // Kept free of per-machine/session details so it stays byte-identical and
-  // cache-shareable; env comes from the child's own formatSystemReminder.
-  return [
+  // Per-machine and per-turn details stay in the child's own
+  // formatSystemReminder, so identical inputs produce identical,
+  // cache-shareable prompts across siblings.
+  const childPrompt = [
     droidSystemPrompt.trim(),
     '',
-    SUBAGENT_SESSION_CONTRACT,
+    contract,
     ...(parentIsInSpecMode
       ? [
           '',
           'The parent is in Spec Mode. Use only read-only operations and low-risk shell commands. Do not edit or create files or spawn subagents; return analysis and concrete findings.',
         ]
       : []),
-    ...(remote
-      ? [
-          '',
-          `Remote execution: computer=${remote.machineName}; cwd=${remote.cwd}.`,
-        ]
-      : []),
   ].join('\n');
+  // A replacement string is the parent's own base prompt, which the child's
+  // persona stands in for; only a preset append extends every Droid prompt.
+  // The CLI append is left to the child's runtime, which applies it per turn.
+  return resolveSystemPromptOverride({
+    systemPrompt:
+      typeof parentSystemPrompt === 'object' ? parentSystemPrompt : undefined,
+    systemPromptOverride: childPrompt,
+  });
 }
 
 function buildForwardedImageSection(
@@ -377,6 +435,8 @@ function buildTaskInvocationPrompt({
   imagePaths,
   prompt,
   parentIsInSpecMode,
+  fusionWorker,
+  leadConversation = [],
 }: {
   subagentType: string;
   complexity?: ComplexityTier;
@@ -384,81 +444,191 @@ function buildTaskInvocationPrompt({
   imagePaths?: string[];
   prompt: string;
   parentIsInSpecMode: boolean;
+  fusionWorker: boolean;
+  /** Prompt lines carrying the lead's conversation, placed before the task. */
+  leadConversation?: readonly string[];
 }): string {
   return [
     TASK_INVOCATION_PROMPT_HEADING,
     '',
-    `Subagent type: ${subagentType}`,
-    ...(complexity ? [`Task complexity: ${complexity}`] : []),
+    ...(fusionWorker
+      ? []
+      : [
+          `Subagent type: ${subagentType}`,
+          ...(complexity ? [`Task complexity: ${complexity}`] : []),
+        ]),
     ...(description ? [`Task description: ${description}`] : []),
-    '',
-    '## Context',
-    'Use supplied context as authoritative. Do not repeat completed work.',
-    'Stay within this assignment; if blocked, report the gap.',
+    // A Fusion worker's system prompt covers what these lines say.
+    ...(fusionWorker
+      ? []
+      : [
+          '',
+          '## Context',
+          'Use supplied context as authoritative. Do not repeat completed work.',
+          'Stay within this assignment; if blocked, report the gap.',
+        ]),
     ...(parentIsInSpecMode
       ? [
+          ...(fusionWorker ? [''] : []),
           'The parent is in Spec Mode: remain read-only and do not spawn subagents.',
         ]
       : []),
     ...buildForwardedImageSection(imagePaths, 'initial'),
+    ...leadConversation,
     '',
     '## Task',
-    TASK_PROMPT_BEGIN_MARKER,
+    fusionWorker ? FUSION_BRIEF_BEGIN_MARKER : TASK_PROMPT_BEGIN_MARKER,
     prompt,
-    TASK_PROMPT_END_MARKER,
+    fusionWorker ? FUSION_BRIEF_END_MARKER : TASK_PROMPT_END_MARKER,
+    ...(fusionWorker ? ['', FUSION_WORKER_BRIEF_NOTE] : []),
   ].join('\n');
+}
+
+/**
+ * The marker a Task subagent under a Missions v2 session carries, with the
+ * workstream it spends from when the parent has one.
+ */
+function buildMissionV2SubagentTag(
+  workstreamId: string | undefined
+): SessionTag {
+  return {
+    name: SESSION_TAG_MISSION_V2_SUBAGENT,
+    ...(workstreamId && { metadata: { missionId: workstreamId } }),
+  };
 }
 
 /**
  * A subagent of a delegated run stays delegated: inherit the parent's
  * `remote-delegations` tag so tag-gated tools (AskUser, ExitSpecMode) stay
  * disabled for the whole delegation tree. A subagent of a local-only session
- * stays local-only, so delegated work is not synced either. Software Factory
- * tasks receive skill context, not the parent's creation role, worker
- * identity, or metadata. A subagent anywhere under a Missions v2 session is
- * marked as such, so its own Task calls stay on this computer too, without
- * the parent's mission role. Other session tags do not propagate.
+ * stays local-only, so delegated work is not synced either. A subagent anywhere under a Missions v2 session is
+ * marked as such, so it keeps the workstream guidance without the parent's
+ * mission role but with its workstream, so its usage counts toward the
+ * workstream's budget. A subagent of an automation run (or of such a
+ * subagent) carries the run-context marker, never the run tag itself, so its
+ * memory edits count as the run's without the session being listed as a
+ * run. Other session tags do not propagate.
  */
 function withInheritedSubagentTags(
   tags: SessionTag[],
-  parentTags: readonly SessionTag[] | undefined
+  parentTags: readonly SessionTag[] | undefined,
+  parentSessionId: string | undefined
 ): SessionTag[] {
   const delegationTag = parentTags?.find(
     (tag) => tag.name === SESSION_TAG_REMOTE_DELEGATIONS
   );
+  const runContext = getAutomationRunContext(parentTags, parentSessionId);
   const isLocalOnly = parentTags?.some(
     (tag) => tag.name === SESSION_TAG_LOCAL_ONLY
-  );
-  const isSoftwareFactoryTask = parentTags?.some(
-    (tag) =>
-      tag.name === SESSION_TAG_SOFTWARE_FACTORY_WORKSTREAM_CREATION ||
-      tag.name === SESSION_TAG_SOFTWARE_FACTORY_CHAT ||
-      tag.name === SESSION_TAG_SOFTWARE_FACTORY_WORKER ||
-      tag.name === SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION ||
-      tag.name === SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT
   );
   return [
     ...tags,
     ...(delegationTag ? [delegationTag] : []),
     ...(isLocalOnly ? [{ name: SESSION_TAG_LOCAL_ONLY }] : []),
-    ...(isSoftwareFactoryTask
-      ? [{ name: SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT }]
-      : []),
     ...(isInMissionV2Session(parentTags)
-      ? [{ name: SESSION_TAG_MISSION_V2_SUBAGENT }]
+      ? [
+          buildMissionV2SubagentTag(
+            getSessionWorkstreamId(parentTags, parentSessionId)
+          ),
+        ]
       : []),
+    ...(runContext ? [buildAutomationRunContextTag(runContext)] : []),
   ];
+}
+
+function isAutomationRunContextTag(tag: Pick<SessionTag, 'name'>): boolean {
+  return tag.name === SESSION_TAG_AUTOMATION_RUN_CONTEXT;
+}
+
+/** Whether two optional tags carry the same name and metadata (both absent counts as same). */
+function isSameTag(
+  left: SessionTag | undefined,
+  right: SessionTag | undefined
+): boolean {
+  if (left === undefined || right === undefined) {
+    return left === right;
+  }
+  const leftEntries = Object.entries(left.metadata ?? {});
+  const rightMetadata = right.metadata ?? {};
+  return (
+    left.name === right.name &&
+    leftEntries.length === Object.keys(rightMetadata).length &&
+    leftEntries.every(([key, value]) => rightMetadata[key] === value)
+  );
+}
+
+interface ToolLists {
+  restrictToolIds?: string[];
+  disabledToolIds?: string[];
+}
+
+// Matches no tool: an empty restrict list means unrestricted, but a non-empty
+// one whose entries are all unregistered restricts the session to nothing.
+const NO_TOOLS_RESTRICT_SELECTOR = '__no-tools__';
+
+/**
+ * The tool-list settings that bring a resumed child under its resuming
+ * parent's ceiling, holding only the lists that change. Disabled lists are
+ * unioned, so a droid's own scoping survives. Restrict lists intersect on
+ * raw selectors, so differently spelled selectors for one tool drop out.
+ * Plain tool IDs compare case-insensitively, as tool lookup does; `MCP:`
+ * selectors compare exactly because MCP tool names match case-sensitively.
+ */
+function getResumedChildToolListUpdates({
+  child,
+  parent,
+}: {
+  child: ToolLists;
+  parent: ToolLists;
+}): ToolLists {
+  const childDisabled = child.disabledToolIds ?? [];
+  const addedDisabled = [...new Set(parent.disabledToolIds ?? [])].filter(
+    (id) => !childDisabled.includes(id)
+  );
+  const parentRestrict = parent.restrictToolIds ?? [];
+  const childRestrict = child.restrictToolIds ?? [];
+  const selectorKey = (id: string) =>
+    id.toLowerCase().startsWith('mcp:') ? id : id.toLowerCase();
+  const parentSelectors = new Set(parentRestrict.map(selectorKey));
+  const keptRestrict = childRestrict.filter((id) =>
+    parentSelectors.has(selectorKey(id))
+  );
+  const nextRestrict =
+    parentRestrict.length === 0
+      ? childRestrict
+      : childRestrict.length === 0
+        ? parentRestrict
+        : keptRestrict.length > 0
+          ? keptRestrict
+          : [NO_TOOLS_RESTRICT_SELECTOR];
+  const restrictChanged =
+    nextRestrict.length !== childRestrict.length ||
+    nextRestrict.some((id, index) => id !== childRestrict[index]);
+  return {
+    ...(addedDisabled.length > 0 && {
+      disabledToolIds: [...childDisabled, ...addedDisabled],
+    }),
+    ...(restrictChanged && { restrictToolIds: nextRestrict }),
+  };
 }
 
 function withSubagentCallingMetadata({
   tags,
   callingSessionId,
   callingToolUseId,
+  rootTurnId,
 }: {
   tags: SessionTag[];
   callingSessionId: string;
   callingToolUseId: string;
+  /** The turn the child reports as its root for usage analytics, when known. */
+  rootTurnId: string | undefined;
 }): SessionTag[] {
+  const callingMetadata = {
+    callingSessionId,
+    callingToolUseId,
+    ...(rootTurnId && { rootTurnId }),
+  };
   let foundSubagentTag = false;
   const nextTags = tags.map((tag) => {
     if (tag.name !== SESSION_TAG_SUBAGENT) {
@@ -468,11 +638,7 @@ function withSubagentCallingMetadata({
     foundSubagentTag = true;
     return {
       ...tag,
-      metadata: {
-        ...(tag.metadata ?? {}),
-        callingSessionId,
-        callingToolUseId,
-      },
+      metadata: { ...(tag.metadata ?? {}), ...callingMetadata },
     };
   });
 
@@ -482,26 +648,8 @@ function withSubagentCallingMetadata({
 
   return [
     ...nextTags,
-    {
-      name: SESSION_TAG_SUBAGENT,
-      metadata: { callingSessionId, callingToolUseId },
-    },
+    { name: SESSION_TAG_SUBAGENT, metadata: callingMetadata },
   ];
-}
-
-/**
- * Whether a renderless root answers its subagents' permission prompts itself
- * rather than leaving them unanswered. A one-shot stream-jsonrpc `droid exec`
- * subscribes to its children's prompts and approves them when the run opted
- * out of confirmations, so those children must forward instead of pre-
- * rejecting. Confirmations still apply otherwise, and a plain renderless root
- * has no relay at all, so both keep the subagent's local auto-reject.
- */
-function subagentPermissionPromptsAreResolvedByRoot(): boolean {
-  return (
-    getDroidRuntimeService().getDroidSubMode() === DroidSubMode.JsonRpc &&
-    getExecRuntimeConfig().getSkipAllConfirmations()
-  );
 }
 
 /**
@@ -540,7 +688,7 @@ function shouldDropForegroundLiveTextForE2E(liveFinalText: string): boolean {
  * Whether a recovered report could still change this turn's answer.
  *
  * Only the terminations that `resolveForegroundSubagentOutcome` can answer
- * with text qualify. A cancellation, a rejected permission, an explicit error,
+ * with text qualify. A cancellation, a permission denial, an explicit error,
  * and the model and structured-output failures below throw regardless of any
  * text, so reading durable evidence for them would cost I/O and could not
  * change the result — and must not, because recovered text may never
@@ -552,6 +700,7 @@ function foregroundRecoveryCanChangeOutcome(
   switch (reason) {
     case AgentTurnCompletionReason.Cancelled:
     case AgentTurnCompletionReason.PermissionRejected:
+    case AgentTurnCompletionReason.NoApproverAvailable:
     case AgentTurnCompletionReason.Error:
     case AgentTurnCompletionReason.StructuredOutputMissing:
     case AgentTurnCompletionReason.StructuredOutputInvalid:
@@ -564,6 +713,7 @@ function foregroundRecoveryCanChangeOutcome(
     case AgentTurnCompletionReason.ModelRateLimited:
     case AgentTurnCompletionReason.PromptRejected:
     case AgentTurnCompletionReason.CompletionPersistenceFailed:
+    case AgentTurnCompletionReason.HostResourcesExhausted:
       return false;
     default:
       return true;
@@ -575,7 +725,9 @@ function foregroundRecoveryCanChangeOutcome(
  * signal and final text are both known.
  *
  * Returns recovered output (guaranteed non-empty) for successful and
- * output-bearing terminations, or throws the appropriate terminal error.
+ * output-bearing terminations. A failed turn throws `SubagentTurnFailedError`
+ * so the executor relays it as the Task result; a cancellation throws
+ * `ToolAbortError`.
  * `ProcessExit` prefers any recovered output over failing, so a child that
  * finished before its process exited is not reported as an abort. An explicit
  * `Error` always fails: the child's last text predates the failure (it may
@@ -583,8 +735,9 @@ function foregroundRecoveryCanChangeOutcome(
  * would pass the failure off to the parent as a result.
  *
  * `keepParentOnCancel` turns a child stopped on its own (from the Droids
- * view) into a result for the parent instead of an abort of the parent's
- * turn. Callers pass false when the parent itself was interrupted.
+ * view or a session's roster) into a result for the parent instead of an
+ * abort of the parent's turn. Callers pass false when the parent itself was
+ * interrupted.
  */
 function resolveForegroundSubagentOutcome({
   reason,
@@ -593,6 +746,7 @@ function resolveForegroundSubagentOutcome({
   notificationType,
   diagnosticErrorType,
   keepParentOnCancel = false,
+  stoppedAtLimit = false,
 }: {
   reason: AgentTurnCompletionReason | undefined;
   finalText: string;
@@ -600,6 +754,7 @@ function resolveForegroundSubagentOutcome({
   notificationType?: SessionNotificationType;
   diagnosticErrorType?: string;
   keepParentOnCancel?: boolean;
+  stoppedAtLimit?: boolean;
 }): string {
   const trimmed = finalText.trim();
   const isErrorMarker =
@@ -611,6 +766,11 @@ function resolveForegroundSubagentOutcome({
     : '';
   switch (reason) {
     case AgentTurnCompletionReason.Cancelled:
+      if (stoppedAtLimit) {
+        return trimmed && !isErrorMarker
+          ? finalText
+          : SUBAGENT_STOPPED_AT_LIMIT_NO_REPORT;
+      }
       if (!keepParentOnCancel) {
         throw new ToolAbortError();
       }
@@ -618,7 +778,7 @@ function resolveForegroundSubagentOutcome({
         ? `${SUBAGENT_STOPPED_BY_USER_RESULT}\n\nPartial output:\n${finalText}`
         : SUBAGENT_STOPPED_BY_USER_RESULT;
     case AgentTurnCompletionReason.PermissionRejected:
-      throw new MetaError(
+      throw new SubagentTurnFailedError(
         'Subagent session ended early: required tool permission was rejected',
         {
           sessionId,
@@ -630,7 +790,7 @@ function resolveForegroundSubagentOutcome({
       if (trimmed && !isErrorMarker) {
         return finalText;
       }
-      throw new MetaError(
+      throw new SubagentTurnFailedError(
         'Subagent process exited before producing any output',
         {
           sessionId,
@@ -639,7 +799,7 @@ function resolveForegroundSubagentOutcome({
         }
       );
     case AgentTurnCompletionReason.Error:
-      throw new MetaError(
+      throw new SubagentTurnFailedError(
         `Subagent session reported an error${diagnosticSuffix}`,
         {
           sessionId,
@@ -659,19 +819,27 @@ function resolveForegroundSubagentOutcome({
     case AgentTurnCompletionReason.ModelRateLimited:
     case AgentTurnCompletionReason.PromptRejected:
     case AgentTurnCompletionReason.CompletionPersistenceFailed:
-      throw new MetaError(describeAgentTurnCompletionReason(reason), {
-        sessionId,
-        ...(notificationType ? { notificationType } : {}),
-        reason,
-        ...(diagnosticErrorType ? { diagnosticErrorType } : {}),
-      });
-    default:
-      if (isErrorMarker) {
-        throw new MetaError('Subagent session reported an error', {
+    case AgentTurnCompletionReason.NoApproverAvailable:
+    case AgentTurnCompletionReason.HostResourcesExhausted:
+      throw new SubagentTurnFailedError(
+        describeAgentTurnCompletionReason(reason),
+        {
           sessionId,
           ...(notificationType ? { notificationType } : {}),
+          reason,
           ...(diagnosticErrorType ? { diagnosticErrorType } : {}),
-        });
+        }
+      );
+    default:
+      if (isErrorMarker) {
+        throw new SubagentTurnFailedError(
+          'Subagent session reported an error',
+          {
+            sessionId,
+            ...(notificationType ? { notificationType } : {}),
+            ...(diagnosticErrorType ? { diagnosticErrorType } : {}),
+          }
+        );
       }
       return trimmed ? finalText : foregroundEmptyResultFallback(sessionId);
   }
@@ -711,36 +879,80 @@ export class TaskCliExecutor implements ClientToolExecutor<
       };
       return;
     }
+    // Input validation accepts unknown keys, so a model replaying history from
+    // when Task could run remotely would otherwise run the subagent here.
+    if ('machine_name' in parameters) {
+      yield {
+        type: DraftToolFeedbackType.Result,
+        isError: true,
+        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+        llmError:
+          'machine_name is no longer supported: Task subagents always run on this machine. Omit machine_name to run the subagent here; to run an agent on another computer, use SpawnAgent where it is available.',
+        userError: 'Task subagents can no longer run on another computer',
+      };
+      return;
+    }
 
     try {
       if (dependencies.abortSignal?.aborted) {
         throw new ToolAbortError();
       }
 
-      // Reject over-depth calls before image filesystem stats. Applies to
-      // resume calls too, so a stale or direct nested invocation cannot bypass
-      // the depth-one rollout policy.
-      const scopeCheckSessionId =
+      const callerSessionId =
         dependencies.sessionId ?? getSessionService().getCurrentSessionId();
-      if (scopeCheckSessionId) {
-        const scopeViolation = evaluateNestedTaskScopeViolation({
-          parentSessionId: scopeCheckSessionId,
-        });
-        if (scopeViolation) {
-          const { llmError, userError } =
-            TaskCliExecutor.describeNestedScopeViolation(scopeViolation);
-          yield {
-            type: DraftToolFeedbackType.Result,
-            isError: true,
-            errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-            llmError,
-            userError,
-          };
-          return;
-        }
+      // Before image filesystem stats, and for resume calls too: a Task call
+      // from a subagent that escapes the catalog rule is still refused.
+      if (callerSessionId) {
+        assertTaskDepthLimit(callerSessionId);
       }
 
-      const resolvedParameters: TaskToolParams = { ...parameters };
+      const ownerFusionActive = isOwnerFusionActive(dependencies);
+      const previousInvocation = parameters.resume
+        ? getTaskInvocationByChildSessionId(parameters.resume)
+        : undefined;
+      // A resume keeps the worker type its first call recorded.
+      const fusionWorker =
+        ownerFusionActive &&
+        (previousInvocation?.subagentType ?? parameters.subagent_type) ===
+          'worker';
+      const runInBackground = shouldRunInBackground(dependencies, fusionWorker);
+      if (fusionWorker && runInBackground) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: true,
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+          llmError: FUSION_BACKGROUND_WORKER_ERROR,
+          userError: 'A Fusion worker Task must be awaited',
+        };
+        return;
+      }
+
+      // Only a Fusion context has Task time limits; elsewhere the field is
+      // ignored like any other input the schema does not declare.
+      const fusionContext = isOwnerFusionContext(dependencies);
+      const timeLimitError =
+        !fusionContext || parameters.time_limit_minutes === undefined
+          ? undefined
+          : describeInvalidTaskTimeLimit(
+              parameters.time_limit_minutes,
+              runInBackground
+            );
+      if (timeLimitError) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: true,
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+          llmError: timeLimitError,
+          userError: 'Invalid Task time limit',
+        };
+        return;
+      }
+
+      const { time_limit_minutes: _timeLimitMinutes, ...withoutTimeLimit } =
+        parameters;
+      const resolvedParameters: TaskToolParams = fusionContext
+        ? { ...parameters }
+        : withoutTimeLimit;
       const imagePathResult = TaskCliExecutor.resolveImagePaths(
         resolvedParameters.image_paths
       );
@@ -756,67 +968,10 @@ export class TaskCliExecutor implements ClientToolExecutor<
       }
       resolvedParameters.image_paths = imagePathResult.imagePaths;
 
-      const callerTags =
-        dependencies.sessionExecutionContext?.sessionTags ??
-        getSessionService().getCurrentSessionTags();
-      // A replayed call re-attaches to the remote child it already started,
-      // which a CLI from before the mission rule may have launched.
-      const refusesRemoteTask =
-        isInMissionV2Session(callerTags) &&
-        !(
-          scopeCheckSessionId &&
-          dependencies.toolCallId &&
-          findReattachableInvocation({
-            parentSessionId: scopeCheckSessionId,
-            toolCallId: dependencies.toolCallId,
-            parameters: resolvedParameters,
-            runInBackground: shouldRunInBackground(dependencies),
-          })?.machineId
-        );
-      if (
-        resolvedParameters.resume &&
-        refusesRemoteTask &&
-        (getTaskInvocationByChildSessionId(resolvedParameters.resume)
-          ?.machineId ??
-          getTuiDaemonAdapter().findRemoteMachineId(resolvedParameters.resume))
-      ) {
-        yield {
-          type: DraftToolFeedbackType.Result,
-          isError: true,
-          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-          llmError: `Task ${resolvedParameters.resume} runs on another computer, so it cannot be resumed here. ${MISSION_V2_LOCAL_TASK_GUIDANCE}.`,
-          userError: MISSION_V2_REMOTE_TASK_USER_ERROR,
-        };
-        return;
-      }
-
-      // Resolve the remote target before building the config so the remote
-      // cwd flows into both the session settings and the system prompt.
-      // Resume ignores machine_name: the session already lives on whichever
-      // machine it was created on (recovered from the invocation store).
-      let remoteTarget: RemoteExecutionTarget | undefined;
-      if (resolvedParameters.machine_name && !resolvedParameters.resume) {
-        const remoteResult = await TaskCliExecutor.resolveRemoteExecutionTarget(
-          resolvedParameters.machine_name,
-          refusesRemoteTask
-        );
-        if ('llmError' in remoteResult) {
-          yield {
-            type: DraftToolFeedbackType.Result,
-            isError: true,
-            errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-            llmError: remoteResult.llmError,
-            userError: remoteResult.userError,
-          };
-          return;
-        }
-        remoteTarget = remoteResult;
-      }
-
       const streamConfig = await TaskCliExecutor.buildStreamJsonRpcTaskConfig(
         resolvedParameters,
         dependencies,
-        remoteTarget
+        { ownerFusionActive, fusionWorker, previousInvocation }
       );
       if (!streamConfig) {
         const availableSubagents =
@@ -833,6 +988,34 @@ export class TaskCliExecutor implements ClientToolExecutor<
         };
         return;
       }
+      if ('llmError' in streamConfig) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: true,
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+          llmError: streamConfig.llmError,
+          userError: streamConfig.userError,
+        };
+        return;
+      }
+
+      const childSessionId = streamConfig.sessionId;
+      const runningCallId = runningTaskCallIdByChildSession.get(childSessionId);
+      const callId = dependencies.toolCallId ?? generateUUID();
+      if (runningCallId !== undefined && runningCallId !== callId) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: true,
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+          llmError: `Subagent session ${childSessionId} is still running in Task call ${runningCallId}. Wait for that call to return, then resume the subagent again.`,
+          userError: 'This subagent is still running in another Task call',
+        };
+        return;
+      }
+      const registersCall = runningCallId === undefined;
+      if (registersCall) {
+        runningTaskCallIdByChildSession.set(childSessionId, callId);
+      }
 
       Metrics.addToCounter(Metric.CUSTOM_DROID_INVOKED_COUNT, 1, {
         source: streamConfig.subagentSource,
@@ -842,12 +1025,17 @@ export class TaskCliExecutor implements ClientToolExecutor<
             : 'default',
       });
 
-      yield* this.runViaStreamJsonRpc({
-        config: streamConfig,
-        parameters: resolvedParameters,
-        dependencies,
-        remoteTarget,
-      });
+      try {
+        yield* this.runViaStreamJsonRpc({
+          config: streamConfig,
+          parameters: resolvedParameters,
+          dependencies,
+        });
+      } finally {
+        if (registersCall) {
+          runningTaskCallIdByChildSession.delete(childSessionId);
+        }
+      }
     } catch (error) {
       if (error instanceof ToolAbortError) {
         throw error;
@@ -857,91 +1045,92 @@ export class TaskCliExecutor implements ClientToolExecutor<
   }
 
   /**
-   * The feedback a failed call hands its caller. A capacity or lineage
-   * rejection is expected control flow (the model exceeded a bound), so it
-   * gets the localized user message and the model-facing guidance without
-   * being logged as an exception; every other failure is logged.
+   * The feedback a failed call hands its caller. A depth or lineage
+   * rejection, or a refused model, is expected control flow, so it gets the
+   * localized user message and the model-facing guidance without being logged
+   * as an exception. Every other failure is logged, except a
+   * `SubagentTurnFailedError`, which is the child turn's own terminal outcome
+   * already carried by the Task result, and a host failure, which the daemon
+   * already logged. The Script calls the child's close stopped follow the
+   * failure they came with.
    */
   private static *failureFeedback(
-    error: unknown
+    error: unknown,
+    stoppedScriptCalls?: readonly string[]
   ): Generator<DraftToolFeedback<TaskCliResult, ToolStreamingUpdate>> {
-    const capacityRejection = TaskCliExecutor.describeCapacityRejection(error);
-    if (capacityRejection) {
+    const delegationRejection =
+      TaskCliExecutor.describeDelegationRejection(error);
+    if (delegationRejection) {
       yield {
         type: DraftToolFeedbackType.Result,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-        llmError: capacityRejection.llmError,
-        userError: capacityRejection.userError,
+        llmError: delegationRejection.llmError,
+        userError: delegationRejection.userError,
       };
       return;
     }
 
     const errorObject =
       error instanceof Error ? error : new Error(String(error));
-    const errorMessage = errorObject.message || 'Unknown error';
+    // Any daemon request of the call can fail for lack of host resources (a
+    // full disk, a read-only filesystem, no memory), not only starting the
+    // child, so the daemon's diagnosis names no operation.
+    const hostFailure = getHostResourceFailureMessage(error);
+    const errorMessage = hostFailure || errorObject.message || 'Unknown error';
 
-    logException(errorObject, '[Tool] Task tool execution failed');
+    // A child turn's own terminal outcome is relayed below as the Task
+    // result; only failures of this executor's machinery are exceptions.
+    if (!hostFailure && !(error instanceof SubagentTurnFailedError)) {
+      logException(errorObject, '[Tool] Task tool execution failed');
+    }
 
     yield {
       type: DraftToolFeedbackType.Result,
       isError: true,
-      errorType: ToolExecutionErrorType.ToolInternalError,
-      llmError: `Error running task subagent: ${errorMessage}`,
+      errorType: hostFailure
+        ? ToolExecutionErrorType.EnvironmentStateError
+        : ToolExecutionErrorType.ToolInternalError,
+      // A full disk's refusal advises a person to free space; the model's
+      // cleanup stays within the advice a low disk already gives it.
+      llmError: `Error running task subagent: ${errorMessage}${
+        hostFailure ? `\nFor a full disk: ${DISK_CLEANUP_ADVICE}` : ''
+      }${
+        stoppedScriptCalls
+          ? `\n${describeStoppedScriptCalls(stoppedScriptCalls)}`
+          : ''
+      }`,
       userError: `Failed to run task: ${errorMessage}`,
     };
   }
 
   /**
-   * Model-facing guidance for a stale/direct over-depth call. Normal catalog
-   * generation hides Task at the ceiling; this guard remains defense in depth
-   * and uses the generic unavailable copy instead of exposing a normal-path
-   * depth error.
+   * Map a Task depth/lineage `MetaError`, or a daemon's refusal to start the
+   * child at its session limit, to model-facing guidance plus a localized user
+   * message, or undefined when the error is unrelated. Keeps the fixed reason
+   * code for control flow while rendering a translated, content-free message.
    */
-  private static describeNestedScopeViolation(
-    violation: NestedTaskScopeViolation
-  ): { llmError: string; userError: string } {
-    const t = getI18n().t;
-    switch (violation) {
-      case NestedTaskScopeViolation.OverDepth:
-      default:
-        return {
-          llmError:
-            'Nested Task delegation has reached its maximum depth. Complete this work in the current subagent instead of delegating further.',
-          userError: t('common:taskDelegation.unavailable'),
-        };
-    }
-  }
-
-  /**
-   * Map a Task capacity/lineage `MetaError` to model-facing guidance plus a
-   * localized user message, or undefined when the error is unrelated. Keeps the
-   * fixed reason code and numeric limit for control flow while rendering a
-   * translated, content-free message.
-   */
-  private static describeCapacityRejection(
+  private static describeDelegationRejection(
     error: unknown
   ): { llmError: string; userError: string } | undefined {
+    const t = getI18n().t;
+    if (error instanceof TaskModelRefusalError) {
+      return error.refusal;
+    }
+    if (isDaemonSessionLimitRefusal(error)) {
+      // The daemon's own message tells the model when to retry. The user
+      // message quotes no number: the refusal's `limit` is the daemon's total
+      // ceiling, and a Task is refused below it.
+      return {
+        llmError: error.error.message,
+        userError: t('common:taskDelegation.sessionLimit'),
+      };
+    }
     if (!(error instanceof MetaError)) {
       return undefined;
     }
-    const reason = error.metadata?.reason;
-    const limit =
-      typeof error.metadata?.limit === 'number'
-        ? error.metadata.limit
-        : undefined;
-    const t = getI18n().t;
-    switch (reason) {
+    switch (error.metadata?.reason) {
       case TaskInvocationRejectionReason.DepthLimit:
-        return {
-          llmError: error.message,
-          userError: t('common:taskDelegation.depthLimit', { limit }),
-        };
-      case TaskInvocationRejectionReason.ConcurrencyLimit:
-        return {
-          llmError: error.message,
-          userError: t('common:taskDelegation.concurrencyLimit', { limit }),
-        };
       case TaskInvocationRejectionReason.LineageTooDeep:
       case TaskInvocationRejectionReason.LineageCycle:
         return {
@@ -957,18 +1146,18 @@ export class TaskCliExecutor implements ClientToolExecutor<
     config,
     parameters,
     dependencies,
-    remoteTarget,
   }: {
     config: StreamJsonRpcTaskConfig;
     parameters: TaskToolParams;
     dependencies: CliClientToolDependencies;
-    remoteTarget?: RemoteExecutionTarget;
   }): AsyncGenerator<DraftToolFeedback<TaskCliResult, ToolStreamingUpdate>> {
+    const startedAt = Date.now();
     const adapter = new DelegationCore();
     const completionInjector = getBackgroundTaskCompletionInjector();
     const parentSessionId =
       dependencies.sessionId ?? getSessionService().getCurrentSessionId();
     const toolCallId = dependencies.toolCallId;
+    const rootTurnId = dependencies.attribution?.rootTurnId;
 
     if (!parentSessionId || !toolCallId) {
       yield {
@@ -991,15 +1180,33 @@ export class TaskCliExecutor implements ClientToolExecutor<
       cwd: dependencies.workingDirectoryFullPath ?? getAgentWorkingDirectory(),
       autonomyMode:
         dependencies.sessionExecutionContext?.autonomyMode ??
-        sessionService.getCurrentAutonomyMode(),
+        sessionService.getSessionAutonomyMode(),
       toolCallId,
       taskName: parameters.description?.trim() || parameters.subagent_type,
     };
     const effectiveConfig = config;
-    const runInBackground = shouldRunInBackground(dependencies);
+    const runInBackground = shouldRunInBackground(
+      dependencies,
+      config.fusionWorker
+    );
     const resumedInvocation = config.isResume
       ? getTaskInvocationByChildSessionId(config.sessionId)
       : undefined;
+    // A Fusion worker piece the lead launched without a limit still gets one,
+    // so a single oversized handoff cannot run unbounded.
+    const timeLimitMinutes =
+      parameters.time_limit_minutes ??
+      (!runInBackground && config.fusionWorker
+        ? FUSION_WORKER_DEFAULT_TIME_LIMIT_MINUTES
+        : undefined);
+    const timeLimit =
+      timeLimitMinutes === undefined
+        ? undefined
+        : {
+            minutes: timeLimitMinutes,
+            deadlineAt: startedAt + timeLimitMinutes * 60_000,
+            isDefault: parameters.time_limit_minutes === undefined,
+          };
     const inFlightResumedInvocation =
       resumedInvocation?.parentSessionId === parentSessionId &&
       isResumableTaskInvocationStatus(resumedInvocation.status) &&
@@ -1015,6 +1222,11 @@ export class TaskCliExecutor implements ClientToolExecutor<
       parameters,
       runInBackground,
     });
+    // Refused before anything is recorded. A re-attached child keeps the
+    // model it launched on.
+    if (!existingInvocation && config.modelRefusal) {
+      throw new TaskModelRefusalError(config.modelRefusal);
+    }
     const childSessionId =
       existingInvocation?.childSessionId ?? effectiveConfig.sessionId;
     const promptMessageId =
@@ -1027,46 +1239,286 @@ export class TaskCliExecutor implements ClientToolExecutor<
     // text. A retry sends the same message id under a fresh request id.
     const promptRequestId = generateUUID();
 
-    // A session lives on whichever machine it was created on, so resume and
-    // re-attach recover the machine from the persisted invocation instead of
-    // trusting the current machine_name argument.
-    const isReattach =
-      effectiveConfig.isResume || existingInvocation !== undefined;
-    const storedMachineId = effectiveConfig.isResume
-      ? getTaskInvocationByChildSessionId(childSessionId)?.machineId
-      : existingInvocation?.machineId;
-    let remote: RemoteChildTarget | undefined;
-    if (isReattach) {
-      remote = storedMachineId
-        ? storedMachineId === remoteTarget?.machineId
-          ? remoteTarget
-          : {
-              delegation: new DelegationCore(storedMachineId),
-              machineId: storedMachineId,
-            }
-        : undefined;
-    } else {
-      remote = remoteTarget;
-    }
-    const machineId = isReattach ? storedMachineId : remoteTarget?.machineId;
-
-    const childAdapter = remote?.delegation ?? adapter;
-
     // A subagent auto-rejects permission prompts (instead of forwarding them)
     // when the parent itself auto-rejects, the parent is an ACP session (no
     // permission surface for delegated subagents), or it runs under a
-    // renderless `droid exec` root (no client to forward to). The last case is
-    // needed because a human top-level `droid exec` is no longer flagged itself,
-    // so its in-process subagents can't inherit "no approver" via the flag.
+    // one-shot `droid exec` root (no client to forward to), whatever its output
+    // format. The last case is needed because a human top-level `droid exec`
+    // is no longer flagged itself, so its in-process subagents can't inherit
+    // "no approver" via the flag. A subagent that may skip confirmations never
+    // prompts; one kept gated by resolveSubagentSkipPermissionsUnsafe must be
+    // rejected, not approved by a root that skips its own confirmations.
     const subagentAutoRejectPermissionRequests =
       (dependencies.sessionExecutionContext?.autoRejectPermissionRequests ??
         getSessionService().autoRejectPermissionRequests()) ||
       getSessionService().isAcpSession() ||
-      (getDroidRuntimeService().isNonInteractiveCLIMode() &&
-        !subagentPermissionPromptsAreResolvedByRoot());
+      getDroidRuntimeService().isNonInteractiveCLIMode();
     const disableBuiltinSkills =
       dependencies.sessionExecutionContext?.disableBuiltinSkills ??
       (getSessionService().areBuiltinSkillsDisabled() ? true : undefined);
+
+    // Loads the child without this parent's policy: auto-rejection and
+    // disabled skills latch on an active session, and structured output is
+    // a per-parent contract, so none of it may touch a child this parent is
+    // not admitted to yet.
+    const probeChild = () => adapter.loadSession({ sessionId: childSessionId });
+    const loadChild = () =>
+      adapter.loadSession({
+        sessionId: childSessionId,
+        autoRejectPermissionRequests: subagentAutoRejectPermissionRequests,
+        skipPermissionsUnsafe: effectiveConfig.skipPermissionsUnsafe,
+        ...(effectiveConfig.structuredOutputFormat !== undefined && {
+          structuredOutputFormat: effectiveConfig.structuredOutputFormat,
+        }),
+        ...(disableBuiltinSkills !== undefined && {
+          disableBuiltinSkills,
+        }),
+        sessionSource: effectiveConfig.sessionSource,
+        sessionLocation: effectiveConfig.sessionLocation,
+      });
+    // Set when a child this call creates runs on its droid's configured
+    // fallback. A re-attached child keeps the model it launched on, so it
+    // sets nothing.
+    let modelFallbackReminder: string | undefined;
+    const initializeChild = async () => {
+      // A replayed Pending row whose child was never created reaches here
+      // past the refusal above, which only a new launch meets.
+      if (effectiveConfig.modelRefusal) {
+        throw new TaskModelRefusalError(effectiveConfig.modelRefusal);
+      }
+      const { settings } = await adapter.initializeSession({
+        sessionId: childSessionId,
+        cwd: effectiveConfig.cwd,
+        modelId: effectiveConfig.modelId,
+        reasoningEffort: effectiveConfig.reasoningEffort,
+        systemPrompt: effectiveConfig.systemPrompt,
+        interactionMode: effectiveConfig.parentIsInSpecMode
+          ? DroidInteractionMode.Spec
+          : DroidInteractionMode.Auto,
+        autonomyLevel: effectiveConfig.parentAutonomyLevel,
+        enabledToolIds: effectiveConfig.parentIsInSpecMode
+          ? undefined
+          : effectiveConfig.enabledToolIds,
+        disabledToolIds: effectiveConfig.disabledToolIds,
+        restrictToolIds: effectiveConfig.restrictToolIds,
+        ...(effectiveConfig.toolExecutionMode !== undefined && {
+          toolExecutionMode: effectiveConfig.toolExecutionMode,
+        }),
+        tags: withTaskTimeLimitMetadata(
+          withSubagentCallingMetadata({
+            tags: effectiveConfig.tags,
+            callingSessionId: parentSessionId,
+            callingToolUseId: toolCallId,
+            rootTurnId,
+          }),
+          timeLimit
+        ),
+        title: effectiveConfig.title,
+        autoRejectPermissionRequests: subagentAutoRejectPermissionRequests,
+        skipPermissionsUnsafe: effectiveConfig.skipPermissionsUnsafe,
+        structuredOutputFormat: effectiveConfig.structuredOutputFormat,
+        sessionSource: effectiveConfig.sessionSource,
+        sessionLocation: effectiveConfig.sessionLocation,
+        ...(disableBuiltinSkills !== undefined && { disableBuiltinSkills }),
+        sessionOriginHint: undefined,
+      });
+      const pinned = effectiveConfig.replacedPinnedModel;
+      if (pinned === undefined) return;
+      // The child settles its own model (a legacy fallback starts on its
+      // replacement), so both notices name the one it started with: a Spec
+      // Mode child runs its spec slot when it has one.
+      const fallback =
+        (effectiveConfig.parentIsInSpecMode && settings.specModeModelId) ||
+        settings.modelId;
+      const droid = parameters.subagent_type;
+      modelFallbackReminder = `Droid ${droid} is running on ${fallback}: its model ${pinned} is not available in this session.`;
+      // The child exists by now, and its launch does not depend on the
+      // user's notice: one that cannot be written is logged, not thrown.
+      try {
+        await sessionService.appendUserOnlySystemMessage(
+          getI18n().t('common:taskDelegation.droidModelFallback', {
+            droid,
+            pinned,
+            fallback,
+          }),
+          { sessionId: parentSessionId }
+        );
+      } catch (error) {
+        logException(
+          error,
+          '[Tool] Failed to write the Task model fallback notice',
+          { sessionId: parentSessionId }
+        );
+      }
+    };
+
+    const parentRunContextTag = effectiveConfig.tags.find(
+      isAutomationRunContextTag
+    );
+    const parentAutomationRunSessionId =
+      parentRunContextTag?.metadata?.runSessionId;
+    let loadResult: Awaited<ReturnType<typeof adapter.loadSession>> | undefined;
+    // While the child is still working a turn for its earlier parent, its
+    // run-context marker cannot change under it: a memory-tool call later in
+    // that turn would be attributed to this parent's run (or treated as the
+    // user's edit when this parent is outside a run). Decided under the
+    // child's generation lock together with publishing this invocation, so
+    // two parents resuming an idle child at once cannot both get through:
+    // the first to publish holds the child (its Pending invocation counts as
+    // live while its process lease holds) and the second is refused, with
+    // nothing published, so the live invocation stays the child's latest and
+    // a retry still sees it. Refused, not deferred, so the resuming parent
+    // learns why its prompt did not land. The marker only matters to the
+    // automation file tools (their writer attribution and the run's
+    // file-write guard read it), so with them off the resume behaves as it
+    // always has.
+    // The ledger alone does not settle whether a turn is live: a Running
+    // invocation outlives its turn after a daemon reap, and a reaped child
+    // can be working again once its parent re-attached, while a Pending one
+    // whose lease lapsed can still be mid-turn when the acceptance was never
+    // persisted. So the child's own working state decides, which needs the
+    // child loaded, and a Pending generation's held lease counts as live on
+    // top of it. A child this process cannot observe counts as working.
+    const runContextFenced = getFlag(FactoryFeatureFlags.AutomationMemoryTools);
+    const isLiveGeneration = (
+      generation: TaskInvocationState | undefined
+    ): generation is TaskInvocationState =>
+      generation !== undefined &&
+      isResumableTaskInvocationStatus(generation.status) &&
+      generation.completionReason === undefined;
+    const worksForAnotherRun = (
+      generation: TaskInvocationState | undefined
+    ): generation is TaskInvocationState =>
+      isLiveGeneration(generation) &&
+      generation.parentSessionId !== parentSessionId &&
+      generation.automationRunSessionId !== parentAutomationRunSessionId;
+    // A re-attach has no resumedInvocation, but its child may be held by
+    // another run's generation just the same.
+    const latestChildGeneration =
+      resumedInvocation ??
+      (existingInvocation
+        ? getTaskInvocationByChildSessionId(childSessionId)
+        : undefined);
+    // Whether two ledger reads saw the same publish of a generation: a
+    // re-attach republishes a row under its id with a new publish time, and
+    // a record an older CLI wrote has only its last write to go by.
+    const isSamePublish = (
+      left: TaskInvocationState | undefined,
+      right: TaskInvocationState | undefined
+    ): boolean =>
+      left?.taskInvocationId === right?.taskInvocationId &&
+      (left?.publishedAt ?? left?.updatedAt) ===
+        (right?.publishedAt ?? right?.updatedAt);
+    // The ledger only holds the generations published on this computer, and
+    // a child is driven from whichever computer last resumed it: one launched
+    // here from elsewhere has no generation here, and one this computer
+    // finished with can be working again for a parent over there behind a
+    // terminal row. So the child's persisted marker says which run it works
+    // for, and a live generation here yields to it: a parent outside any run
+    // that took the child over there removes the marker, so its absence is
+    // no proof that this parent's own generation still owns the child, and
+    // a Running row of another run here can be stale the same way, left by
+    // a daemon reap after a computer over there resumed the child for the
+    // run now resuming it from here, which the marker names. A pending or
+    // just-written foreign generation keeps its fence whatever the marker
+    // says: its marker is still to be written. The marker only fences while
+    // the child is working, so a child that merely predates the marker is
+    // admitted once idle.
+    let persistedMarkerNamesAnotherRun = false;
+    if (
+      runContextFenced &&
+      (effectiveConfig.isResume || existingInvocation !== undefined)
+    ) {
+      // Read through the same parser as the memory guard and the writer
+      // resolver, so a marker they treat as none (an empty run id) is none
+      // here too. A Pending invocation whose child was never initialized
+      // (its parent went away between publishing and initializing it) has
+      // no session to probe: nobody can be working it, so nothing fences,
+      // and the load below initializes it.
+      let childExists = true;
+      let probedTags: readonly SessionTag[] | undefined;
+      try {
+        probedTags = (await probeChild()).settings.tags;
+      } catch (error) {
+        if (
+          !(
+            existingInvocation?.status === TaskInvocationStatus.Pending &&
+            !effectiveConfig.isResume &&
+            error instanceof SessionNotFoundError
+          )
+        ) {
+          throw error;
+        }
+        childExists = false;
+      }
+      const persistedRunSessionId = getAutomationRunContext(
+        probedTags,
+        childSessionId
+      )?.runSessionId;
+      persistedMarkerNamesAnotherRun =
+        childExists && persistedRunSessionId !== parentAutomationRunSessionId;
+    }
+    const admitRunContextHandoff = ({
+      latestChildInvocation,
+      latestChildInvocationLeaseHeld,
+    }: TaskInvocationAdmissionContext): void => {
+      if (!runContextFenced) {
+        return;
+      }
+      const foreignGeneration = worksForAnotherRun(latestChildInvocation)
+        ? latestChildInvocation
+        : undefined;
+      // A generation published moments ago is mid-handoff: its parent is
+      // between publishing and the settings and prompt that start the turn,
+      // during which the child still reads idle. The grace runs from the
+      // publish, not from the row's last write: a reap's provenance and a
+      // lease renewal move `updatedAt` with no handoff behind them. A record
+      // an older CLI wrote has only `updatedAt`.
+      const handingOff =
+        foreignGeneration !== undefined &&
+        Date.now() -
+          (foreignGeneration.publishedAt ?? foreignGeneration.updatedAt) <
+          TASK_INVOCATION_HANDOFF_GRACE_MS;
+      const publishing =
+        foreignGeneration?.status === TaskInvocationStatus.Pending &&
+        latestChildInvocationLeaseHeld;
+      // The marker was probed against the generation the ledger showed
+      // before the lock. A foreign generation the lock shows in its place,
+      // published or republished since, may have written its own marker
+      // after the probe, so the snapshot says nothing about it: the child's
+      // working state decides, as for a marker that names another run.
+      const markerSnapshotStale =
+        foreignGeneration !== undefined &&
+        !isSamePublish(latestChildGeneration, foreignGeneration);
+      // A foreign generation past its handoff whose child's marker names
+      // this parent's run is a stale row (see above): the child works for
+      // this run, from wherever it was last resumed.
+      const foreignGenerationHoldsChild =
+        foreignGeneration !== undefined &&
+        (handingOff ||
+          publishing ||
+          markerSnapshotStale ||
+          persistedMarkerNamesAnotherRun);
+      if (!foreignGenerationHoldsChild && !persistedMarkerNamesAnotherRun) {
+        return;
+      }
+      const childWorking =
+        adapter
+          .getSessionStateManager()
+          .getSessionManager(childSessionId)
+          ?.getDroidWorkingState() !== DroidWorkingState.Idle;
+      const turnInFlight = childWorking || handingOff || publishing;
+      if (turnInFlight) {
+        throw new MetaError(
+          'Cannot resume this subagent under a different automation run context while it is still working for its previous parent; wait for its current turn to finish, then resume it again',
+          {
+            sessionId: childSessionId,
+            reason: 'automation_run_context_busy',
+            displayToUser: true,
+          }
+        );
+      }
+    };
 
     let invocation = existingInvocation;
     if (!invocation) {
@@ -1086,7 +1538,9 @@ export class TaskCliExecutor implements ClientToolExecutor<
         parentTranscriptPath: parentHookContext.transcriptPath,
         parentCwd: parentHookContext.cwd,
         parentAutonomyMode: parentHookContext.autonomyMode,
-        ...(machineId && { machineId }),
+        ...(parentAutomationRunSessionId !== undefined && {
+          automationRunSessionId: parentAutomationRunSessionId,
+        }),
         promptMessageId,
         ...(inFlightResumedInvocation?.daemonReapedAt !== undefined && {
           daemonReapedAt: inFlightResumedInvocation.daemonReapedAt,
@@ -1095,124 +1549,50 @@ export class TaskCliExecutor implements ClientToolExecutor<
           ? TASK_INVOCATION_BACKGROUND_COMPLETION_VERSION
           : 1,
       };
-      if (getFlag(FactoryFeatureFlags.NestedTaskDelegation)) {
-        invocation = await reserveTaskInvocation(
-          nextInvocation,
-          getNestedTaskInvocationLimits()
-        );
-      } else {
-        invocation = await upsertTaskInvocation(nextInvocation);
-      }
-    } else if (!invocation.promptMessageId) {
+      invocation = await upsertTaskInvocation(nextInvocation, {
+        admit: admitRunContextHandoff,
+      });
+    } else {
+      // A re-attach republishes its own generation so the same admission
+      // runs under the fence: while this parent was away (its lease lapsed)
+      // another parent may have taken the child, and the marker must not
+      // move under that parent's live turn. Once admitted, the generation
+      // becomes the child's latest again, so later publishers are admitted
+      // against this parent's turn and not against the one that finished in
+      // between, and it records the run this parent now works for, or none
+      // (a parent resumed outside its run, or a record from an older CLI).
+      // The republish also records the prompt id on a record from before
+      // prompt replay.
       const {
+        publishedAt: _publishedAt,
         updatedAt: _updatedAt,
         status,
         completionReason,
         ...existingInput
       } = invocation;
-      invocation = await upsertTaskInvocation({
-        ...existingInput,
-        status,
-        ...(completionReason && {
-          completionReason,
-        }),
-        promptMessageId,
-      });
+      invocation = await upsertTaskInvocation(
+        {
+          ...existingInput,
+          status,
+          ...(completionReason && {
+            completionReason,
+          }),
+          // Set even when undefined: the store merges over the persisted
+          // record, so leaving the field out would keep the old run.
+          automationRunSessionId: parentAutomationRunSessionId,
+          promptMessageId,
+        },
+        { admit: admitRunContextHandoff, asLatestGeneration: true }
+      );
     }
     if (dependencies.abortSignal?.aborted) {
-      await reconcileTaskInvocationOutcome({
+      await endTaskInvocation({
         taskInvocationId: invocation.taskInvocationId,
-        completionReason: AgentTurnCompletionReason.Cancelled,
+        completion: { reason: AgentTurnCompletionReason.Cancelled },
       });
       throw new ToolAbortError();
     }
 
-    // A remote load records the session's ownership under the remote machine
-    // id in the shared state manager (the controller marks it), which routes
-    // subsequent session-id-only calls back to that computer.
-    const loadChild = () =>
-      childAdapter.loadSession({
-        sessionId: childSessionId,
-        autoRejectPermissionRequests: subagentAutoRejectPermissionRequests,
-        ...(effectiveConfig.structuredOutputFormat !== undefined && {
-          structuredOutputFormat: effectiveConfig.structuredOutputFormat,
-        }),
-        ...(disableBuiltinSkills !== undefined && {
-          disableBuiltinSkills,
-        }),
-        ...(remote && { sessionOriginHint: undefined }),
-        sessionSource: effectiveConfig.sessionSource,
-        sessionLocation: effectiveConfig.sessionLocation,
-        ...(remote && { taskSubagentProcess: true }),
-      });
-    const initializeChild = () => {
-      // A remote child session lives on the target computer, where the
-      // spawning parent session does not exist. Initialize it as a standalone
-      // session on that machine: no subagent tag (which would filter it out of
-      // that machine's session list and switch its runtime into delegated
-      // mode) and no calling-session metadata, which the remote daemon would
-      // otherwise persist as a link to a session it cannot resolve. Policy
-      // tags and skill-only Software Factory context still travel with it.
-      const initParams = {
-        sessionId: childSessionId,
-        cwd: effectiveConfig.cwd,
-        modelId: effectiveConfig.modelId,
-        reasoningEffort: effectiveConfig.reasoningEffort,
-        systemPrompt: effectiveConfig.systemPrompt,
-        interactionMode: effectiveConfig.parentIsInSpecMode
-          ? DroidInteractionMode.Spec
-          : DroidInteractionMode.Auto,
-        autonomyLevel: effectiveConfig.parentAutonomyLevel,
-        enabledToolIds: effectiveConfig.parentIsInSpecMode
-          ? undefined
-          : effectiveConfig.enabledToolIds,
-        disabledToolIds: remote
-          ? [
-              ...new Set([
-                ...(effectiveConfig.disabledToolIds ?? []),
-                taskCliTool.id,
-              ]),
-            ]
-          : effectiveConfig.disabledToolIds,
-        restrictToolIds: effectiveConfig.restrictToolIds,
-        ...(effectiveConfig.toolExecutionMode !== undefined && {
-          toolExecutionMode: effectiveConfig.toolExecutionMode,
-        }),
-        tags: remote
-          ? [
-              { name: SESSION_TAG_TASK_SUBAGENT_PROCESS },
-              ...(hasReadOnlySessionTag(effectiveConfig.tags)
-                ? [{ name: READ_ONLY_SESSION_TAG }]
-                : []),
-              ...effectiveConfig.tags.filter(
-                (tag) => tag.name === SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT
-              ),
-            ]
-          : withSubagentCallingMetadata({
-              tags: effectiveConfig.tags,
-              callingSessionId: parentSessionId,
-              callingToolUseId: toolCallId,
-            }),
-        title: remote ? undefined : effectiveConfig.title,
-        autoRejectPermissionRequests: subagentAutoRejectPermissionRequests,
-        structuredOutputFormat: effectiveConfig.structuredOutputFormat,
-        sessionSource: effectiveConfig.sessionSource,
-        sessionLocation: effectiveConfig.sessionLocation,
-        ...(disableBuiltinSkills !== undefined && { disableBuiltinSkills }),
-      };
-      return childAdapter.initializeSession({
-        ...initParams,
-        sessionOriginHint: undefined,
-        ...(remote && {
-          callingMetadata: {
-            callingSessionId: parentSessionId,
-            callingToolUseId: toolCallId,
-          },
-        }),
-      });
-    };
-
-    let loadResult: Awaited<ReturnType<typeof adapter.loadSession>> | undefined;
     // The call holds the child from before its session exists until the
     // caller has taken the result, or the failure, below, or until a
     // background launch's own tracking takes over, so a parent idle meanwhile
@@ -1222,6 +1602,32 @@ export class TaskCliExecutor implements ClientToolExecutor<
       parentSessionId,
       childSessionId,
     });
+    // The ending this call holds for the child's turn.
+    let completion: TurnCompletion | undefined;
+    // An exit tells of the calls the ending in hand names and, when it names
+    // none, of the calls the Task's row holds for this call's turn. A row the
+    // exit cannot read names no call: the result or the failure is what the
+    // call owes its caller, and the sentence only rides beside it.
+    const stoppedScriptCallsAtExit = (): string[] | undefined => {
+      try {
+        return (
+          completion?.stoppedScriptCalls ??
+          getTaskInvocationForChildTurn({ childSessionId, promptMessageId })
+            ?.stoppedScriptCalls
+        );
+      } catch (error) {
+        logWarn(
+          '[Tool] Failed to read the Task row for its stopped Script calls',
+          {
+            sessionId: childSessionId,
+            parentId: parentSessionId,
+            taskId: invocation.taskInvocationId,
+            cause: error,
+          }
+        );
+        return undefined;
+      }
+    };
     try {
       try {
         if (!existingInvocation && !effectiveConfig.isResume) {
@@ -1232,6 +1638,9 @@ export class TaskCliExecutor implements ClientToolExecutor<
             Date.now() - initStartedAt
           );
         } else {
+          // Loaded here, after the publish, even when the busy check loaded
+          // the child already: settings read ahead of the fence could predate
+          // another parent's generation that has since finished.
           try {
             loadResult = await loadChild();
           } catch (error) {
@@ -1250,7 +1659,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
         await closeFailedTaskLaunchIfLatest({
           taskInvocationId: invocation.taskInvocationId,
           childSessionId,
-          closeChild: () => childAdapter.closeSession(childSessionId),
+          closeChild: () => adapter.closeSession(childSessionId),
         }).catch((statusError) => {
           logWarn('[Tool] Failed to close child initialization failure', {
             sessionId: childSessionId,
@@ -1278,35 +1687,40 @@ export class TaskCliExecutor implements ClientToolExecutor<
           getTaskInvocationById(inFlightResumedInvocation.taskInvocationId) ??
           inFlightResumedInvocation;
         if (supersededInvocation.completionReason !== undefined) {
-          await updateTaskInvocationResultById({
+          await endTaskInvocation({
             taskInvocationId: invocation.taskInvocationId,
-            completionReason: supersededInvocation.completionReason,
+            promptMessageId: supersededInvocation.promptMessageId,
+            completion: {
+              reason: supersededInvocation.completionReason,
+              stopReason: supersededInvocation.stopReason,
+              stoppedScriptCalls: supersededInvocation.stoppedScriptCalls,
+            },
             toolUseCount: supersededInvocation.toolUseCount,
             durationMs: supersededInvocation.durationMs,
-            finalOutput: supersededInvocation.finalOutput,
           });
         }
-        await reconcileTaskInvocationOutcome({
+        await endTaskInvocation({
           taskInvocationId: inFlightResumedInvocation.taskInvocationId,
-          completionReason: AgentTurnCompletionReason.Cancelled,
+          completion: { reason: AgentTurnCompletionReason.Cancelled },
         });
       }
 
       if (dependencies.abortSignal?.aborted) {
         try {
-          await childAdapter.closeSession(childSessionId);
+          await adapter.closeSession(childSessionId);
         } finally {
-          await reconcileTaskInvocationOutcome({
+          await endTaskInvocation({
             taskInvocationId: invocation.taskInvocationId,
-            completionReason: AgentTurnCompletionReason.Cancelled,
+            completion: { reason: AgentTurnCompletionReason.Cancelled },
           });
         }
         throw new ToolAbortError();
       }
 
-      // Reconcile policy and missing task skill context before the next prompt.
-      // Preserve saved tags and tool execution mode, but enforce the parent's
-      // Spec Mode before the child can accept another prompt.
+      // Reconcile policy, missing task skill context and the automation run
+      // context before the next prompt. Preserve saved tags and tool execution
+      // mode, but enforce the parent's Spec Mode before the child can accept
+      // another prompt.
       if (loadResult) {
         const persistedTags = loadResult.settings.tags ?? [];
         const hasPersistedReadOnlyTag = hasReadOnlySessionTag(persistedTags);
@@ -1319,20 +1733,96 @@ export class TaskCliExecutor implements ClientToolExecutor<
               AutonomyLevel.Low
             )
           : effectiveConfig.parentAutonomyLevel;
-        const additionalTags = [
-          ...(usesReadOnlyPolicy && !hasPersistedReadOnlyTag
-            ? [{ name: READ_ONLY_SESSION_TAG }]
-            : []),
-          ...effectiveConfig.tags.filter(
+        // The workstream follows the parent resuming the child, like the run
+        // context below: a child from before workstream attribution, or from
+        // another workstream, takes this parent's id, and a child resumed
+        // outside any workstream stops billing the one it last worked for.
+        // The marker itself stays, so the child keeps its mission guidance.
+        const missingSubagentTags = effectiveConfig.tags.filter(
+          (tag) =>
+            tag.name === SESSION_TAG_MISSION_V2_SUBAGENT &&
+            !persistedTags.some(
+              (persistedTag) =>
+                persistedTag.name === tag.name &&
+                (!tag.metadata?.missionId ||
+                  persistedTag.metadata?.missionId === tag.metadata.missionId)
+            )
+        );
+        const clearsSubagentWorkstream =
+          !getSessionWorkstreamId(effectiveConfig.tags, undefined) &&
+          persistedTags.some(
             (tag) =>
-              (tag.name === SESSION_TAG_SOFTWARE_FACTORY_SUBAGENT ||
-                tag.name === SESSION_TAG_MISSION_V2_SUBAGENT) &&
-              !persistedTags.some(
-                (persistedTag) => persistedTag.name === tag.name
-              )
+              tag.name === SESSION_TAG_MISSION_V2_SUBAGENT &&
+              !!tag.metadata?.missionId
+          );
+        // The run context follows the parent resuming the child, not the one
+        // that spawned it: a run resuming an unmarked child guards it, and a
+        // child resumed outside a run (or by a later run) stops attributing
+        // its memory edits to the old run. A child still working for another
+        // parent was refused above, before anything was published.
+        const persistedRunContextTag = persistedTags.find(
+          isAutomationRunContextTag
+        );
+        const runContextChanged = !isSameTag(
+          persistedRunContextTag,
+          parentRunContextTag
+        );
+        // A resumed child works for the turn resuming it, so its usage names
+        // that turn's root from here on. A call that only observes a prompt
+        // the child is still working on sends it nothing, and the child keeps
+        // the root of the turn that sent that prompt.
+        const persistedSubagentTag = persistedTags.find(
+          (tag) => tag.name === SESSION_TAG_SUBAGENT
+        );
+        const rootTurnChanged =
+          invocation.status === TaskInvocationStatus.Pending &&
+          rootTurnId !== undefined &&
+          persistedSubagentTag !== undefined &&
+          persistedSubagentTag.metadata?.rootTurnId !== rootTurnId;
+        const tagPatch: SessionTagPatch = {
+          ...(usesReadOnlyPolicy &&
+            !hasPersistedReadOnlyTag && { [SESSION_TAG_READ_ONLY]: {} }),
+          ...(rootTurnChanged && { [SESSION_TAG_SUBAGENT]: { rootTurnId } }),
+          ...Object.fromEntries(
+            missingSubagentTags.map((tag) => [tag.name, tag.metadata ?? {}])
           ),
-        ];
-        const settings = {
+          ...(clearsSubagentWorkstream && {
+            [SESSION_TAG_MISSION_V2_SUBAGENT]: { missionId: null },
+          }),
+          ...(runContextChanged && {
+            // The parent's marker replaces the child's, keys and all.
+            [SESSION_TAG_AUTOMATION_RUN_CONTEXT]: parentRunContextTag
+              ? {
+                  ...Object.fromEntries(
+                    Object.keys(persistedRunContextTag?.metadata ?? {}).map(
+                      (key) => [key, null]
+                    )
+                  ),
+                  ...parentRunContextTag.metadata,
+                }
+              : null,
+          }),
+        };
+        const timeLimitPatch = getTaskTimeLimitMetadataPatch(
+          [...persistedTags, ...missingSubagentTags],
+          timeLimit
+        );
+        if (timeLimitPatch) {
+          tagPatch[SESSION_TAG_SUBAGENT] = {
+            ...tagPatch[SESSION_TAG_SUBAGENT],
+            ...timeLimitPatch,
+          };
+        }
+        const tagsUpdate: SessionTagsUpdate =
+          Object.keys(tagPatch).length > 0
+            ? { tagPatch, tagPatchBase: persistedTags }
+            : {};
+        const policySettings = {
+          ...(effectiveConfig.isResume &&
+            getResumedChildToolListUpdates({
+              child: loadResult.settings,
+              parent: effectiveConfig,
+            })),
           ...(effectiveConfig.parentIsInSpecMode &&
             loadResult.settings.interactionMode !==
               DroidInteractionMode.Spec && {
@@ -1341,17 +1831,59 @@ export class TaskCliExecutor implements ClientToolExecutor<
           ...(loadResult.settings.autonomyLevel !== autonomyLevel && {
             autonomyLevel,
           }),
-          ...(additionalTags.length > 0
-            ? { tags: [...persistedTags, ...additionalTags] }
-            : {}),
         };
+        const settings = { ...policySettings, ...tagsUpdate };
         if (Object.keys(settings).length > 0) {
-          await childAdapter.updateSessionSettings({
-            sessionId: childSessionId,
-            ...settings,
-          });
+          try {
+            await adapter.updateSessionSettings({
+              sessionId: childSessionId,
+              ...settings,
+            });
+          } catch (error) {
+            // A call that was stopped ends as stopped: it sends nothing more.
+            if (
+              !rootTurnChanged ||
+              error instanceof ToolAbortError ||
+              dependencies.abortSignal?.aborted
+            ) {
+              throw error;
+            }
+            // The root only labels the child's usage, so failing to move it
+            // must not cost the caller its prompt: the child keeps the root it
+            // has. Everything else in the update is policy the child needs
+            // before it accepts a prompt, so that goes again without the root,
+            // and a failure of it still fails the call.
+            logWarn(
+              '[Tool] Failed to name the resuming turn as a subagent root',
+              {
+                sessionId: childSessionId,
+                parentId: parentSessionId,
+                cause: error,
+              }
+            );
+            const { [SESSION_TAG_SUBAGENT]: _rootPatch, ...policyTagPatch } =
+              tagPatch;
+            const policyTagsUpdate: SessionTagsUpdate =
+              Object.keys(policyTagPatch).length > 0
+                ? { tagPatch: policyTagPatch, tagPatchBase: persistedTags }
+                : {};
+            const policyUpdate = { ...policySettings, ...policyTagsUpdate };
+            if (Object.keys(policyUpdate).length > 0) {
+              await adapter.updateSessionSettings({
+                sessionId: childSessionId,
+                ...policyUpdate,
+              });
+            }
+          }
         }
       }
+      // A resumed child reports the prompt it was created with, which marks a
+      // Fusion helper even after its owner has left Fusion.
+      const childIsFusionHelper =
+        getFlag(FactoryFeatureFlags.SubagentOpus55Fusion) &&
+        isFusionHelperSystemPrompt(
+          loadResult?.settings.systemPrompt ?? effectiveConfig.systemPrompt
+        );
       const promptAlreadyAccepted = hasSessionMessageInState({
         sessionId: childSessionId,
         sessionStateManager: adapter.getSessionStateManager(),
@@ -1367,7 +1899,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
       ) {
         await markTaskInvocationPromptAccepted(
           invocation.taskInvocationId,
-          childAdapter.getHostingDaemonPid()
+          adapter.getHostingDaemonPid()
         );
       }
 
@@ -1380,6 +1912,11 @@ export class TaskCliExecutor implements ClientToolExecutor<
       });
 
       if (runInBackground) {
+        // Passive recovery/lease renewal did not cause this child's work, so a
+        // recovered child stays unowned until an actual launch names its caller.
+        const producer = shouldSendPrompt
+          ? { requestAttribution: getClientRequestAttribution() }
+          : undefined;
         const startTime = Date.now();
         rememberSessionBackedTaskStartTime({
           sessionStateManager: adapter.getSessionStateManager(),
@@ -1409,6 +1946,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
           pendingPrompt?: { requestId: string; text: string };
         }): void => {
           completionInjector.trackBackgroundChild({
+            producer,
             parentSessionId,
             childSessionId,
             parentToolUseId: toolCallId,
@@ -1434,19 +1972,23 @@ export class TaskCliExecutor implements ClientToolExecutor<
         // before its initialization goes with the launch result below.
 
         if (shouldSendPrompt) {
-          void childAdapter
+          void adapter
             .addUserMessage({
               sessionId: childSessionId,
               messageId: promptMessageId,
               requestId: promptRequestId,
               text: effectiveConfig.prompt,
               imagePaths: effectiveConfig.imagePaths,
+              // The child's tool calls act for whoever asked the parent turn.
+              ...(dependencies.attribution?.author && {
+                author: dependencies.attribution.author,
+              }),
             })
             .then(async () => {
               try {
                 await markTaskInvocationPromptAccepted(
                   invocation.taskInvocationId,
-                  childAdapter.getHostingDaemonPid()
+                  adapter.getHostingDaemonPid()
                 );
                 trackBackgroundChild({ renewProcessLease: true });
                 completionInjector.reconcileBackgroundChild({
@@ -1495,7 +2037,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
                 parentSessionId,
                 taskInvocationId: invocation.taskInvocationId,
                 deliveryEligible: true,
-                closeChild: () => childAdapter.closeSession(childSessionId),
+                closeChild: () => adapter.closeSession(childSessionId),
               });
             });
         }
@@ -1508,14 +2050,20 @@ export class TaskCliExecutor implements ClientToolExecutor<
             subagentType: parameters.subagent_type,
             description: parameters.description,
           }),
+          ...(modelFallbackReminder && {
+            llmReminders: [modelFallbackReminder],
+          }),
         };
         return;
       }
 
-      schedulePromptCachePromotion(parentSessionId, { subagentRunning: true });
+      holdIdlePromptCachePrefix(parentSessionId, {
+        subagentsRunning: () =>
+          completionInjector.hasRunningChildren(parentSessionId),
+      });
 
       const runner = new SessionBackedChildRunner({
-        adapter: childAdapter,
+        adapter,
         sessionId: childSessionId,
         inactivityTimeoutMs:
           getSettingsService().getSubagentInactivityTimeout() ??
@@ -1557,96 +2105,171 @@ export class TaskCliExecutor implements ClientToolExecutor<
       let structuredOutput: Record<string, unknown> | null | undefined;
       let exactProgramOutcome: AgentTurnOutcomeEvent | null = null;
       let exactOutcomeReconciled = false;
-      let completionReason: AgentTurnCompletionReason | undefined;
       let childCloseConfirmed = false;
+      let outcomeFinalText = '';
+      let notificationType: SessionNotificationType | undefined;
+      let diagnosticErrorType: string | undefined;
+      let keepParentOnCancel = false;
+      let limitFired = false;
+      let stoppedAtLimit = false;
+      const limitController = new AbortController();
+      const limitTimer = timeLimit
+        ? setTimeout(
+            () => {
+              limitFired = true;
+              logInfo('[Tool] Task time limit reached; stopping subagent', {
+                sessionId: childSessionId,
+                taskId: invocation.taskInvocationId,
+                limit: timeLimit.minutes,
+                timeout: TASK_TIME_LIMIT_GRACE_MS,
+              });
+              limitController.abort();
+            },
+            Math.max(
+              0,
+              timeLimit.deadlineAt + TASK_TIME_LIMIT_GRACE_MS - Date.now()
+            )
+          )
+        : undefined;
+      const turnSignal = !timeLimit
+        ? dependencies.abortSignal
+        : dependencies.abortSignal
+          ? AbortSignal.any([dependencies.abortSignal, limitController.signal])
+          : limitController.signal;
       try {
         try {
-          // A remote child's terminal notification can be lost for good when the
-          // relay drops it across an agent-side reconnect, which would otherwise
-          // block this foreground call forever. Reconcile the exact turn against
-          // its durable outcome while waiting.
+          // The child's terminal notification can be lost, which would
+          // otherwise block this foreground call forever. Reconcile the exact
+          // turn against its durable outcome while waiting.
           const reconcileOwedTurn = () =>
             getTaskInvocationOutcomeService().reconcileOwedTurn(
               getTaskInvocationById(invocation.taskInvocationId) ?? invocation
             );
-          const outcome = await runner.runTurn(
-            shouldSendPrompt
-              ? {
-                  kind: 'send',
-                  text: effectiveConfig.prompt,
-                  imagePaths: effectiveConfig.imagePaths,
-                  messageId: promptMessageId,
-                  requestId: promptRequestId,
-                  onPromptAccepted: () =>
-                    markTaskInvocationPromptAccepted(
-                      invocation.taskInvocationId,
-                      childAdapter.getHostingDaemonPid()
-                    ),
-                  signal: dependencies.abortSignal,
-                  reconcileOwedTurn,
-                }
-              : {
-                  kind: 'observe',
-                  signal: dependencies.abortSignal,
-                  reconcileOwedTurn,
-                  readObservedCompletionReason: () => {
-                    const observedInvocation = getTaskInvocationById(
-                      invocation.taskInvocationId
-                    );
-                    if (
-                      observedInvocation?.completionReason &&
-                      !(
-                        observedInvocation.completionReason ===
-                          AgentTurnCompletionReason.ProcessExit &&
-                        observedInvocation.daemonReapedAt !== undefined
-                      )
-                    ) {
-                      return observedInvocation.completionReason;
-                    }
-                    if (
-                      !observedInvocation ||
-                      observedInvocation.completionEvidenceVersion !== undefined
-                    ) {
-                      return undefined;
-                    }
+          const outcome = await runner
+            .runTurn(
+              shouldSendPrompt
+                ? {
+                    kind: 'send',
+                    text: effectiveConfig.prompt,
+                    imagePaths: effectiveConfig.imagePaths,
+                    messageId: promptMessageId,
+                    requestId: promptRequestId,
+                    // The child's tool calls act for whoever asked the parent turn.
+                    ...(dependencies.attribution?.author && {
+                      author: dependencies.attribution.author,
+                    }),
+                    onPromptAccepted: () =>
+                      markTaskInvocationPromptAccepted(
+                        invocation.taskInvocationId,
+                        adapter.getHostingDaemonPid()
+                      ),
+                    signal: turnSignal,
+                    reconcileOwedTurn,
+                  }
+                : {
+                    kind: 'observe',
+                    signal: turnSignal,
+                    reconcileOwedTurn,
+                    readObservedCompletionReason: () => {
+                      const observedInvocation = getTaskInvocationById(
+                        invocation.taskInvocationId
+                      );
+                      if (
+                        observedInvocation?.completionReason &&
+                        !(
+                          observedInvocation.completionReason ===
+                            AgentTurnCompletionReason.ProcessExit &&
+                          observedInvocation.daemonReapedAt !== undefined
+                        )
+                      ) {
+                        return observedInvocation.completionReason;
+                      }
+                      if (
+                        !observedInvocation ||
+                        observedInvocation.completionEvidenceVersion !==
+                          undefined
+                      ) {
+                        return undefined;
+                      }
 
-                    // Records written before durable completion evidence was
-                    // introduced have no completion reason. Preserve their old
-                    // reattach behavior, but only after the runner has installed
-                    // its notification subscription and only for idle sessions.
-                    const sessionStateManager =
-                      adapter.getSessionStateManager();
-                    const workingState = sessionStateManager
-                      .getSessionManager(childSessionId)
-                      ?.getDroidWorkingState();
-                    if (workingState !== DroidWorkingState.Idle) {
-                      return undefined;
-                    }
-                    const persistedFinalText = readSessionFinalTextFromState({
-                      sessionId: childSessionId,
-                      sessionStateManager,
-                    });
-                    return persistedFinalText.trim()
-                      ? getCompletionReasonFromFinalOutput(persistedFinalText)
-                      : undefined;
-                  },
-                }
-          );
-          completionReason = outcome.reason;
-          if (
+                      // Records written before durable completion evidence was
+                      // introduced have no completion reason. Preserve their old
+                      // reattach behavior, but only after the runner has installed
+                      // its notification subscription and only for idle sessions.
+                      const sessionStateManager =
+                        adapter.getSessionStateManager();
+                      const workingState = sessionStateManager
+                        .getSessionManager(childSessionId)
+                        ?.getDroidWorkingState();
+                      if (workingState !== DroidWorkingState.Idle) {
+                        return undefined;
+                      }
+                      const persistedFinalText = readSessionFinalTextFromState({
+                        sessionId: childSessionId,
+                        sessionStateManager,
+                      });
+                      return persistedFinalText.trim()
+                        ? getCompletionReasonFromFinalOutput(persistedFinalText)
+                        : undefined;
+                    },
+                  }
+            )
+            // Once the turn settles, a late limit must not relabel its result.
+            .finally(() => clearTimeout(limitTimer))
+            .catch((error: unknown): ChildTurnResult => {
+              // The limit's stop arrives as the runner's abort; it ends this
+              // piece with the report written so far instead of failing the
+              // call.
+              if (
+                limitFired &&
+                error instanceof ToolAbortError &&
+                !dependencies.abortSignal?.aborted
+              ) {
+                stoppedAtLimit = true;
+                return {
+                  kind: 'observed',
+                  reason: AgentTurnCompletionReason.Cancelled,
+                  finalText: readSessionFinalTextFromState({
+                    sessionId: childSessionId,
+                    sessionStateManager: adapter.getSessionStateManager(),
+                    afterMessageId: promptMessageId,
+                  }),
+                };
+              }
+              throw error;
+            });
+          const terminalCompletion =
             outcome.kind === 'terminal' &&
             outcome.notification.type ===
               SessionNotificationType.AGENT_TURN_COMPLETED
-          ) {
-            await reconcileTaskInvocationOutcome({
+              ? outcome.notification
+              : undefined;
+          completion = {
+            reason: outcome.reason,
+            // A stop reason explains the child's own reason only; the calls
+            // its close stopped stand whatever reason the turn is given.
+            stopReason:
+              terminalCompletion?.reason === outcome.reason
+                ? terminalCompletion.stopReason
+                : undefined,
+            stoppedScriptCalls: terminalCompletion?.stoppedScriptCalls,
+          };
+          if (terminalCompletion) {
+            const settled = await endTaskInvocation({
               taskInvocationId: invocation.taskInvocationId,
-              completionReason,
-              exact: true,
+              promptMessageId,
+              completion,
             });
+            // The row's pair is the ending. Its list is whichever turn's the
+            // row holds by now; this turn's is the one in hand.
+            completion = {
+              ...(settled ?? completion),
+              stoppedScriptCalls: completion.stoppedScriptCalls,
+            };
             exactOutcomeReconciled = true;
           }
           structuredOutput = outcome.structuredOutput;
-          let outcomeFinalText =
+          outcomeFinalText =
             !dependencies.programmaticExecution &&
             shouldDropForegroundLiveTextForE2E(outcome.finalText)
               ? ''
@@ -1659,7 +2282,14 @@ export class TaskCliExecutor implements ClientToolExecutor<
             });
             exactProgramOutcome = recovered.outcome;
             if (exactProgramOutcome) {
-              completionReason = exactProgramOutcome.reason;
+              // recover() ended the row with this receipt; its pair is the
+              // ending the row stands on.
+              completion = {
+                reason:
+                  recovered.completionReason ?? exactProgramOutcome.reason,
+                stopReason: recovered.stopReason,
+                stoppedScriptCalls: completion.stoppedScriptCalls,
+              };
               structuredOutput =
                 exactProgramOutcome.resultKind ===
                 AgentTurnResultKind.Structured
@@ -1669,25 +2299,20 @@ export class TaskCliExecutor implements ClientToolExecutor<
             }
           } else if (
             !outcomeFinalText.trim() &&
-            foregroundRecoveryCanChangeOutcome(completionReason)
+            foregroundRecoveryCanChangeOutcome(completion.reason)
           ) {
             // The live text is the fast path and is never second-guessed. Only
             // when this turn produced none is the child's own transcript asked
             // for an exactly attributed report — before the child is closed
             // below, and before this call concludes that nothing was produced.
-            // Strictly passive: a local read, or a computer this client already
-            // holds a connection to. Nothing here connects, wakes, loads,
-            // resumes, prompts, interrupts, or closes the child.
+            // Strictly passive: a local read. Nothing here loads, resumes,
+            // prompts, interrupts, or closes the child.
             const durable = await getTaskInvocationOutcomeService()
               .recoverDurableTurnOutcome({
                 parentSessionId,
                 taskInvocationId: invocation.taskInvocationId,
                 childSessionId,
                 promptMessageId,
-                ...(invocation.machineId && {
-                  machineId: invocation.machineId,
-                }),
-                policy: TaskOutcomeRecoveryPolicy.PassiveRemote,
                 deadlineAtMs:
                   Date.now() + FOREGROUND_DURABLE_RECOVERY_BUDGET_MS,
                 ...(dependencies.abortSignal && {
@@ -1703,18 +2328,20 @@ export class TaskCliExecutor implements ClientToolExecutor<
                   parentId: parentSessionId,
                   taskId: invocation.taskInvocationId,
                   messageId: promptMessageId,
-                  ...(invocation.machineId && {
-                    machineId: invocation.machineId,
-                  }),
                   cause: error,
                 });
                 return undefined;
               });
             if (durable?.status === 'recovered') {
-              // The ledger's reason after the guarded write is authoritative: it
-              // keeps a recorded failure and replaces only an inferred exit, so
-              // recovered text is judged against it rather than the live reason.
-              completionReason = durable.completionReason;
+              // The ledger's pair after the guarded write is authoritative: a
+              // finished turn outranks a stop, a stop outranks a lost child, and
+              // ties keep the first, so recovered text is judged against it
+              // rather than the live reason.
+              completion = {
+                reason: durable.completionReason,
+                stopReason: durable.invocation.stopReason,
+                stoppedScriptCalls: completion.stoppedScriptCalls,
+              };
               outcomeFinalText = durable.finalOutput || outcomeFinalText;
               logInfo(
                 '[Tool] Foreground report recovered from durable evidence',
@@ -1722,27 +2349,21 @@ export class TaskCliExecutor implements ClientToolExecutor<
                   sessionId: childSessionId,
                   parentId: parentSessionId,
                   taskId: invocation.taskInvocationId,
-                  reason: completionReason,
+                  reason: completion.reason,
                 }
               );
             }
           }
-          finalText = resolveForegroundSubagentOutcome({
-            reason: completionReason,
-            finalText: outcomeFinalText,
-            sessionId: childSessionId,
-            notificationType:
-              outcome.kind === 'terminal'
-                ? outcome.notification.type
-                : undefined,
-            diagnosticErrorType:
-              outcome.kind === 'terminal'
-                ? outcome.precedingError?.errorType
-                : undefined,
-            keepParentOnCancel:
-              getFlag(FactoryFeatureFlags.DroidsView) &&
-              !dependencies.abortSignal?.aborted,
-          });
+          notificationType =
+            outcome.kind === 'terminal' ? outcome.notification.type : undefined;
+          diagnosticErrorType =
+            outcome.kind === 'terminal'
+              ? outcome.precedingError?.errorType
+              : undefined;
+          // Read before the child closes: an interrupt that lands while it
+          // closes does not turn a result the child already stopped on into
+          // an abort.
+          keepParentOnCancel = !dependencies.abortSignal?.aborted;
         } finally {
           childCloseConfirmed = await TaskCliExecutor.closeForegroundRunner({
             runner,
@@ -1755,13 +2376,30 @@ export class TaskCliExecutor implements ClientToolExecutor<
             });
           }
         }
-        if (!exactProgramOutcome && !exactOutcomeReconciled) {
-          await reconcileTaskInvocationOutcome({
-            taskInvocationId: invocation.taskInvocationId,
-            completionReason:
-              completionReason ?? AgentTurnCompletionReason.Completed,
-          });
-        }
+        // Written after the child closed, so the pair read back is whatever the
+        // row stands on now, including a stronger ending another writer
+        // recorded while the child closed. An exact ending written above ties
+        // with itself here and changes nothing on the row.
+        const standing = await endTaskInvocation({
+          taskInvocationId: invocation.taskInvocationId,
+          promptMessageId,
+          completion,
+        });
+        // A child that ended without a usable result throws here, and the
+        // catch announces the ending it records.
+        finalText = resolveForegroundSubagentOutcome({
+          reason: (standing ?? completion).reason,
+          finalText: outcomeFinalText,
+          sessionId: childSessionId,
+          notificationType,
+          diagnosticErrorType,
+          keepParentOnCancel,
+          // A parent interrupt during recovery still aborts the call.
+          stoppedAtLimit: stoppedAtLimit && !dependencies.abortSignal?.aborted,
+        });
+        announceTaskChildSettled({
+          invocation: getTaskInvocationById(invocation.taskInvocationId),
+        });
       } catch (error) {
         const childMayStillBeRunning =
           error instanceof ToolAbortError && !childCloseConfirmed;
@@ -1770,19 +2408,22 @@ export class TaskCliExecutor implements ClientToolExecutor<
           !exactProgramOutcome &&
           !exactOutcomeReconciled
         ) {
-          let failureReason =
-            completionReason ?? AgentTurnCompletionReason.Error;
-          if (error instanceof ToolAbortError) {
-            failureReason = AgentTurnCompletionReason.Cancelled;
-          } else if (error instanceof ChildSessionInactivityError) {
-            failureReason = AgentTurnCompletionReason.Error;
-          }
-          await reconcileTaskInvocationOutcome({
+          const failure: TurnCompletion =
+            error instanceof ToolAbortError
+              ? { reason: AgentTurnCompletionReason.Cancelled }
+              : error instanceof ChildSessionInactivityError
+                ? { reason: AgentTurnCompletionReason.Error }
+                : (completion ?? { reason: AgentTurnCompletionReason.Error });
+          await endTaskInvocation({
             taskInvocationId: invocation.taskInvocationId,
-            completionReason: failureReason,
+            promptMessageId,
+            completion: failure,
           });
         }
         if (!childMayStillBeRunning) {
+          announceTaskChildSettled({
+            invocation: getTaskInvocationById(invocation.taskInvocationId),
+          });
           await emitSubagentStopHook({
             ...parentHookContext,
             taskError: TaskCliExecutor.getErrorMessage(error),
@@ -1804,13 +2445,53 @@ export class TaskCliExecutor implements ClientToolExecutor<
         ...parentHookContext,
         taskResult,
       });
+      const elapsedLine = formatTaskElapsedLine({
+        elapsedMs: Date.now() - startedAt,
+        limitMinutes: timeLimit?.minutes,
+        stoppedAtLimit,
+      });
 
+      const stoppedScriptCalls = stoppedScriptCallsAtExit();
+      // Read again: the owner may have left Fusion while the child ran.
+      const fusionOwner = isOwnerFusionActive(dependencies);
+      // A helper child keeps its Fusion report format (and its "Check this
+      // first:" line) after its owner leaves Fusion, so its result still needs
+      // the elapsed line and the note on that line.
+      const fusionResult =
+        isOwnerFusionContext(dependencies) || childIsFusionHelper;
+      // A Script program may parse the report or pass it on to another Task,
+      // so the notes for the lead stay out of its value.
+      const leadNote = dependencies.programmaticExecution
+        ? undefined
+        : // The Fusion lead prompt has the lead check each report's evidence,
+          // so the generic source-of-record preface would contradict it.
+          fusionOwner
+          ? FUSION_TASK_RESULT_TRAILER
+          : fusionResult && /^Check this first:/m.test(finalText)
+            ? FUSION_CHECK_LINE_PRECEDENCE_NOTE
+            : undefined;
+      // Beside the value, which a program reads as data.
+      const llmReminders = [
+        ...(modelFallbackReminder ? [modelFallbackReminder] : []),
+        ...(stoppedScriptCalls
+          ? [describeStoppedScriptCalls(stoppedScriptCalls)]
+          : []),
+        ...(leadNote ? [leadNote] : []),
+      ];
       yield {
         type: DraftToolFeedbackType.Result,
         isError: false,
+        // A Script program receives the report after one elapsed line.
         value: dependencies.programmaticExecution
-          ? taskResult
-          : `${TASK_RESULT_SESSION_ID_PREFIX}${childSessionId}\n${TASK_RESULT_GUIDANCE}\n${finalText.trim()}`,
+          ? fusionResult && typeof taskResult === 'string'
+            ? `${elapsedLine}\n\n${taskResult}`
+            : taskResult
+          : fusionOwner
+            ? `${TASK_RESULT_SESSION_ID_PREFIX}${childSessionId}\n${elapsedLine}\n${finalText.trim()}`
+            : fusionResult
+              ? `${TASK_RESULT_SESSION_ID_PREFIX}${childSessionId}\n${elapsedLine}\n${TASK_RESULT_GUIDANCE}\n${finalText.trim()}`
+              : `${TASK_RESULT_SESSION_ID_PREFIX}${childSessionId}\n${TASK_RESULT_GUIDANCE}\n${finalText.trim()}`,
+        ...(llmReminders.length > 0 && { llmReminders }),
       };
     } catch (error) {
       // A failure is handed over here rather than thrown to `execute`, whose
@@ -1818,7 +2499,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
       if (error instanceof ToolAbortError) {
         throw error;
       }
-      yield* TaskCliExecutor.failureFeedback(error);
+      yield* TaskCliExecutor.failureFeedback(error, stoppedScriptCallsAtExit());
     } finally {
       releaseAwaitedChild();
     }
@@ -1861,64 +2542,6 @@ export class TaskCliExecutor implements ClientToolExecutor<
 
   private static getErrorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
-  }
-
-  /**
-   * Resolve a `machine_name` argument to a connected remote execution target.
-   * Returns an error payload (instead of throwing) for the expected failure
-   * modes so the parent model gets actionable guidance: a Missions v2 caller
-   * starting a new remote child, the feature being disabled, or no computer
-   * matching the requested name.
-   */
-  private static async resolveRemoteExecutionTarget(
-    machineName: string,
-    refusesRemoteTask: boolean
-  ): Promise<RemoteExecutionTarget | { llmError: string; userError: string }> {
-    if (refusesRemoteTask) {
-      return {
-        llmError: `machine_name is not available here. ${MISSION_V2_LOCAL_TASK_GUIDANCE}. Omit machine_name to run the subagent here.`,
-        userError: MISSION_V2_REMOTE_TASK_USER_ERROR,
-      };
-    }
-    if (!getExecRuntimeConfig().isSubagentsRemoteExecutionEnabled()) {
-      return {
-        llmError:
-          'machine_name is not supported: remote subagent execution is not enabled. Omit machine_name to run the subagent locally.',
-        userError: 'Remote subagent execution is not enabled',
-      };
-    }
-
-    const service = getRemoteComputerDaemonService();
-    const computer = await service.resolveComputer(machineName);
-    if (!computer) {
-      const availableNames = await TaskCliExecutor.listComputerNames();
-      const hint = availableNames.length
-        ? ` Available computers: ${availableNames.join(', ')}`
-        : ' No cloud computers are available.';
-      return {
-        llmError: `No cloud computer found with name: ${machineName}.${hint}`,
-        userError: `Cloud computer "${machineName}" not found`,
-      };
-    }
-
-    const delegation = new DelegationCore(computer);
-    await delegation.connect();
-    return {
-      delegation,
-      machineId: computer.id,
-      machineName: computer.name,
-      cwd: getDefaultComputerWorkingDirectory(computer),
-    };
-  }
-
-  private static async listComputerNames(): Promise<string[]> {
-    try {
-      const { computers } = await listComputers();
-      return computers.map((computer) => computer.name);
-    } catch (error) {
-      logWarn('[Tool] Failed to list computers', { cause: error });
-      return [];
-    }
   }
 
   private static resolveImagePaths(
@@ -1980,35 +2603,17 @@ export class TaskCliExecutor implements ClientToolExecutor<
     deliveryEligible: boolean;
     closeChild: () => Promise<void>;
   }): Promise<void> {
-    let closedFailedGeneration = false;
-    let cleanupFailed = false;
     try {
-      closedFailedGeneration = await closeFailedTaskLaunchIfLatest({
+      await closeFailedTaskLaunchIfLatest({
         taskInvocationId,
         childSessionId: sessionId,
         closeChild,
       });
     } catch (persistError) {
-      cleanupFailed = true;
       logWarn('[Tool] Failed to close background launch generation', {
         sessionId,
         cause: persistError,
       });
-    }
-    if (!closedFailedGeneration && !cleanupFailed) {
-      try {
-        await updateTaskInvocationResultById({
-          taskInvocationId,
-          completionReason: AgentTurnCompletionReason.Error,
-        });
-      } catch (persistError) {
-        logWarn('[Tool] Failed to persist background launch failure', {
-          sessionId,
-          cause: persistError,
-        });
-      }
-    }
-    if (cleanupFailed) {
       completionInjector.untrackBackgroundChild({
         childSessionId: sessionId,
         taskInvocationId,
@@ -2016,16 +2621,22 @@ export class TaskCliExecutor implements ClientToolExecutor<
       return;
     }
 
-    // Queue the exact failed generation without replacing a newer subscription
-    // that may already be running on the same resumed child session, then
-    // stop listening to a child that is closed.
-    completionInjector.reconcileTerminalOutcome({
-      parentSessionId,
-      childSessionId: sessionId,
-      taskInvocationId,
-      completionReason: AgentTurnCompletionReason.Error,
-      deliveryEligible,
-    });
+    // The store owns the terminal reason: a child that finished before or
+    // while the close ran keeps that completion. Queue the exact generation's
+    // reason without replacing a newer subscription that may already be
+    // running on the same resumed child session, then stop listening to a
+    // child that is closed.
+    const completionReason =
+      getTaskInvocationById(taskInvocationId)?.completionReason;
+    if (completionReason !== undefined) {
+      completionInjector.reconcileTerminalOutcome({
+        parentSessionId,
+        childSessionId: sessionId,
+        taskInvocationId,
+        completionReason,
+        deliveryEligible,
+      });
+    }
     completionInjector.releaseBackgroundChildSubscription({
       childSessionId: sessionId,
       taskInvocationId,
@@ -2033,20 +2644,23 @@ export class TaskCliExecutor implements ClientToolExecutor<
   }
 
   /**
-   * Complexity tiers belong to built-in subagents. A custom droid's own
-   * configuration is its whole contract: a caller-supplied tier never reroutes
-   * its model or caps its reasoning.
+   * Complexity tiers belong to tiered built-in subagents. A custom droid's own
+   * configuration is its whole contract, and an untiered built-in inherits
+   * like a `model: inherit` custom droid: for both, a caller-supplied tier
+   * never reroutes the model or caps its reasoning.
    */
   private static resolveSubagentModelSelection({
     subagent,
     requestedComplexity,
     droidModel,
     dependencies,
+    ownerFusionActive,
   }: {
     subagent: SubagentDefinition;
     requestedComplexity: ComplexityTier | undefined;
     droidModel: DroidModel | undefined;
     dependencies: CliClientToolDependencies | undefined;
+    ownerFusionActive: boolean;
   }): SubagentModelSelection {
     const inheritFromParent = (): SubagentModelSelection => {
       const selection = dependencies?.sessionExecutionContext
@@ -2076,7 +2690,17 @@ export class TaskCliExecutor implements ClientToolExecutor<
         : inheritFromParent();
     }
 
+    if (subagent.config.defaultComplexity === undefined) {
+      return inheritFromParent();
+    }
+
     const complexity = requestedComplexity ?? subagent.config.defaultComplexity;
+    const fusionHelper = ownerFusionActive
+      ? getFusionHelperSelection(complexity)
+      : undefined;
+    if (fusionHelper) {
+      return { ...fusionHelper, complexity };
+    }
     const parent = inheritFromParent();
     const settingsService = getSettingsService();
     if (settingsService.hasExplicitSubagentModelForComplexity(complexity)) {
@@ -2136,8 +2760,8 @@ export class TaskCliExecutor implements ClientToolExecutor<
       ? AutonomyLevel.High
       : configured && configured !== SubagentAutonomyLevel.Inherit
         ? (configured as unknown as AutonomyLevel)
-        : (sessionExecutionContext?.autonomyLevel ??
-          sessionService.getAutonomyLevel());
+        : (sessionExecutionContext?.requestedAutonomyLevel ??
+          sessionService.getRequestedAutonomyLevel());
     const level = clampAutonomyLevelToMax(
       baseLevel,
       settingsService.getMaxAutonomyLevel()
@@ -2147,9 +2771,39 @@ export class TaskCliExecutor implements ClientToolExecutor<
       : level;
   }
 
+  /**
+   * Whether a subagent skips confirmations. Only a run that skips its own
+   * (`--skip-permissions-unsafe` on the root, or inherited from a parent, and
+   * admitted by the organization's maximum) turns it on, so the opt-in flows
+   * down the Task tree and never starts anywhere else. Read-only droids, Spec
+   * Mode parents, and a `subagentAutonomyLevel` below High keep their
+   * confirmation gates, which skipping would bypass.
+   */
+  private static resolveSubagentSkipPermissionsUnsafe({
+    usesReadOnlyPolicy,
+    parentIsInSpecMode,
+  }: {
+    usesReadOnlyPolicy: boolean;
+    parentIsInSpecMode: boolean;
+  }): boolean {
+    if (
+      !getSessionService().skipsConfirmations() ||
+      usesReadOnlyPolicy ||
+      parentIsInSpecMode
+    ) {
+      return false;
+    }
+    const configured = getSettingsService().getSubagentAutonomyLevel();
+    return (
+      configured === SubagentAutonomyLevel.Inherit ||
+      configured === SubagentAutonomyLevel.High
+    );
+  }
+
   private static usesReadOnlyPolicy(
     subagentType: string | undefined,
-    droids: CustomDroid[]
+    droids: CustomDroid[],
+    sessionTags: SessionTag[] | undefined
   ): boolean {
     if (subagentType === undefined) {
       return false;
@@ -2159,14 +2813,33 @@ export class TaskCliExecutor implements ClientToolExecutor<
     );
     const tools = customDroid
       ? customDroid.metadata.tools
-      : getBuiltInDroidConfig(subagentType)?.tools;
+      : getBuiltInDroidConfig(subagentType, sessionTags)?.tools;
     return DroidValidator.usesReadOnlyPolicy(tools);
+  }
+
+  /**
+   * The model a Fusion worker runs on, which sizes the lead conversation it
+   * receives. New and resumed workers use the same rule, so a resume is sized
+   * for the model the worker was started on.
+   */
+  private static fusionWorkerModelId(
+    complexity: ComplexityTier | undefined
+  ): string {
+    const tier =
+      complexity ??
+      getBuiltInDroidConfig('worker', undefined)?.defaultComplexity;
+    if (!tier) {
+      throw new MetaError('The worker droid has no default complexity');
+    }
+    return getFusionHelperModelId(tier);
   }
 
   private static buildResumePrompt(
     parameters: TaskToolParams,
     dependencies: CliClientToolDependencies | undefined,
-    usesReadOnlyPolicy: boolean
+    usesReadOnlyPolicy: boolean,
+    fusionWorker: boolean,
+    leadConversation: readonly string[] = []
   ): {
     prompt: string;
     parentIsInSpecMode: boolean;
@@ -2185,6 +2858,11 @@ export class TaskCliExecutor implements ClientToolExecutor<
       parentIsInSpecMode,
       parentAutonomyLevel,
       prompt: [
+        // The lead's newer turns go first, as long context above the
+        // instructions that act on it.
+        ...(leadConversation.length > 0
+          ? [...leadConversation.slice(1), '']
+          : []),
         '# Follow-up Instructions',
         '',
         parameters.prompt,
@@ -2192,48 +2870,109 @@ export class TaskCliExecutor implements ClientToolExecutor<
           ? ['', 'The parent is in Spec Mode: do not spawn subagents.']
           : []),
         ...buildForwardedImageSection(parameters.image_paths, 'resume'),
-        '',
-        '## Reporting',
-        '- Return the requested result and summarize actions and outcomes.',
-        '- List absolute paths for files created or modified.',
+        // A Fusion worker's rules own its report shape, paths included.
+        ...(fusionWorker
+          ? ['', FUSION_WORKER_BRIEF_NOTE]
+          : [
+              '',
+              '## Reporting',
+              '- Return the requested result and summarize actions and outcomes.',
+              '- List absolute paths for files created or modified.',
+            ]),
       ].join('\n'),
+    };
+  }
+
+  private static getParentToolLists(
+    dependencies: CliClientToolDependencies | undefined
+  ): Required<ToolLists> {
+    const sessionExecutionContext = dependencies?.sessionExecutionContext;
+    const sessionService = getSessionService();
+    return {
+      restrictToolIds:
+        sessionExecutionContext?.restrictToolIds ??
+        sessionService.getRestrictToolIds(),
+      disabledToolIds:
+        sessionExecutionContext?.disabledToolIds ??
+        sessionService.getDisabledToolIds(),
     };
   }
 
   private static async buildStreamJsonRpcTaskConfig(
     parameters: TaskToolParams,
-    dependencies?: CliClientToolDependencies,
-    remoteTarget?: RemoteExecutionTarget
-  ): Promise<StreamJsonRpcTaskConfig | null> {
+    dependencies: CliClientToolDependencies | undefined,
+    {
+      ownerFusionActive,
+      fusionWorker,
+      previousInvocation,
+    }: {
+      ownerFusionActive: boolean;
+      fusionWorker: boolean;
+      /** The resumed child's latest invocation, on a resume. */
+      previousInvocation: ReturnType<typeof getTaskInvocationByChildSessionId>;
+    }
+  ): Promise<
+    StreamJsonRpcTaskConfig | { llmError: string; userError: string } | null
+  > {
     if (parameters.resume) {
       const droids = await getDroidLoaderSingleton().loadAllDroids();
-      const recordedSubagentType = getTaskInvocationByChildSessionId(
-        parameters.resume
-      )?.subagentType;
+      const sessionService = getSessionService();
+      const sessionExecutionContext = dependencies?.sessionExecutionContext;
+      const sessionTags =
+        sessionExecutionContext?.sessionTags ??
+        sessionService.getCurrentSessionTags();
+      const recordedSubagentType = previousInvocation?.subagentType;
       const usesReadOnlyPolicy =
-        TaskCliExecutor.usesReadOnlyPolicy(recordedSubagentType, droids) ||
-        TaskCliExecutor.usesReadOnlyPolicy(parameters.subagent_type, droids);
+        TaskCliExecutor.usesReadOnlyPolicy(
+          recordedSubagentType,
+          droids,
+          sessionTags
+        ) ||
+        TaskCliExecutor.usesReadOnlyPolicy(
+          parameters.subagent_type,
+          droids,
+          sessionTags
+        );
+      const leadSessionId =
+        dependencies?.sessionId ?? sessionService.getCurrentSessionId();
+      const leadConversation =
+        fusionWorker && previousInvocation?.parentSessionId === leadSessionId
+          ? await loadLeadConversationSection({
+              leadSessionId,
+              previousToolUseId: previousInvocation.parentToolUseId,
+              // A call's complexity cannot change a resumed worker's model, so
+              // it must not resize the lead conversation either.
+              childModelId: TaskCliExecutor.fusionWorkerModelId(undefined),
+            })
+          : [];
       const { prompt, parentIsInSpecMode, parentAutonomyLevel } =
         TaskCliExecutor.buildResumePrompt(
           parameters,
           dependencies,
-          usesReadOnlyPolicy
+          usesReadOnlyPolicy,
+          fusionWorker,
+          leadConversation
         );
-      const sessionService = getSessionService();
-      const sessionExecutionContext = dependencies?.sessionExecutionContext;
       return {
         sessionId: parameters.resume,
+        fusionWorker,
         prompt,
         parentIsInSpecMode,
         parentAutonomyLevel,
+        ...TaskCliExecutor.getParentToolLists(dependencies),
+        skipPermissionsUnsafe:
+          TaskCliExecutor.resolveSubagentSkipPermissionsUnsafe({
+            usesReadOnlyPolicy,
+            parentIsInSpecMode,
+          }),
         isResume: true,
         tags: withInheritedSubagentTags(
           [
             { name: SESSION_TAG_SUBAGENT },
-            ...(usesReadOnlyPolicy ? [{ name: READ_ONLY_SESSION_TAG }] : []),
+            ...(usesReadOnlyPolicy ? [{ name: SESSION_TAG_READ_ONLY }] : []),
           ],
-          sessionExecutionContext?.sessionTags ??
-            sessionService.getCurrentSessionTags()
+          sessionTags,
+          dependencies?.sessionId
         ),
         cwd:
           dependencies?.workingDirectoryFullPath ?? getAgentWorkingDirectory(),
@@ -2274,7 +3013,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
     );
     const builtInConfig = customDroid
       ? undefined
-      : getBuiltInDroidConfig(subagentType);
+      : getBuiltInDroidConfig(subagentType, sessionTags);
     const subagent: SubagentDefinition | undefined = customDroid
       ? { type: 'custom', droid: customDroid }
       : builtInConfig && { type: 'built_in', config: builtInConfig };
@@ -2286,34 +3025,64 @@ export class TaskCliExecutor implements ClientToolExecutor<
         ? subagent.droid
         : builtInDroidConfigToCustomDroid(subagent.config);
 
-    // Resolve the effective model first
-    // If the pinned model is not allowed, applies a fallback if defined
-    // If that is still invalid, falls back to the parent's model
-    const allowedModels = [...getAllowedModelIds()];
+    // A pinned model the session cannot run gives way only to its configured
+    // fallback; a droid never silently runs on another model.
+    const allowedModels = getRunnableModelIds();
     const isModelAllowed = (modelId: DroidModel) =>
       DroidValidator.validateModel(modelId, allowedModels).valid;
+    const pinnedModel = droidConfig.metadata.model;
     const model = getSettingsService().resolveModelWithFallback(
-      droidConfig.metadata.model,
+      pinnedModel,
       isModelAllowed
     );
     // A version wildcard runs the concrete model it names now; the child
     // session never sees the alias.
     const droidModel =
-      model && model !== 'inherit' && !isModelAllowed(model)
-        ? 'inherit'
-        : (DroidValidator.resolveLatestModel(model, allowedModels) ??
-          'inherit');
+      DroidValidator.resolveLatestModel(model, allowedModels) ?? 'inherit';
+    const pinnedModelRefusal =
+      pinnedModel && model && model !== 'inherit' && !isModelAllowed(model)
+        ? TaskCliExecutor.describeUnavailableDroidModel({
+            droid: subagentType,
+            model: pinnedModel,
+            fallback: model === pinnedModel ? undefined : model,
+          })
+        : undefined;
 
-    const expandedTools = DroidValidator.expandTools({
-      tools: droidConfig.metadata.tools,
-      model: droidModel || 'inherit',
-    });
+    const resolveTools = () =>
+      DroidValidator.expandTools({
+        tools: droidConfig.metadata.tools,
+        model: droidModel || 'inherit',
+      });
+    let toolSelection = resolveTools();
+    // A name missing during MCP startup may belong to a server still
+    // connecting or still serving last session's catalog, so it is judged once
+    // startup has settled.
+    if (toolSelection.errors.length > 0) {
+      const settlement = getMcpServiceIfCreated()?.whenStartupSettles();
+      if (settlement) {
+        await settleUnlessAborted(settlement, dependencies?.abortSignal).catch(
+          () => {
+            throw new ToolAbortError();
+          }
+        );
+        toolSelection = resolveTools();
+      }
+      if (toolSelection.errors.length > 0) {
+        const reason = toolSelection.errors.join(' ');
+        return {
+          llmError: `Droid ${subagentType} cannot run because its saved tools selection does not resolve: ${reason}`,
+          userError: `Droid "${subagentType}" cannot run: ${reason}`,
+        };
+      }
+    }
+    const expandedTools = toolSelection.resolved;
     const { modelId, reasoningEffort, complexity } =
       TaskCliExecutor.resolveSubagentModelSelection({
         subagent,
         requestedComplexity: parameters.complexity,
         droidModel,
         dependencies,
+        ownerFusionActive,
       });
     const sessionService = getSessionService();
     const sessionExecutionContext = dependencies?.sessionExecutionContext;
@@ -2326,6 +3095,15 @@ export class TaskCliExecutor implements ClientToolExecutor<
       dependencies,
       usesReadOnlyPolicy
     );
+    // A Fusion worker starts as a fork of its lead: it reads the lead's
+    // conversation, so the lead's instruction can stay short.
+    const leadConversation = fusionWorker
+      ? await loadLeadConversationSection({
+          leadSessionId:
+            dependencies?.sessionId ?? sessionService.getCurrentSessionId(),
+          childModelId: TaskCliExecutor.fusionWorkerModelId(complexity),
+        })
+      : [];
     const taskPrompt = buildTaskInvocationPrompt({
       subagentType,
       complexity,
@@ -2333,14 +3111,14 @@ export class TaskCliExecutor implements ClientToolExecutor<
       imagePaths,
       prompt,
       parentIsInSpecMode,
+      fusionWorker,
+      leadConversation,
     });
 
-    const parentRestrictToolIds =
-      sessionExecutionContext?.restrictToolIds ??
-      sessionService.getRestrictToolIds();
-    const parentDisabledToolIds =
-      sessionExecutionContext?.disabledToolIds ??
-      sessionService.getDisabledToolIds();
+    const {
+      restrictToolIds: parentRestrictToolIds,
+      disabledToolIds: parentDisabledToolIds,
+    } = TaskCliExecutor.getParentToolLists(dependencies);
 
     // When the droid scopes tools, translate its allowlist into the restrictive
     // complement: the child session enforces scoping only via `disabledToolIds`
@@ -2348,11 +3126,18 @@ export class TaskCliExecutor implements ClientToolExecutor<
     // expanded allowlist must be expressed as the set of tools to disable.
     const droidScopesTools =
       droidConfig.metadata.tools !== undefined && expandedTools.length > 0;
-    // Deny file modifiers explicitly as defense in depth.
+    // Deny file modifiers explicitly as defense in depth; the automation
+    // write tools change what a run reads or is reported as, so a read-only
+    // policy denies them too.
     const disabledToolIds = Array.from(
       new Set([
         ...SUBAGENT_DISABLED_TOOL_IDS,
-        ...(usesReadOnlyPolicy ? FILE_MOD_TOOL_IDS : []),
+        // A Fusion worker reports to its lead and cannot reach the user to
+        // hand over a connect link.
+        ...(fusionWorker ? [connectAppTool.id] : []),
+        ...(usesReadOnlyPolicy
+          ? [...FILE_MOD_TOOL_IDS, ...AUTOMATION_WRITE_TOOL_IDS]
+          : []),
         ...parentDisabledToolIds,
         ...(droidScopesTools
           ? DroidValidator.getDisabledToolIdComplement(expandedTools)
@@ -2362,20 +3147,45 @@ export class TaskCliExecutor implements ClientToolExecutor<
 
     return {
       sessionId: generateUUID(),
+      fusionWorker,
       prompt: taskPrompt,
       // Persist the composed prompt so a resumed subagent keeps its droid
-      // persona. Cloud sync strips the prompt from the backend projection.
+      // persona and the preset append it launched with. Cloud sync strips the
+      // prompt from the backend projection.
       systemPrompt: buildSubagentSystemPrompt(
-        droidConfig.systemPrompt,
+        // The sidekick rules assume a worker that runs code and writes files,
+        // so read-only droids such as the explorer keep their own prompt.
+        // The sidekick rules open with the worker's role line, which replaces
+        // the built-in worker's generic one.
+        fusionWorker
+          ? [
+              ...(subagent.type === 'custom' ? [droidConfig.systemPrompt] : []),
+              getFlag(FactoryFeatureFlags.ExecuteBackgroundCompletionWake)
+                ? FUSION_SIDEKICK_RULES_WAIT_BY_REPLY
+                : FUSION_SIDEKICK_RULES_WAIT_IN_FOREGROUND,
+            ].join('\n\n')
+          : droidConfig.systemPrompt,
+        fusionWorker ? FUSION_WORKER_CONTRACT : SUBAGENT_SESSION_CONTRACT,
         parentIsInSpecMode,
-        remoteTarget && {
-          machineName: remoteTarget.machineName,
-          cwd: remoteTarget.cwd,
-        }
+        // Context presence decides the source: a Script-launched Task uses the
+        // config captured at launch even when none was, never the ambient
+        // session's.
+        sessionExecutionContext
+          ? sessionExecutionContext.systemPrompt
+          : sessionService.getSystemPrompt()
       ),
       modelId,
       reasoningEffort,
-      enabledToolIds: droidScopesTools ? expandedTools : undefined,
+      enabledToolIds: droidScopesTools
+        ? [
+            ...expandedTools,
+            ...DroidValidator.getListedGrantedToolIds(
+              expandedTools,
+              sessionExecutionContext?.enabledToolIds ??
+                sessionService.getEnabledToolIds()
+            ),
+          ]
+        : undefined,
       disabledToolIds,
       // Inherit the parent's restrictive allowlist as the child's ceiling.
       restrictToolIds: parentRestrictToolIds.length
@@ -2387,13 +3197,19 @@ export class TaskCliExecutor implements ClientToolExecutor<
       toolExecutionMode: sessionExecutionContext
         ? sessionExecutionContext.toolExecutionModeOverride
         : sessionService.getToolExecutionModeOverride(),
+      // Context presence decides whose tags the child inherits: a
+      // Script-launched Task uses the tags captured at launch even when none
+      // were captured, never the ambient session's, which may since have
+      // become an automation run the Script's session is not part of.
       tags: withInheritedSubagentTags(
         [
           { name: SESSION_TAG_SUBAGENT },
-          ...(usesReadOnlyPolicy ? [{ name: READ_ONLY_SESSION_TAG }] : []),
+          ...(usesReadOnlyPolicy ? [{ name: SESSION_TAG_READ_ONLY }] : []),
         ],
-        sessionExecutionContext?.sessionTags ??
-          sessionService.getCurrentSessionTags()
+        sessionExecutionContext
+          ? sessionExecutionContext.sessionTags
+          : sessionService.getCurrentSessionTags(),
+        dependencies?.sessionId
       ),
       title: buildSubagentSessionTitle({
         subagentType,
@@ -2401,12 +3217,13 @@ export class TaskCliExecutor implements ClientToolExecutor<
       }),
       parentIsInSpecMode,
       parentAutonomyLevel,
+      skipPermissionsUnsafe:
+        TaskCliExecutor.resolveSubagentSkipPermissionsUnsafe({
+          usesReadOnlyPolicy,
+          parentIsInSpecMode,
+        }),
       isResume: false,
-      cwd:
-        remoteTarget?.cwd ??
-        dependencies?.workingDirectoryFullPath ??
-        getAgentWorkingDirectory(),
-      machineId: remoteTarget?.machineId,
+      cwd: dependencies?.workingDirectoryFullPath ?? getAgentWorkingDirectory(),
       subagentSource: subagent.type,
       complexity,
       imagePaths,
@@ -2417,15 +3234,44 @@ export class TaskCliExecutor implements ClientToolExecutor<
         ? sessionExecutionContext.sessionLocation
         : sessionService.getSessionLocation(),
       structuredOutputFormat: parameters.outputFormat,
+      ...(pinnedModelRefusal && { modelRefusal: pinnedModelRefusal }),
+      ...(pinnedModel &&
+        model !== pinnedModel &&
+        !pinnedModelRefusal && { replacedPinnedModel: pinnedModel }),
+    };
+  }
+
+  private static describeUnavailableDroidModel({
+    droid,
+    model,
+    fallback,
+  }: {
+    droid: string;
+    model: string;
+    fallback: string | undefined;
+  }): ModelRefusal {
+    const unavailable = fallback
+      ? `its model ${model} and its configured fallback ${fallback} are`
+      : `its model ${model} is`;
+    return {
+      llmError: `Droid ${droid} cannot run: ${unavailable} not available in this session, and a droid never runs on another model. Retrying will not help. If the model became available after this session started, a new session can run the droid; otherwise tell the user to fix it with Edit Model in /droids: the model line in the droid's file must be the exact id of a model this session can run, or that model must have an available fallback configured.`,
+      userError: getI18n().t(
+        fallback
+          ? 'common:taskDelegation.droidModelAndFallbackUnavailable'
+          : 'common:taskDelegation.droidModelUnavailable',
+        { droid, model, fallback }
+      ),
     };
   }
 
   private static async listAvailableSubagents(): Promise<string[]> {
     try {
-      const builtInNames = getBuiltInDroidConfigs().map((d) => d.name);
+      const sessionTags = getSessionService().getCurrentSessionTags();
+      const builtInNames = getBuiltInDroidConfigs(sessionTags).map(
+        (d) => d.name
+      );
       const droidLoader = getDroidLoaderSingleton();
       const droids = await droidLoader.loadAllDroids();
-      const sessionTags = getSessionService().getCurrentSessionTags();
       const customNames = droids
         .filter(
           (droid) =>

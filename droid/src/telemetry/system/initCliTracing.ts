@@ -5,7 +5,7 @@
  */
 
 import { SESSION_TAG_MISSION_WORKER } from '@factory/common/session';
-import { ServiceName } from '@factory/common/shared';
+import { ServiceName, FactoryTelemetryConsent } from '@factory/common/shared';
 import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
 import { logException, logInfo } from '@factory/logging';
 import {
@@ -28,13 +28,14 @@ import {
   getFactoryTelemetryConsent,
   whenFactoryTelemetryConsentKnown,
 } from '@/telemetry/consent';
-import { FactoryTelemetryConsent } from '@/telemetry/enums';
+import { classifyCliClientSurface } from '@/telemetry/system/cliClientSurface';
 import {
   endCliExecTrace,
   getCliExecTraceContext,
   startCliExecTrace,
 } from '@/telemetry/system/CliExecTrace';
 import { CliOtelTracingClient } from '@/telemetry/system/CliOtelTracingClient';
+import { CliSubcommand } from '@/telemetry/system/enums';
 import { getCliRuntimeMetricLabels } from '@/utils/startupLatency';
 import {
   classifyStartupProcess,
@@ -42,13 +43,6 @@ import {
 } from '@/utils/startupProcess';
 
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
-
-enum CliSubcommand {
-  Acp = 'acp',
-  Daemon = 'daemon',
-  Exec = 'exec',
-  Update = 'update',
-}
 
 interface InitCliTracingParams {
   clientSurface?: ClientUiSurface;
@@ -72,64 +66,6 @@ function isCiProcess(): boolean {
   } catch {
     // The snapshot is unset in some test contexts.
     return false;
-  }
-}
-
-function getArgValue(flagNames: string[]): string | undefined {
-  const argv = process.argv.slice(2);
-
-  for (let index = 0; index < argv.length; index++) {
-    const arg = argv[index];
-
-    for (const flagName of flagNames) {
-      if (arg === flagName) {
-        return argv[index + 1];
-      }
-
-      if (arg.startsWith(`${flagName}=`)) {
-        return arg.slice(flagName.length + 1);
-      }
-    }
-  }
-
-  return undefined;
-}
-
-function isAcpExecProcess(): boolean {
-  const outputFormat = getArgValue(['--output-format', '-o']);
-  return outputFormat === 'acp' || outputFormat === 'acp-daemon';
-}
-
-/**
- * Returns true when the current process is a headless droid worker spawned by
- * the daemon or TUI (via `droid exec --input-format stream-jsonrpc`) or a
- * subagent child (via `droid exec ... --calling-session-id`). These processes
- * are internal infrastructure, not user-facing client surfaces.
- */
-/**
- * Classify the current top-level CLI invocation into a client interaction surface.
- * Returns undefined for daemon mode, `droid update`, and headless droid workers
- * because they are not user-facing client surfaces.
- */
-export function classifyCliClientSurface(): ClientUiSurface | undefined {
-  const processContext = classifyStartupProcess();
-  const subcommand = Object.values(CliSubcommand).find(
-    (value) => value === processContext.subcommand
-  );
-
-  switch (subcommand) {
-    case CliSubcommand.Daemon:
-    case CliSubcommand.Update:
-      return undefined;
-    case CliSubcommand.Exec:
-      // Daemon-spawned children and subagents are internal workers, not clients.
-      if (processContext.isDroidWorkerProcess) return undefined;
-      if (isAcpExecProcess()) return ClientUiSurface.CliAcp;
-      return ClientUiSurface.CliExec;
-    case CliSubcommand.Acp:
-      return ClientUiSurface.CliAcp;
-    default:
-      return ClientUiSurface.CliTui;
   }
 }
 

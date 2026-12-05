@@ -1,8 +1,10 @@
-import { parseDatapointResourceAttributes } from '@/telemetry/customer/customerResourceAttributes';
 import {
   DelegatingMetricExporter,
   withRewrittenDatapointAttributes,
-} from '@/telemetry/customer/DelegatingMetricExporter';
+} from '@factory/logging/node';
+import { SpanAttribute } from '@factory/logging/tracing';
+
+import { parseDatapointResourceAttributes } from '@/telemetry/customer/customerResourceAttributes';
 import {
   isAggregateGranularity,
   stripAggregateModeAttributes,
@@ -18,18 +20,20 @@ import type {
 } from '@opentelemetry/sdk-metrics';
 
 /**
- * Datapoint keys the operator cannot set through `OTEL_RESOURCE_ATTRIBUTES`:
- * they state whose activity a datapoint reports, and only the runtime
- * enricher may write them. Dropped outright rather than merged underneath,
+ * Runtime-owned keys the operator cannot set through `OTEL_RESOURCE_ATTRIBUTES`.
+ * Machine type is resource-only; the others state whose activity a datapoint
+ * reports, and only the runtime enricher may write them.
+ * Dropped outright rather than merged underneath,
  * because the enricher's stamps are absent exactly when its auth lookup
  * failed — the one moment a spoofed pair would otherwise win the merge.
  */
-const RESERVED_IDENTITY_ATTRIBUTE_KEYS: ReadonlySet<string> = new Set([
+const RESERVED_RUNTIME_ATTRIBUTE_KEYS: ReadonlySet<string> = new Set([
   'user.id',
   'user.email',
   'organization.id',
   'session.id',
   'parent_session.id',
+  SpanAttribute.FACTORY_MACHINE_TYPE,
 ]);
 
 /**
@@ -65,7 +69,7 @@ export class CustomerResourceMetricExporter extends DelegatingMetricExporter {
     this.managedTelemetry = options?.managedTelemetry;
     this.resourceAttributes = Object.fromEntries(
       Object.entries(parseDatapointResourceAttributes()).filter(
-        ([key]) => !RESERVED_IDENTITY_ATTRIBUTE_KEYS.has(key)
+        ([key]) => !RESERVED_RUNTIME_ATTRIBUTE_KEYS.has(key)
       )
     );
   }

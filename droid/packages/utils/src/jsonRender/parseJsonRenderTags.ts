@@ -1,21 +1,24 @@
 import { logWarn } from '@factory/logging';
 
+import { decodeHtmlEntities } from '../text/markdown';
 import {
+  JSON_RENDER_TAG_CLOSE,
+  JSON_RENDER_TAG_OPEN,
   SEGMENT_TYPE,
-  VISUALIZATION_TAG_CLOSE,
   VISUALIZATION_TAG_OPEN,
 } from './constants';
 import { jsonRenderSpecSchema } from './schemas';
-import { decodeHtmlEntities } from '../text/markdown';
+import {
+  findRegionsOutsideCode,
+  readVisualizationRegion,
+} from './visualizationRegions';
 
 import type {
   CanonicalizeJsonRenderTagsResult,
   ContentSegment,
   JsonRenderSpec,
+  SourceRange,
 } from './types';
-
-const TAG_OPEN = '<json-render>';
-const TAG_CLOSE = '</json-render>';
 
 /**
  * Heuristic: does the inner content of a tag pair look like a JSON object
@@ -120,211 +123,72 @@ function parseRegionSpec(
   return logParseFailures ? tryParseSpec(inner) : tryParseSpecQuietly(inner);
 }
 
-function isJsonRenderRegion(
-  spec: JsonRenderSpec | null | undefined
-): spec is JsonRenderSpec | null {
-  return spec !== undefined;
+type RichRenderSegment = Exclude<
+  ContentSegment,
+  { type: typeof SEGMENT_TYPE.TEXT }
+>;
+
+/**
+ * The region of the tag that opens at `start`, or undefined when the tag is
+ * prose that mentions it. A <json-render> region holds JSON, its spec or
+ * null when it does not parse. A <droid-visualization> region holds HTML;
+ * one with no closing tag yet claims the rest of the content, so partial
+ * HTML never shows as text.
+ */
+function readRichRenderRegion(
+  content: string,
+  start: number,
+  logParseFailures: boolean
+): (SourceRange & { segment: RichRenderSegment }) | undefined {
+  if (content.startsWith(JSON_RENDER_TAG_OPEN, start)) {
+    const innerStart = start + JSON_RENDER_TAG_OPEN.length;
+    const closeIdx = content.indexOf(JSON_RENDER_TAG_CLOSE, innerStart);
+    if (closeIdx === -1) return undefined;
+    const spec = parseRegionSpec(content.slice(innerStart, closeIdx), {
+      logParseFailures,
+    });
+    if (spec === undefined) return undefined;
+    return {
+      start,
+      end: closeIdx + JSON_RENDER_TAG_CLOSE.length,
+      // A spec that failed validation still claims its region, so the
+      // attempted JSON doesn't leak as raw text.
+      segment: spec
+        ? { type: SEGMENT_TYPE.JSON_RENDER, spec }
+        : { type: SEGMENT_TYPE.JSON_RENDER_ERROR },
+    };
+  }
+
+  const region = readVisualizationRegion(content, start);
+  if (region === undefined) return undefined;
+  return {
+    start,
+    end: region.end,
+    segment:
+      region.html === undefined
+        ? {
+            type: SEGMENT_TYPE.VISUALIZATION_PENDING,
+            partialHtml: region.partialHtml,
+          }
+        : { type: SEGMENT_TYPE.VISUALIZATION, html: region.html },
+  };
 }
 
 /**
- * Find all <json-render>...</json-render> regions in the content.
- * Returns both successfully-parsed specs (spec !== null) and regions that
- * look like intended spec blocks but failed to parse (spec === null).
- * False positives (e.g. backtick-quoted tag mentions with non-JSON inner
- * content) are still skipped.
+ * The <json-render> and <droid-visualization> regions of assistant message
+ * content, in document order, each with the segment it renders as. A tag
+ * inside a region belongs to that region, and a tag in a Markdown code
+ * fence or code span is example code, part of the text.
  */
-function findJsonRenderRegions(
+export function findRichRenderRegions(
   content: string,
   { logParseFailures = true }: { logParseFailures?: boolean } = {}
-): Array<{ start: number; end: number; spec: JsonRenderSpec | null }> {
-  const regions: Array<{
-    start: number;
-    end: number;
-    spec: JsonRenderSpec | null;
-  }> = [];
-  let searchFrom = 0;
-
-  while (searchFrom < content.length) {
-    const openIdx = content.indexOf(TAG_OPEN, searchFrom);
-    if (openIdx === -1) break;
-
-    const closeIdx = content.indexOf(TAG_CLOSE, openIdx + TAG_OPEN.length);
-    if (closeIdx === -1) break;
-
-    const inner = content.slice(openIdx + TAG_OPEN.length, closeIdx);
-    const spec = parseRegionSpec(inner, { logParseFailures });
-
-    if (spec) {
-      regions.push({
-        start: openIdx,
-        end: closeIdx + TAG_CLOSE.length,
-        spec,
-      });
-      searchFrom = closeIdx + TAG_CLOSE.length;
-    } else if (isJsonRenderRegion(spec)) {
-      // The inner content looks like an attempted JSON spec that failed
-      // validation — claim the region so it doesn't leak as raw text.
-      regions.push({
-        start: openIdx,
-        end: closeIdx + TAG_CLOSE.length,
-        spec: null,
-      });
-      searchFrom = closeIdx + TAG_CLOSE.length;
-    } else {
-      searchFrom = openIdx + TAG_OPEN.length;
-    }
-  }
-
-  return regions;
-}
-
-interface VisualizationRegion {
-  start: number;
-  end: number;
-  /** Undefined while the closing tag has not arrived. */
-  html: string | undefined;
-  /** The inner HTML received so far. */
-  partialHtml: string;
-}
-
-/**
- * A real visualization body is an HTML fragment, so after trimming it is
- * empty (still streaming) or starts with `<`. Prose that mentions the tag,
- * such as a backtick-quoted reference, never does.
- */
-function looksLikeVisualizationBody(inner: string): boolean {
-  const trimmed = inner.trimStart();
-  return trimmed.length === 0 || trimmed.startsWith('<');
-}
-
-const CODE_FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-
-interface CodeFence {
-  char: string;
-  length: number;
-  info: string;
-}
-
-function readCodeFence(line: string): CodeFence | undefined {
-  const match = CODE_FENCE_PATTERN.exec(line);
-  const run = match?.[1];
-  const info = match?.[2] ?? '';
-  if (run === undefined) return undefined;
-  // A backtick fence's info string cannot itself contain backticks.
-  if (run.startsWith('`') && info.includes('`')) return undefined;
-  return { char: run.charAt(0), length: run.length, info };
-}
-
-/**
- * The end of the Markdown fenced code block containing `index`, scanning
- * lines from `from`, or undefined when `index` is outside every fence. An
- * unclosed fence runs to the end of the content, as in CommonMark.
- */
-function fencedCodeBlockEnd(
-  content: string,
-  from: number,
-  index: number
-): number | undefined {
-  let lineStart = from;
-  if (lineStart > 0 && content[lineStart - 1] !== '\n') {
-    const newline = content.indexOf('\n', lineStart);
-    if (newline === -1 || newline >= index) return undefined;
-    lineStart = newline + 1;
-  }
-
-  let open: CodeFence | undefined;
-  while (open !== undefined || lineStart <= index) {
-    const newline = content.indexOf('\n', lineStart);
-    const lineEnd = newline === -1 ? content.length : newline;
-    const fence = readCodeFence(content.slice(lineStart, lineEnd));
-    if (open === undefined) {
-      open = fence;
-    } else if (
-      fence !== undefined &&
-      fence.char === open.char &&
-      fence.length >= open.length &&
-      fence.info.trim() === ''
-    ) {
-      if (lineStart > index) return lineEnd;
-      open = undefined;
-    }
-    if (newline === -1) break;
-    lineStart = newline + 1;
-  }
-
-  return open === undefined ? undefined : content.length;
-}
-
-/**
- * Find every <droid-visualization>...</droid-visualization> region. An opened
- * tag with no closing tag claims the rest of the content as a pending region
- * so partial HTML never leaks into the transcript as text. Tags inside a
- * Markdown code fence are example code and stay part of the text.
- */
-function findVisualizationRegions(content: string): VisualizationRegion[] {
-  const regions: VisualizationRegion[] = [];
-  let searchFrom = 0;
-
-  while (searchFrom < content.length) {
-    const openIdx = content.indexOf(VISUALIZATION_TAG_OPEN, searchFrom);
-    if (openIdx === -1) break;
-
-    const fenceEnd = fencedCodeBlockEnd(content, searchFrom, openIdx);
-    if (fenceEnd !== undefined) {
-      searchFrom = fenceEnd;
-      continue;
-    }
-
-    const innerStart = openIdx + VISUALIZATION_TAG_OPEN.length;
-    const closeIdx = content.indexOf(VISUALIZATION_TAG_CLOSE, innerStart);
-    const inner =
-      closeIdx === -1
-        ? content.slice(innerStart)
-        : content.slice(innerStart, closeIdx);
-
-    if (!looksLikeVisualizationBody(inner)) {
-      searchFrom = innerStart;
-      continue;
-    }
-
-    if (closeIdx === -1) {
-      regions.push({
-        start: openIdx,
-        end: content.length,
-        html: undefined,
-        partialHtml: inner,
-      });
-      break;
-    }
-
-    const end = closeIdx + VISUALIZATION_TAG_CLOSE.length;
-    regions.push({
-      start: openIdx,
-      end,
-      html: inner.trim(),
-      partialHtml: inner,
-    });
-    searchFrom = end;
-  }
-
-  return regions;
-}
-
-/**
- * Sorts regions by position and drops any that overlap an earlier one, so a
- * region owns every tag written inside it (a json-render tag in a fragment,
- * or a visualization tag in a json-render string value).
- */
-function keepOutermostRegions<T extends { start: number; end: number }>(
-  regions: readonly T[]
-): T[] {
-  const kept: T[] = [];
-  for (const region of [...regions].sort((a, b) => a.start - b.start)) {
-    const previous = kept.at(-1);
-    if (previous !== undefined && region.start < previous.end) continue;
-    kept.push(region);
-  }
-  return kept;
+): Array<SourceRange & { segment: RichRenderSegment }> {
+  return findRegionsOutsideCode(
+    content,
+    [JSON_RENDER_TAG_OPEN, VISUALIZATION_TAG_OPEN],
+    (start) => readRichRenderRegion(content, start, logParseFailures)
+  );
 }
 
 /**
@@ -335,33 +199,7 @@ function keepOutermostRegions<T extends { start: number; end: number }>(
  * Gracefully skips false positives (e.g. backtick-quoted tag mentions).
  */
 export function parseJsonRenderTags(content: string): ContentSegment[] {
-  const visualizationRegions = content.includes(VISUALIZATION_TAG_OPEN)
-    ? findVisualizationRegions(content)
-    : [];
-  const regions = keepOutermostRegions<{
-    start: number;
-    end: number;
-    segment: ContentSegment;
-  }>([
-    ...findJsonRenderRegions(content).map((region) => ({
-      start: region.start,
-      end: region.end,
-      segment: region.spec
-        ? { type: SEGMENT_TYPE.JSON_RENDER, spec: region.spec }
-        : { type: SEGMENT_TYPE.JSON_RENDER_ERROR },
-    })),
-    ...visualizationRegions.map((region) => ({
-      start: region.start,
-      end: region.end,
-      segment:
-        region.html === undefined
-          ? {
-              type: SEGMENT_TYPE.VISUALIZATION_PENDING,
-              partialHtml: region.partialHtml,
-            }
-          : { type: SEGMENT_TYPE.VISUALIZATION, html: region.html },
-    })),
-  ]);
+  const regions = findRichRenderRegions(content);
 
   if (regions.length === 0) {
     return content.length > 0 ? [{ type: SEGMENT_TYPE.TEXT, content }] : [];
@@ -398,8 +236,19 @@ export function parseJsonRenderTags(content: string): ContentSegment[] {
  * one tag pair contains parseable JSON with the expected spec structure.
  */
 export function hasJsonRenderTags(content: string): boolean {
-  if (!content.includes(TAG_OPEN)) return false;
-  return findJsonRenderRegions(content, { logParseFailures: false }).length > 0;
+  if (!content.includes(JSON_RENDER_TAG_OPEN)) return false;
+  return findRichRenderRegions(content, { logParseFailures: false }).some(
+    ({ segment }) =>
+      segment.type === SEGMENT_TYPE.JSON_RENDER ||
+      segment.type === SEGMENT_TYPE.JSON_RENDER_ERROR
+  );
+}
+
+function isVisualizationSegment(segment: RichRenderSegment): boolean {
+  return (
+    segment.type === SEGMENT_TYPE.VISUALIZATION ||
+    segment.type === SEGMENT_TYPE.VISUALIZATION_PENDING
+  );
 }
 
 /**
@@ -408,7 +257,9 @@ export function hasJsonRenderTags(content: string): boolean {
  */
 export function hasVisualizationTags(content: string): boolean {
   if (!content.includes(VISUALIZATION_TAG_OPEN)) return false;
-  return findVisualizationRegions(content).length > 0;
+  return findRichRenderRegions(content, { logParseFailures: false }).some(
+    ({ segment }) => isVisualizationSegment(segment)
+  );
 }
 
 /**
@@ -418,20 +269,9 @@ export function hasVisualizationTags(content: string): boolean {
  */
 export function stripVisualizationTags(content: string): string {
   if (!content.includes(VISUALIZATION_TAG_OPEN)) return content;
-  const visualizationRegions = findVisualizationRegions(content);
-  if (visualizationRegions.length === 0) return content;
-
-  const regions = keepOutermostRegions([
-    ...(content.includes(TAG_OPEN)
-      ? findJsonRenderRegions(content, { logParseFailures: false })
-      : []
-    ).map(({ start, end }) => ({ start, end, visualization: false })),
-    ...visualizationRegions.map(({ start, end }) => ({
-      start,
-      end,
-      visualization: true,
-    })),
-  ]).filter((region) => region.visualization);
+  const regions = findRichRenderRegions(content, {
+    logParseFailures: false,
+  }).filter(({ segment }) => isVisualizationSegment(segment));
   if (regions.length === 0) return content;
 
   const pieces: string[] = [];
@@ -463,7 +303,7 @@ const VISUALIZATION_TITLE_PATTERN =
 export function readVisualizationTitle(html: string): string | undefined {
   const markup = VISUALIZATION_TITLE_PATTERN.exec(html)?.[2];
   if (markup === undefined) return undefined;
-  const title = decodeHtmlEntities(markup.replace(/<[^>]*>/g, ''))
+  const title = decodeHtmlEntities(markup.replace(/<[^<>]*>/g, ''))
     .replace(/\s+/g, ' ')
     .trim();
   return title || undefined;
@@ -480,38 +320,30 @@ export function readVisualizationTitle(html: string): string | undefined {
 export function canonicalizeJsonRenderTags(
   content: string
 ): CanonicalizeJsonRenderTagsResult {
-  if (!content.includes(TAG_OPEN)) {
+  if (!content.includes(JSON_RENDER_TAG_OPEN)) {
     return { content, canonicalizedCount: 0, failedCount: 0 };
   }
 
-  // Visualization fragments are persisted byte-for-byte; a json-render tag
-  // inside one is fragment text, not a spec to rewrite.
-  const visualizationRegions = content.includes(VISUALIZATION_TAG_OPEN)
-    ? findVisualizationRegions(content)
-    : [];
-  const regions = keepOutermostRegions([
-    ...findJsonRenderRegions(content, { logParseFailures: false }),
-    ...visualizationRegions.map(({ start, end }) => ({
-      start,
-      end,
-      spec: undefined,
-    })),
-  ]).filter((region) => region.spec !== undefined);
+  // Visualization fragments and code are persisted byte-for-byte; a
+  // json-render tag inside either is text, not a spec to rewrite.
   let canonicalizedCount = 0;
   let failedCount = 0;
   const parts: string[] = [];
   let cursor = 0;
 
-  for (const region of regions) {
-    if (!region.spec) {
+  for (const region of findRichRenderRegions(content, {
+    logParseFailures: false,
+  })) {
+    if (region.segment.type === SEGMENT_TYPE.JSON_RENDER_ERROR) {
       failedCount++;
       continue;
     }
+    if (region.segment.type !== SEGMENT_TYPE.JSON_RENDER) continue;
 
-    const canonicalInner = JSON.stringify(region.spec);
+    const canonicalInner = JSON.stringify(region.segment.spec);
     const currentInner = content.slice(
-      region.start + TAG_OPEN.length,
-      region.end - TAG_CLOSE.length
+      region.start + JSON_RENDER_TAG_OPEN.length,
+      region.end - JSON_RENDER_TAG_CLOSE.length
     );
     if (currentInner === canonicalInner) {
       continue;
@@ -519,7 +351,7 @@ export function canonicalizeJsonRenderTags(
 
     canonicalizedCount++;
     parts.push(content.slice(cursor, region.start));
-    parts.push(TAG_OPEN, canonicalInner, TAG_CLOSE);
+    parts.push(JSON_RENDER_TAG_OPEN, canonicalInner, JSON_RENDER_TAG_CLOSE);
     cursor = region.end;
   }
 

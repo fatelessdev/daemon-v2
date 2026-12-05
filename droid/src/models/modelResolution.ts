@@ -7,8 +7,8 @@ import type { ModelInfo } from '@factory/droid-sdk-core/protocol/models';
 
 /**
  * Alias resolved deterministically to the lowest-cost available built-in
- * model. Lets callers (notably the SF-workstream skill) request "the cheap
- * model" without naming an id that may be org- or time-dependent.
+ * model. Lets callers request "the cheap model" without naming an id that
+ * may be org- or time-dependent.
  */
 const CHEAPEST_MODEL_ALIAS = 'cheapest';
 

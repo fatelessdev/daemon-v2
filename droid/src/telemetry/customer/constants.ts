@@ -21,6 +21,7 @@ export const METRIC_UNITS: Record<MetricName, string> = {
   [MetricName.CODE_LINES_MODIFIED]: '{line}',
   [MetricName.GIT_COMMITS]: '{commit}',
   [MetricName.GIT_PULL_REQUESTS]: '{pull_request}',
+  [MetricName.GIT_BRANCH]: '{branch}',
   [MetricName.TOOL_INVOCATIONS]: '{invocation}',
   [MetricName.TOOL_EXECUTION_TIME]: 'ms',
   [MetricName.COMMAND_BLOCKED]: '{command}',

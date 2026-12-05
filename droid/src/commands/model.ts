@@ -1,11 +1,11 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { SlashCommand, CommandContext, CommandResult } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { PaneKind } from '@/panes/enums';
 import { isMissionOrchestratorSession } from '@/services/mission/sessionTags';
-import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 
 // eslint-disable-next-line factory/constants-file-organization
@@ -19,8 +19,11 @@ export const modelCommand: SlashCommand = {
     const { addEphemeralSystemMessage, openPane, showSettingsSelector } =
       context;
 
-    const tags = getSessionService().getCurrentSessionTags();
-    const isMissionMode = isMissionOrchestratorSession(tags);
+    // A host showing another session picks that session's own model, with
+    // none of the main chat's mission tabs.
+    const isMissionMode =
+      !context.session &&
+      isMissionOrchestratorSession(getCommandSession(context).getTags());
 
     // Open the /model picker pane (§4 Picker variant). It renders the mission
     // orchestrator/worker/validator tabs when opened in Mission mode, and the

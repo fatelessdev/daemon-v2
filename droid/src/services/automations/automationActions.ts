@@ -1,3 +1,4 @@
+import { normalizeAutomationScheduleInput } from '@factory/common/api/v0/automations';
 import { MetaError } from '@factory/logging/errors';
 
 import type { LocalAutomationRunRecord } from '@/services/automations/types';
@@ -24,6 +25,8 @@ interface CreateLocalAutomationParams {
   workstreamId?: string;
   /** Surface the creation originated from, persisted into frontmatter. */
   creationSource?: AutomationCreationSource;
+  /** Session whose agent created the automation, persisted into frontmatter. */
+  creationSessionId?: string;
   /** Existing session every run is delivered into, persisted into frontmatter. */
   targetSessionId?: string;
 }
@@ -84,7 +87,13 @@ export async function getLocalAutomation(
   id: string
 ): Promise<AutomationEntry | null> {
   const automations = await listLocalAutomations();
-  return automations.find((automation) => automation.id === id) ?? null;
+  // ListAutomations and the create and edit results lead with an
+  // automation's uuid when it has one, so a lookup takes either.
+  return (
+    automations.find((automation) => automation.id === id) ??
+    automations.find((automation) => automation.uuid === id) ??
+    null
+  );
 }
 
 /**
@@ -98,8 +107,8 @@ export function isOwningDaemonAvailable(): boolean {
 
 /**
  * Start a headless run of a local automation on the daemon hosting this
- * session, by slug or UUID. Refusals (`not_found`, `already_running`) and
- * `dispatch_failed` come back in the result rather than as errors.
+ * session, by slug or UUID. A `not_found` refusal and `dispatch_failed` come
+ * back in the result rather than as errors.
  */
 export async function dispatchLocalAutomationRun(
   id: string
@@ -172,12 +181,22 @@ export async function createLocalAutomation(
   params: CreateLocalAutomationParams,
   machineId?: string
 ): Promise<void> {
+  // The daemon stores the schedule as sent, so a user-authored schedule is
+  // admitted and written in the form every reader runs here, as every other
+  // write is.
+  const schedule = normalizeAutomationScheduleInput(params.schedule);
+  if (schedule === null) {
+    throw new MetaError(
+      `Invalid schedule: "${params.schedule}". Enter a cron expression, or daily, weekly, or monthly.`,
+      { reason: 'create_local_automation_invalid_schedule' }
+    );
+  }
   const controller =
     await getTuiDaemonAdapter().controllerForMachine(machineId);
   const result = await controller.createAutomation({
     id: params.id,
     name: params.name,
-    schedule: params.schedule,
+    schedule,
     instructions: params.instructions,
     visualDescription: params.visualDescription,
     memoryStrategy: params.memoryStrategy,
@@ -188,6 +207,9 @@ export async function createLocalAutomation(
     ...(params.paused ? { paused: true } : {}),
     ...(params.workstreamId ? { workstreamId: params.workstreamId } : {}),
     creationSource: params.creationSource,
+    ...(params.creationSessionId
+      ? { creationSessionId: params.creationSessionId }
+      : {}),
     ...(params.targetSessionId
       ? { targetSessionId: params.targetSessionId }
       : {}),

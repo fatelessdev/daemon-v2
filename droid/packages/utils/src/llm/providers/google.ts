@@ -17,6 +17,7 @@ import type {
   ConfigureGeminiRequestParams,
   ContextLimitsFn,
   GeminiRequestConfig,
+  GeminiThinkingConfig,
   ThinkingFn,
 } from '../types';
 
@@ -102,19 +103,21 @@ export function geminiThinking(opts?: {
 
 /**
  * Map reasoning effort to Gemini thinkingLevel.
- * Google SDK only supports LOW and HIGH - no MEDIUM.
+ * Not all models support MEDIUM and XHIGH; opt in from the registry.
  * Only called for Low/Medium/High/ExtraHigh - not for Off/None/Dynamic.
  */
 function effortToThinkingLevel(
   effort: ReasoningEffort,
-  opts?: { supportsMedium?: boolean }
-): 'LOW' | 'MEDIUM' | 'HIGH' {
+  opts?: { supportsMedium?: boolean; supportsExtraHigh?: boolean }
+): NonNullable<GeminiThinkingConfig['thinkingLevel']> {
   switch (effort) {
     case ReasoningEffort.Low:
     case ReasoningEffort.Minimal:
       return 'LOW';
     case ReasoningEffort.Medium:
       return opts?.supportsMedium ? 'MEDIUM' : 'HIGH';
+    case ReasoningEffort.ExtraHigh:
+      return opts?.supportsExtraHigh ? 'XHIGH' : 'HIGH';
     default:
       return 'HIGH';
   }
@@ -128,12 +131,12 @@ function effortToThinkingLevel(
 export function geminiRequest(opts?: {
   useBudget?: boolean;
   supportsMedium?: boolean;
+  supportsExtraHigh?: boolean;
   omitSamplingParameters?: boolean;
   maxOutputTokens?: number;
   preserveNativeContent?: boolean;
 }): ApiRequestFn {
   const useBudget = opts?.useBudget ?? false;
-  const supportsMedium = opts?.supportsMedium ?? false;
   // Static request policy applies to every effort, independent of thinking.
   const policy = {
     ...(opts?.omitSamplingParameters && { omitSamplingParameters: true }),
@@ -172,10 +175,10 @@ export function geminiRequest(opts?: {
       return withPolicy({ includeThoughts: true });
     }
 
-    // Low/Medium/High: set explicit thinkingLevel
+    // Set an explicit thinkingLevel for the model.
     return withPolicy({
       includeThoughts: true,
-      thinkingLevel: effortToThinkingLevel(ctx.effort, { supportsMedium }),
+      thinkingLevel: effortToThinkingLevel(ctx.effort, opts),
     });
   };
 }

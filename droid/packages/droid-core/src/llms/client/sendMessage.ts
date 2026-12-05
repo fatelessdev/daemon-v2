@@ -20,6 +20,7 @@ import {
   LLM_PROXY_UPSTREAM_ERROR_HEADER,
   RESPONSES_WS_CONNECTION_SCOPED_CLOSE_REASONS,
 } from '@factory/common/api/llm-proxy';
+import { YOU_ARE_DROID_SYSTEM_PROMPT } from '@factory/common/cli';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   CLAUDE_MAX_OUTPUT_TOKENS,
@@ -61,12 +62,14 @@ import {
 } from '@factory/logging/errors';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { retry } from '@factory/utils';
+import { mergeHeaders } from '@factory/utils/api/fetch';
 import { getShieldModel, isShieldModelId } from '@factory/utils/droid-shield';
 import { isAbortError } from '@factory/utils/function';
 import {
   findClosestImageModelId,
   isImageModelId,
 } from '@factory/utils/image-models';
+import { isRecord } from '@factory/utils/json';
 import { canonicalizeJsonRenderTags } from '@factory/utils/jsonRender';
 import {
   getLLMConfig,
@@ -75,6 +78,8 @@ import {
   loggableModelRef,
   parseReasoningEffort,
   resolveChatCompletionsRequestConfig,
+  resolveByokModelProfile,
+  resolveCustomModelCapabilityId,
   resolveModelCapabilities,
   supportsProviderResponsesWebSocket,
   type ResponsesWebSocketApiProvider,
@@ -83,6 +88,7 @@ import { configureAnthropicRequest } from '@factory/utils/llm/providers/anthropi
 import {
   chatCompletionsProviderParams,
   configureChatCompletionsOutputBudget,
+  getChatCompletionsEffortFields,
   hasReasoningEnabled,
   resolveChatCompletionsProviderReasoningEffort,
   resolveChatCompletionsReasoningRequestConfig,
@@ -91,29 +97,34 @@ import {
   configureOpenAIRequest,
   getOpenAIPlatformHeadersForCustomModel,
 } from '@factory/utils/llm/providers/openai';
-import { clampMaxTokensAboveThinkingBudget } from '@factory/utils/llm/providers/reasoning';
+import {
+  clampMaxTokensAboveThinkingBudget,
+  isOpenAIEffort,
+} from '@factory/utils/llm/providers/reasoning';
 import {
   findCustomModel,
   getCustomModelSupportedEfforts,
   getCustomModelTelemetryEndpoint,
+  getCustomModelPreservedThinkingParams,
   getCustomModelUsageBaseUrl,
   getRequiredHttpCustomModel,
+  isAzureEntraCustomModel,
   isBedrockCustomModel,
   isConverseBedrockCustomModel,
   isOpenAIBedrockCustomModel,
+  resolveCustomModelRequestEffort,
 } from '@factory/utils/models';
 import {
   getByokOnlyRefusalReason,
+  getEffectiveDisabledReasoningEfforts,
+  getProxyReadReasoningEffort,
   isByokOnlyPolicy,
+  resolveAllowedReasoningEffort,
   resolveByokInferenceModel,
 } from '@factory/utils/models/policy';
+import { registerSecretValue } from '@factory/utils/secretScrubber';
 import { sanitizeTokenUsage } from '@factory/utils/usage';
 
-import {
-  startAbortableInFlight,
-  waitForAbortableInFlight,
-} from './abortableInFlight';
-import { normalizeImageMediaType } from '../../messages/utils';
 import { LanguageModelFinishReason } from '../../streaming/enums';
 import { ChatOutcomeRecorder } from '../../streaming/metrics/ChatOutcomeRecorder';
 import {
@@ -129,6 +140,59 @@ import {
   ResponsesWsHttpFallbackError,
   ResponsesWsTransportError,
 } from '../errors';
+import {
+  extractErrorName,
+  extractErrorHeaders,
+  extractHttpStatus,
+  getReasoningEffortPolicyRejectionMessage,
+  isNetworkIntermediaryError,
+  isOverloadedError,
+  isProviderCapacityError,
+  isProviderCreditsExhaustedError,
+  isRetryableLLMError,
+  isRetryableOnAnotherProvider,
+  isThrottlingError,
+} from '../errors/utils';
+import { bindModelToSession, getByokProviderHeaders } from '../provider';
+import { ExplicitHeadersAnthropic } from '../provider/anthropic/client';
+import {
+  buildMidConversationToolChangesPlan,
+  placeHarnessRemindersAsSystemMessages,
+} from '../provider/anthropic/mid-conversation';
+import {
+  isAnthropicStreamErrorEvent,
+  mapAnthropicReaderError,
+} from '../provider/anthropic/stream-error-handler';
+import {
+  buildConverseRequest,
+  isConverseThinkingSignatureEnforcedModel,
+} from '../provider/converse/request';
+import {
+  isGeminiErrorEnvelope,
+  mapGoogleError,
+  mapGoogleHttpError,
+} from '../provider/google/errors-mapper';
+import { buildImageAwareGenerationConfig } from '../provider/google/generation-config';
+import {
+  getLeasedCredentialProvider,
+  isLeasedCredentialRefusal,
+} from '../provider/leased-credentials';
+import { isMistralApiEndpoint } from '../provider/mistral';
+import { ExplicitHeadersOpenAI } from '../provider/openai/client';
+import { createOpenAIClientToolSearchCatalogResolver } from '../provider/openai/client-tool-search';
+import {
+  buildImageEditParams,
+  buildImageGenerateParams,
+  extractImageApiInputImages,
+  getImagesApiOutputMediaType,
+  sendImagesApiRequest,
+} from '../provider/openai/images-api';
+import { mapOpenAIReaderError } from '../provider/openai/openai-error-mappers';
+import { createRoutingActivityRecorder } from '../provider/utils/prompt-caching';
+import {
+  startAbortableInFlight,
+  waitForAbortableInFlight,
+} from './abortableInFlight';
 import {
   getApiKeyHelperCacheKey,
   getApiKeyHelperExecutionKey,
@@ -168,6 +232,7 @@ import {
   assertNonEmptyLLMResponse,
   createEmptyResponseRetryState,
   createInitialStreamingState,
+  applyOpenAIResponseUsage,
   processAnthropicChunk,
   finalizeAnthropicStreamContent,
   processOpenAIChunk,
@@ -175,6 +240,7 @@ import {
   processGeminiSSEChunk,
   finalizeOpenAIChatStream,
   parseToolInputJson,
+  readFactoryProxyUsage,
   toCustomToolInput,
 } from './chunk-processing';
 import {
@@ -184,12 +250,12 @@ import {
   ONESHOT_USER_MESSAGE_ID_PREFIX,
   ONESHOT_ASSISTANT_MESSAGE_ID_PREFIX,
   EAGER_INPUT_STREAMING_BETA_FLAG,
-  MID_CONVERSATION_EFFORT_BETA_FLAG,
   MID_CONVERSATION_TOOL_CHANGES_BETA_FLAG,
   ONE_HOUR_CACHE_CONTROL,
   MANAGED_INLINE_MEDIA_BYTES_BUDGET,
   MODEL_INFERENCE_POLICY_BLOCKED_MESSAGE,
   MODEL_CONFIGURATION_UNAVAILABLE_MESSAGE,
+  NON_CREDENTIAL_HEADER_NAMES,
 } from './constants';
 import {
   convertDroidToOpenAIMessages,
@@ -206,6 +272,7 @@ import {
   isOpenAICustomToolName,
   sanitizeAnthropicTools,
   getRequestMediaDiagnostics,
+  resolveReasoningReplayContext,
 } from './converters';
 import {
   EagerInputStreamingCapability,
@@ -217,6 +284,7 @@ import {
   downgradePdfDocumentsToText,
   limitConversationImages,
   limitConversationPDFs,
+  modelAcceptsImages,
   stripImagesFromConversation,
 } from './image-limits';
 import {
@@ -228,6 +296,8 @@ import {
 } from './llmClients';
 import {
   insertTurnBoundaries,
+  moveTailBreakpointBeforeFinalMessage,
+  planMidConversationEffort,
   prepareMessagesWithCaching as prepareMessagesWithCachingCore,
   stripOpenAIReasoningForForeignRoutes,
 } from './message-preparation';
@@ -237,16 +307,23 @@ import {
   resolveUnavailableCustomModelFallback,
 } from './model-fallback';
 import { guardCallbacksAgainstOutputDegeneration } from './output-degeneration';
-import { createPromptCacheBreakMonitor } from './prompt-cache-break-monitor';
+import { promptCacheBreakMonitor } from './prompt-cache-break-monitor';
 import {
   isFireworksAnthropicCompatModel,
   resolveProviderRoute,
+  supportsDeveloperRoleSystemReminders,
   supportsEagerInputStreaming,
   supportsOpenAIClientToolSearch,
+  supportsMidConversationEffortChanges,
+  supportsMidConversationSystemMessages,
   supportsMidConversationToolChanges,
   resolveChatCompletionsInteropProvider,
 } from './providerRouting';
-import { resolveSdkClientTarget, selectSdkFetch } from './redirectGuard';
+import {
+  resolveSdkClientTarget,
+  selectSdkFetch,
+  withManagedRequestGzip,
+} from './redirectGuard';
 import {
   getCustomOpenAIResponsesWsConfig,
   OpenAIResponsesWsSession,
@@ -258,6 +335,7 @@ import {
   createAnthropicStreamActivityMonitor,
   createStreamAttemptTracker,
   createStreamTruncationRetryState,
+  guardChatStream,
   createTimeToFirstTokenRecorder,
   getStreamProgressLogMetadata,
   hasOpenAIChatTimeToFirstTokenDelta,
@@ -266,51 +344,10 @@ import {
   withStreamCompletionGrace,
   withStreamIdleTimeout,
 } from './streaming-telemetry';
-import {
-  extractErrorName,
-  extractErrorHeaders,
-  extractHttpStatus,
-  isNetworkIntermediaryError,
-  isOverloadedError,
-  isProviderCapacityError,
-  isProviderCreditsExhaustedError,
-  isRetryableLLMError,
-  isRetryableOnAnotherProvider,
-  isThrottlingError,
-} from '../errors/utils';
-import { ExplicitHeadersAnthropic } from '../provider/anthropic/client';
-import {
-  buildMidConversationEffortPlan,
-  buildMidConversationToolChangesPlan,
-} from '../provider/anthropic/mid-conversation';
-import {
-  isAnthropicStreamErrorEvent,
-  mapAnthropicReaderError,
-} from '../provider/anthropic/stream-error-handler';
-import {
-  buildConverseRequest,
-  isConverseThinkingSignatureEnforcedModel,
-} from '../provider/converse/request';
-import {
-  isGeminiErrorEnvelope,
-  mapGoogleError,
-} from '../provider/google/errors-mapper';
-import { buildImageAwareGenerationConfig } from '../provider/google/generation-config';
-import {
-  getLeasedCredentialProvider,
-  isLeasedCredentialRefusal,
-} from '../provider/leased-credentials';
-import { isMistralApiEndpoint } from '../provider/mistral';
-import { ExplicitHeadersOpenAI } from '../provider/openai/client';
-import { createOpenAIClientToolSearchCatalogResolver } from '../provider/openai/client-tool-search';
-import {
-  buildImageEditParams,
-  buildImageGenerateParams,
-  extractImageApiInputImages,
-  sendImagesApiRequest,
-} from '../provider/openai/images-api';
-import { mapOpenAIReaderError } from '../provider/openai/openai-error-mappers';
+import { createThinkingDisplayFallback } from './thinkingDisplayFallback';
 
+import type { LLMToolDescriptor } from '../../tools/types';
+import type { LlmSentModel } from '../errors/types';
 import type {
   AbortableInFlight,
   ApiKeyHelperCredential,
@@ -328,10 +365,13 @@ import type {
   SendCompletionParams,
   SendCompletionOverPrefixParams,
   SendPromptCachePromotionParams,
+  SendPromptCacheRefreshParams,
+  SendPromptCacheRefreshResult,
   SendCompletionResult,
   SendImageCompletionParams,
   SendImageCompletionResult,
   GeneratedImage,
+  RequestPrefixPinOptions,
   ResolvedTurnTools,
   ResponsesWsSessionDeps,
   SendMessageDeps,
@@ -345,9 +385,7 @@ import type {
   StreamingResult,
   ToolSearchMetricsMetadata,
   ToolCallInfo,
-  ToolUse,
 } from './types';
-import type { LLMToolDescriptor, LLMToolSpec } from '../../tools/types';
 import type { CustomModel } from '@factory/common/settings';
 import type { TokenUsage } from '@factory/common/usage';
 import type { DroidTraceContextCarrier } from '@factory/droid-sdk-core/observability';
@@ -405,6 +443,88 @@ function toBYOKTokenUsage(usage: TokenUsage): TokenUsage {
   };
 }
 
+/**
+ * The request field through which a custom model's `extraArgs` replace the
+ * whole system prompt, on each route where that override still sends the
+ * conversation.
+ */
+const SYSTEM_PROMPT_FIELD_BY_ROUTE: Partial<Record<ProviderRoute, string>> = {
+  [ProviderRoute.Anthropic]: 'system',
+  [ProviderRoute.OpenAIResponses]: 'instructions',
+};
+
+/**
+ * `history` with the personal instructions block leading its first user turn
+ * as a reminder, for a request whose system prompt `extraArgs` replace. The
+ * host escapes the block's system tags, so the reminder holds it whole.
+ */
+function withPersonalInstructionsInFirstTurn(
+  history: FactoryDroidMessageWithCaching[],
+  personalInstructions: string
+): FactoryDroidMessageWithCaching[] {
+  const firstTurn = history.findIndex(
+    (message) => message.role === MessageRole.User
+  );
+  return history.map((message, index) =>
+    index === firstTurn
+      ? {
+          ...message,
+          content: [
+            {
+              type: MessageContentBlockType.Text,
+              text: `<system-reminder>\n${personalInstructions}\n</system-reminder>`,
+            },
+            ...message.content,
+          ],
+        }
+      : message
+  );
+}
+
+/**
+ * `reasoningParams` with the fields that keep replayed reasoning in a custom
+ * endpoint's chat template. A field both set, such as Z.ai's `thinking` beside
+ * a custom thinking budget, merges key by key.
+ */
+function withPreservedThinkingParams(
+  reasoningParams: Record<string, unknown>,
+  preservedThinkingParams: Record<string, unknown>
+): Record<string, unknown> {
+  const merged = { ...reasoningParams };
+  for (const [field, value] of Object.entries(preservedThinkingParams)) {
+    const current = merged[field];
+    merged[field] =
+      isRecord(current) && isRecord(value) ? { ...current, ...value } : value;
+  }
+  return merged;
+}
+
+/**
+ * Finish the `extraArgs` override of the replayed-reasoning fields once they
+ * are spread: an override object merges over the added one key by key instead
+ * of replacing it, and a `null` override drops the field.
+ */
+function applyExtraArgsToPreservedThinkingParams({
+  params,
+  preservedThinkingParams,
+  extraArgs,
+}: {
+  params: Record<string, unknown>;
+  preservedThinkingParams: Record<string, unknown>;
+  extraArgs: Record<string, unknown> | undefined;
+}): void {
+  if (!extraArgs) return;
+  for (const [field, value] of Object.entries(preservedThinkingParams)) {
+    if (!Object.hasOwn(extraArgs, field)) continue;
+    const override = extraArgs[field];
+    if (override === null) {
+      delete params[field];
+    } else if (isRecord(override) && isRecord(value)) {
+      params[field] = { ...value, ...override };
+    }
+  }
+}
+
 /** Request fields that carry a reasoning effort, as a level or `{ effort }`. */
 type RequestEffortField = 'output_config' | 'reasoning' | 'reasoning_effort';
 
@@ -424,7 +544,7 @@ function getReportedReasoningEffort({
   sentFields,
   effortFields,
 }: {
-  reasoningEffort: ReasoningEffort;
+  reasoningEffort: ReasoningEffort | undefined;
   extraArgs: Record<string, unknown> | undefined;
   sentFields: unknown;
   effortFields: readonly RequestEffortField[];
@@ -467,6 +587,13 @@ const REASONING_EFFORTS_BY_ASCENDING_EFFORT: ReasoningEffort[] =
  */
 const REASONING_HEADROOM_TOKENS = 8192;
 const MANAGED_ANTHROPIC_STREAM_IDLE_TIMEOUT_MS = 4 * 60 * 1000;
+/**
+ * Extended thinking can go silent for minutes between thinking deltas while
+ * the model is still working. Cutting it off at the generic stall bound
+ * restarts the same long think on retry and repeats the timeout, so an open
+ * thinking block gets a longer budget than first-byte and text/tool stalls.
+ */
+const MANAGED_ANTHROPIC_THINKING_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const ANTHROPIC_STREAM_COMPLETION_GRACE_MS = 250;
 
 function isAnthropicTerminalEvent(
@@ -482,6 +609,60 @@ function isReasoningDisabledEffort(effort: ReasoningEffort): boolean {
   return effort === ReasoningEffort.Off || effort === ReasoningEffort.None;
 }
 
+/**
+ * The level a request may carry for `effort` under the organization's
+ * `disabled` levels on a registry model. The proxy refuses the level it reads
+ * off the wire, which the route can translate (Gemini sends Minimal as LOW),
+ * so a level is refused when it or the level the proxy reads for it on
+ * `apiProvider` is disabled, and steps to the nearest level that is neither.
+ * Off is never disabled on a model that has it: the proxy admits a disabled
+ * level such an Off request is read as. On a model without Off, and for None,
+ * the level is checked like any other, because the proxy can read it as a
+ * real level (GLM-5.3 on Databricks sends Off as max; adaptive thinking with
+ * no effort reads as High); a refused one steps to Off where the model has
+ * it, else to the nearest allowed level to the one the proxy reads.
+ */
+function resolveSendableReasoningEffort({
+  modelId,
+  support,
+  effort,
+  disabled,
+  apiProvider,
+}: {
+  modelId: string;
+  support: Parameters<typeof resolveAllowedReasoningEffort>[0];
+  effort: ReasoningEffort;
+  disabled: readonly ReasoningEffort[];
+  apiProvider: ApiProvider | null | undefined;
+}): ReasoningEffort {
+  const modelHasOff = support.supported.includes(ReasoningEffort.Off);
+  if (
+    disabled.length === 0 ||
+    (effort === ReasoningEffort.Off && modelHasOff)
+  ) {
+    return effort;
+  }
+  const proxyRead = (level: ReasoningEffort) =>
+    getProxyReadReasoningEffort({ modelId, effort: level, apiProvider });
+  const isRefused = (level: ReasoningEffort): boolean => {
+    if (disabled.includes(level)) return true;
+    const read = proxyRead(level);
+    return read !== undefined && disabled.includes(read);
+  };
+  if (!isRefused(effort)) return effort;
+  let anchor: ReasoningEffort = effort;
+  if (isReasoningDisabledEffort(effort)) {
+    if (modelHasOff) return ReasoningEffort.Off;
+    anchor = proxyRead(effort) ?? effort;
+  }
+  const refused = [
+    anchor,
+    ...support.supported.filter(
+      (level) => !isReasoningDisabledEffort(level) && isRefused(level)
+    ),
+  ];
+  return resolveAllowedReasoningEffort(support, anchor, refused);
+}
 /**
  * Floor the effort to the cheapest level the model supports, so session-level
  * high/xhigh/max reasoning cannot produce thinking-only answers under small
@@ -525,6 +706,21 @@ function boundOutputCeilingByCustomWindow(
   return ceiling === undefined ? windowCap : Math.min(ceiling, windowCap);
 }
 
+function needsReasoningHeadroom({
+  expectsText,
+  reasoningEffort,
+  isCustomModel,
+}: {
+  expectsText: boolean | undefined;
+  reasoningEffort: ReasoningEffort;
+  isCustomModel: boolean;
+}): boolean {
+  return (
+    expectsText === true &&
+    (!isReasoningDisabledEffort(reasoningEffort) || isCustomModel)
+  );
+}
+
 /**
  * Resolve the output cap when text is required. When the resolved effort still
  * has reasoning enabled (floored models without an Off switch, or pinned-effort
@@ -548,23 +744,11 @@ function resolveMaxTokensWithReasoningHeadroom({
   if (maxTokensOverride === undefined) return undefined;
   return Math.min(
     maxTokensOverride +
-      (expectsText &&
-      (!isReasoningDisabledEffort(reasoningEffort) || isCustomModel)
+      (needsReasoningHeadroom({ expectsText, reasoningEffort, isCustomModel })
         ? REASONING_HEADROOM_TOKENS
         : 0),
     ceiling ?? Number.POSITIVE_INFINITY
   );
-}
-
-function safeStringify(value: unknown): string {
-  try {
-    return JSON.stringify(value);
-  } catch (error) {
-    logWarn('[LLM] Failed to stringify value for logging', {
-      cause: error,
-    });
-    return '{}';
-  }
 }
 
 /**
@@ -717,7 +901,9 @@ function buildProviderResultFromState({
     stopReason: state.stopReason,
     stopDetails: state.stopDetails,
     tokenLogprobs: state.tokenLogprobs,
+    factoryContextPercent: state.factoryContextPercent,
     openaiMessageStatus: state.openaiMessageStatus,
+    openaiResponseStatus: state.openaiResponseStatus,
     ttftMs,
     anthropicStopReason: state.anthropicStopReason,
     upstreamRequestId,
@@ -903,43 +1089,22 @@ function resolveActiveModel(session: SessionLike): string {
 }
 
 /**
- * Build the merged tool descriptor list for a turn: registry tools + IDE
- * tools, with `openDiff` / `closeDiff` filtered out.
+ * The turn's tool descriptors: the registry's catalog, which the host builds
+ * from everything registered, including the connected editor's tools.
  */
 async function resolveToolDescriptors(
   deps: SendMessageDeps,
   sessionId?: string | null
 ): Promise<LLMToolDescriptor[]> {
-  const ideClient = deps.ide.getIdeClient();
-  if (ideClient) {
-    const tools = ideClient.getAvailableTools();
-    const filtered = tools.filter(
-      (t) => t.name !== 'openDiff' && t.name !== 'closeDiff'
-    );
-    deps.ideToolsRef.current = filtered.map((t) => ({
-      name: t.name,
-      description: t.description ?? '',
-      input_schema: t.inputSchema as Anthropic.Tool.InputSchema,
-    }));
-  }
-  const ideTools: LLMToolDescriptor[] = (deps.ideToolsRef.current ?? []).map(
-    (tool) => ({ spec: tool as LLMToolSpec, sideEffects: [] })
-  );
-  const registryTools = await deps.platform.generateToolsFromRegistry({
-    sessionId,
-  });
-  // The registry catalog is served by identity across a turn's requests and
-  // the platform memoizes its derivations on that identity, so only an IDE
-  // merge is allowed to allocate a new array.
-  return ideTools.length === 0
-    ? registryTools
-    : [...registryTools, ...ideTools];
+  return deps.platform.generateToolsFromRegistry({ sessionId });
 }
 
 async function resolveTurnTools(
   deps: SendMessageDeps,
   sessionId?: string | null,
-  outputFormat?: SendMessageParams['outputFormat']
+  outputFormat?: SendMessageParams['outputFormat'],
+  modelId?: string,
+  onToolCatalogResolved?: StreamingCallbacks['onToolCatalogResolved']
 ): Promise<ResolvedTurnTools> {
   // `getTools` hosts (one-shot completions, headless eval/prompt-tuning deps)
   // bypass turn tool resolution entirely. Running the platform hook here would
@@ -948,7 +1113,19 @@ async function resolveTurnTools(
   // (usually `[]`), yielding spurious "Not found: <tool>" ToolSearch errors
   // mid-turn (CLI-1187).
   if (deps.getTools) {
+    onToolCatalogResolved?.([]);
     return deps.getTools();
+  }
+  // A pinned prefix was captured without a structured-output obligation.
+  const pinned =
+    modelId !== undefined && !outputFormat
+      ? deps.getRequestPrefixPin?.(modelId)
+      : undefined;
+  if (pinned) {
+    // The pinned tools are another session's snapshot, not this host's
+    // catalog, so nothing here may authorize an MCP call.
+    onToolCatalogResolved?.([]);
+    return pinned.tools;
   }
 
   const descriptors = await resolveToolDescriptors(deps, sessionId);
@@ -957,6 +1134,7 @@ async function resolveTurnTools(
     sessionId,
     outputFormat,
   });
+  onToolCatalogResolved?.(descriptors);
 
   if (resolved) {
     return {
@@ -1086,10 +1264,9 @@ export function buildHeadlessHostDeps(
       },
     },
     abortControllerRef: { current: null },
-    ideToolsRef: { current: null },
     getSystemPromptOverride: () => undefined,
     getOutputStylePrompt: () => undefined,
-    isS3LoggingEnabled: () => false,
+    getPersonalInstructions: async () => undefined,
     session: {
       getModel: () => opts.modelId,
       setModel: () => {},
@@ -1109,7 +1286,6 @@ export function buildHeadlessHostDeps(
       getModelSource: () => undefined,
       getLlmRequestTimeout: () => 600_000,
     },
-    ide: { getIdeClient: () => undefined },
     getRetryStrategy: () => RetryStrategy.NonInteractive,
     requestLimiter: opts.requestLimiter,
     getTools: () => ({ tools: opts.tools }),
@@ -1152,6 +1328,17 @@ function collectAttemptedModels(
   return [...attempted];
 }
 
+/**
+ * The model as Factory telemetry may name it: a Factory chat, Droid Shield or
+ * image model id as it is, a custom model as `custom`, anything else as
+ * `unknown`.
+ */
+function telemetryModelId(modelId: string): string | undefined {
+  return isShieldModelId(modelId) || isImageModelId(modelId)
+    ? modelId
+    : loggableModelRef(modelId);
+}
+
 /** The inference boundary consumes one decision, including warn-first rollout. */
 function validateInferenceModelAccess({
   requestedModelId,
@@ -1192,10 +1379,7 @@ function validateInferenceModelAccess({
     {
       outcome: 'refuse',
       operation: callKind,
-      modelId:
-        isShieldModelId(requestedModelId) || isImageModelId(requestedModelId)
-          ? requestedModelId
-          : loggableModelRef(requestedModelId),
+      modelId: telemetryModelId(requestedModelId),
       reason,
     }
   );
@@ -1222,11 +1406,12 @@ export function createSendMessageClient(
   // failure cache so the three sites can never drift.
   const resolveAllowAmbientAwsCredentialProviders = (): boolean =>
     deps.platform.allowAmbientAwsCredentialProviders?.() ?? true;
-  const promptCacheBreakMonitor = createPromptCacheBreakMonitor();
   // Normalizing a full request for the monitor costs milliseconds on the main
   // thread, so it runs once the send has settled (bytes already on the wire)
   // and before the attempt's response or error is processed. A rejected send
   // is recorded too: the provider may still have processed that prompt.
+  // Promotions, titles, and other one-shots share the session id but not its
+  // conversation, so only main agent turns move the session's baseline.
   const recordPromptCacheRequestAfterSend = async <T>(
     send: Promise<T>,
     input: PromptCacheBreakMonitorInput
@@ -1234,7 +1419,9 @@ export function createSendMessageClient(
     try {
       return await send;
     } finally {
-      promptCacheBreakMonitor.recordOutgoingRequest(input);
+      if (deps.platform.sendsMainAgentTurns) {
+        promptCacheBreakMonitor.recordOutgoingRequest(input);
+      }
     }
   };
 
@@ -1259,10 +1446,19 @@ export function createSendMessageClient(
     customModel: CustomModel | null;
     proxy: Parameters<SendMessagePlatform['createProxyHeaders']>[0];
     customHeaders: Record<string, string>;
-  }): Promise<Record<string, string>> =>
-    customModel
-      ? { ...customHeaders, 'User-Agent': deps.platform.userAgent() }
-      : await deps.platform.createProxyHeaders(proxy);
+  }): Promise<Record<string, string>> => {
+    if (!customModel) return await deps.platform.createProxyHeaders(proxy);
+
+    return {
+      ...customHeaders,
+      'User-Agent': deps.platform.userAgent(),
+      ...getByokProviderHeaders({
+        customModel,
+        sessionId: proxy.sessionId,
+        customHeaders,
+      }),
+    };
+  };
 
   let activeModelInit:
     | {
@@ -1271,10 +1467,10 @@ export function createSendMessageClient(
       }
     | undefined;
 
-  const cliChunkProcessingOptions: ChunkProcessingOptions = {
+  const cliChunkProcessingOptions = {
     onTokenUsage: (usage, isStreaming) =>
       deps.session.addTokenUsage(usage, isStreaming),
-  };
+  } satisfies Partial<ChunkProcessingOptions>;
 
   const maybeRecordCustomModelUsage = ({
     customModel,
@@ -1293,7 +1489,7 @@ export function createSendMessageClient(
     sessionId: string;
     assistantMessageId: string;
     usageEventID: string;
-    reasoningEffort: ReasoningEffort;
+    reasoningEffort: ReasoningEffort | undefined;
     /** Sent request object that `customModel.extraArgs` merged into. */
     sentFields: unknown;
     effortFields: readonly RequestEffortField[];
@@ -1304,9 +1500,11 @@ export function createSendMessageClient(
     // No chunk processor floors what the endpoint reports, so a gateway
     // returning a negative or non-finite count would otherwise bill as negative
     // credits.
-    const { usage, invalidFields, invalidValues } = sanitizeTokenUsage(
-      state.usage
-    );
+    // BYOK pricing does not depend on cache TTL, so the report omits the split.
+    const { cacheCreationOneHourInputTokens: _oneHour, ...reportedUsage } =
+      state.usage;
+    const { usage, invalidFields, invalidValues } =
+      sanitizeTokenUsage(reportedUsage);
     if (invalidFields.length > 0) {
       logError(
         '[LLM] Custom model reported invalid token usage, clamping to 0',
@@ -1336,13 +1534,12 @@ export function createSendMessageClient(
 
   const createLlmRetryHandlers = ({
     model,
+    customModel,
     getApiProvider,
     recordProviderAttempt,
-    getRawRequest,
     wireProvider,
     sessionId,
     assistantMessageId,
-    allowContextLimitS3Logging,
     setApiProvider,
     hasProviderRotation,
     onProviderRotate,
@@ -1353,13 +1550,12 @@ export function createSendMessageClient(
     takeTransportSwitchProviderLock,
   }: {
     model: string;
+    customModel: CustomModel | null;
     getApiProvider: () => ApiProvider | undefined;
     recordProviderAttempt: ProviderMessageParams['recordProviderAttempt'];
-    getRawRequest: () => string;
     wireProvider: HandleLlmErrorRequest['provider'];
     sessionId: string;
     assistantMessageId: string;
-    allowContextLimitS3Logging?: boolean;
     setApiProvider?: (provider: ApiProvider) => void;
     hasProviderRotation?: () => boolean;
     onProviderRotate?: StreamingCallbacks['onProviderRotate'];
@@ -1379,32 +1575,25 @@ export function createSendMessageClient(
     takeTransportSwitchProviderLock?: () => ApiProvider | undefined;
   }) => {
     let lastRetryAttempt = 0;
+    let retriedAttemptProvider: ApiProvider | undefined;
     let lastFailedProvider: ApiProvider | undefined;
     let consecutiveServerFailures = 0;
     let hasRotatedProvider = false;
     const logAttemptError = ({
       error,
       attempt,
-      isRetrying = true,
-    }: Pick<
-      HandleLlmErrorRequest,
-      'error' | 'attempt' | 'isRetrying'
-    >): void => {
+    }: Pick<HandleLlmErrorRequest, 'error' | 'attempt'>): void => {
       const upstreamRequestId =
         getUpstreamRequestId?.() ?? extractUpstreamRequestIdFromError(error);
       recordUpstreamRequestId(upstreamRequestId);
       deps.platform.handleLlmError({
         error,
         attempt,
-        isRetrying,
         model,
         apiProvider: getApiProvider(),
-        rawRequest: getRawRequest(),
         provider: wireProvider,
         sessionId,
         assistantMessageId,
-        isS3LoggingEnabled: deps.isS3LoggingEnabled(),
-        allowContextLimitS3Logging,
         upstreamRequestId,
         streamDiagnostics: getStreamDiagnostics?.(),
         ...getErrorContext?.(),
@@ -1420,11 +1609,7 @@ export function createSendMessageClient(
         // Deterministic WebSocket rejections bypass the retry callback, but
         // still need the same content-free correlation as retryable errors.
         if (getErrorContext?.().connectionId && !isRetryableLLMError(error)) {
-          logAttemptError({
-            error,
-            attempt: lastRetryAttempt + 1,
-            isRetrying: false,
-          });
+          logAttemptError({ error, attempt: lastRetryAttempt + 1 });
         }
         recordUpstreamRequestId(
           getUpstreamRequestId?.() ?? extractUpstreamRequestIdFromError(error)
@@ -1434,6 +1619,8 @@ export function createSendMessageClient(
       },
       onRetry: (error: unknown, attempt: number) => {
         lastRetryAttempt = attempt;
+        // Read before `onBeforeRetry` may choose the retry's provider.
+        retriedAttemptProvider = getApiProvider();
         logAttemptError({ error, attempt });
       },
       onBeforeRetry: (error: unknown) => {
@@ -1487,6 +1674,17 @@ export function createSendMessageClient(
           hasRotatedProvider ||= nextProvider !== provider;
           setApiProvider(nextProvider);
         }
+      },
+      onRetryScheduled: (error: unknown, attempt: number, waitMs: number) => {
+        deps.platform.onLlmRetryScheduled?.({
+          sessionId,
+          attempt,
+          error,
+          waitMs,
+          modelId: telemetryModelId(customModel?.id ?? model),
+          apiProvider: retriedAttemptProvider,
+          assistantMessageId,
+        });
       },
     };
   };
@@ -1671,6 +1869,7 @@ export function createSendMessageClient(
         }),
       ...customWs,
       getProcessEnvironment: deps.platform.getProcessEnvironment,
+      getTrustedCertificates: deps.platform.getTrustedCertificates,
       getIdleTimeoutMs: () => deps.settings.getLlmRequestTimeout(),
     };
     const scope = JSON.stringify([
@@ -1757,8 +1956,6 @@ export function createSendMessageClient(
             : undefined
           : PROXY_UNREAD_SDK_HEADERS,
         timeout: deps.settings.getLlmRequestTimeout(),
-        organization: null,
-        project: null,
         maxRetries: 0,
         fetch:
           targetFetch ??
@@ -1910,7 +2107,9 @@ export function createSendMessageClient(
     );
     const acceptsUnsignedThinkingSignatures =
       currentProvider === ModelProvider.BEDROCK_CONVERSE &&
-      !isConverseThinkingSignatureEnforcedModel(modelForInterop);
+      !isConverseThinkingSignatureEnforcedModel(
+        customModel?.baseModelId ?? modelForInterop
+      );
 
     // Which proxy route the next request will target. Resolved with the same
     // inputs the send paths use, so it matches the route that will actually
@@ -1931,6 +2130,8 @@ export function createSendMessageClient(
         currentApiProvider,
         acceptsAnthropicSignatures,
         acceptsUnsignedThinkingSignatures,
+        supportsImages: modelAcceptsImages(activeModel, customModel),
+        ...resolveReasoningReplayContext(activeModel, customModel),
       },
       options
     );
@@ -2101,8 +2302,25 @@ export function createSendMessageClient(
         : config?.reasoningEffort.supported,
       fallbackEffort: resolvedReasoningEffort,
     });
+    // No request leaves with a level the organization disabled for a Factory
+    // model, whatever its caller resolved. Off is never disabled.
+    const disabledReasoningEfforts =
+      !customModel && !shieldModel && config
+        ? getEffectiveDisabledReasoningEfforts(policy, activeModelId)
+        : [];
+    // Routes whose wire depends on the provider check again per attempt.
+    const allowedReasoningEffort = config
+      ? resolveSendableReasoningEffort({
+          modelId: activeModelId,
+          support: config.reasoningEffort,
+          effort: flooredReasoningEffort,
+          disabled: disabledReasoningEfforts,
+          apiProvider: undefined,
+        })
+      : flooredReasoningEffort;
 
     return {
+      activeModelId,
       model,
       provider,
       apiModelProvider: shieldModel
@@ -2114,7 +2332,8 @@ export function createSendMessageClient(
       capabilities: resolveModelCapabilities({ config, customModel }),
       modelSource,
       isSpecMode,
-      reasoningEffort: flooredReasoningEffort,
+      reasoningEffort: allowedReasoningEffort,
+      disabledReasoningEfforts,
       modelFallback,
     };
   };
@@ -2125,36 +2344,46 @@ export function createSendMessageClient(
 
   const commitTokenUsage = (
     usage: SendApiProviderMessageResult['usage'],
-    modelId: string
+    modelId: string,
+    viaFactoryProxy: boolean
   ): void => {
     deps.session.commitTurnTokenUsage(
       {
         inputTokens: usage.inputTokens,
         outputTokens: usage.outputTokens,
         cacheCreationTokens: usage.cacheCreationInputTokens,
+        cacheCreationOneHourTokens: usage.cacheCreationOneHourInputTokens,
         cacheReadTokens: usage.cacheReadInputTokens,
         thinkingTokens: usage.thinkingTokens,
+        ...(usage.factoryCredits !== undefined && {
+          factoryCredits: usage.factoryCredits,
+        }),
       },
-      modelId
+      modelId,
+      { viaFactoryProxy }
     );
   };
 
   /**
    * Commits one attempt's usage the way the managed proxy bills it: a
    * completed attempt always, and a retried, cut, resampled or aborted one
-   * once its stream reported prompt tokens, unless the provider ended it with
-   * an SSE error event. Host-limit cuts are skipped by the caller, matching
-   * the proxy's `StreamDeadlineGuard.shouldBook` (a host also kills an older
-   * proxy before it records usage); a watchdog cut surfaces as a network
-   * error and is billed.
+   * once its stream reported prompt tokens or proxy credits, unless the
+   * provider ended it with an SSE error event. The proxy zeroes the counts it
+   * withholds and sends credits only with the terminal usage, so a withheld
+   * attempt cut before then is not committed. Host-limit cuts are skipped by
+   * the caller, matching the proxy's
+   * `StreamDeadlineGuard.shouldBook` (a host also kills an older proxy before
+   * it records usage); a watchdog cut surfaces as a network error and is
+   * billed.
    */
   const commitAttemptUsage = (
     attempt: AttemptUsage,
     result: SendApiProviderMessageResult | undefined,
-    modelId: string
+    modelId: string,
+    viaFactoryProxy: boolean
   ): void => {
     if (result && !result.wasAborted) {
-      commitTokenUsage(result.usage, modelId);
+      commitTokenUsage(result.usage, modelId, viaFactoryProxy);
       return;
     }
     const usage = result?.usage ?? attempt.state?.usage;
@@ -2163,7 +2392,9 @@ export function createSendMessageClient(
       usage.inputTokens +
       usage.cacheReadInputTokens +
       usage.cacheCreationInputTokens;
-    if (promptTokens > 0) commitTokenUsage(usage, modelId);
+    if (promptTokens > 0 || (usage.factoryCredits ?? 0) > 0) {
+      commitTokenUsage(usage, modelId, viaFactoryProxy);
+    }
   };
 
   async function withSendMessageRetry(
@@ -2189,10 +2420,13 @@ export function createSendMessageClient(
       retries?: number;
       /** Model whose pricing applies to every attempt's committed usage. */
       usageModelId: string;
+      /** Whether the attempts' usage is billed by a Factory LLM proxy. */
+      usageViaFactoryProxy: boolean;
     }
   ): Promise<SendApiProviderMessageResult> {
     const {
       usageModelId,
+      usageViaFactoryProxy,
       usesFailoverRetryPolicy,
       viaFactoryProxy,
       onRequestAttempt,
@@ -2235,7 +2469,12 @@ export function createSendMessageClient(
         throw attemptError;
       } finally {
         if (!(attemptError instanceof LLMHostDurationLimitError)) {
-          commitAttemptUsage(attemptUsage, attemptResult, usageModelId);
+          commitAttemptUsage(
+            attemptUsage,
+            attemptResult,
+            usageModelId,
+            usageViaFactoryProxy
+          );
         }
         if (requestStarted) {
           onRequestAttemptComplete?.(attemptError);
@@ -2293,7 +2532,6 @@ export function createSendMessageClient(
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
-      allowContextLimitS3Logging,
       maxTokensOverride,
       expectsText,
       expectsProgress,
@@ -2378,7 +2616,6 @@ export function createSendMessageClient(
           customModel.baseModelId ?? resolvedModelId,
           config
         );
-        callbacks.onRequestHistoryPrepared?.(requestHistory);
         cachedConverseInput = buildConverseRequest({
           modelId: resolvedModelId,
           messages: requestHistory,
@@ -2432,12 +2669,10 @@ export function createSendMessageClient(
             if (event.contentBlockStart || event.contentBlockDelta) {
               recordTimeToFirstToken();
             }
-            processConverseChunk(
-              event,
-              state,
-              attemptCallbacks,
-              cliChunkProcessingOptions
-            );
+            processConverseChunk(event, state, attemptCallbacks, {
+              ...cliChunkProcessingOptions,
+              assistantMessageId,
+            });
           }
         }
       } catch (streamError) {
@@ -2497,13 +2732,12 @@ export function createSendMessageClient(
       localAbortController.signal,
       createLlmRetryHandlers({
         model,
+        customModel,
         getApiProvider: () => ApiProvider.BEDROCK_CONVERSE,
         recordProviderAttempt,
-        getRawRequest: () => safeStringify({ model: customModel.model }),
         wireProvider: 'anthropic',
         sessionId,
         assistantMessageId,
-        allowContextLimitS3Logging,
         getUpstreamRequestId: () => upstreamRequestId,
         recordUpstreamRequestId,
       }),
@@ -2511,6 +2745,7 @@ export function createSendMessageClient(
         onRequestAttempt: callbacks.beginProviderRequestAttempt,
         onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
         usageModelId: model,
+        usageViaFactoryProxy: !customModel,
         // Converse sends always target the user's own Bedrock endpoint, so
         // there is no provider to rotate to on capacity errors.
         usesFailoverRetryPolicy: () => false,
@@ -2528,7 +2763,6 @@ export function createSendMessageClient(
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
-      allowContextLimitS3Logging,
       maxTokensOverride,
       expectsText,
       expectsProgress,
@@ -2582,7 +2816,6 @@ export function createSendMessageClient(
       customModel?.baseModelId ?? model,
       config
     );
-    callbacks.onRequestHistoryPrepared?.(requestHistory);
     const anthropicMessages =
       deps.platform.convertDroidMessagesToAnthropic(requestHistory);
     // Mid-conversation tool changes: when the host supplies a deferred-tool
@@ -2602,17 +2835,26 @@ export function createSendMessageClient(
             messages: anthropicMessages,
           })
         : undefined;
-    const midConversationEffortPlan =
-      !customModel &&
-      forcedToolName === undefined &&
-      config?.supportsMidConversationEffortChanges
-        ? buildMidConversationEffortPlan({
-            sourceMessages: requestHistory,
-            messages: midConversationPlan?.messages ?? anthropicMessages,
-            modelId: config.id,
-            currentReasoningEffort: reasoningEffort,
-          })
-        : undefined;
+    // Harness-authored reminder rows as mid-conversation system messages, for
+    // each message list an attempt can send. Used per attempt because retries
+    // can rotate to a provider or model without the role.
+    const systemReminderPlacements = new Map<
+      Anthropic.MessageParam[],
+      Anthropic.MessageParam[]
+    >();
+    const withSystemReminders = (
+      messages: Anthropic.MessageParam[]
+    ): Anthropic.MessageParam[] => {
+      let placed = systemReminderPlacements.get(messages);
+      if (placed === undefined) {
+        placed = placeHarnessRemindersAsSystemMessages(
+          requestHistory,
+          messages
+        );
+        systemReminderPlacements.set(messages, placed);
+      }
+      return placed;
+    };
     // Prepare immutable turn inputs. Each retry builds a fresh request from
     // these values so provider-specific fields cannot leak across rotations.
     const maxOutputTokens = capabilities.maxOutputTokens(reasoningEffort);
@@ -2645,7 +2887,8 @@ export function createSendMessageClient(
           'name' in tool ? [tool.name] : []
         )
       ),
-      nativeToolCallIdSeed: assistantMessageId,
+      assistantMessageId,
+      viaFactoryProxy: !customModel,
     };
 
     const lockedApiProvider = customModel
@@ -2664,17 +2907,21 @@ export function createSendMessageClient(
     // to the registry default and inherit stale locks (FAC-18429).
     // Bedrock-routed custom models pin to ApiProvider.BEDROCK_ANTHROPIC so
     // the metric pipeline can distinguish Bedrock turns from generic BYOK.
+    // Azure AI Foundry models pin to AZURE_ANTHROPIC for the same reason and
+    // for Foundry's preserved-thinking handling.
     currentAnthropicProvider = bedrockEnabled
       ? ApiProvider.BEDROCK_ANTHROPIC
-      : customModel
-        ? undefined
-        : deps.platform.getNextProvider({
-            model,
-            sessionId,
-            currentProvider: currentAnthropicProvider,
-            lockedProvider: lockedApiProvider,
-            rotateIfValid: false, // validate/resolve only — onBeforeRetry rotates after retry admission
-          });
+      : customModel?.azure
+        ? ApiProvider.AZURE_ANTHROPIC
+        : customModel
+          ? undefined
+          : deps.platform.getNextProvider({
+              model,
+              sessionId,
+              currentProvider: currentAnthropicProvider,
+              lockedProvider: lockedApiProvider,
+              rotateIfValid: false, // validate/resolve only — onBeforeRetry rotates after retry admission
+            });
 
     // Notify streaming state manager (only once across retries)
     if (callbacks.onMessageStart) {
@@ -2683,8 +2930,15 @@ export function createSendMessageClient(
 
     const emptyResponseRetryState = createEmptyResponseRetryState();
     const streamTruncationRetryState = createStreamTruncationRetryState();
+    const thinkingDisplayFallback = createThinkingDisplayFallback({
+      // BYOK endpoints are gateways; like Claude Code, never ask them for updates.
+      sessionThinkingDisplay: customModel
+        ? undefined
+        : deps.session.getThinkingDisplay?.(),
+      model,
+      sessionId,
+    });
     let retryMaxTokens = preparedModelParams.max_tokens;
-    let lastAnthropicRequestParams = preparedModelParams;
     let streamAttemptCount = 0;
     let lastStreamDiagnostics:
       | SendApiProviderMessageResult['streamDiagnostics']
@@ -2716,18 +2970,19 @@ export function createSendMessageClient(
       const midConversationToolChangesActive =
         midConversationPlan !== undefined &&
         supportsMidConversationToolChanges(currentAnthropicProvider, config);
-      const midConversationEffortChangesActive =
-        midConversationEffortPlan !== undefined &&
-        config?.supportsMidConversationEffortChanges === true &&
-        currentAnthropicProvider === ApiProvider.ANTHROPIC;
       const attemptTools = midConversationToolChangesActive
         ? midConversationPlan.tools
         : tools;
-      const attemptMessages = midConversationEffortChangesActive
-        ? midConversationEffortPlan.messages
-        : midConversationToolChangesActive
-          ? midConversationPlan.messages
-          : anthropicMessages;
+      const toolChangeMessages = midConversationToolChangesActive
+        ? midConversationPlan.messages
+        : anthropicMessages;
+      const attemptMessages = supportsMidConversationSystemMessages(
+        currentAnthropicProvider,
+        config,
+        { isCustomModel: !!customModel }
+      )
+        ? withSystemReminders(toolChangeMessages)
+        : toolChangeMessages;
       // Recompute per attempt because retries can rotate providers.
       // Custom models retain ownership of their streaming opt-ins.
       const eagerInputStreamingEligible =
@@ -2755,9 +3010,7 @@ export function createSendMessageClient(
               tools: eagerInputStreamingToolFieldEnabled
                 ? applyEagerInputStreaming(attemptTools)
                 : attemptTools,
-              // Mid-conversation beta blocks aren't on the SDK MessageParam
-              // union yet; the body passes through unchanged.
-              messages: attemptMessages as Anthropic.MessageParam[],
+              messages: attemptMessages,
             }
           : {}),
       };
@@ -2818,9 +3071,7 @@ export function createSendMessageClient(
       // This also strips thinking blocks from messages when guards disable thinking.
       const { headers: requestHeaders } = configureAnthropicRequest({
         model: config,
-        reasoningEffort: midConversationEffortChangesActive
-          ? midConversationEffortPlan.baseReasoningEffort
-          : reasoningEffort,
+        reasoningEffort,
         apiProvider: currentAnthropicProvider,
         customThinkingConfig:
           customModel && shouldApplyCustomThinking
@@ -2832,6 +3083,9 @@ export function createSendMessageClient(
             : undefined,
         conversationHistory,
         availableModelIds: deps.platform.getAvailableModelIds?.() ?? [],
+        thinkingDisplay: thinkingDisplayFallback.displayFor(
+          currentAnthropicProvider
+        ),
         baseParams: attemptModelParams as unknown as Record<string, unknown>,
         baseHeaders,
         extraBetaFlags: [
@@ -2841,12 +3095,13 @@ export function createSendMessageClient(
           ...(midConversationToolChangesActive
             ? [MID_CONVERSATION_TOOL_CHANGES_BETA_FLAG]
             : []),
-          ...(midConversationEffortChangesActive
-            ? [MID_CONVERSATION_EFFORT_BETA_FLAG]
-            : []),
         ],
         fallbackCreditToken,
       });
+      state.thinkingDisplayUpdates = thinkingDisplayFallback.recordAttempt(
+        attemptModelParams.thinking as { display?: string } | undefined,
+        currentAnthropicProvider
+      );
       // Passthrough thinking must obey the same ceiling as generated config.
       if (
         attemptModelParams.thinking?.type === 'enabled' &&
@@ -2864,7 +3119,6 @@ export function createSendMessageClient(
         attemptModelParams.max_tokens = maxTokens;
       }
       retryMaxTokens = attemptModelParams.max_tokens;
-      lastAnthropicRequestParams = attemptModelParams;
 
       let stream: AsyncIterable<Anthropic.MessageStreamEvent>;
       let usingBedrockClient = false;
@@ -2878,6 +3132,7 @@ export function createSendMessageClient(
       });
       const attemptAbortController = new AbortController();
       const streamActivity = createAnthropicStreamActivityMonitor();
+      let thinkingBlockOpen = false;
       const abortAttempt = () => {
         attemptAbortController.abort(localAbortController.signal.reason);
       };
@@ -3005,7 +3260,10 @@ export function createSendMessageClient(
         const idleMonitoredStream = withStreamIdleTimeout(stream, {
           idleTimeoutMs: customModel
             ? deps.settings.getLlmRequestTimeout()
-            : MANAGED_ANTHROPIC_STREAM_IDLE_TIMEOUT_MS,
+            : () =>
+                thinkingBlockOpen
+                  ? MANAGED_ANTHROPIC_THINKING_IDLE_TIMEOUT_MS
+                  : MANAGED_ANTHROPIC_STREAM_IDLE_TIMEOUT_MS,
           getLastActivityAt: streamActivity.getLastActivityAt,
           onTimeout: () => {
             attemptAbortController.abort();
@@ -3031,20 +3289,26 @@ export function createSendMessageClient(
             attemptAbortController.abort();
           },
           onPostCompletionError: (error) => {
-            logException(
-              error,
-              '[LLM] Ignored transport error after semantic completion',
-              {
-                ...streamTracker.finish(),
-                modelId: model,
-                modelProvider: provider,
-                apiProvider: currentAnthropicProvider,
-                attempt: streamAttemptCount,
-                sessionId,
-                assistantMessageId,
-                reason: 'post_completion_transport_error',
-              }
-            );
+            const metadata = {
+              ...streamTracker.finish(),
+              modelId: model,
+              modelProvider: provider,
+              apiProvider: currentAnthropicProvider,
+              attempt: streamAttemptCount,
+              sessionId,
+              assistantMessageId,
+              reason: 'post_completion_transport_error',
+            };
+            const message =
+              '[LLM] Ignored transport error after semantic completion';
+            if (deps.platform.omitErrorDetailFromLogs) {
+              logWarn(message, {
+                ...metadata,
+                errorName: error instanceof Error ? error.name : undefined,
+              });
+            } else {
+              logException(error, message, metadata);
+            }
           },
         });
         for await (const event of monitoredStream) {
@@ -3057,6 +3321,13 @@ export function createSendMessageClient(
             event.type === 'content_block_delta'
           ) {
             recordTimeToFirstToken();
+          }
+          if (event.type === 'content_block_start') {
+            thinkingBlockOpen =
+              event.content_block.type === 'thinking' ||
+              event.content_block.type === 'redacted_thinking';
+          } else if (event.type === 'content_block_stop') {
+            thinkingBlockOpen = false;
           }
           const isTerminalEvent = isAnthropicTerminalEvent(event);
           streamTracker.recordEvent(event.type, {
@@ -3168,50 +3439,56 @@ export function createSendMessageClient(
       });
     };
 
-    const result = await withSendMessageRetry(
-      attemptStream,
-      callbacks,
-      localAbortController.signal,
-      createLlmRetryHandlers({
-        model,
-        getApiProvider: () => currentAnthropicProvider,
-        recordProviderAttempt,
-        getRawRequest: () => safeStringify(lastAnthropicRequestParams),
-        wireProvider: 'anthropic',
-        sessionId,
-        assistantMessageId,
-        allowContextLimitS3Logging,
-        getUpstreamRequestId: () => lastStreamDiagnostics?.upstreamRequestId,
-        recordUpstreamRequestId,
-        getStreamDiagnostics: () => lastStreamDiagnostics,
-        hasProviderRotation,
-        setApiProvider: customModel
-          ? undefined
-          : (apiProvider: ApiProvider) => {
-              currentAnthropicProvider = apiProvider;
-            },
-        onProviderRotate: callbacks.onProviderRotate,
-      }),
-      {
-        // Keep failover retry counts and backoff across same-turn continuations.
-        usesFailoverRetryPolicy: () =>
-          deps.platform.usesFailoverRetryPolicy({
-            model,
-            currentProvider: currentAnthropicProvider,
-            sessionId,
-            customModel,
-          }),
-        viaFactoryProxy: !customModel,
-        onRequestAttempt: callbacks.beginProviderRequestAttempt,
-        onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
-        usageModelId: model,
-        // Provider-specific hard failures are non-retryable on the same
-        // endpoint but recoverable via rotation when an alternate exists.
-        isRetryableError: (error: unknown) =>
-          isRetryableLLMError(error) ||
-          (hasProviderRotation() &&
-            isRetryableOnAnotherProvider(error, currentAnthropicProvider)),
-      }
+    const sendWithRetry = () =>
+      withSendMessageRetry(
+        attemptStream,
+        callbacks,
+        localAbortController.signal,
+        createLlmRetryHandlers({
+          model,
+          customModel,
+          getApiProvider: () => currentAnthropicProvider,
+          recordProviderAttempt,
+          wireProvider: 'anthropic',
+          sessionId,
+          assistantMessageId,
+          getUpstreamRequestId: () => lastStreamDiagnostics?.upstreamRequestId,
+          recordUpstreamRequestId,
+          getStreamDiagnostics: () => lastStreamDiagnostics,
+          hasProviderRotation,
+          setApiProvider: customModel
+            ? undefined
+            : (apiProvider: ApiProvider) => {
+                currentAnthropicProvider = apiProvider;
+              },
+          onProviderRotate: callbacks.onProviderRotate,
+        }),
+        {
+          // Keep failover retry counts and backoff across same-turn continuations.
+          usesFailoverRetryPolicy: () =>
+            deps.platform.usesFailoverRetryPolicy({
+              model,
+              currentProvider: currentAnthropicProvider,
+              sessionId,
+              customModel,
+            }),
+          viaFactoryProxy: !customModel,
+          onRequestAttempt: callbacks.beginProviderRequestAttempt,
+          onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
+          usageModelId: model,
+          usageViaFactoryProxy: !customModel,
+          // Provider-specific hard failures are non-retryable on the same
+          // endpoint but recoverable via rotation when an alternate exists.
+          isRetryableError: (error: unknown) =>
+            isRetryableLLMError(error) ||
+            (hasProviderRotation() &&
+              isRetryableOnAnotherProvider(error, currentAnthropicProvider)),
+        }
+      );
+
+    const result = await thinkingDisplayFallback.send(
+      sendWithRetry,
+      localAbortController.signal
     );
 
     // Persist on every successful turn, not only after a rotation. The backend
@@ -3244,12 +3521,12 @@ export function createSendMessageClient(
     recordProviderAttempt,
     recordUpstreamRequestId,
     recordRequestDiagnostics,
-    allowContextLimitS3Logging,
     expectsText,
     expectsProgress,
     model,
     provider,
     customModel,
+    imageControls,
   }: ProviderMessageParams): Promise<SendApiProviderMessageResult> => {
     const httpCustomModel = getRequiredHttpCustomModel(customModel);
     if (customModel && !httpCustomModel) {
@@ -3275,8 +3552,8 @@ export function createSendMessageClient(
 
     const rawRequest =
       inputImages.length > 0
-        ? buildImageEditParams(model, conversationHistory)
-        : buildImageGenerateParams(model, conversationHistory);
+        ? buildImageEditParams(model, conversationHistory, imageControls)
+        : buildImageGenerateParams(model, conversationHistory, imageControls);
     const emptyResponseRetryState = createEmptyResponseRetryState();
 
     const attemptRequest = async (
@@ -3326,10 +3603,7 @@ export function createSendMessageClient(
 
       const state = createInitialStreamingState(provider);
       attemptUsage.state = state;
-      const mediaType =
-        normalizeImageMediaType(
-          response.output_format ? `image/${response.output_format}` : undefined
-        ) ?? 'image/png';
+      const mediaType = getImagesApiOutputMediaType(response.output_format);
       (response.data ?? []).forEach((imageData, index) => {
         if (!imageData.b64_json) return;
         const image: GeneratedImage = { data: imageData.b64_json, mediaType };
@@ -3347,7 +3621,45 @@ export function createSendMessageClient(
       });
       state.usage.inputTokens = response.usage?.input_tokens ?? 0;
       state.usage.outputTokens = response.usage?.output_tokens ?? 0;
+      readFactoryProxyUsage(response.usage, state, {
+        assistantMessageId,
+        viaFactoryProxy: !customModel,
+      });
       state.stopReason = LanguageModelFinishReason.Stop;
+
+      maybeRecordCustomModelUsage({
+        customModel,
+        model,
+        state,
+        sessionId,
+        assistantMessageId,
+        usageEventID: randomUUID(),
+        reasoningEffort: undefined,
+        sentFields: rawRequest,
+        effortFields: [],
+      });
+      // Direct Images calls bypass proxy settlement. Attribute the author to
+      // the requested model, never a provider-supplied response model.
+      if (
+        customModel &&
+        'svg' in rawRequest &&
+        rawRequest.svg &&
+        response.svg_usage
+      ) {
+        const authorState = createInitialStreamingState(provider);
+        applyOpenAIResponseUsage(response.svg_usage, authorState);
+        maybeRecordCustomModelUsage({
+          customModel,
+          model: rawRequest.svg.model,
+          state: authorState,
+          sessionId,
+          assistantMessageId,
+          usageEventID: randomUUID(),
+          reasoningEffort: undefined,
+          sentFields: rawRequest,
+          effortFields: [],
+        });
+      }
 
       callbacks.onMessageComplete?.();
 
@@ -3383,26 +3695,12 @@ export function createSendMessageClient(
       localAbortController.signal,
       createLlmRetryHandlers({
         model,
+        customModel,
         getApiProvider: () => ApiProvider.OPENAI,
         recordProviderAttempt,
-        getRawRequest: () =>
-          safeStringify(
-            'input_images' in rawRequest
-              ? {
-                  ...rawRequest,
-                  input_images: rawRequest.input_images.map(
-                    ({ media_type: mediaType, data }) => ({
-                      media_type: mediaType,
-                      sizeBytes: Buffer.from(data, 'base64').byteLength,
-                    })
-                  ),
-                }
-              : rawRequest
-          ),
         wireProvider: 'openai',
         sessionId,
         assistantMessageId,
-        allowContextLimitS3Logging,
         recordUpstreamRequestId,
       }),
       // Single upstream (OpenAI direct) — no provider rotation on retry.
@@ -3411,6 +3709,7 @@ export function createSendMessageClient(
         onRequestAttempt: callbacks.beginProviderRequestAttempt,
         onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
         usageModelId: model,
+        usageViaFactoryProxy: !customModel,
       }
     );
   };
@@ -3425,7 +3724,6 @@ export function createSendMessageClient(
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
-      allowContextLimitS3Logging,
       maxTokensOverride,
       expectsText,
       expectsProgress,
@@ -3436,6 +3734,7 @@ export function createSendMessageClient(
       capabilities,
       modelSource,
       reasoningEffort,
+      disabledReasoningEfforts,
       isSpecMode,
       persistProviderLock,
       promptCacheKey,
@@ -3557,6 +3856,28 @@ export function createSendMessageClient(
           }),
       });
 
+    // Whether an attempt sends it is decided per attempt because retries can
+    // rotate to a provider without `configuration_update`.
+    const midConversationEffortPlan =
+      !customModel && config?.supportsMidConversationEffortChanges
+        ? planMidConversationEffort({
+            sourceMessages: conversationHistory,
+            modelId: config.id,
+            currentReasoningEffort: reasoningEffort,
+            // OpenAI having a value for an effort is not enough: gpt-6-astra
+            // rejects `none` at both levels, so the model must also list it.
+            // A disabled historical level ends the replay, so it can never
+            // come back as the base or an in-band marker.
+            isSupportedEffort: (effort): effort is ReasoningEffort =>
+              isOpenAIEffort(effort) &&
+              config.reasoningEffort.supported.includes(effort) &&
+              !disabledReasoningEfforts?.includes(effort),
+            // A top-level `none` accepts later in-band raises but ignores
+            // them, so the base is the first turn with reasoning on.
+            isSupportedBaseEffort: (effort) => effort !== ReasoningEffort.None,
+          })
+        : undefined;
+
     // Notify streaming state manager (only once across retries)
     if (callbacks.onMessageStart) {
       callbacks.onMessageStart();
@@ -3568,9 +3889,6 @@ export function createSendMessageClient(
     // provider-dependent request shaping below is rebuilt per attempt so a
     // mid-flight provider rotation actually takes effect.
     let escalatedMaxOutputTokens: number | undefined;
-    // Snapshot of the last attempt's request, captured for retry diagnostics
-    // (`getRawRequest`) since the request is now built inside `attemptStream`.
-    let lastResponsesRawRequest: Record<string, unknown> | undefined;
     let requestMode: 'http' | 'ws_full' | 'ws_chained' = 'http';
     let attemptedWebSocket = false;
     let webSocketFallbackActive = false;
@@ -3617,6 +3935,11 @@ export function createSendMessageClient(
         }
       );
     };
+
+    const responsesChunkProcessingOptions = {
+      ...cliChunkProcessingOptions,
+      viaFactoryProxy: !customModel,
+    } satisfies Partial<ChunkProcessingOptions>;
 
     // Resolved once per send, so retries keep the key. Main-agent turns
     // describe their prompt so the host can hand a fresh session the key of a
@@ -3688,7 +4011,14 @@ export function createSendMessageClient(
           modelId: model,
         },
         customHeaders: {
-          ...(customModel?.extraHeaders ?? {}),
+          // The affinity header carries the key the request sends as
+          // `prompt_cache_key`. A model's own header of that name wins.
+          ...mergeHeaders(
+            getLeasedCredentialProvider(customModel)?.sessionAffinityHeaders(
+              promptCacheSessionId ?? sessionId ?? ''
+            ),
+            customModel?.extraHeaders
+          ),
           ...(!bedrockOpenAIEnabled
             ? getOpenAIPlatformHeadersForCustomModel(customModel)
             : {}),
@@ -3707,15 +4037,26 @@ export function createSendMessageClient(
       upstreamRequestId = undefined;
       webSocketConnectionId = undefined;
       lastResponsesState = undefined;
+      const attemptEffortPlan =
+        midConversationEffortPlan &&
+        supportsMidConversationEffortChanges(currentResponsesProvider, config)
+          ? midConversationEffortPlan
+          : undefined;
       const openAIResponsesConversionOptions = {
         currentProvider: provider,
         apiProvider: currentResponsesProvider,
         isCustomModel: !!customModel,
+        developerRoleSystemReminders: supportsDeveloperRoleSystemReminders(
+          currentResponsesProvider,
+          config,
+          { isCustomModel: !!customModel }
+        ),
       };
 
       // Proxy requests use the session API-provider lock. Custom models route
       // directly and only use currentResponsesProvider for telemetry/request
       // shaping.
+      const usageAttribution = deps.platform.getUsageAttribution();
       let wsSession = await resolveResponsesWsSession();
       if (wsSession) {
         requestMode = 'ws_full';
@@ -3728,7 +4069,8 @@ export function createSendMessageClient(
       // Get OpenAI request config from centralized provider utility
       const openaiRequestConfig = configureOpenAIRequest({
         modelId: model,
-        reasoningEffort,
+        reasoningEffort:
+          attemptEffortPlan?.baseReasoningEffort ?? reasoningEffort,
         effectiveModelId: config?.id,
         baseModelId: customModel?.baseModelId,
         sessionId: sessionId ?? '',
@@ -3789,8 +4131,31 @@ export function createSendMessageClient(
       const inputConversationHistory = wsSession
         ? conversationHistory
         : getHttpConversationHistory();
-      const buildResponsesInput = (history: typeof conversationHistory) =>
-        convertDroidToOpenAIMessages(
+      const systemText = systemMessage.map((block) => block.text).join('\n\n');
+      // `extraArgs` merge into the request verbatim. Custom `extraArgs` that
+      // set `input` or `instructions` were written against the system prompt
+      // in top-level `instructions`, so they keep that shape: an `input`
+      // override would drop a developer message, and `extraArgs.instructions`
+      // replaces the prompt there.
+      const promptInInstructions = ['input', 'instructions'].some(
+        (key) =>
+          customModel?.extraArgs !== undefined &&
+          Object.hasOwn(customModel.extraArgs, key)
+      );
+      const systemInput: OpenAI.Responses.ResponseInputItem[] =
+        systemText && !promptInInstructions
+          ? [
+              {
+                role: 'developer',
+                content: [{ type: 'input_text', text: systemText }],
+              },
+            ]
+          : [];
+      const buildResponsesInput = async (
+        history: typeof conversationHistory
+      ) => [
+        ...systemInput,
+        ...(await convertDroidToOpenAIMessages(
           customModel
             ? history
             : history.map((message) =>
@@ -3801,6 +4166,7 @@ export function createSendMessageClient(
               ),
           {
             ...openAIResponsesConversionOptions,
+            effortChanges: attemptEffortPlan?.changes,
             ...(clientToolSearchCatalog && fullToolCatalog
               ? {
                   clientToolSearch: {
@@ -3811,7 +4177,8 @@ export function createSendMessageClient(
                 }
               : {}),
           }
-        );
+        )),
+      ];
       const input = await buildResponsesInput(inputConversationHistory);
       const responsesTools =
         clientToolSearchCatalog?.tools ??
@@ -3819,12 +4186,18 @@ export function createSendMessageClient(
           allTools,
           openAIResponsesConversionOptions
         );
-      lastResponsesRawRequest = {
+      const baseResponsesRequest: Record<string, unknown> = {
         model,
         input,
         store: false,
         tools: responsesTools,
-        instructions: systemMessage.map((block) => block.text).join('\n\n'),
+        // GPT-6.2+ appends `instructions` after `input` and never caches it,
+        // so the system prompt leads `input` as a developer message instead.
+        // The Factory proxy requires `instructions` to start with the Droid
+        // prompt; custom models call their provider directly and need none.
+        ...(customModel
+          ? promptInInstructions && { instructions: systemText }
+          : { instructions: YOU_ARE_DROID_SYSTEM_PROMPT }),
         stream: true,
         ...openaiRequestConfig.requestParams,
       };
@@ -3846,7 +4219,7 @@ export function createSendMessageClient(
         );
       }
       const mergedResponsesRequestParams = {
-        ...lastResponsesRawRequest,
+        ...baseResponsesRequest,
         model: requestModel,
         ...(customModel?.extraArgs ?? {}),
       } as OpenAI.Responses.ResponseCreateParamsStreaming;
@@ -3863,7 +4236,6 @@ export function createSendMessageClient(
         getLeasedCredentialProvider(customModel)?.shapeResponsesParams(
           mergedResponsesRequestParams
         ) ?? mergedResponsesRequestParams;
-      lastResponsesRawRequest = { ...responsesRequestParams };
       if (typeof responsesRequestParams.prompt_cache_key === 'string') {
         callbacks.onPromptCacheSessionIdResolved?.(
           responsesRequestParams.prompt_cache_key
@@ -3913,10 +4285,12 @@ export function createSendMessageClient(
       // transport resolves only after the turn's first stream event), so
       // request-time errors reach the retry handlers identically.
       let stream: AsyncIterable<OpenAI.Responses.ResponseStreamEvent>;
-      // A timed-out prewarm can disable the session while this attempt builds
-      // its request. Checking synchronously before runTurn keeps that race
-      // from surfacing as a transport error that waits out a retry backoff.
-      if (wsSession && !wsSession.isUsable()) {
+      // Transport failures can disable the session, and another caller in
+      // this session can start a turn on the shared socket, while this attempt
+      // builds its request. Checking synchronously before runTurn keeps either
+      // race from surfacing as a transport error that waits out a retry
+      // backoff; the busy socket keeps its chain for the next idle turn.
+      if (wsSession && (!wsSession.isUsable() || wsSession.isTurnActive())) {
         wsSession = null;
         requestMode = 'http';
         headers = await createResponsesHeaders(null);
@@ -3968,6 +4342,7 @@ export function createSendMessageClient(
               signal: localAbortController.signal,
               assistantMessageId,
               traceContext: traceHeaders,
+              usageAttribution,
               onRequestMode: (mode, connectionId) => {
                 requestMode = mode;
                 webSocketConnectionId = connectionId;
@@ -3985,21 +4360,23 @@ export function createSendMessageClient(
           );
         } catch (error) {
           if (localAbortController.signal.aborted) throw error;
-          const handshakeFailed =
+          const handshakeUnavailable =
             error instanceof ResponsesWsTransportError &&
-            error.transportReason === 'connect_failed';
+            (error.transportReason === 'connect_failed' ||
+              error.transportReason === 'connect_pending');
           const turnRequiresHttpFallback =
             error instanceof ResponsesWsHttpFallbackError;
-          if (!handshakeFailed && !turnRequiresHttpFallback) {
+          if (!handshakeUnavailable && !turnRequiresHttpFallback) {
             switchToHttpAfterWebSocketClose(
               error,
               getStreamProgressLogMetadata(state, attemptStartedAt)
             );
             throw classifyStreamErrorAtHostLimit(error, getStreamCompletion());
           }
-          // A failed handshake sends no frame. Provider-registry fallback
-          // errors also reject before streaming and are explicitly safe to
-          // replay over HTTP for compatibility with older Factory proxies.
+          // A failed or still-pending handshake sends no frame.
+          // Provider-registry fallback errors also reject before streaming and
+          // are explicitly safe to replay over HTTP for compatibility with
+          // older Factory proxies.
           logWarn(
             '[LLM] Responses WebSocket unavailable; sending this attempt over HTTP',
             { modelId: model, cause: error }
@@ -4031,13 +4408,10 @@ export function createSendMessageClient(
             recordTimeToFirstToken();
           }
 
-          processOpenAIChunk(
-            chunk,
-            state,
-            toolCalls,
-            attemptCallbacks,
-            cliChunkProcessingOptions
-          );
+          processOpenAIChunk(chunk, state, toolCalls, attemptCallbacks, {
+            ...responsesChunkProcessingOptions,
+            assistantMessageId,
+          });
         }
       } catch (streamError) {
         if (isAbortError(streamError) || localAbortController.signal.aborted) {
@@ -4123,13 +4497,12 @@ export function createSendMessageClient(
       localAbortController.signal,
       createLlmRetryHandlers({
         model,
+        customModel,
         getApiProvider: () => currentResponsesProvider,
         recordProviderAttempt,
-        getRawRequest: () => safeStringify(lastResponsesRawRequest ?? {}),
         wireProvider: 'openai',
         sessionId,
         assistantMessageId,
-        allowContextLimitS3Logging,
         getUpstreamRequestId: () => upstreamRequestId,
         recordUpstreamRequestId,
         getErrorContext: () => ({
@@ -4165,6 +4538,7 @@ export function createSendMessageClient(
         onRequestAttempt: callbacks.beginProviderRequestAttempt,
         onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
         usageModelId: model,
+        usageViaFactoryProxy: !customModel,
       }
     );
 
@@ -4185,7 +4559,6 @@ export function createSendMessageClient(
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
-      allowContextLimitS3Logging,
       maxTokensOverride,
       expectsText,
       expectsProgress,
@@ -4196,6 +4569,7 @@ export function createSendMessageClient(
       capabilities,
       modelSource,
       reasoningEffort,
+      disabledReasoningEfforts,
       isSpecMode,
       persistProviderLock,
       extraRequestParams,
@@ -4267,14 +4641,24 @@ export function createSendMessageClient(
         name: tool.name,
         inputSchema: tool.input_schema,
       })),
-      nativeToolCallIdSeed: assistantMessageId,
+      assistantMessageId,
+      viaFactoryProxy: !customModel,
     };
 
+    const byokProfile = customModel
+      ? resolveByokModelProfile(customModel.model, customModel.baseModelId)
+      : undefined;
+    const requestSource = { modelConfig: config, byokProfile };
+    const requestConfigFor = (apiProvider?: ApiProvider) =>
+      resolveChatCompletionsRequestConfig({ apiProvider, ...requestSource });
     const messages = convertDroidToOpenAiChatMessages(
       limitHostedHttpMedia(conversationHistory, customModel),
-      model,
+      // Replay rules (reasoning fields, tool-message names) follow the mapped
+      // built-in model; an opaque deployment name would match none of them.
+      (customModel && resolveCustomModelCapabilityId(customModel)) ?? model,
       chatCompletionsInteropProvider,
       {
+        requestConfig: requestConfigFor(),
         enableThinking: customModel?.enableThinking,
         capabilities,
       }
@@ -4282,12 +4666,27 @@ export function createSendMessageClient(
 
     // Add system message at the beginning
     const systemContent = systemMessage.map((block) => block.text).join('\n\n');
-    messages.unshift({
-      role: 'system',
-      content: systemContent,
-    });
+    const user = messages.find((message) => message.role === 'user');
+    if (byokProfile?.chatCompletionRequest.systemAsUser && user) {
+      const first =
+        typeof user.content === 'string' ? undefined : user.content[0];
+      if (first?.type === 'text')
+        first.text = `${systemContent}\n\n${first.text}`;
+      else
+        user.content =
+          typeof user.content === 'string'
+            ? `${systemContent}\n\n${user.content}`
+            : [{ type: 'text', text: systemContent }, ...user.content];
+    } else
+      messages.unshift({
+        role: 'system',
+        content: systemContent,
+      });
 
-    const chatTools = convertAnthropicToOpenAIChatTools(allToolsForChat);
+    const chatTools = convertAnthropicToOpenAIChatTools(
+      allToolsForChat,
+      requestConfigFor()
+    );
     const maxOutputTokensCeiling =
       capabilities.defaultMaxOutputTokens(reasoningEffort) ??
       (!customModel && isShieldModelId(model)
@@ -4301,23 +4700,34 @@ export function createSendMessageClient(
       stream_options: { include_usage: true },
       max_tokens:
         maxTokensOverride ?? maxOutputTokensCeiling ?? CLAUDE_MAX_OUTPUT_TOKENS,
-      temperature: 1.0,
+      ...(customModel ? {} : { temperature: 1.0 }),
       // Caller-supplied per-call overrides (e.g. temperature, response_format,
       // logprobs). Keys here override the engine defaults above.
       ...extraRequestParams,
     };
 
     let activeReasoningEffort = reasoningEffort;
-    let lastCreateParams: Record<string, unknown> | undefined;
     const buildCreateParams = (): Record<string, unknown> => {
       const requestApiProvider = isMistralCustomEndpoint
         ? ApiProvider.MISTRAL
         : chatCompletionsApiProvider;
+      // The provider can change between attempts, and with it the level the
+      // proxy reads for this effort.
+      const sendableReasoningEffort =
+        config && !customModel
+          ? resolveSendableReasoningEffort({
+              modelId: model,
+              support: config.reasoningEffort,
+              effort: reasoningEffort,
+              disabled: disabledReasoningEfforts ?? [],
+              apiProvider: requestApiProvider,
+            })
+          : resolveCustomModelRequestEffort(customModel, reasoningEffort);
       const requestReasoningEffort =
         resolveChatCompletionsProviderReasoningEffort({
           apiProvider: requestApiProvider,
           config,
-          reasoningEffort,
+          reasoningEffort: sendableReasoningEffort,
         });
 
       if (requestReasoningEffort !== activeReasoningEffort) {
@@ -4344,17 +4754,27 @@ export function createSendMessageClient(
           model,
         });
 
+      const requestConfig = requestConfigFor(requestApiProvider);
+      const preservedThinkingParams = httpCustomModel
+        ? getCustomModelPreservedThinkingParams({
+            baseUrl: httpCustomModel.baseUrl,
+            requestConfig,
+            reasoningEnabled:
+              customModel?.enableThinking === true ||
+              hasReasoningEnabled(requestReasoningEffort),
+          })
+        : {};
       const params: Record<string, unknown> = {
         messages: prepareChatCompletionsMessages({
           messages,
           apiProvider: requestApiProvider,
-          requestConfig: resolveChatCompletionsRequestConfig({
-            apiProvider: requestApiProvider,
-            modelConfig: config,
-          }),
+          requestConfig,
         }),
         ...baseCreateParams,
-        ...reasoningRequestConfig,
+        ...withPreservedThinkingParams(
+          reasoningRequestConfig,
+          preservedThinkingParams
+        ),
         ...(chatCompletionsProviderParams({
           apiProvider: requestApiProvider,
           customModelThinkingEnabled: customModel?.enableThinking,
@@ -4365,16 +4785,38 @@ export function createSendMessageClient(
         }) ?? {}),
         ...(customModel?.extraArgs ?? {}),
       };
+      applyExtraArgsToPreservedThinkingParams({
+        params,
+        preservedThinkingParams,
+        extraArgs: customModel?.extraArgs,
+      });
+      // A provider that cannot disable thinking sends a disabled effort as an
+      // enabled one (Baseten: Off -> Low). The cap was resolved for the
+      // caller's effort without reasoning headroom, so the reasoning would
+      // consume it before the answer; add the headroom the sent effort needs.
+      const isCustomModel = Boolean(customModel);
+      if (
+        maxTokensOverride !== undefined &&
+        typeof params.max_tokens === 'number' &&
+        needsReasoningHeadroom({
+          expectsText,
+          reasoningEffort: requestReasoningEffort,
+          isCustomModel,
+        }) &&
+        !needsReasoningHeadroom({ expectsText, reasoningEffort, isCustomModel })
+      ) {
+        params.max_tokens += REASONING_HEADROOM_TOKENS;
+      }
       configureChatCompletionsOutputBudget({
         params,
         ceiling: capabilities.maxOutputTokens(requestReasoningEffort),
         configuredMaxOutput: customModel?.maxOutputTokens,
+        // Azure deployment names are user-chosen, so an unmatched one counts
+        // as OpenAI; other registry families keep max_tokens.
+        completionTokensOnly:
+          !!customModel?.azure &&
+          (!config || config.provider === ModelProvider.OPENAI),
       });
-      // Allow extraArgs to remove stream_options for strict BYOK proxies
-      // (e.g. "extraArgs": { "stream_options": null })
-      if (params.stream_options == null) {
-        delete params.stream_options;
-      }
 
       // Strict OpenAI-compatible providers (e.g. NVIDIA vLLM) reject an empty
       // `tools: []` with `400 'tools' must not be an empty array`. Tools-less
@@ -4444,12 +4886,12 @@ export function createSendMessageClient(
         },
       });
       const createParams = buildCreateParams();
-      lastCreateParams = createParams;
       const traceHeaders = beginRequest();
       recordRequestDiagnostics(() => ({
         transport: 'http',
         ...getRequestMediaDiagnostics(createParams, ProviderRoute.OpenAIChat),
       }));
+      const guard = guardChatStream(deps, customModel);
       const { data: stream, response } =
         await recordPromptCacheRequestAfterSend(
           openaiClient.chat.completions
@@ -4469,23 +4911,21 @@ export function createSendMessageClient(
             apiProvider: customModel ? undefined : chatCompletionsApiProvider,
             request: createParams,
           }
-        );
+        ).then(guard.attach);
       const getStreamCompletion = (): ManagedStreamCompletion => ({
-        sawTerminalEvent: state.stopReason !== undefined,
         isCustomModel: Boolean(customModel),
         hostDeadlineMs: resolveHostDeadlineMs(
           managedProxyHasHostDurationLimit,
           response.headers
         ),
         wasAborted: localAbortController.signal.aborted,
-        message:
-          'Managed Chat Completions stream ended without a finish reason',
         state,
         modelId: model,
         modelProvider: provider,
         apiProvider: chatCompletionsApiProvider,
         attemptStartedAt,
         retryState: streamTruncationRetryState,
+        ...guard.completion(),
       });
       upstreamRequestId = captureUpstreamRequestIdFromHeaders({
         headers: response.headers,
@@ -4495,7 +4935,7 @@ export function createSendMessageClient(
       });
 
       try {
-        for await (const chunk of stream) {
+        for await (const chunk of guard.watch(stream, getStreamCompletion)) {
           if (localAbortController.signal.aborted) {
             break;
           }
@@ -4551,7 +4991,7 @@ export function createSendMessageClient(
         usageEventID,
         reasoningEffort: activeReasoningEffort,
         sentFields: createParams,
-        effortFields: ['reasoning_effort'],
+        effortFields: getChatCompletionsEffortFields(customModel?.extraArgs),
       });
 
       logProviderResponseDiagnostics({
@@ -4606,15 +5046,13 @@ export function createSendMessageClient(
       localAbortController.signal,
       createLlmRetryHandlers({
         model,
+        customModel,
         getApiProvider: () =>
           customModel ? undefined : chatCompletionsApiProvider,
         recordProviderAttempt,
-        getRawRequest: () =>
-          safeStringify(lastCreateParams ?? baseCreateParams),
         wireProvider: 'generic_chat_completion',
         sessionId,
         assistantMessageId,
-        allowContextLimitS3Logging,
         getUpstreamRequestId: () => upstreamRequestId,
         recordUpstreamRequestId,
         hasProviderRotation,
@@ -4642,6 +5080,7 @@ export function createSendMessageClient(
         onRequestAttempt: callbacks.beginProviderRequestAttempt,
         onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
         usageModelId: model,
+        usageViaFactoryProxy: !customModel,
       }
     );
 
@@ -4663,7 +5102,6 @@ export function createSendMessageClient(
       recordProviderAttempt,
       recordUpstreamRequestId,
       recordRequestDiagnostics,
-      allowContextLimitS3Logging,
       expectsText,
       expectsProgress,
       model,
@@ -4724,7 +5162,9 @@ export function createSendMessageClient(
       : ensureGeminiThoughtSignatures(extractCuratedGeminiHistory(rawContents));
     const geminiChunkProcessingOptions: ChunkProcessingOptions = {
       ...cliChunkProcessingOptions,
+      assistantMessageId,
       preserveNativeGeminiContent: geminiConfig.preserveNativeContent,
+      viaFactoryProxy: !customModel,
     };
 
     // Build request body
@@ -4804,20 +5244,29 @@ export function createSendMessageClient(
           transport: 'http',
           ...getRequestMediaDiagnostics(requestBody, ProviderRoute.Gemini),
         }));
+        // Gemini sends no bytes until its first chunk, so a slow first chunk
+        // leaves the socket silent. Bun's default idle timeout (about six
+        // minutes) would end such a request before the proxy's own stream
+        // deadline does. Bun reads `timeout`; other runtimes ignore it.
+        const idleTimeoutMs = customModel
+          ? undefined
+          : resolveHostDeadlineMs(managedProxyHasHostDurationLimit, undefined);
+        const requestInit: RequestInit & { timeout?: number } = {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...headers,
+            ...traceHeaders,
+          },
+          body: JSON.stringify(requestBody),
+          signal: localAbortController.signal,
+          ...(idleTimeoutMs !== undefined && { timeout: idleTimeoutMs }),
+        };
         response = await recordPromptCacheRequestAfterSend(
-          (deps.platform.managedFetch ?? deps.platform.customFetch)(
-            deps.platform.llmProxyUrls.geminiGenerateUrl,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                ...headers,
-                ...traceHeaders,
-              },
-              body: JSON.stringify(requestBody),
-              signal: localAbortController.signal,
-            }
-          ),
+          (
+            deps.platform.managedFetch ??
+            withManagedRequestGzip(deps.platform.customFetch)
+          )(deps.platform.llmProxyUrls.geminiGenerateUrl, requestInit),
           {
             sessionId,
             assistantMessageId,
@@ -4828,31 +5277,11 @@ export function createSendMessageClient(
           }
         );
       } catch (fetchError) {
-        // customFetch throws FetchError for non-OK responses — classify
-        // into the LLM error hierarchy via the Google error mapper.
+        // customFetch throws FetchError for non-OK responses.
         if (fetchError instanceof FetchError) {
-          const status = fetchError.response.status;
-          // FetchError.message format: "${status} ${errorBody}" or "${status} Fetch failed"
-          const bodyText = fetchError.message.replace(/^\d+\s*/, '');
-          // Try to parse the error body as Google API error JSON
-          let parsedBody: unknown;
-          try {
-            parsedBody = JSON.parse(bodyText);
-          } catch (parseError) {
-            // Body wasn't JSON — fall back to passing a synthesized
-            // shape into the Google error mapper below.
-            logWarn('[LLM] Non-JSON Gemini error body, using raw text', {
-              cause: parseError,
-            });
-            parsedBody = undefined;
-          }
-          // Use existing Google error mapper to produce LLMThrottlingError, LLMInternalError, etc.
-          const mappedError = mapGoogleError(
-            parsedBody &&
-              typeof parsedBody === 'object' &&
-              !Array.isArray(parsedBody)
-              ? { ...parsedBody, status }
-              : { status, message: bodyText || fetchError.message }
+          const mappedError = await mapGoogleHttpError(
+            fetchError,
+            !customModel
           );
           markDroidCoreLlmRequestError(mappedError);
           throw mappedError;
@@ -4860,28 +5289,7 @@ export function createSendMessageClient(
         throw fetchError;
       }
       if (deps.platform.managedFetch && !response.ok) {
-        // Classify before redacting: provider details drive context recovery and
-        // retry timing. The mapper keeps provider prose out of telemetry.
-        const bodyText = await response.text();
-        let parsedBody: unknown;
-        try {
-          parsedBody = JSON.parse(bodyText);
-        } catch (parseError) {
-          // Non-JSON responses still carry an HTTP status and local diagnostic.
-          logWarn('[LLM] Non-JSON managed Gemini error body', {
-            errorName:
-              parseError instanceof Error ? parseError.name : undefined,
-            statusCode: response.status,
-          });
-          parsedBody = undefined;
-        }
-        const error = mapGoogleError(
-          parsedBody &&
-            typeof parsedBody === 'object' &&
-            !Array.isArray(parsedBody)
-            ? { ...parsedBody, status: response.status }
-            : { status: response.status, message: bodyText }
-        );
+        const error = await mapGoogleHttpError(response, !customModel);
         markDroidCoreLlmRequestError(error);
         throw error;
       }
@@ -4952,7 +5360,9 @@ export function createSendMessageClient(
             // retry loop classifies both identically.
             if (isGeminiErrorEnvelope(chunk)) {
               attemptUsage.endedWithProviderErrorEvent = true;
-              const mappedError = mapGoogleError(chunk);
+              const mappedError = mapGoogleError(chunk, {
+                viaFactoryProxy: !customModel,
+              });
               markDroidCoreLlmRequestError(mappedError);
               throw mappedError;
             }
@@ -5046,13 +5456,12 @@ export function createSendMessageClient(
       localAbortController.signal,
       createLlmRetryHandlers({
         model,
+        customModel,
         getApiProvider: () => ApiProvider.GOOGLE,
         recordProviderAttempt,
-        getRawRequest: () => safeStringify(requestBody),
         wireProvider: 'gemini',
         sessionId,
         assistantMessageId,
-        allowContextLimitS3Logging,
         getUpstreamRequestId: () => upstreamRequestId,
         recordUpstreamRequestId,
       }),
@@ -5063,6 +5472,7 @@ export function createSendMessageClient(
         onRequestAttempt: callbacks.beginProviderRequestAttempt,
         onRequestAttemptComplete: callbacks.onProviderRequestAttemptComplete,
         usageModelId: model,
+        usageViaFactoryProxy: !customModel,
       }
     );
   };
@@ -5096,6 +5506,10 @@ export function createSendMessageClient(
     await ModelInit.prepare(
       modelCtx.customModel,
       {
+        modelSource: modelCtx.modelSource,
+        orgAllowedBaseUrls:
+          deps.settings.getOrgSettings?.().general?.modelPolicy
+            ?.allowedBaseUrls,
         environment: deps.platform.getProcessEnvironment(),
         cwd: deps.platform.getWorkingDirectory?.(),
         allowAmbientAwsCredentialProviders,
@@ -5124,7 +5538,11 @@ export function createSendMessageClient(
           // This route bypasses `withSendMessageRetry`, which commits usage
           // for every other route.
           if (!result.wasAborted && result.usage) {
-            commitTokenUsage(result.usage, request.model);
+            commitTokenUsage(
+              result.usage,
+              request.model,
+              request.customModel === null
+            );
           }
           return result;
         } catch (error) {
@@ -5539,6 +5957,7 @@ export function createSendMessageClient(
 
     const environment = deps.platform.getProcessEnvironment();
     const cacheKey = getApiKeyHelperCacheKey(customModel);
+    const azureCli = isAzureEntraCustomModel(customModel);
     const ttlMs = resolveApiKeyHelperTtlMs({
       apiKeyHelperTtlMs: customModel.apiKeyHelperTtlMs,
       environment,
@@ -5558,6 +5977,7 @@ export function createSendMessageClient(
             environment,
             signal,
             forceRefresh,
+            azureCli,
           }),
         {
           abortControllerRef,
@@ -5565,6 +5985,7 @@ export function createSendMessageClient(
           onChange: request.callbacks.onAuthenticationChange,
         }
       );
+      registerSecretValue(credential.token);
       return {
         credential,
         request: {
@@ -5607,7 +6028,9 @@ export function createSendMessageClient(
         return await dispatchTurn(refreshed.request);
       } catch (refreshError) {
         if (isAuthenticationError(refreshError)) {
-          recordApiKeyHelperProviderRejection(cacheKey, refreshed.credential);
+          recordApiKeyHelperProviderRejection(cacheKey, refreshed.credential, {
+            azureCli,
+          });
         }
         throw refreshError;
       }
@@ -5621,7 +6044,6 @@ export function createSendMessageClient(
     callbacks,
     sessionId,
     assistantMessageId,
-    allowContextLimitS3Logging,
     maxTokensOverride,
     expectsText,
     expectsProgress,
@@ -5632,14 +6054,20 @@ export function createSendMessageClient(
     persistProviderLock,
     outputFormat,
     extraRequestParams,
+    imageControls,
     forcedToolName,
     fallbackCreditToken,
     promptCacheKey,
   }: SendMessageParams): Promise<StreamingResult> => {
     const requestStartTime = Date.now();
+    const recordRoutingActivity = createRoutingActivityRecorder(
+      deps.platform.createProviderRoutingCacheActivityRecorder
+    );
+    let providerRequestStartedAt = requestStartTime;
     const outcomeRecorder = new ChatOutcomeRecorder({
       successMetric: Metric.DROID_CHAT_CLIENT_SUCCESS_COUNT,
       failureMetric: Metric.DROID_CHAT_CLIENT_FAILURE_COUNT,
+      omitErrorDetailFromLogs: deps.platform.omitErrorDetailFromLogs,
     });
 
     let providerAttemptCount = 0;
@@ -5657,6 +6085,7 @@ export function createSendMessageClient(
       providerRotated: false,
     });
 
+    let sentModel: LlmSentModel | undefined;
     try {
       // SessionService.getModel translates Router → an engine-dispatchable
       // built-in or BYOK custom id at the storage boundary.
@@ -5668,6 +6097,10 @@ export function createSendMessageClient(
         minimizeReasoning,
         forSend: true,
       });
+      sentModel = {
+        modelId: modelCtx.activeModelId,
+        isCustomModel: !!modelCtx.customModel,
+      };
       if (
         providerCursorModel !== modelCtx.model ||
         providerCursorSessionId !== sessionId
@@ -5680,8 +6113,9 @@ export function createSendMessageClient(
       const customOutcomeApiProvider = modelCtx.customModel
         ? `${modelCtx.apiModelProvider ?? modelCtx.provider}_byok`
         : undefined;
-      outcomeRecorder.setByok(!!modelCtx.customModel);
+      outcomeRecorder.setByok(modelCtx.customModel?.provider);
       const recordProviderAttempt = (apiProvider?: ApiProvider): void => {
+        providerRequestStartedAt = Date.now();
         providerAttemptCount += 1;
         const outcomeApiProvider = apiProvider ?? customOutcomeApiProvider;
         if (outcomeApiProvider) {
@@ -5715,6 +6149,15 @@ export function createSendMessageClient(
       // BYOK turns never reach the managed proxy's usage gating, so hosts
       // that enforce org credit limits admit or block the turn here instead.
       if (modelCtx.customModel) {
+        // Providers echo rejected credentials in error text, and a user's own
+        // key or gateway token rarely matches a known secret format.
+        registerSecretValue(modelCtx.customModel.apiKey);
+        for (const [name, value] of Object.entries(
+          modelCtx.customModel.extraHeaders ?? {}
+        )) {
+          if (!NON_CREDENTIAL_HEADER_NAMES.has(name.toLowerCase()))
+            registerSecretValue(value);
+        }
         await deps.platform.assertCustomModelUsageAllowed();
       }
 
@@ -5763,7 +6206,15 @@ export function createSendMessageClient(
 
       // Keep logging, metrics and provider dispatch on one request-scoped
       // catalog. A later send resolves again, including newly loaded tools.
-      const turnTools = await resolveTurnTools(deps, sessionId, outputFormat);
+      // Keyed on the requested model, as the caller's system message is, so
+      // one request never pairs a pinned prefix half with a rebuilt one.
+      const turnTools = await resolveTurnTools(
+        deps,
+        sessionId,
+        outputFormat,
+        modelId ?? modelCtx.model,
+        callbacks.onToolCatalogResolved
+      );
       const effectiveMaxTokensOverride = resolveMaxTokensWithReasoningHeadroom({
         maxTokensOverride,
         expectsText,
@@ -5786,10 +6237,29 @@ export function createSendMessageClient(
           : {}),
       });
 
+      // Only a system prompt that carried the personal block hands it on;
+      // one-shot prompts written for a single task never had it.
+      const systemPromptField = SYSTEM_PROMPT_FIELD_BY_ROUTE[route];
+      const extraArgs = modelCtx.customModel?.extraArgs;
+      const personalInstructions =
+        systemPromptField &&
+        extraArgs &&
+        Object.hasOwn(extraArgs, systemPromptField)
+          ? systemMessage.find((block) =>
+              deps.platform.isPersonalInstructionsBlock?.(block.text)
+            )?.text
+          : undefined;
+      const turnHistory = personalInstructions
+        ? withPersonalInstructionsInFirstTurn(
+            conversationHistory,
+            personalInstructions
+          )
+        : conversationHistory;
+
       // Built-in routing and customer endpoints can differ in image support.
       const imagePreparedHistory = !modelCtx.capabilities.supportsImages
-        ? stripImagesFromConversation(conversationHistory)
-        : conversationHistory;
+        ? stripImagesFromConversation(turnHistory)
+        : turnHistory;
       const modelPdfsDisabled = modelCtx.config?.pdf === false;
       const preparedHistory = modelPdfsDisabled
         ? downgradePdfDocumentsToText(imagePreparedHistory)
@@ -5802,7 +6272,6 @@ export function createSendMessageClient(
         deps.platform.sanitizeDeepToWellFormed(preparedHistory);
       const sanitizedSystemMessage =
         deps.platform.sanitizeDeepToWellFormed(systemMessage);
-      callbacks.onRequestHistoryPrepared?.(sanitizedHistory);
 
       // Pass all resolved values to provider functions
       const request: ProviderMessageParams = {
@@ -5815,17 +6284,17 @@ export function createSendMessageClient(
         recordUpstreamRequestId,
         recordRequestDiagnostics: (getDiagnostics) =>
           outcomeRecorder.setRequestDiagnostics(getDiagnostics),
-        allowContextLimitS3Logging,
         maxTokensOverride: effectiveMaxTokensOverride,
         expectsText,
         expectsProgress,
         persistProviderLock,
         outputFormat,
         extraRequestParams,
+        imageControls,
         forcedToolName,
         fallbackCreditToken,
         promptCacheKey,
-        ...modelCtx,
+        ...bindModelToSession(modelCtx, sessionId, deps.platform),
       };
       const dispatchTurn = (
         req: ProviderMessageParams
@@ -5862,7 +6331,9 @@ export function createSendMessageClient(
         stopReason,
         stopDetails,
         tokenLogprobs,
+        factoryContextPercent,
         openaiMessageStatus,
+        openaiResponseStatus,
         ttftMs,
         anthropicStopReason,
         midConversationToolChangesActive,
@@ -5870,16 +6341,16 @@ export function createSendMessageClient(
         streamDiagnostics,
         streamAttemptCount,
       } =
-        modelCtx.customModel && leasedCredentialProvider
+        request.customModel && leasedCredentialProvider
           ? await sendWithLeasedCredential({
               request,
-              customModel: modelCtx.customModel,
+              customModel: request.customModel,
               provider: leasedCredentialProvider,
               dispatchTurn,
             })
           : await sendWithApiKeyHelper({
               request,
-              customModel: modelCtx.customModel,
+              customModel: request.customModel,
               dispatchTurn,
             });
 
@@ -5988,57 +6459,24 @@ export function createSendMessageClient(
         // executor settles it as an error instead of running it.
         logWarn('[LLM] Failed to parse tool input JSON', {
           toolName: toolUse.name,
-          cause: parsed.error,
+          apiProvider: outcomeApiProvider,
+          reason: stopReason,
+          length: rawToolInput.length,
+          errorName:
+            parsed.error instanceof Error ? parsed.error.name : undefined,
         });
         toolUse.input = {};
-        toolUse.inputParseFailed = true;
+        toolUse.inputParseFailure = {
+          kind: parsed.kind,
+          length: rawToolInput.length,
+        };
       });
 
-      // Filter out null entries and entries with invalid IDs.
-      // Note: Allow colons and periods for models like Kimi that use IDs like "functions.Read:0".
-      // Also sanitize IDs as a fallback in case chunk processing didn't catch malformed IDs.
-      const validToolUses = toolUses
-        .map((tool, index) => {
-          if (!tool || !tool.id || typeof tool.id !== 'string') {
-            return null;
-          }
-
-          // Sanitize the ID (trim whitespace, replace invalid chars)
-          const sanitizedId = deps.platform.sanitizeToolCallId(tool.id);
-          if (!sanitizedId || !sanitizedId.match(/^[a-zA-Z0-9_-]+$/)) {
-            return null;
-          }
-
-          // Use sanitized ID
-          const sanitizedTool = { ...tool, id: sanitizedId };
-
-          // Attach signature if available
-          const signature = toolCallSignatures?.[index];
-          return signature
-            ? { ...sanitizedTool, thoughtSignature: signature }
-            : sanitizedTool;
-        })
-        .filter((tool): tool is ToolUse => tool !== null);
-
-      const malformedTools = toolUses.filter((tool): tool is ToolUse => {
-        if (!tool) {
-          return false;
-        }
-        if (!tool.id || typeof tool.id !== 'string') {
-          return true;
-        }
-        const sanitizedId = deps.platform.sanitizeToolCallId(tool.id);
-        return !sanitizedId || !sanitizedId.match(/^[a-zA-Z0-9_-]+$/);
+      const validToolUses = toolUses.flatMap((tool, index) => {
+        if (!tool) return [];
+        const signature = toolCallSignatures?.[index];
+        return [signature ? { ...tool, thoughtSignature: signature } : tool];
       });
-
-      if (malformedTools.length > 0) {
-        logInfo('[LLM] Filtered out invalid tool uses', {
-          totalCount: toolUses.length,
-          processedCount: validToolUses.length,
-          errorCount: malformedTools.length,
-          toolIds: malformedTools.flatMap((tool) => (tool.id ? [tool.id] : [])),
-        });
-      }
 
       const canonicalOutput = canonicalizeJsonRenderInStreamingOutput({
         content: finalStreamingContent,
@@ -6064,7 +6502,9 @@ export function createSendMessageClient(
         stopReason,
         stopDetails,
         tokenLogprobs,
+        factoryContextPercent,
         openaiMessageStatus,
+        openaiResponseStatus,
         anthropicStopReason,
         usedApiProvider,
         upstreamRequestId,
@@ -6072,6 +6512,13 @@ export function createSendMessageClient(
         streamDiagnostics,
         streamAttemptCount,
       };
+
+      recordRoutingActivity({
+        modelContext: modelCtx,
+        startedAt: providerRequestStartedAt,
+        systemMessage: sanitizedSystemMessage,
+        result,
+      });
 
       // Usage is committed per provider attempt in `withSendMessageRetry`.
       if (!wasAborted && ttftMs !== undefined) {
@@ -6089,6 +6536,17 @@ export function createSendMessageClient(
         outcomeRecorder.recordFailure(error);
       }
       if (error instanceof Error) {
+        // The fallback above can make this differ from the model the caller
+        // asked for, and the session can move on while the request is pending.
+        if (sentModel) LLMError.withSentModel(error, sentModel);
+        // Custom (BYOK) endpoints can return any body, so only a Factory
+        // model's rejection speaks for the org policy.
+        if (
+          sentModel?.isCustomModel === false &&
+          getReasoningEffortPolicyRejectionMessage(error) !== undefined
+        ) {
+          deps.platform.onReasoningEffortPolicyRejection?.();
+        }
         callbacks.onStreamingError(error);
         throw error;
       }
@@ -6101,10 +6559,23 @@ export function createSendMessageClient(
   };
 
   const createSystemMessage = async (
-    sessionId?: string | null
+    sessionId?: string | null,
+    options?: RequestPrefixPinOptions
   ): Promise<(TextBlock & CacheLabel)[]> => {
     const { provider, config, model } = resolveModelContext();
-    const selectedTools = await resolveToolDescriptors(deps, sessionId);
+    const pinModelId =
+      options?.prefixPinModelId === undefined
+        ? model
+        : options.prefixPinModelId;
+    const pinned =
+      pinModelId === null ? undefined : deps.getRequestPrefixPin?.(pinModelId);
+    if (pinned) {
+      return pinned.systemMessage;
+    }
+    const [selectedTools, personalInstructions] = await Promise.all([
+      resolveToolDescriptors(deps, sessionId),
+      deps.getPersonalInstructions(sessionId),
+    ]);
     return deps.platform.buildSystemMessageBlocks({
       modelId: config?.id ?? model,
       modelProvider: provider,
@@ -6113,6 +6584,7 @@ export function createSendMessageClient(
       ),
       systemPromptOverride: deps.getSystemPromptOverride(),
       outputStylePrompt: deps.getOutputStylePrompt(),
+      personalInstructions,
     });
   };
 
@@ -6129,23 +6601,29 @@ export function createSendMessageClient(
     llmClientsRef.current.openaiResponsesWs = null;
   };
 
-  const resetPromptCacheSnapshot = (sessionId: string) => {
-    promptCacheBreakMonitor.resetSession(sessionId);
-  };
-
   return {
     sendMessage,
     initModel,
     abortStreaming,
     dispose,
     clearPendingAbort,
-    resetPromptCacheSnapshot,
     prepareMessagesWithCaching,
     createSystemMessage,
     getAllTools: (
       sessionId?: string | null,
-      outputFormat?: SendMessageParams['outputFormat']
-    ) => resolveTurnTools(deps, sessionId, outputFormat),
+      outputFormat?: SendMessageParams['outputFormat'],
+      options?: RequestPrefixPinOptions
+    ) =>
+      resolveTurnTools(
+        deps,
+        sessionId,
+        outputFormat,
+        options?.prefixPinModelId === undefined
+          ? deps.getRequestPrefixPin
+            ? resolveModelContext().model
+            : undefined
+          : (options.prefixPinModelId ?? undefined)
+      ),
     get isInitialized() {
       return (
         !!llmClientsRef.current.anthropic ||
@@ -6182,21 +6660,21 @@ export async function sendCompletion(
     abortSignal,
     cacheUserContent,
     cacheSystemPrompt,
+    onFirstChunk,
     ...rest
   }: SendCompletionParams
 ): Promise<SendCompletionResult> {
-  if (abortSignal?.aborted) {
-    return {
-      content: '',
-      usage: {
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheCreationInputTokens: 0,
-        cacheReadInputTokens: 0,
-        thinkingTokens: 0,
-      },
-    };
-  }
+  const abortedCompletion = (content: string): SendCompletionResult => ({
+    content,
+    usage: {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+      thinkingTokens: 0,
+    },
+  });
+  if (abortSignal?.aborted) return abortedCompletion('');
   // Build a complete `FactoryDroidMessage` for the synthesized one-shot
   // user turn. Skipping the `id`/`createdAt`/`updatedAt` fields would
   // technically work today (downstream code only inspects role + content),
@@ -6229,10 +6707,23 @@ export async function sendCompletion(
     },
   ];
   let accumulated = '';
-  const onAbort = () => client.abortStreaming();
-  abortSignal?.addEventListener('abort', onAbort, { once: true });
+  let sawChunk = false;
+  const noteChunk = () => {
+    if (sawChunk) return;
+    sawChunk = true;
+    onFirstChunk?.();
+  };
+  let onAbort: (() => void) | undefined;
   try {
     return await new Promise<SendCompletionResult>((resolve, reject) => {
+      // Some abort paths end the send without reaching either streaming
+      // callback, so the abort itself settles the completion with the text
+      // received so far.
+      onAbort = () => {
+        client.abortStreaming();
+        resolve(abortedCompletion(accumulated));
+      };
+      abortSignal?.addEventListener('abort', onAbort, { once: true });
       void client
         .sendMessage({
           ...rest,
@@ -6248,9 +6739,30 @@ export async function sendCompletion(
           assistantMessageId: `${ONESHOT_ASSISTANT_MESSAGE_ID_PREFIX}${now}`,
           callbacks: {
             onRequestStream: () => {},
+            // A retry replaces the failed attempt's output, so text from
+            // earlier attempts must not reach an aborted completion, including
+            // an abort during the retry backoff before the next attempt begins.
+            beginProviderRequestAttempt: () => {
+              accumulated = '';
+              return undefined;
+            },
+            onProviderRequestAttemptComplete: (error) => {
+              // An abort can also settle the attempt with an error; the abort
+              // handler keeps that attempt's partial text.
+              if (error !== undefined && !abortSignal?.aborted) {
+                accumulated = '';
+              }
+            },
             onTextDelta: (_blockIndex, chunk) => {
               accumulated += chunk;
+              noteChunk();
             },
+            ...(onFirstChunk && {
+              onThinking: noteChunk,
+              onThinkingDelta: noteChunk,
+              onRedactedThinkingBlock: noteChunk,
+              onEncryptedThinking: noteChunk,
+            }),
             onStreamingComplete: (result) => {
               resolve({
                 content: result.content || accumulated,
@@ -6265,7 +6777,7 @@ export async function sendCompletion(
         .catch(reject);
     });
   } finally {
-    abortSignal?.removeEventListener('abort', onAbort);
+    if (onAbort) abortSignal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -6418,53 +6930,111 @@ export async function sendCompletionOverPrefix(
   });
 }
 
+const PROMPT_CACHE_REFRESH_NOT_SENT: SendPromptCacheRefreshResult = {
+  completed: false,
+  usage: {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheCreationInputTokens: 0,
+    cacheReadInputTokens: 0,
+    thinkingTokens: 0,
+  },
+};
+
 /**
- * Replays an already-prepared Anthropic request prefix with every conversation
- * breakpoint upgraded to one hour. The generated token is discarded.
+ * Replays an already-prepared Anthropic request prefix exactly as the chat turn
+ * sent it, at the turn's effort, and discards the generated token. The cache
+ * read restarts the entry's TTL. The thinking configuration and effort are
+ * rendered into the cached prompt, so any other value would miss the entry
+ * and write a parallel one. The output cap is not part of the cache key.
  *
  * Anthropic's streaming API requires at least one output token, while the
  * shared send path always streams, so this uses the smallest valid output
- * budget with reasoning disabled instead of a non-portable `max_tokens: 0`
- * request.
+ * budget instead of a non-portable `max_tokens: 0` request.
  */
-export async function sendPromptCachePromotion(
+export async function sendPromptCacheRefresh(
   client: SendMessageClient,
   {
     systemMessage,
     preparedHistory,
     abortSignal,
     ...rest
-  }: SendPromptCachePromotionParams
-): Promise<boolean> {
-  if (abortSignal?.aborted) return false;
-  const promotedHistory = preparedHistory.map((message) => ({
-    ...message,
-    content: message.content.map((block) =>
-      block.cache_control
-        ? { ...block, cache_control: ONE_HOUR_CACHE_CONTROL }
-        : block
-    ),
-  }));
+  }: SendPromptCacheRefreshParams
+): Promise<SendPromptCacheRefreshResult> {
+  if (abortSignal?.aborted) return PROMPT_CACHE_REFRESH_NOT_SENT;
   const onAbort = () => client.abortStreaming();
   abortSignal?.addEventListener('abort', onAbort, { once: true });
   try {
     const result = await client.sendMessage({
       ...rest,
-      conversationHistory: promotedHistory,
+      conversationHistory: preparedHistory,
       systemMessage,
-      reasoningEffort: ReasoningEffort.Off,
       maxTokensOverride: 1,
       expectsText: false,
       expectsProgress: false,
-      assistantMessageId: `prompt-cache-promotion-${Date.now()}`,
+      assistantMessageId: `prompt-cache-refresh-${Date.now()}`,
       callbacks: {
         onRequestStream: () => {},
         onStreamingComplete: () => {},
         onStreamingError: () => {},
       },
     });
-    return !result.wasAborted;
+    return { completed: !result.wasAborted, usage: result.usage };
   } finally {
     abortSignal?.removeEventListener('abort', onAbort);
   }
+}
+
+/**
+ * Writes a one-hour cache entry for a prefix a turn cached for five minutes,
+ * so the session's next request still reads it after a longer idle gap.
+ * Reading a live five-minute entry through a one-hour breakpoint only restarts
+ * its five minutes, so the new entry must end on bytes no entry holds yet: the
+ * turn's reply, which the next request repeats right after the prefix the turn
+ * sent. A stand-in for the message that follows the reply completes the
+ * request: results for the reply's tool calls, or a user message. It sits past
+ * every breakpoint, so whatever the next request sends there still reads the
+ * entry. Not completed when preparation drops the reply, since the entry would
+ * then end where the turn's own entry already does.
+ */
+export async function sendPromptCachePromotion(
+  client: SendMessageClient,
+  { preparedHistory, reply, ...rest }: SendPromptCachePromotionParams
+): Promise<SendPromptCacheRefreshResult> {
+  const now = Date.now();
+  const toolUseIds = reply.content.flatMap((block) =>
+    block.type === MessageContentBlockType.ToolUse ? [block.id] : []
+  );
+  const standIn: FactoryDroidMessage = {
+    id: `prompt-cache-promotion-${now}`,
+    createdAt: now,
+    updatedAt: now,
+    ...(toolUseIds.length > 0
+      ? {
+          role: MessageRole.Tool,
+          content: toolUseIds.map((toolUseId) => ({
+            type: MessageContentBlockType.ToolResult,
+            toolUseId,
+            content: '.',
+          })),
+        }
+      : {
+          role: MessageRole.User,
+          content: [{ type: MessageContentBlockType.Text, text: '.' }],
+        }),
+  };
+  const promoted = moveTailBreakpointBeforeFinalMessage(
+    client.prepareMessagesWithCaching([...preparedHistory, reply, standIn], {
+      sessionId: rest.sessionId ?? undefined,
+      modelId: rest.modelId,
+      oneHourConversationCache: true,
+    })
+  );
+  if (!promoted || promoted.at(-2)?.id !== reply.id) {
+    return PROMPT_CACHE_REFRESH_NOT_SENT;
+  }
+  return sendPromptCacheRefresh(client, {
+    ...rest,
+    preparedHistory: promoted,
+  });
 }

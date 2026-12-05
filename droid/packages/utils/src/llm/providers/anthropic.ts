@@ -6,11 +6,13 @@ import {
   ApiProvider,
   ModelID,
   ReasoningEffort,
+  ThinkingDisplay,
 } from '@factory/droid-sdk-core/protocol/llm';
 
 import {
   ANTHROPIC_EFFORT_BETA_FLAG,
   ANTHROPIC_MAX_INPUT_TOKENS_WITHOUT_LONG_CONTEXT,
+  CLAUDE_MODELS_WITH_THINKING_DISPLAY_UPDATES,
 } from '../constants';
 import { getModelRegistryEntry } from '../model-registry-accessor';
 import {
@@ -345,6 +347,44 @@ export function claudeBetweenToolsAdaptiveThinking(
   return claudeAlwaysOnAdaptiveThinking(effort, opts);
 }
 
+// ============ THINKING DISPLAY UPDATES ============
+
+const THINKING_DISPLAY_UPDATES_PROVIDERS: ReadonlySet<ApiProvider> = new Set([
+  ApiProvider.ANTHROPIC,
+  ApiProvider.AZURE_ANTHROPIC,
+  ApiProvider.BEDROCK_ANTHROPIC,
+  ApiProvider.VERTEX_ANTHROPIC,
+  ApiProvider.SNOWFLAKE,
+]);
+
+/**
+ * Whether a Claude model writes progress updates on any route. Independent
+ * of the route, so it stays stable for a session while routes rotate.
+ */
+export function claudeModelSupportsThinkingDisplayUpdates(
+  modelId: string
+): boolean {
+  return (
+    getModelRegistryEntry(modelId)?.thinkingDisplayUpdates ??
+    CLAUDE_MODELS_WITH_THINKING_DISPLAY_UPDATES.has(modelId)
+  );
+}
+
+/**
+ * Whether a managed Claude model on this route may request
+ * `thinking.display: "updates"`. BYOK models are excluded by the caller.
+ */
+function supportsThinkingDisplayUpdates(
+  modelId: string,
+  apiProvider: ApiProvider | undefined
+): boolean {
+  return (
+    apiProvider !== undefined &&
+    THINKING_DISPLAY_UPDATES_PROVIDERS.has(apiProvider) &&
+    claudeModelSupportsThinkingDisplayUpdates(modelId)
+  );
+}
+
 // ============ API REQUEST CONFIGURATION ============
 
 function getCustomModelConfig(
@@ -452,6 +492,7 @@ export function configureAnthropicRequest(
     extraBetaFlags,
     fallbackCreditToken,
     availableModelIds,
+    thinkingDisplay,
   } = params;
   const available = availableModelIds && new Set(availableModelIds);
   const refusalFallbackModels = (model?.refusalFallbackModels ?? []).filter(
@@ -549,15 +590,31 @@ export function configureAnthropicRequest(
     }
   }
 
-  // Azure Foundry enforces the preserved-thinking prefix check for these
-  // models on our account by default: an edit before a signed thinking block
-  // (a tool loaded mid-session, a re-rendered reminder, an evicted image)
-  // rejects the whole request. `drop_block` discards only the stale blocks
-  // instead. Our other Anthropic routes are on accounts that predate default
-  // enforcement, where stale blocks still reach the model; setting the field
-  // there would opt those requests into enforcement.
   if (
-    apiProvider === ApiProvider.AZURE_ANTHROPIC &&
+    thinkingDisplay === ThinkingDisplay.Updates &&
+    model &&
+    !customThinkingConfig?.enableThinking &&
+    (config.thinking?.type === 'adaptive' ||
+      config.thinking?.type === 'enabled') &&
+    supportsThinkingDisplayUpdates(model.id, apiProvider)
+  ) {
+    config.thinking = { ...config.thinking, display: 'updates' };
+    if (!config.betaFlags.includes(THINKING_DISPLAY_UPDATES_BETA_FLAG)) {
+      config.betaFlags = [
+        ...config.betaFlags,
+        THINKING_DISPLAY_UPDATES_BETA_FLAG,
+      ];
+    }
+  }
+
+  // Azure Foundry and the Claude API run the preserved-thinking prefix check
+  // for these models: an edit before a signed thinking block (a tool loaded
+  // mid-session, a re-rendered reminder, an evicted image) rejects the whole
+  // request wherever enforcement applies, and Fable 5.2 enforces it on every
+  // account. `drop_block` discards only the stale blocks instead.
+  if (
+    (apiProvider === ApiProvider.AZURE_ANTHROPIC ||
+      apiProvider === ApiProvider.ANTHROPIC) &&
     model?.compactThroughLatestSignedThinking &&
     config.thinking?.type === 'adaptive'
   ) {

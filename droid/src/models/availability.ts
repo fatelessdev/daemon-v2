@@ -17,6 +17,8 @@ import {
   resolveDefaultFactoryModel,
 } from '@factory/utils/llm';
 import {
+  applyModelPolicy,
+  applyReasoningEffortPolicyToModels,
   getAvailableModelsForResponse as getAvailableModelsForResponseShared,
   resolveModelCatalog,
 } from '@factory/utils/models';
@@ -81,10 +83,10 @@ export function useAvailableModels(): ModelID[] {
 }
 
 /**
- * Format available models for the session init/load response.
- * Combines built-in models (feature-flag filtered) with custom BYOK models.
+ * The models this deployment can serve, before organization policy: whether
+ * a model exists here, apart from whether the organization allows it.
  */
-export async function getAvailableModelsForResponse(
+export async function getDeployableModels(
   customModels: CustomModel[] = getSettingsService().getCustomModels()
 ): Promise<AvailableModelConfig[]> {
   const models = await getAvailableModelsForResponseShared(
@@ -92,13 +94,34 @@ export async function getAvailableModelsForResponse(
     customModels,
     await getInferenceRegion(getRuntimeAuthConfig())
   );
-  if (getRuntimeAuthConfig().airgapEnabled) {
-    return models.filter(
-      (model) =>
-        model.isCustom || isModelAllowedInDeployment({ id: model.id }, true)
-    );
-  }
-  return models;
+  return getRuntimeAuthConfig().airgapEnabled
+    ? models.filter(
+        (model) =>
+          model.isCustom || isModelAllowedInDeployment({ id: model.id }, true)
+      )
+    : models;
+}
+
+/**
+ * Format available models for the session init/load response.
+ * Combines built-in models (feature-flag filtered) with custom BYOK models.
+ */
+export async function getAvailableModelsForResponse(
+  customModels: CustomModel[] = getSettingsService().getCustomModels()
+): Promise<AvailableModelConfig[]> {
+  const deployableModels = await getDeployableModels(customModels);
+  const policy = getSettingsService().getModelPolicy();
+  // These rows cross the wire without `disabled`, so an org-denied model is
+  // dropped here rather than marked; clients would otherwise offer it.
+  const allowedIds = new Set(
+    applyModelPolicy(deployableModels, policy)
+      .filter((model) => !model.disabled)
+      .map((model) => model.id)
+  );
+  return applyReasoningEffortPolicyToModels({
+    models: deployableModels.filter((model) => allowedIds.has(model.id)),
+    policy,
+  });
 }
 
 /** Build the canonical public model catalog for SDK discovery. */
@@ -108,7 +131,10 @@ export async function listModels(
   const settingsService = getSettingsService();
   const customModels = settingsService.getCustomModels();
   return resolveModelCatalog({
-    models: await getAvailableModelsForResponse(customModels),
+    models: applyReasoningEffortPolicyToModels({
+      models: await getDeployableModels(customModels),
+      policy: settingsService.getModelPolicy(),
+    }),
     policy: settingsService.getModelPolicy(),
     customModels,
     environment: getAgentProcessHost().env(),
@@ -146,6 +172,21 @@ export function getAllowedModelIds(): ReadonlySet<string> {
       (modelId) => settings.validateModelAccess(modelId).allowed
     )
   );
+}
+
+/**
+ * Every model this session can run now: the allowed built-ins and the saved
+ * custom models organization policy allows.
+ */
+export function getRunnableModelIds(): string[] {
+  const settings = getSettingsService();
+  return [
+    ...getAllowedModelIds(),
+    ...settings
+      .getCustomModels()
+      .map((model) => model.id)
+      .filter((modelId) => settings.validateModelAccess(modelId).allowed),
+  ];
 }
 
 /**

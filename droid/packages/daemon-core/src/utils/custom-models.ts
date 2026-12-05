@@ -4,7 +4,10 @@ import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   ENV_VAR_REFERENCE_REGEX_SOURCE,
   InternalCustomModelFieldsSchema,
+  type CustomModel,
+  type GeneralSettings,
   type ModelPolicy,
+  CustomModelConfigurationSchema,
 } from '@factory/common/settings';
 import {
   DaemonModelProviderRequestSchema,
@@ -17,15 +20,16 @@ import {
   type DaemonDeleteCustomModelResult,
   type DaemonListCustomModelsResult,
   type DaemonListModelProvidersResult,
+  type DaemonTestCustomModelRequestParams,
   type DaemonUpsertCustomModelRequestParams,
   type DaemonUpsertCustomModelResult,
 } from '@factory/droid-sdk-core/protocol/daemon';
+import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
   ByokProviderType,
   ModelProviderAuthoringSchema,
   ModelProviderConfigurationSchema,
   type ModelProviderConfiguration,
-  CustomModelConfigurationSchema,
   SettingsLevel,
   isPlaceholderCustomModelApiKey,
   type CustomModelSecretPath,
@@ -45,27 +49,37 @@ import {
   AuthoredCustomModelConfigurationSchema,
   materializeModelProviders,
   deriveProviderConfigurations,
+  isModelProviderTypeEnabled,
   SettingsOrigin,
   isObjectRecord,
   findUnresolvedEnvVarRefs,
   mergeHierarchyWithChain,
   parseCustomModelProvider,
   expandCustomModelEnvRefs,
+  getImageModelCatalog,
   parseCustomModelsFromSettings,
   SettingsManager,
   RawSettingsMutationRejection,
   waitForConnectedModelProvidersSync,
 } from '@factory/runtime/settings';
+import { getImageModelTransportProvider } from '@factory/utils/image-models';
 import {
   getCustomModelPolicyBaseUrl,
   CUSTOM_MODELS_BLOCKED_MESSAGE,
+  omitAzureCustomModelFallback,
+  withAzureCustomModelFallback,
 } from '@factory/utils/models';
 import { validateModelAccess } from '@factory/utils/models/policy';
+import { getAzureProviderModelCandidate } from '@factory/utils/settings';
 
-import { CUSTOM_MODEL_BASE_URL_INVALID_REASON } from './constants';
-import { resolveDaemonModelCatalog } from '../models/catalog';
+import {
+  NO_ORGANIZATION_AUTO_MODEL_CANDIDATES,
+  resolveDaemonModelCatalog,
+} from '../models/catalog';
 import { CustomModelsConflictError } from '../server/handlers/errors';
+import { CUSTOM_MODEL_BASE_URL_INVALID_REASON } from './constants';
 
+import type { ModelInfo } from '@factory/droid-sdk-core/protocol/models';
 import type { SettingsHierarchyLevel } from '@factory/runtime/settings';
 
 const ENV_VAR_REFERENCE_PATTERN = new RegExp(
@@ -318,7 +332,7 @@ function buildSummaries(rawModels: unknown[]): DaemonCustomModelSummary[] {
           : undefined,
       hasBedrockConfig: isObjectRecord(record.bedrock),
       isValid: parseSingleCustomModel(entry) !== undefined,
-      ...getEditableConfig(record),
+      ...getEditableConfig(omitAzureCustomModelFallback(record)),
     };
   });
 }
@@ -474,7 +488,7 @@ export async function upsertCustomModel(
           }
         );
       }
-      entry = validated.data;
+      entry = withAzureCustomModelFallback(validated.data);
       // Public replacement edits cannot author or erase internal harness settings.
       for (const field of Object.keys(InternalCustomModelFieldsSchema.shape)) {
         if (existing[field] !== undefined) entry[field] = existing[field];
@@ -586,6 +600,49 @@ export async function upsertCustomModel(
   });
 }
 
+/**
+ * Resolves one user-settings entry to the runtime model a session builds from
+ * it, with env references expanded, for daemon.test_custom_model. Throws 404
+ * when the entry is gone, a conflict when it changed, 400 when the entry is
+ * not a usable configuration, and 403 when organization policy no longer
+ * admits it, before any credential helper or provider request runs.
+ */
+export async function resolveCustomModelForTest(
+  params: DaemonTestCustomModelRequestParams
+): Promise<CustomModel> {
+  const settingsManager = SettingsManager.getInstance();
+  const policy = await getOrgModelPolicy(settingsManager);
+  const rawModels = await readRawCustomModels(settingsManager);
+  if (params.expectedRevision !== undefined) {
+    assertRevision(rawModels, params.expectedRevision);
+  }
+  const entry = getMatchingEntry(
+    rawModels,
+    params.rawIndex,
+    params.expectedModel
+  );
+  // Parsing the list up to this entry keeps the per-name index, and so the
+  // model id, that the full list assigns it.
+  const model =
+    parseSingleCustomModel(entry) &&
+    parseCustomModelsFromSettings(rawModels.slice(0, params.rawIndex + 1))?.at(
+      -1
+    );
+  if (!model) {
+    throw new ResponseError400BadRequest(
+      'Custom model configuration is invalid',
+      { reason: 'invalid_custom_model_configuration' }
+    );
+  }
+  const expanded = expandCustomModelEnvRefs(model);
+  assertWriteAllowedByPolicy(
+    policy,
+    getCustomModelPolicyBaseUrl(expanded, getProcessEnvironment()),
+    isObjectRecord(entry) && isObjectRecord(entry.bedrock)
+  );
+  return expanded;
+}
+
 /** Editors must pass expectedRevision; omission preserves legacy identity-only deletes. */
 export async function deleteCustomModel(
   params: DaemonDeleteCustomModelRequestParams
@@ -628,7 +685,12 @@ async function providerState(
   const validIndexes = new Set<number>();
   const records = providers.flatMap((entry, index) => {
     const parsed = ModelProviderAuthoringSchema.safeParse(entry);
-    if (!parsed.success || counts.get(parsed.data.id) !== 1) return [];
+    if (
+      !parsed.success ||
+      !isModelProviderTypeEnabled(parsed.data.type) ||
+      counts.get(parsed.data.id) !== 1
+    )
+      return [];
     const { editableConfig, redactedSecrets } = getEditableConfig(parsed.data, [
       'id',
       'type',
@@ -704,8 +766,13 @@ function providerCandidate(
   const parsed = ModelProviderAuthoringSchema.safeParse(entry);
   if (
     !parsed.success ||
+    !isModelProviderTypeEnabled(parsed.data.type) ||
     deriveProviderConfigurations({ ...parsed.data, models: undefined }) ===
-      undefined
+      undefined ||
+    (parsed.data.type === ByokProviderType.Azure &&
+      !CustomModelConfigurationSchema.safeParse(
+        getAzureProviderModelCandidate(parsed.data)
+      ).success)
   )
     throw new ResponseError400BadRequest('Provider configuration is invalid');
   if (isObjectRecord(existing) && existing.type !== parsed.data.type)
@@ -715,7 +782,7 @@ function providerCandidate(
   return { configuration: parsed.data, index };
 }
 
-function providerModels(
+function providerLevels(
   record: ModelProviderConfiguration,
   {
     unfiltered = false,
@@ -742,7 +809,47 @@ function providerModels(
         },
       },
     },
-  ]).flatMap((level) => level.settings.general?.customModels ?? []);
+  ]);
+}
+
+function providerModels(
+  record: ModelProviderConfiguration,
+  options: { unfiltered?: boolean; policy?: ModelPolicy } = {}
+) {
+  return providerLevels(record, options).flatMap(
+    (level) => level.settings.general?.customModels ?? []
+  );
+}
+
+/**
+ * The image models a candidate provider would add to the `generate_image`
+ * catalog, as preview rows marked `supportsImageGeneration`. Only rows the
+ * org admits are listed, because the image catalog has no disabled state.
+ */
+function providerImagePreview(
+  levels: readonly SettingsHierarchyLevel[],
+  modelPolicy: ModelPolicy | undefined,
+  general: GeneralSettings | undefined
+): ModelInfo[] {
+  if (general?.imageGenerationEnabled === false) return [];
+  const offered = new Set(
+    levels.flatMap((level) => level.modelCatalog?.image ?? [])
+  );
+  return getImageModelCatalog(levels, {
+    modelPolicy,
+    imageGenerationAllowedModelIds: general?.imageGenerationAllowedModelIds,
+  })
+    .filter((row) => offered.has(row))
+    .map((row) => ({
+      id: row.id,
+      displayName: row.displayName,
+      shortDisplayName: row.config.shortName,
+      modelProvider: getImageModelTransportProvider(row.config.id),
+      supportedReasoningEfforts: [],
+      defaultReasoningEffort: ReasoningEffort.None,
+      isCustom: true,
+      supportsImageGeneration: true,
+    }));
 }
 
 function assertProviderAdmission(
@@ -791,15 +898,29 @@ export async function manageModelProviders({
     const catalog = await resolveDaemonModelCatalog({
       customModels: models,
       modelPolicy: policy,
+      // Organization overrides only change Auto Model rows, which the
+      // response below drops.
+      organizationAutoModelCandidates: NO_ORGANIZATION_AUTO_MODEL_CANDIDATES,
       includeDisabled: true,
     });
     if (!getFlag(FactoryFeatureFlags.ByokProviders))
       throw new ResponseError400BadRequest('Provider management is disabled');
     if (!isCurrent()) throw new ResponseError403Forbidden('Connection changed');
+    // Materialize again: the catalog request can refresh feature flags.
+    const levels = providerLevels(configuration, { policy });
     const ids = new Set(
-      providerModels(configuration, { policy }).map((model) => model.id)
+      levels.flatMap((level) =>
+        (level.settings.general?.customModels ?? []).map((model) => model.id)
+      )
     );
-    return catalog.models.filter((model) => ids.has(model.id));
+    return [
+      ...catalog.models.filter((model) => ids.has(model.id)),
+      ...providerImagePreview(
+        levels,
+        policy,
+        (await manager.getResolvedSettings()).general
+      ),
+    ];
   }
   if (!canWrite())
     throw new ResponseError403Forbidden('Provider settings are read-only');

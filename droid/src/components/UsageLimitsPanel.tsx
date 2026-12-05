@@ -332,7 +332,7 @@ export function UsageLimitsPanel({
                       labelKey: 'usageLimits.buckets.monthly',
                       data: pool.monthly,
                     },
-                  ];
+                  ].filter((b) => !b.data.unlimited);
                 return (
                   <>
                     {buckets.map((b, idx) => (

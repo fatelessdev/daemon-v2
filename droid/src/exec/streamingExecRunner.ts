@@ -2,63 +2,107 @@ import * as readline from 'readline';
 
 import Anthropic from '@anthropic-ai/sdk';
 
+import { InterruptReason } from '@factory/droid-sdk-core/protocol/droid';
 import { logException, logInfo } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { assertNever } from '@factory/utils/errors';
 
 import { getSessionController } from '@/controllers/SessionController';
-import { OwedCompletionDrainAbandonReason } from '@/exec/enums';
+import { getExecSessionToolRestrictionWrites } from '@/entrypoints/exec/oneShotJsonRpcOptions';
+import {
+  ExecSystemEventSubtype,
+  OwedCompletionDrainAbandonReason,
+} from '@/exec/enums';
 import {
   createOwedWorkSettlement,
   createOwedWorkSources,
 } from '@/exec/owedWork';
 import {
   hostRenderlessCompletionTurns,
+  prepareExecRun,
   RenderlessCompletionTurnQueue,
   runRenderlessExec,
 } from '@/exec/renderlessExecRunner';
+import {
+  buildCliErrorEvent,
+  buildExecCompletionEvent,
+  buildHookSettingsChangedEvent,
+  getExecUsage,
+  subscribeToStreamJsonEvents,
+  writeExecEvent,
+} from '@/exec/streamJsonEventHelpers';
+import { createTurnStopLatch, onStopSignal } from '@/exec/turnStopLatch';
 import { ExecOptions } from '@/exec/types';
-import type { OwedWorkSettlement, SystemInitEvent } from '@/exec/types';
+import type {
+  ExecEvent,
+  ExecModelOptions,
+  ExecSessionToolRestriction,
+  OwedWorkSettlement,
+  SystemInitEvent,
+} from '@/exec/types';
 import { resolveSessionSystemPrompt } from '@/hooks/buildSystemMessageBlocks';
 import { getExecSystemPrompt } from '@/hooks/systemPrompt';
-import { getDefaultModelId } from '@/models/availability';
-import { getModelDefaultReasoningEffort } from '@/models/config';
+import { isFusionContextSession } from '@/models/fusionSidekick';
 import {
   getAgentProcessHost,
   getAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
+import { watchHookConfigChanges } from '@/services/hookConfigChanges';
 import { getSessionService } from '@/services/SessionService';
-import { changeSessionWorkingDirectory } from '@/utils/sessionCwd';
+import { getSettingsService } from '@/services/SettingsService';
+import type { HookConfigWatch } from '@/services/types';
 import { getRegisteredTools } from '@/utils/toolCatalog';
 
-// Graceful shutdown timeout when stdin closes
-const SHUTDOWN_TIMEOUT_MS = 30000; // 30 seconds
+function interruptionMessage(reason: InterruptReason): string {
+  switch (reason) {
+    case InterruptReason.User:
+      return 'Streaming session interrupted by user';
+    case InterruptReason.Shutdown:
+      return 'Streaming session interrupted because the process is shutting down';
+    default:
+      return assertNever(reason);
+  }
+}
 
 /**
  * Run exec in streaming input mode - reads Anthropic.MessageParam messages from stdin
  * and processes each one through the standard exec flow.
  *
  * Messages are expected to be line-delimited JSON (JSONL format).
- * Output is streamed as JSONL events via the existing debug output format.
+ * Output is streamed as stream-json JSONL events: the session's messages,
+ * tool calls and errors, then one completion event per message.
  */
 export async function runStreamingExec(params: {
   sessionId?: string;
   cwd?: string;
   disableBuiltinSkills?: boolean;
+  /** The run's explicit tool restriction, saved on the session for subagents. */
+  toolRestriction: ExecSessionToolRestriction;
   options: ExecOptions;
   /** The caller created `sessionId` with `options`' models (a fork). */
   modelsAppliedAtCreation?: boolean;
+  /** Runs once the session and its directory's settings are in place. */
+  onSessionReady: () => void;
 }): Promise<void> {
   const {
     sessionId: initialSessionId,
     cwd,
     disableBuiltinSkills,
+    toolRestriction,
     options,
   } = params;
+  const { autonomy, ...modelOptions } = options;
+  const { modelId, reasoningEffort, specModelId, specReasoningEffort } =
+    modelOptions;
+  const toolRestrictionWrites =
+    getExecSessionToolRestrictionWrites(toolRestriction);
 
   logInfo('[Daemon] Streaming exec starting streaming input mode', {
     sessionId: initialSessionId,
   });
 
+  const unsubscribeStreamJson = subscribeToStreamJsonEvents();
+  let hookConfigWatch: HookConfigWatch | undefined;
   return new Promise<void>((resolve) => {
     const rl = readline.createInterface({
       input: process.stdin,
@@ -70,10 +114,17 @@ export async function runStreamingExec(params: {
     let sessionId = initialSessionId;
     let sessionLoaded = false;
     let messageCount = 0;
-    let isProcessing = false;
-    const messageQueue: string[] = [];
     let systemInitEmitted = false;
-    let modelsAppliedAtCreation = params.modelsAppliedAtCreation ?? false;
+    // A resumed session takes the run's model flags with its first admitted
+    // run; a created one, or a fork its caller created, took them at creation.
+    let pendingModelFlags: ExecModelOptions =
+      initialSessionId && !params.modelsAppliedAtCreation ? modelOptions : {};
+    // Messages run one at a time, in arrival order.
+    let processing = Promise.resolve();
+    // Stopped by the first stop signal, whose interruption error is the
+    // stream's last event: the running message writes nothing after it and
+    // queued ones never start.
+    const turnStop = createTurnStopLatch();
     // One turn host for the whole input stream: a completion that arrives
     // between messages waits here and runs with the next message, so no
     // message has to wait for owed background work.
@@ -99,146 +150,138 @@ export async function runStreamingExec(params: {
       return settled;
     };
 
-    async function processMessages(): Promise<void> {
-      isProcessing = true;
+    const writeMessageEvent = (event: ExecEvent): void => {
+      if (turnStop.interruption() === undefined) writeExecEvent(event);
+    };
 
-      // Process all queued messages sequentially
-      while (messageQueue.length > 0) {
-        const line = messageQueue.shift()!;
-        const trimmedLine = line.trim();
+    async function processLine(line: string): Promise<void> {
+      const trimmedLine = line.trim();
+      if (!trimmedLine || turnStop.interruption() !== undefined) return;
 
-        if (!trimmedLine) {
-          // Ignore empty lines, continue to next
-          continue;
+      try {
+        // Parse Anthropic.MessageParam directly
+        const message: Anthropic.MessageParam = JSON.parse(trimmedLine);
+
+        logInfo('[Daemon] Streaming exec processing message', {
+          count: messageCount + 1,
+        });
+
+        // Validate message structure. The role is unchecked client input
+        // that can carry content, so it stays out of the log.
+        if (message.role !== 'user') {
+          throw new MetaError("Only 'user' messages are accepted via stdin.");
         }
 
-        try {
-          // Parse Anthropic.MessageParam directly
-          const message: Anthropic.MessageParam = JSON.parse(trimmedLine);
+        // Extract text content from message
+        const text =
+          typeof message.content === 'string'
+            ? message.content
+            : Array.isArray(message.content)
+              ? message.content.find((b) => b.type === 'text')?.text || ''
+              : '';
 
-          logInfo('[Daemon] Streaming exec processing message', {
-            role: message.role,
-            count: messageCount + 1,
-          });
+        if (!text) {
+          throw new MetaError('Message must contain text content');
+        }
 
-          // Validate message structure
-          if (message.role !== 'user') {
-            throw new MetaError(
-              "Only 'user' messages are accepted via stdin.",
-              {
-                role: message.role,
-              }
-            );
+        // Create or load session on first message
+        if (!sessionLoaded) {
+          const sessionController = getSessionController();
+          if (sessionId) {
+            // Load existing session via SessionController
+            await sessionController.ensureSessionLoaded(sessionId, {
+              cwd,
+              autonomy,
+              disableBuiltinSkills,
+            });
+            toolRestrictionWrites.applyToLoadedSession(sessionController);
+            logInfo('[Daemon] Streaming exec session loaded', { sessionId });
+          } else {
+            // Create new session via SessionController
+            sessionId = await sessionController.createSession({
+              cwd,
+              autoRejectPermissionRequests: true,
+              disableBuiltinSkills,
+              ...toolRestrictionWrites.createSessionParams,
+              initialSettings: {
+                modelId,
+                reasoningEffort,
+                specModeModelId: specModelId,
+                specModeReasoningEffort: specReasoningEffort,
+                ...autonomy,
+              },
+              runAutonomy: autonomy,
+            });
+            logInfo('[Daemon] Streaming exec session created', { sessionId });
           }
+          sessionLoaded = true;
+          params.onSessionReady();
+        }
 
-          // Extract text content from message
-          const text =
-            typeof message.content === 'string'
-              ? message.content
-              : Array.isArray(message.content)
-                ? message.content.find((b) => b.type === 'text')?.text || ''
-                : '';
+        // At this point sessionId is guaranteed to be defined (either provided or created above)
+        const currentSessionId = sessionId!;
+        const refusal = await prepareExecRun(
+          currentSessionId,
+          pendingModelFlags
+        );
+        if (!refusal) pendingModelFlags = {};
 
-          if (!text) {
-            throw new MetaError('Message must contain text content');
-          }
+        // Emitted with the first admitted run, before its turn, so it names
+        // the selection that turn runs and background task launchers capture
+        // the session ID early; a refusal's error event already carries it.
+        if (!systemInitEmitted && !refusal) {
+          const tools = getRegisteredTools();
+          // One selection, as the exec handler reports it.
+          const { modelId: model, used } =
+            getSessionService().getActiveResolvedReasoningEffort();
+          const systemInitEvent: SystemInitEvent = {
+            type: 'system',
+            subtype: ExecSystemEventSubtype.Init,
+            cwd: getAgentWorkingDirectory(),
+            session_id: currentSessionId,
+            tools: tools.map((t) => t.llmId || t.id),
+            model,
+            reasoning_effort: used,
+          };
+          writeMessageEvent(systemInitEvent);
+          systemInitEmitted = true;
+        }
 
-          // Create or load session on first message
-          if (!sessionLoaded) {
-            const sessionController = getSessionController();
-            if (sessionId) {
-              // Load existing session via SessionController
-              await sessionController.ensureSessionLoaded(sessionId, cwd, {
-                disableBuiltinSkills,
-              });
-              if (cwd) {
-                await changeSessionWorkingDirectory(getAgentWorkingDirectory());
-              }
-              logInfo('[Daemon] Streaming exec session loaded', { sessionId });
-            } else {
-              // Create new session via SessionController
-              sessionId = await sessionController.createSession({
-                cwd,
-                autoRejectPermissionRequests: true,
-                disableBuiltinSkills,
-                initialSettings: {
-                  modelId: options.modelId,
-                  reasoningEffort: options.reasoningEffort,
-                  specModeModelId: options.specModelId,
-                  specModeReasoningEffort: options.specReasoningEffort,
-                },
-              });
-              // The requested models were applied at creation, where named
-              // models are told apart from saved defaults; later messages
-              // leave them as the session set them.
-              modelsAppliedAtCreation = true;
-              logInfo('[Daemon] Streaming exec session created', { sessionId });
-            }
-            sessionLoaded = true;
-          }
-
-          // Emit system init event immediately after session creation so
-          // background task launchers can capture the session ID early
-          if (!systemInitEmitted && sessionId) {
-            const tools = getRegisteredTools();
-            const toolNames = tools.map((t) => t.llmId || t.id);
-            // A created session reports the model it actually runs on, which
-            // differs from the flag when a legacy model was upgraded.
-            const resolvedModel = modelsAppliedAtCreation
-              ? getSessionService().getModel()
-              : options.modelId || getDefaultModelId();
-            const resolvedReasoningEffort = modelsAppliedAtCreation
-              ? getSessionService().getReasoningEffort()
-              : options.reasoningEffort ||
-                getModelDefaultReasoningEffort(resolvedModel);
-            const systemInitEvent: SystemInitEvent = {
-              type: 'system',
-              subtype: 'init',
-              cwd: getAgentWorkingDirectory(),
-              session_id: sessionId,
-              tools: toolNames,
-              model: resolvedModel,
-              reasoning_effort: resolvedReasoningEffort,
-            };
-            process.stdout.write(`${JSON.stringify(systemInitEvent)}\n`);
-            systemInitEmitted = true;
-          }
-
-          // At this point sessionId is guaranteed to be defined (either provided or created above)
-          const currentSessionId = sessionId!;
-          if (!completionTurns) {
-            const queue = new RenderlessCompletionTurnQueue();
-            completionTurns = {
-              queue,
-              release: hostRenderlessCompletionTurns(currentSessionId, queue),
-              owedWork: createOwedWorkSettlement({
-                sources: createOwedWorkSources({
-                  sessionId: currentSessionId,
-                  deliveredMessageIds: queue.deliveredMessageIds,
-                }),
-                processHost: getAgentProcessHost(),
+        // Hooks reload when their settings change mid-run; say so in the
+        // stream, from the settings of the directory the session runs in.
+        hookConfigWatch ??= watchHookConfigChanges(
+          getSettingsService(),
+          (notice) =>
+            writeMessageEvent(
+              buildHookSettingsChangedEvent(notice, currentSessionId)
+            )
+        );
+        if (!completionTurns) {
+          const queue = new RenderlessCompletionTurnQueue();
+          completionTurns = {
+            queue,
+            release: hostRenderlessCompletionTurns(currentSessionId, queue),
+            owedWork: createOwedWorkSettlement({
+              sources: createOwedWorkSources({
+                sessionId: currentSessionId,
+                deliveredMessageIds: queue.deliveredMessageIds,
+                isFusionContext: () =>
+                  isFusionContextSession(getSessionService()),
               }),
-            };
-          }
+              processHost: getAgentProcessHost(),
+            }),
+          };
+        }
 
-          // Run the agent via existing renderless exec runner
-          // This automatically handles conversation history, session persistence,
-          // tool execution, and writes to session JSONL file
-          const result = await runRenderlessExec({
+        const messageStartTime = Date.now();
+        // Run the agent via existing renderless exec runner
+        // This automatically handles conversation history, session persistence,
+        // tool execution, and writes to session JSONL file
+        const result =
+          refusal ??
+          (await runRenderlessExec({
             sessionId: currentSessionId,
             prompt: text,
-            opts: {
-              ...(modelsAppliedAtCreation
-                ? {}
-                : {
-                    modelId: options.modelId,
-                    reasoningEffort: options.reasoningEffort,
-                    specModelId: options.specModelId,
-                    specReasoningEffort: options.specReasoningEffort,
-                  }),
-              useSpec: options.useSpec || Boolean(options.specModelId),
-              autoLevel: options.autoLevel,
-            },
             // The session is loaded above, so a persisted custom prompt (e.g.
             // on a resumed SDK-created session) takes precedence over the
             // stock exec prompt instead of being silently dropped.
@@ -246,105 +289,75 @@ export async function runStreamingExec(params: {
               getExecSystemPrompt()
             ),
             persistentTurnQueue: completionTurns.queue,
-          });
+            callbacks: turnStop.callbacks,
+          }));
 
-          messageCount++;
+        messageCount++;
+        // The final text can be the assistant's reply, so the client sees it
+        // and the log below only records that the message failed.
+        writeMessageEvent(
+          result.isError
+            ? buildCliErrorEvent(
+                result.finalText || 'Exec failed',
+                currentSessionId
+              )
+            : buildExecCompletionEvent(
+                result,
+                Date.now() - messageStartTime,
+                getExecUsage()
+              )
+        );
 
-          // Output already streamed via debug mode, continue to next message
-          logInfo('[Daemon] Streaming exec message processed', {
-            count: messageCount,
-            error: result.isError,
-          });
-        } catch (error) {
-          // Emit error event but don't crash - allow more messages
-          const errorEvent = {
-            type: 'error',
-            source: 'cli' as const,
-            message: error instanceof Error ? error.message : String(error),
-            timestamp: Date.now(),
-            session_id: sessionId || '',
-          };
-          process.stdout.write(`${JSON.stringify(errorEvent)}\n`);
+        logInfo('[Daemon] Streaming exec message processed', {
+          count: messageCount,
+          error: result.isError,
+        });
+      } catch (error) {
+        // Emit error event but don't crash - allow more messages
+        writeMessageEvent(buildCliErrorEvent(error, sessionId || ''));
 
-          logException(
-            error instanceof Error ? error : new Error(String(error)),
-            '[Daemon] Streaming exec error processing message'
-          );
-        }
+        logException(
+          error instanceof Error ? error : new Error(String(error)),
+          '[Daemon] Streaming exec error processing message'
+        );
+      } finally {
+        turnStop.turnEnded();
       }
-
-      isProcessing = false;
     }
 
-    // Handle interruption (Ctrl+C)
-    const handleSigint = () => {
-      logInfo('[Daemon] Streaming exec SIGINT received, shutting down');
+    function interrupt(reason: InterruptReason): void {
+      if (turnStop.interruption() !== undefined) return;
+      logInfo('[Daemon] Streaming exec interrupted, shutting down', { reason });
 
-      const interruptEvent = {
-        type: 'error',
-        source: 'cli' as const,
-        message: 'Streaming session interrupted by user',
-        timestamp: Date.now(),
-        session_id: sessionId || '',
-      };
-      process.stdout.write(`${JSON.stringify(interruptEvent)}\n`);
+      // Written synchronously: commandWrapper's own signal handler exits the
+      // process in parallel. Unsubscribed first, because stopping the turn
+      // publishes cancelled tool results that must not follow it.
+      unsubscribeStreamJson();
+      writeExecEvent(
+        buildCliErrorEvent(interruptionMessage(reason), sessionId || '')
+      );
+      turnStop.stop(reason);
 
-      process.removeListener('SIGINT', handleSigint);
       // Settled before closing the input: closing runs the close handler at
       // once, which would otherwise settle as InputClosed.
-      const interrupted = settleOwedWork(
-        OwedCompletionDrainAbandonReason.Interrupted
-      );
+      void settleOwedWork(OwedCompletionDrainAbandonReason.Interrupted);
       rl.close();
-      void interrupted.finally(resolve);
-    };
+    }
 
-    // Queue messages as they arrive
+    const stopListening = onStopSignal(interrupt);
+
     rl.on('line', (line) => {
-      logInfo('[Daemon] Streaming exec received line', {
-        count: messageQueue.length,
-      });
-      messageQueue.push(line);
-
-      // Start processing if not already processing
-      if (!isProcessing) {
-        processMessages().catch((err) => {
-          logException(
-            err instanceof Error ? err : new Error(String(err)),
-            '[Daemon] Streaming exec fatal error in message processing'
-          );
-          rl.close();
-        });
-      }
+      logInfo('[Daemon] Streaming exec received line');
+      processing = processing.then(() => processLine(line));
     });
 
-    // Graceful shutdown on stdin close
+    // Closed input ends the stream but cancels nothing: every message received
+    // before it runs to its result, however long it takes.
     rl.on('close', async () => {
       logInfo(
-        '[Daemon] Streaming exec stdin closed, waiting for pending messages',
-        {
-          count: messageQueue.length,
-        }
+        '[Daemon] Streaming exec stdin closed, waiting for pending messages'
       );
-
-      // Wait for any in-flight message processing to complete
-      const startTime = Date.now();
-      while (
-        (isProcessing || messageQueue.length > 0) &&
-        Date.now() - startTime < SHUTDOWN_TIMEOUT_MS
-      ) {
-        await new Promise<void>((r) => {
-          setTimeout(r, 100);
-        });
-      }
-      if (isProcessing || messageQueue.length > 0) {
-        logInfo(
-          '[Daemon] Streaming exec timed out waiting for messages to complete',
-          {
-            count: messageQueue.length,
-          }
-        );
-      }
+      await processing;
 
       logInfo('[Daemon] Streaming exec processed all messages, shutting down', {
         count: messageCount,
@@ -353,16 +366,16 @@ export async function runStreamingExec(params: {
 
       await settleOwedWork(OwedCompletionDrainAbandonReason.InputClosed);
 
-      // Clean up event listeners
-      process.removeListener('SIGINT', handleSigint);
+      stopListening();
 
       resolve();
     });
 
-    // Register SIGINT handler
-    process.on('SIGINT', handleSigint);
-
     // Keep process alive until stdin closes
     logInfo('[Daemon] Streaming exec waiting for messages on stdin...');
+    // A signal unsubscribes early; unsubscribing again removes nothing.
+  }).finally(() => {
+    unsubscribeStreamJson();
+    hookConfigWatch?.stop();
   });
 }

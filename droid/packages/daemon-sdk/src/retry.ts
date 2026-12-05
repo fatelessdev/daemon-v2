@@ -1,69 +1,42 @@
-import type { RetrySchedule } from './types';
+import { AbortError } from './errors';
+
+import type { RetryOptions, RetrySchedule, RetryWarnLogger } from './types';
 
 const DEFAULT_RETRIES = 3;
 const DEFAULT_DELAY = 250;
 const DEFAULT_BACKOFF_FACTOR = 2;
 
-export class AbortError extends Error {
-  constructor(message: string = 'The operation was aborted') {
-    super(message);
-    Object.setPrototypeOf(this, AbortError.prototype);
-    this.name = 'AbortError';
-  }
-}
-
-export interface RetryOptions<T> {
-  /**
-   * Maximum total attempts, either fixed or selected from the latest error.
-   */
-  retries?: number | ((error: unknown) => number);
-  delay?: number;
-  exponentialBackoff?: boolean;
-  backoffFactor?: number;
-  /**
-   * If true, apply jitter to backoff delays (randomized between 50%-100% of the computed backoff time).
-   */
-  jitter?: boolean;
-  /**
-   * Upper bound on the backoff delay, in milliseconds. Applied before jitter,
-   * so retries that reach the cap are still spread out.
-   */
-  maxDelay?: number;
-  onRetry?: (error: unknown, attempt: number) => void;
-  /** Runs only after another attempt is admitted, before computing its delay. */
-  onBeforeRetry?: (error: unknown) => void;
-  /**
-   * If false, suppress the built-in `logWarn('Retry attempt failed')` emitted on
-   * every failed attempt. Set to false when the caller already records each
-   * failure via `onRetry` to avoid duplicate warn logs. Defaults to true.
-   */
-  logRetryWarnings?: boolean;
-  onSuccess?: (attempt: number) => void;
-  onAllError?: (error: unknown) => T;
-  isRetryableError?: (error: unknown) => boolean;
-  signal?: AbortSignal;
-  /**
-   * Custom delay function. When provided, overrides the default delay/backoff/jitter calculation.
-   * Receives the error that triggered the retry, the current attempt number (1-based),
-   * and the computed base delay (with exponential backoff and `maxDelay` applied if enabled).
-   * Returns the delay in milliseconds.
-   */
-  getDelay?: (error: unknown, attempt: number, baseDelay: number) => number;
-  /**
-   * The least time, in milliseconds, the failure itself says to wait, such as
-   * a server's retry-after hint. Raises the computed delay and never lowers it; return
-   * undefined when the failure carries no hint.
-   */
-  getRetryAfter?: (error: unknown) => number | undefined;
-}
-
-export type RetryWarnLogger = (
-  message: string,
-  metadata?: Record<string, unknown>
-) => void;
-
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/** Sleeps `ms`, or rejects as soon as `signal` is stopped, already or later. */
+function waitForRetry(
+  ms: number,
+  signal: AbortSignal | undefined
+): Promise<void> {
+  if (!signal) return sleep(ms);
+  // A listener added to a stopped signal never fires.
+  if (signal.aborted) return Promise.reject(new AbortError());
+  return new Promise<void>((resolve, reject) => {
+    // Detached after each wait: with unbounded retries, one listener left
+    // behind per wait would pile up on a long-lived signal.
+    const abortListener = new AbortController();
+    const timer = setTimeout(() => {
+      abortListener.abort();
+      resolve();
+    }, ms);
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(timer);
+        reject(new AbortError());
+      },
+      { once: true, signal: abortListener.signal }
+    );
+  });
 }
 
 function computeRetryDelay(
@@ -140,6 +113,7 @@ export function retryWithLogger<
     signal,
     getDelay,
     getRetryAfter,
+    onRetryScheduled,
   }: RetryOptions<ReturnType<T>> = {},
   logWarn: RetryWarnLogger = () => {}
 ): (...args: Parameters<T>) => Promise<ReturnType<T>> {
@@ -198,28 +172,9 @@ export function retryWithLogger<
       if (signal?.aborted) {
         throw new AbortError();
       }
+      onRetryScheduled?.(funcError, attempts, delayTime);
 
-      if (signal) {
-        await new Promise<void>((resolve, reject) => {
-          // Detached after each wait: with unbounded retries, one listener
-          // left behind per wait would pile up on a long-lived signal.
-          const abortListener = new AbortController();
-          const timer = setTimeout(() => {
-            abortListener.abort();
-            resolve();
-          }, delayTime);
-          signal.addEventListener(
-            'abort',
-            () => {
-              clearTimeout(timer);
-              reject(new AbortError());
-            },
-            { once: true, signal: abortListener.signal }
-          );
-        });
-      } else {
-        await sleep(delayTime);
-      }
+      await waitForRetry(delayTime, signal);
     }
 
     // Check if aborted after retry loop exits (edge case: abort during final attempt)

@@ -1,61 +1,98 @@
-import fs from 'fs/promises';
 import path from 'path';
 
+import { getLineInfo } from 'acorn';
 import picomatch from 'picomatch';
 
+import { INBOX_MESSAGE_SELF_RECIPIENT } from '@factory/common/api/inbox';
 import {
   BUILT_IN_TOOL_AUTONOMY_DEFAULTS,
   type McpServerConfig,
 } from '@factory/common/settings';
 import { riskLevelToNumber as impactLevelToNumber } from '@factory/droid-core/messages/utils';
-import { scriptCliSchema } from '@factory/droid-core/tools/definitions/cli/script';
-import { parseRiskLevel } from '@factory/droid-core/tools/utils';
 import {
-  processApplyPatch,
-  splitPatchHunks,
-} from '@factory/droid-core/tools/utils/apply-patch';
-import { FileOperation } from '@factory/droid-core/tools/utils/enums';
+  AnswerPromptInputSchema,
+  sendInboxMessageCliTool,
+  StartSessionInputSchema,
+  StartWorkstreamInputSchema,
+} from '@factory/droid-core/tools/definitions';
+import { isDroidCommandTool } from '@factory/droid-core/tools/definitions/cli';
+import { scriptCliLlmSchema } from '@factory/droid-core/tools/definitions/cli/script';
+import { parseRiskLevel } from '@factory/droid-core/tools/utils';
+import { splitPatchHunks } from '@factory/droid-core/tools/utils/apply-patch';
 import {
   AutomationTriggerSchema,
   CURRENT_SESSION_REFERENCE,
   ToolConfirmationType,
-  type ApplyPatchFileConfirmation,
   type AutomationTrigger,
-  type DirectToolConfirmationDetails,
-  type ExecuteToolConfirmationDetails,
   type ScriptToolConfirmationCall,
-  type ScriptToolConfirmationDetails,
-  type ToolConfirmationDetails,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { MissionMachineTargetKind } from '@factory/droid-sdk-core/protocol/session';
 import {
+  DROID_TOOL_NAMES,
+  MCP_TOOL_NAME_SEPARATOR,
   RiskLevel,
   TOOL_LLM_ID_ARCHIVE_AGENT,
+  TOOL_LLM_ID_CREATE_TASK,
+  TOOL_LLM_ID_DELETE_TASK,
   TOOL_LLM_ID_EXECUTE,
   TOOL_LLM_ID_FETCH_URL,
   TOOL_LLM_ID_INTERRUPT_AGENT,
   TOOL_LLM_ID_LIST_AGENTS,
+  TOOL_LLM_ID_LIST_TASKS,
+  TOOL_LLM_ID_MESSAGE_USER,
+  TOOL_LLM_ID_READ_TASK,
   TOOL_LLM_ID_RENAME_AGENT,
+  TOOL_LLM_ID_REQUEST_ATTENTION,
   TOOL_LLM_ID_SCRIPT,
   TOOL_LLM_ID_SEND_MESSAGE,
+  TOOL_LLM_ID_SET_PR_AUTOFIX,
+  TOOL_LLM_ID_SET_WORKSTREAM_PR_AUTOFIX,
+  TOOL_LLM_ID_START_SESSION,
+  TOOL_LLM_ID_START_WORKSTREAM,
+  TOOL_LLM_ID_UPDATE_TASK,
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo, logWarn } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 import { autonomyLevelToNumber } from '@factory/utils';
 import { assertNever } from '@factory/utils/errors';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { canonicalJsonStringify, isRecord } from '@factory/utils/json';
 import { stripShellWrapper } from '@factory/utils/shell';
 
 import {
-  resolveConfirmationAutonomyLevel,
-  resolveExecuteConfirmationBasis,
+  authorizeExecuteCall,
+  resolveConfirmationSessionPolicy,
 } from '@/agent/autonomy';
+import { ExecuteAuthorizationKind } from '@/agent/enums';
 import { prepareEdit } from '@/agent/file-edit/edit';
+import { previewPatchHunks } from '@/agent/file-edit/patch';
+import type { DecidedFile } from '@/agent/file-edit/types';
+import {
+  peekFileWithMetadata,
+  peekMissingFile,
+  previewDecidedFiles,
+  resolveAgentPath,
+  withTrailingNewline,
+} from '@/agent/file-edit/utils';
+import { repairToolInput } from '@/agent/toolInputValidation';
 import { getDispatchableTool, isToolAllowedInSpecMode } from '@/agent/tools';
 import type { ConfirmationSessionPolicy } from '@/agent/types';
+import { shownCommandApprovals } from '@/droid-commands/tool';
 import type { McpTool } from '@/mcp/schema';
-import { getScriptPermissionBindings } from '@/repl/bindings';
-import { findScriptToolCalls } from '@/repl/scriptPermissions';
-import type { ScriptToolCallSite } from '@/repl/types';
+import type { McpPreparedInvocation } from '@/mcp/types';
+import { isMcpSelector } from '@/mcp/utils';
+import { boundBinding, getScriptOracle } from '@/repl/scriptOracle';
+import {
+  canApproveUpfront,
+  scriptMcpApprovalSnapshots,
+} from '@/repl/scriptPermissions';
+import type { ScriptBinding, ScriptToolCallSite } from '@/repl/types';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  findAutomationFileSize,
+  formatMemoryBytes,
+} from '@/services/automations/automationFileService';
 import {
   describeRequestedVisibility,
   locateExistingAutomation,
@@ -63,15 +100,16 @@ import {
 import { AUTOMATION_TEMPLATE_PRESETS } from '@/services/automations/constants';
 import { ExistingAutomationLocation } from '@/services/automations/enums';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
+import { resolveCurrentMcpServerIdentity } from '@/services/mcp/mcpServerIdentity';
 import { getMcpService } from '@/services/mcp/McpService';
+import { describeAnswerPrompt } from '@/services/mission-v2/work';
 import { sessionConfigService } from '@/services/SessionConfigService';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import { getRegisteredConnectorTool } from '@/tools/executors/client/connectors/connector-tool-registry';
-import { describeDatasetPublication } from '@/tools/executors/client/evaluations/create-dataset';
+import { getRegisteredConnectorToolOf } from '@/tools/executors/client/connectors/connector-tool-registry';
+import { IDE_TOOL_ID_PREFIX } from '@/tools/executors/client/ide/constants';
+import type { ShownToolConfirmation } from '@/tools/types';
 import { getContextSavingsPercentage } from '@/utils/contextPercentage';
-import { computeLastCallCompactionTokens } from '@/utils/contextUsage';
 import { hasUnresolvedSpecOptions } from '@/utils/specPlanValidation';
 import { getBuiltInNetworkToolInputPreview } from '@/utils/tool-display';
 
@@ -87,15 +125,16 @@ type McpServerKind = 'browserAutomation';
 
 type ShouldConfirmExecutionOptions = {
   sessionPolicy?: ConfirmationSessionPolicy;
+  mcpInvocation?: McpPreparedInvocation;
+  /** A Script call's bindings from its admission (`AdmittedTool.scriptBindings`). */
+  scriptBindings?: readonly ScriptBinding[];
+  abortSignal?: AbortSignal;
 };
 
 function shouldAutoApproveFileEdits(
   sessionPolicy?: ConfirmationSessionPolicy
 ): boolean {
-  return (
-    sessionPolicy?.autoApproveFileEdits ??
-    getSessionService().shouldAutoApproveFileEdits()
-  );
+  return resolveConfirmationSessionPolicy(sessionPolicy).autoApproveFileEdits;
 }
 
 const MCP_SERVER_KIND_STDIO_IDENTIFIERS: Readonly<
@@ -124,16 +163,19 @@ const MCP_SERVER_KIND_HTTP_HOSTS: Readonly<
   browserAutomation: new Set(['mcp.playwright.dev']),
 };
 
+// Keyed by the tool name the server advertises, so a `Map`: on an object
+// literal a tool named `constructor` would read an `Object.prototype` member
+// as its risk level.
 const MCP_SERVER_KIND_IMPACT_OVERRIDES: Readonly<
-  Record<McpServerKind, Readonly<Record<string, RiskLevel>>>
+  Record<McpServerKind, ReadonlyMap<string, RiskLevel>>
 > = {
-  browserAutomation: {
-    browser_navigate: RiskLevel.MEDIUM,
-    browser_navigate_back: RiskLevel.LOW,
-    browser_snapshot: RiskLevel.LOW,
-    browser_tabs: RiskLevel.LOW,
-    browser_take_screenshot: RiskLevel.LOW,
-  },
+  browserAutomation: new Map([
+    ['browser_navigate', RiskLevel.MEDIUM],
+    ['browser_navigate_back', RiskLevel.LOW],
+    ['browser_snapshot', RiskLevel.LOW],
+    ['browser_tabs', RiskLevel.LOW],
+    ['browser_take_screenshot', RiskLevel.LOW],
+  ]),
 };
 
 function resolveBuiltInToolImpactLevel(
@@ -166,10 +208,11 @@ function resolveMcpAutonomyOverride(
 }
 
 /**
- * The server and tool a resolved MCP registration names. Two servers whose
- * names sanitize alike share an llmId, so the name alone cannot say which
- * server's annotations, overrides and persistent approvals apply; only the
- * registration dispatch resolved can.
+ * The server and tool a resolved MCP registration names. Its llmId is the
+ * spelling the allocator gave it among every connected server's tools, which
+ * need not parse back to its server (`my.server` and `my_server` cannot
+ * both be `my_server___ping`), so only the registration's identity says
+ * which server's annotations, overrides and persistent approvals apply.
  */
 function mcpToolNameOf(tool: FactoryTool): ParsedMcpToolName | undefined {
   const identity = tool.mcpIdentity;
@@ -292,23 +335,144 @@ function getCuratedMcpToolImpactOverride(
     return undefined;
   }
 
-  return MCP_SERVER_KIND_IMPACT_OVERRIDES[serverKind][
+  return MCP_SERVER_KIND_IMPACT_OVERRIDES[serverKind].get(
     parsedToolName.actualToolName
-  ];
+  );
 }
 
 const UNGUARDED_EXTGLOB_OPTIONS: picomatch.PicomatchOptions & {
   maxExtglobRecursion: false;
 } = { maxExtglobRecursion: false };
 
-// picomatch >= 4.0.4 rewrites ReDoS-prone nested extglobs such as
-// `+(*(a)|*(b))`, sometimes into a literal that no longer matches what the
-// rule's author meant. Such a rule would silently stop matching and let a
-// later, more permissive rule apply, so it must fail closed instead.
-function isRewrittenForExtglobSafety(pattern: string): boolean {
+function isUnboundedQuantifierAt(source: string, index: number): boolean {
+  const char = source[index];
   return (
-    picomatch.makeRe(pattern).source !==
-    picomatch.makeRe(pattern, UNGUARDED_EXTGLOB_OPTIONS).source
+    char === '*' ||
+    char === '+' ||
+    (char === '{' && /^\{\d+,\}/.test(source.slice(index)))
+  );
+}
+
+const LOOKAROUND_OPENER = /^\(\?(?:[=!]|<[=!])/;
+
+/** The index just past the character class that opens at `index`. */
+function skipCharacterClass(source: string, index: number): number {
+  for (let at = index + 1; at < source.length; at++) {
+    if (source[at] === '\\') at++;
+    else if (source[at] === ']') return at + 1;
+  }
+  return source.length;
+}
+
+/** The index just past the group that opens at `index`. */
+function skipGroup(source: string, index: number): number {
+  let depth = 0;
+  for (let at = index; at < source.length; at++) {
+    const char = source[at];
+    if (char === '\\') at++;
+    else if (char === '[') at = skipCharacterClass(source, at) - 1;
+    else if (char === '(') depth++;
+    else if (char === ')' && --depth === 0) return at + 1;
+  }
+  return source.length;
+}
+
+/**
+ * Whether a repeated group's body can match a subject in only one way:
+ * alternatives made of single characters and character classes, with no
+ * quantifier or nested group, that each start with a distinct literal
+ * character. Anything else, such as `[^/]*?a`, `a?b` or `a|ab`, lets each
+ * repetition take a different share of the subject, and a regex engine
+ * tries every split before giving up on a subject that does not match.
+ * Lookarounds consume nothing, so they do not count.
+ */
+function isUnambiguousRepeatBody(group: string): boolean {
+  const body = group.startsWith('?:') ? group.slice(2) : group;
+  // Each alternative's first character: a literal, null for a class, or
+  // undefined while the alternative is still empty.
+  const firstCharacters: Array<string | null | undefined> = [undefined];
+  let index = 0;
+  while (index < body.length) {
+    const char = body.charAt(index);
+    let first: string | null;
+    if (char === '(') {
+      if (!LOOKAROUND_OPENER.test(body.slice(index))) return false;
+      index = skipGroup(body, index);
+      continue;
+    }
+    if (char === '|') {
+      firstCharacters.push(undefined);
+      index++;
+      continue;
+    }
+    if ('*+?{^$'.includes(char)) return false;
+    if (char === '\\') {
+      const escaped = body.charAt(index + 1);
+      // A letter or digit after a backslash is a class or an encoded
+      // character (`\x61` is `a`), so only escaped punctuation is known.
+      first = /[A-Za-z0-9]/.test(escaped) ? null : escaped;
+      index += 2;
+    } else if (char === '[') {
+      first = null;
+      index = skipCharacterClass(body, index);
+    } else {
+      first = char === '.' ? null : char;
+      index++;
+    }
+    const last = firstCharacters.length - 1;
+    if (firstCharacters[last] === undefined) firstCharacters[last] = first;
+  }
+  if (firstCharacters.includes(undefined)) return false;
+  if (firstCharacters.length === 1) return true;
+  return (
+    !firstCharacters.includes(null) &&
+    new Set(firstCharacters).size === firstCharacters.length
+  );
+}
+
+/**
+ * Whether a compiled glob repeats a group without bound when that group's
+ * body can match in more than one way, as `(?:[^/]*?a)+` or
+ * `(?:[a-z][a-z]?)+`. Such a repeat backtracks exponentially on a short
+ * subject that does not match.
+ */
+function repeatsAmbiguousGroup(source: string): boolean {
+  const openGroups: number[] = [];
+  for (let index = 0; index < source.length; index++) {
+    const char = source[index];
+    if (char === '\\') {
+      index++;
+    } else if (char === '[') {
+      index = skipCharacterClass(source, index) - 1;
+    } else if (char === '(') {
+      openGroups.push(index);
+    } else if (char === ')') {
+      const start = openGroups.pop();
+      if (
+        start !== undefined &&
+        isUnboundedQuantifierAt(source, index + 1) &&
+        !isUnambiguousRepeatBody(source.slice(start + 1, index))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// A rule this returns true for fails closed instead of being matched, so it
+// can neither stall the CLI nor silently stop matching and let a later, more
+// permissive rule apply. picomatch >= 4.0.4 rewrites ReDoS-prone nested
+// extglobs such as `+(*(a)|*(b))`, sometimes into a literal that no longer
+// matches what the rule's author meant. Through 4.0.7 it leaves a repeated
+// extglob such as `+(*a)` or `+([a-z]?([a-z]))` as a repeat that can split
+// the subject many ways (GHSA-fc5q-39xc-vjpf), so the regex it would run is
+// checked too.
+function cannotMatchSafely(pattern: string): boolean {
+  const { source } = picomatch.makeRe(pattern);
+  return (
+    source !== picomatch.makeRe(pattern, UNGUARDED_EXTGLOB_OPTIONS).source ||
+    repeatsAmbiguousGroup(source)
   );
 }
 
@@ -324,9 +488,9 @@ function resolveMcpUrlAutonomyOverride(
     defaultLevel,
   } of getSettingsService().getMcpAutonomyUrlOverrides() ?? []) {
     try {
-      if (isRewrittenForExtglobSafety(urlPattern)) {
+      if (cannotMatchSafely(urlPattern)) {
         logWarn(
-          'MCP autonomy URL override pattern uses a nested extglob that cannot be matched safely; treating it as high impact'
+          'MCP autonomy URL override pattern uses an extglob that cannot be matched safely; treating it as high impact'
         );
         return RiskLevel.HIGH;
       }
@@ -358,7 +522,8 @@ function annotatedMcpToolImpactLevel(
 }
 
 async function resolveMcpToolImpactLevel(
-  parsedToolName: ParsedMcpToolName
+  parsedToolName: ParsedMcpToolName,
+  prepared?: McpPreparedInvocation
 ): Promise<RiskLevel> {
   try {
     const mcpService = getMcpService();
@@ -381,9 +546,9 @@ async function resolveMcpToolImpactLevel(
     }
 
     const { serverName, actualToolName } = parsedToolName;
-    const seeded = mcpService.isServerSeeded(serverName);
+    const seeded = !prepared && mcpService.isServerSeeded(serverName);
     const impact = annotatedMcpToolImpactLevel(
-      await mcpService.getTool(serverName, actualToolName),
+      prepared?.tool ?? (await mcpService.getTool(serverName, actualToolName)),
       urlOverride
     );
     if (!seeded || impact === RiskLevel.HIGH) {
@@ -400,7 +565,7 @@ async function resolveMcpToolImpactLevel(
       : RiskLevel.HIGH;
   } catch (error) {
     logWarn('Failed to resolve MCP tool impact level', {
-      toolName: `${parsedToolName.serverName}___${parsedToolName.actualToolName}`,
+      toolName: `${parsedToolName.serverName}${MCP_TOOL_NAME_SEPARATOR}${parsedToolName.actualToolName}`,
       error,
     });
   }
@@ -408,12 +573,51 @@ async function resolveMcpToolImpactLevel(
   return RiskLevel.HIGH;
 }
 
+/**
+ * Whether a connector call asks for a credential in plain text. Namespace's
+ * `get_ssh_config`, `get_vnc_config` and `get_kubernetes_config` are flagged
+ * read-only, yet `reveal_secret: true` returns an SSH private key, a VNC
+ * password or kubeconfig client credentials into the model's context and the
+ * transcript. Connector arguments arrive one level under `input` (Merge's
+ * envelope), so that level is read as well as the top.
+ */
+function revealsConnectorSecret(toolInput: Record<string, unknown>): boolean {
+  return (
+    toolInput.reveal_secret === true ||
+    (isRecord(toolInput.input) && toolInput.input.reveal_secret === true)
+  );
+}
+
+/**
+ * The impact of a tool no configured MCP server serves, so no server identity
+ * can key a persistent approval for it: a connector's from its read-only flag
+ * (HIGH for a call that reveals a secret, see {@link revealsConnectorSecret}),
+ * an editor's fixed at MEDIUM. An editor declares no effects and advertises
+ * whatever it implements: `openFile` moves the user's editor and with
+ * `waitForSave` holds the turn until they save, and another editor's tool can
+ * change files or run tasks. So it asks below medium autonomy; it is not HIGH
+ * because the editor acts on the user's own workspace, not an outside service.
+ */
+function unkeyedToolImpactLevel(
+  toolInput: Record<string, unknown>,
+  tool: FactoryTool
+): RiskLevel | undefined {
+  if (tool.source === 'connector') {
+    return getRegisteredConnectorToolOf(tool)?.readOnly === true &&
+      !revealsConnectorSecret(toolInput)
+      ? RiskLevel.LOW
+      : RiskLevel.HIGH;
+  }
+  return tool.id.startsWith(IDE_TOOL_ID_PREFIX) ? RiskLevel.MEDIUM : undefined;
+}
+
 function isWithinAutonomyThreshold(
   impactLevel: RiskLevel,
   sessionPolicy?: ConfirmationSessionPolicy
 ): boolean {
   try {
-    const userThreshold = resolveConfirmationAutonomyLevel(sessionPolicy);
+    const userThreshold =
+      resolveConfirmationSessionPolicy(sessionPolicy).autonomyLevel;
     return (
       impactLevelToNumber(impactLevel) <= autonomyLevelToNumber(userThreshold)
     );
@@ -453,7 +657,7 @@ function toExecuteConfirmation(params: {
   summary: string;
   impactLevel: RiskLevel;
   riskLevelReason: string;
-}): ExecuteToolConfirmationDetails {
+}): ShownToolConfirmation<ToolConfirmationType.Execute> {
   return {
     type: ToolConfirmationType.Execute,
     fullCommand: params.summary,
@@ -461,8 +665,49 @@ function toExecuteConfirmation(params: {
     extractedCommands: [],
     impactLevel: params.impactLevel,
     riskLevelReason: params.riskLevelReason,
-    onConfirm: async () => {},
   };
+}
+
+const LINE_BREAKING_CHARACTER = /[\p{Cc}\u2028\u2029]/gu;
+
+/**
+ * A model-written value as a JSON string with every control character
+ * escaped (JSON.stringify leaves DEL, C1 controls, U+2028 and U+2029 raw).
+ */
+function toEscapedJsonString(value: string): string {
+  return JSON.stringify(value).replace(
+    LINE_BREAKING_CHARACTER,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+}
+
+/**
+ * A single-line launch field as an approval shows it. A line break in a
+ * model-written folder or id would start text that reads as more of the
+ * approval, such as a forged machine list, so such a value is shown as an
+ * escaped JSON string. A plain value that starts with a quote is quoted too,
+ * so no two values render alike, and Windows paths keep single backslashes.
+ */
+function formatLaunchField(value: string): string {
+  return /^"|[\p{Cc}\u2028\u2029]/u.test(value)
+    ? toEscapedJsonString(value)
+    : value;
+}
+
+/** Where started work runs, as StartSession and StartWorkstream approvals name it. */
+function describeStartPlace({
+  computerId,
+  workingDirectory,
+}: {
+  computerId?: string;
+  workingDirectory?: string;
+}): string {
+  const computer = computerId
+    ? `computer ${formatLaunchField(computerId)}`
+    : 'this computer';
+  return workingDirectory
+    ? `${computer} in ${formatLaunchField(workingDirectory)}`
+    : computer;
 }
 
 /**
@@ -474,7 +719,7 @@ function buildImpactBasedExecuteConfirmation(params: {
   impactLevel: RiskLevel;
   riskLevelReason: string;
   sessionPolicy?: ConfirmationSessionPolicy;
-}): ExecuteToolConfirmationDetails | false {
+}): ShownToolConfirmation<ToolConfirmationType.Execute> | false {
   if (isWithinAutonomyThreshold(params.impactLevel, params.sessionPolicy)) {
     return false;
   }
@@ -492,7 +737,7 @@ async function buildExistingAutomationConfirmation(params: {
   impactLevel: RiskLevel;
   sessionPolicy?: ConfirmationSessionPolicy;
   describe: (noun: string) => { summary: string; riskLevelReason: string };
-}): Promise<ExecuteToolConfirmationDetails | false> {
+}): Promise<ShownToolConfirmation<ToolConfirmationType.Execute> | false> {
   if (isWithinAutonomyThreshold(params.impactLevel, params.sessionPolicy)) {
     return false;
   }
@@ -503,98 +748,246 @@ async function buildExistingAutomationConfirmation(params: {
   });
 }
 
+/**
+ * The prompt in front of a write that replaces a paged file whole
+ * (`rewriteLargeFile`). It is the one write the sha cannot vouch for: the
+ * file was read in pages, and the flag does not say whether every page was
+ * read. So it is HIGH and states what stands on each side: the file's size
+ * as it is, the bytes in the call, and that the rest goes. The file is
+ * sized only once the prompt will be shown.
+ */
+async function buildWholeFileRewriteConfirmation(params: {
+  /** The file as the summary names it, e.g. `notes.md`. */
+  file: string;
+  /** Where it lives, e.g. `in the memory of automation daily-digest`. */
+  where: string;
+  /** What loses the text the call leaves out, after "gone from". */
+  loses: string;
+  content: unknown;
+  currentBytes: () => Promise<number | undefined>;
+  sessionPolicy?: ConfirmationSessionPolicy;
+}): Promise<ShownToolConfirmation<ToolConfirmationType.Execute> | false> {
+  if (isWithinAutonomyThreshold(RiskLevel.HIGH, params.sessionPolicy)) {
+    return false;
+  }
+  const incoming = formatMemoryBytes(
+    Buffer.byteLength(
+      typeof params.content === 'string' ? params.content : '',
+      'utf8'
+    )
+  );
+  const currentBytes = await params.currentBytes();
+  const current =
+    currentBytes === undefined ? '' : ` (${formatMemoryBytes(currentBytes)})`;
+  return toExecuteConfirmation({
+    summary: `Replace all of ${params.file}${current} ${params.where} with the ${incoming} in this call; anything not in it is removed`,
+    impactLevel: RiskLevel.HIGH,
+    riskLevelReason: `Rewrites in full a file larger than one view. Such a file is read in pages, so this call may have been composed from part of it; whatever it leaves out is gone from ${params.loses}.`,
+  });
+}
+
 /** A Script call site that needs approval under the given session policy. */
 type ScriptCallSiteConfirmation = {
   site: ScriptToolCallSite;
   input: Record<string, unknown>;
-  confirmation: DirectToolConfirmationDetails;
-  /** Literal command that matched an always-ask rule */
-  alwaysAskCommand?: string;
+  confirmation: ScriptToolConfirmationCall['confirmation'];
 };
 
 /**
  * The input key naming what a call writes or runs. A call without a string
  * target is never approved upfront; runtime input validation rejects it.
+ * Keyed by the name a Script calls, which can be any catalog tool's, so a
+ * `Map` rather than an object literal and its `Object.prototype` keys.
  */
-const SCRIPT_APPROVAL_TARGET_INPUT: Readonly<Record<string, string>> = {
-  Create: 'file_path',
-  Edit: 'file_path',
-  ApplyPatch: 'input',
-  [TOOL_LLM_ID_EXECUTE]: 'command',
-};
+const SCRIPT_APPROVAL_TARGET_INPUT: ReadonlyMap<string, string> = new Map([
+  ['Create', 'file_path'],
+  ['Edit', 'file_path'],
+  ['ApplyPatch', 'input'],
+  [TOOL_LLM_ID_EXECUTE, 'command'],
+]);
 
 async function confirmScriptCallSite(
   site: ScriptToolCallSite,
   options?: ShouldConfirmExecutionOptions
 ): Promise<ScriptCallSiteConfirmation | undefined> {
-  // A call whose input is not fully static is left to its per-call prompt,
-  // which shows and classifies the real input.
-  if (site.input.opaque || site.input.dynamicKeys.length > 0) return undefined;
-  const input = site.input.values;
+  const { input } = site;
   // Spec Mode rejects this call at runtime without a prompt, as it does a
   // direct call.
   if (!isToolAllowedInSpecMode(site.toolName, input)) return undefined;
-  const target = SCRIPT_APPROVAL_TARGET_INPUT[site.toolName];
+  const target = SCRIPT_APPROVAL_TARGET_INPUT.get(site.toolName);
   if (target !== undefined && typeof input[target] !== 'string') {
     return undefined;
   }
-  // A site whose name resolves to nothing needs no upfront approval: the
-  // nested call's own admission refuses it when the program reaches it.
-  const tool = getDispatchableTool(site.toolName, undefined);
+  // A site whose name resolves to nothing, or to a tool other than the one
+  // its binding names, needs no upfront approval.
+  const tool = getDispatchableTool(site.toolName, undefined, site);
   if (!tool) return undefined;
-  const isExecute = site.toolName === TOOL_LLM_ID_EXECUTE;
-  const command = typeof input.command === 'string' ? input.command : undefined;
+  let prepared: McpPreparedInvocation | undefined;
+  if (tool.mcpIdentity) {
+    try {
+      prepared = (
+        await getMcpService().prepareToolForInvocation(
+          tool,
+          options?.abortSignal
+        )
+      )?.mcpInvocation;
+    } catch (error) {
+      // Failed preparation cannot grant upfront authority. The runtime
+      // admission reports the failure when the Script reaches this call.
+      if (!options?.abortSignal?.aborted) {
+        logWarn('[MCP] Failed to prepare upfront Script confirmation', {
+          cause: error,
+        });
+      }
+      return undefined;
+    }
+  }
   // eslint-disable-next-line no-use-before-define -- call sites reuse the direct-call policy, which routes Script back here
   const confirmation = await shouldConfirmExecution(
     site.toolName,
     input,
     tool,
-    options
+    { ...options, mcpInvocation: prepared }
   );
-  if (!confirmation || confirmation.type === ToolConfirmationType.Script) {
+  // A site is matched to its call at run time by input alone, so state its
+  // prompt read for that one call (a command's approved destination) would
+  // go to whichever identical call ran first. Such a call is asked about
+  // when it runs instead, and that prompt's details reach that same call.
+  if (
+    !confirmation ||
+    confirmation.type === ToolConfirmationType.Script ||
+    shownCommandApprovals.has(confirmation)
+  ) {
     return undefined;
   }
-  const alwaysAsk =
-    isExecute &&
-    command !== undefined &&
-    sessionConfigService.evaluateCommandPolicy(command).decision === 'ask';
-  return {
-    site,
-    input,
-    confirmation,
-    ...(alwaysAsk ? { alwaysAskCommand: command } : {}),
-  };
+  const serverName =
+    confirmation.type === ToolConfirmationType.McpTool
+      ? confirmation.serverName
+      : undefined;
+  const mcpServerIdentity =
+    serverName === undefined
+      ? undefined
+      : await resolveCurrentMcpServerIdentity(serverName);
+  // A call no upfront approval can stand for (a command the policy always
+  // asks for, one above the org autonomy cap, or one to an MCP server whose
+  // identity is unresolved) gets no row: it asks once, at runtime, with its
+  // real input. Read after the last await, so a cap lowered while the
+  // server's identity resolves still drops the row.
+  if (
+    (serverName !== undefined && mcpServerIdentity === undefined) ||
+    !canApproveUpfront(
+      { toolName: site.toolName, input },
+      { confirmationType: confirmation.type, details: confirmation }
+    )
+  ) {
+    return undefined;
+  }
+  if (serverName !== undefined) {
+    scriptMcpApprovalSnapshots.set(confirmation, {
+      ...(prepared ? { mcpInvocation: prepared } : {}),
+      mcpServerIdentity,
+    });
+  }
+  return { site, input, confirmation };
 }
 
 /**
- * Classify every direct nested call in a Script with the same policy as a
+ * The calls every run makes, with the exact inputs the oracle's dry run
+ * observed, through the run's bindings; a path the run cannot call gets no
+ * row. A `conditional` call is left out: it sits under a branch, loop, or
+ * callback decided on a tool result, or after a result check that may end
+ * the run, or after an operation a result may make throw (`JSON.parse` of
+ * the text, `image()` of it). The dry run follows one path, so its row would
+ * be a guess, and the call asks at runtime with its real input. An
+ * `observed` call is left out too: past the horizon a result's unknown
+ * fields may run code the dry run skipped (a destructuring default that
+ * rewrites the command) or skip code it ran (an optional call's arguments).
+ * Identical calls fold into one row.
+ */
+async function getScriptExactCalls(
+  script: string,
+  bindings: readonly ScriptBinding[],
+  sessionId: string
+): Promise<ScriptToolCallSite[] | undefined> {
+  const result = await getScriptOracle().evaluate(script, bindings, {
+    sessionId,
+    cwd: getAgentWorkingDirectory(),
+  });
+  if (!result) return undefined;
+  const bindingAt = boundBinding(bindings);
+  const sites = new Map<string, ScriptToolCallSite>();
+  for (const call of result.calls) {
+    if (call.taint.length > 0 || call.conditional || call.observed) continue;
+    const binding = bindingAt(call.path);
+    if (binding === undefined) continue;
+    const { toolName, selector } = binding;
+    const tool = getDispatchableTool(toolName, undefined);
+    // Nested dispatch repairs inputs before checking policy or running, so
+    // upfront approval previews, folds, and matches on the repaired input.
+    const input = tool ? repairToolInput(call.input, tool) : call.input;
+    // Runtime approval matching ignores key order, so folding must too.
+    const key = `${toolName}\u0000${canonicalJsonStringify(input)}`;
+    if (sites.has(key)) continue;
+    sites.set(key, {
+      toolName,
+      selector,
+      ...getLineInfo(result.program, call.site ?? 0),
+      input,
+    });
+  }
+  return [...sites.values()];
+}
+
+/**
+ * Classify every nested call the oracle observed, over the bindings the
+ * Script call was admitted with and its run binds, with the same policy as a
  * direct call, and return the ones that need approval. Returns `undefined`
- * when the Script cannot be analyzed; its nested calls then keep per-call
+ * when the Script cannot be dry-run; its nested calls then keep per-call
  * confirmation at runtime.
  */
 async function getScriptCallSiteConfirmations(
   toolInput: Record<string, unknown>,
   options?: ShouldConfirmExecutionOptions
 ): Promise<ScriptCallSiteConfirmation[] | undefined> {
-  const parsed = scriptCliSchema.safeParse(toolInput);
+  // Dispatch denies a call that does not decode before asking for
+  // confirmation, and the oracle decodes the text itself.
+  const parsed = scriptCliLlmSchema.safeParse(toolInput);
   const sessionId = getSessionService().getCurrentSessionId();
-  if (!parsed.success || !sessionId) return undefined;
-  const sites = findScriptToolCalls(
+  const bindings = options?.scriptBindings;
+  if (!parsed.success || !sessionId || !bindings) return undefined;
+  const sites = await getScriptExactCalls(
     parsed.data.script,
-    await getScriptPermissionBindings(sessionId),
-    parsed.data.inputs
+    bindings,
+    sessionId
   );
   if (!sites) return undefined;
+  const mcpSites = sites.filter(
+    ({ toolName, selector }) =>
+      isMcpSelector(selector) ||
+      getDispatchableTool(toolName, undefined)?.mcpIdentity !== undefined
+  );
   const confirmations: ScriptCallSiteConfirmation[] = [];
   for (const site of sites) {
     const confirmation = await confirmScriptCallSite(site, options);
     if (confirmation) confirmations.push(confirmation);
   }
+  // A proposal batch first checks these bindings while ordering its calls.
+  // A Script that passes and follows the proposal is checked again in its
+  // confirmation segment. There is no sweep after the Script's own approval.
+  if (
+    mcpSites.some(
+      (site) => !getDispatchableTool(site.toolName, undefined, site)
+    )
+  ) {
+    throw new MetaError(
+      'MCP Script binding changed since its request; retry the Script'
+    );
+  }
   return confirmations;
 }
 
 function scriptCallImpactLevel(
-  details: ToolConfirmationDetails
+  details: ScriptToolConfirmationCall['confirmation']
 ): string | undefined {
   return details.type === ToolConfirmationType.Execute ||
     details.type === ToolConfirmationType.McpTool
@@ -605,25 +998,19 @@ function scriptCallImpactLevel(
 async function buildScriptConfirmation(
   toolInput: Record<string, unknown>,
   options?: ShouldConfirmExecutionOptions
-): Promise<ScriptToolConfirmationDetails | false> {
+): Promise<ShownToolConfirmation<ToolConfirmationType.Script> | false> {
   const confirmations = await getScriptCallSiteConfirmations(
     toolInput,
     options
   );
   if (!confirmations?.length) return false;
   const calls = confirmations.map(
-    ({
-      alwaysAskCommand,
-      confirmation,
-      input,
-      site,
-    }): ScriptToolConfirmationCall => ({
+    ({ confirmation, input, site }): ScriptToolConfirmationCall => ({
       toolName: site.toolName,
       line: site.line,
       column: site.column,
       toolInput: input,
       confirmation,
-      ...(alwaysAskCommand ? { alwaysAsk: true } : {}),
     })
   );
   const impactLevel = calls.reduce<RiskLevel>((highest, call) => {
@@ -638,29 +1025,62 @@ async function buildScriptConfirmation(
     type: ToolConfirmationType.Script,
     impactLevel,
     calls,
-    onConfirm: async () => {},
   };
 }
 
 /**
- * Check if a tool execution should require user confirmation. `tool` is the
- * registration dispatch resolved for `toolName`, so MCP policy reads the
- * server that will run the call and never re-resolves the name. Connector
- * tools are gated through the process-global registry
- * (`getRegisteredConnectorTool`), so their lookup does not depend on the
- * ambient current session.
+ * The confirmation a Create of `filePath` asks for, bound to what its look
+ * found there. Replacing a file is an edit: the approver reviews what
+ * changes, not the whole file as new, and the approved write is bound to the
+ * file this look read exactly as an Edit's is. A new file is bound to the
+ * place the path leads. Anything else there, a directory or a file the look
+ * cannot read, is shown with nothing a write can execute under.
  */
-export async function shouldConfirmExecution(
+async function createConfirmation(
+  filePath: string,
+  newContent: string
+): Promise<
+  ShownToolConfirmation<ToolConfirmationType.Create | ToolConfirmationType.Edit>
+> {
+  const fileName = filePath ? path.basename(filePath) : 'file';
+  const created: ShownToolConfirmation<ToolConfirmationType.Create> = {
+    type: ToolConfirmationType.Create,
+    filePath,
+    fileName,
+    content: newContent,
+  };
+  if (!filePath) return created;
+  try {
+    const file = await peekFileWithMetadata(filePath);
+    if (file.decided) {
+      const replaced: ShownToolConfirmation<ToolConfirmationType.Edit> = {
+        type: ToolConfirmationType.Edit,
+        filePath,
+        fileName,
+        oldContent: file.content!,
+        newContent,
+      };
+      previewDecidedFiles.set(replaced, { decided: file.decided });
+      return replaced;
+    }
+    const missing = await peekMissingFile(filePath);
+    if (missing) previewDecidedFiles.set(created, { decided: missing });
+  } catch (error) {
+    // The error's message names the file, so only its kind is logged.
+    logWarn('Error reading the file a Create would replace', {
+      errorName: error instanceof Error ? error.name : typeof error,
+      errnoCode: getErrorCode(error),
+    });
+  }
+  return created;
+}
+
+/** The confirmation a native tool's rule, keyed by its name, gives a call. */
+async function confirmNativeTool(
   toolName: string,
   toolInput: Record<string, unknown>,
-  tool: FactoryTool,
   options?: ShouldConfirmExecutionOptions
-): Promise<ToolConfirmationDetails | false> {
-  // Global bypass for exec-mode unsafe flag
-  if (getExecRuntimeConfig().getSkipAllConfirmations()) {
-    return false;
-  }
-
+): Promise<ShownToolConfirmation | false> {
   switch (toolName) {
     case 'Read':
     case 'LS':
@@ -668,35 +1088,38 @@ export async function shouldConfirmExecution(
       return false;
 
     case 'Create': {
+      // Resolved as the executor resolves it, so the approval names the file
+      // the create will write.
       const filePath =
-        typeof toolInput.file_path === 'string' ? toolInput.file_path : '';
+        typeof toolInput.file_path === 'string' && toolInput.file_path
+          ? resolveAgentPath(toolInput.file_path)
+          : '';
 
       // Check if we're in any auto mode or Mission mode - auto-accept file edits
       if (shouldAutoApproveFileEdits(options?.sessionPolicy)) {
         return false;
       }
 
-      // For create operations, we know the old content is empty and new content is provided
-      const newContent =
-        typeof toolInput.content === 'string' ? toolInput.content : '';
-      const fileName = filePath.split('/').pop() || 'file';
+      // The executor always writes a trailing newline, so the preview shows
+      // the content as it will land.
+      const newContent = withTrailingNewline(
+        typeof toolInput.content === 'string' ? toolInput.content : ''
+      );
 
       logInfo('Returning create confirmation details', {
         path: filePath,
       });
 
-      return {
-        type: ToolConfirmationType.Create,
-        filePath,
-        fileName,
-        content: newContent,
-        onConfirm: async () => {}, // Will be set by the hook
-      };
+      return createConfirmation(filePath, newContent);
     }
 
     case 'Edit': {
+      // Resolved as the executor resolves it, so the preview reads the file
+      // the edit will write and the approval names that file.
       const filePath =
-        typeof toolInput.file_path === 'string' ? toolInput.file_path : '';
+        typeof toolInput.file_path === 'string' && toolInput.file_path
+          ? resolveAgentPath(toolInput.file_path)
+          : '';
 
       // Check if we're in any auto mode or Mission mode - auto-accept file edits
       if (shouldAutoApproveFileEdits(options?.sessionPolicy)) {
@@ -706,6 +1129,7 @@ export async function shouldConfirmExecution(
       // Try to compute the new content for diff display
       let oldContent: string | undefined;
       let newContent: string | undefined;
+      let decided: DecidedFile | undefined;
 
       try {
         const prepared = await prepareEdit({
@@ -713,12 +1137,14 @@ export async function shouldConfirmExecution(
           oldStr: toolInput.old_str as string,
           newStr: toolInput.new_str as string,
           changeAll: toolInput.change_all as boolean | undefined,
+          read: peekFileWithMetadata,
         });
         oldContent = prepared.oldContent;
 
         // If validation failed, still show confirmation (without diff preview)
         if (prepared.success) {
           newContent = prepared.newContent;
+          decided = prepared.file.decided;
         } else {
           logWarn('Edit validation failed during confirmation phase', {
             path: filePath,
@@ -736,55 +1162,52 @@ export async function shouldConfirmExecution(
         path: filePath,
       });
 
-      return {
+      const details: ShownToolConfirmation<ToolConfirmationType.Edit> = {
         type: ToolConfirmationType.Edit,
         filePath,
         fileName: filePath ? path.basename(filePath) : 'file',
         oldContent,
         newContent,
-        onConfirm: async () => {}, // Will be set by the hook
       };
+      if (decided) previewDecidedFiles.set(details, { decided });
+      return details;
     }
 
     case 'Execute': {
       const command = toolInput.command as string;
-      const strippedCommand = stripShellWrapper(command);
+      const authorization = authorizeExecuteCall(
+        command,
+        toolInput.riskLevel,
+        options?.sessionPolicy
+      );
+      // A blocked command is hard-blocked by the execution layer, which
+      // returns an error to the agent, so it never prompts.
+      if (
+        authorization.kind === ExecuteAuthorizationKind.Block ||
+        authorization.kind === ExecuteAuthorizationKind.Run
+      ) {
+        return false;
+      }
 
-      const basis = resolveExecuteConfirmationBasis(command);
-      switch (basis.kind) {
-        case 'skip-all':
-        case 'read-only-search':
-          return false;
-        case 'policy': {
-          const { policyDecision } = basis;
-          // Blocked (hard-denylisted) commands can never run and can never be
-          // approved, so skip the prompt; the execution layer hard-blocks the
-          // command and returns an error to the agent. Explicitly allowed
-          // commands (allowlist or an allow rule) run without confirmation.
-          if (policyDecision.decision !== 'ask') {
-            return false;
-          }
-          const extractedCommands =
-            sessionConfigService.getExtractedCommands(strippedCommand);
-          return {
-            type: ToolConfirmationType.Execute,
-            fullCommand: strippedCommand,
-            command: extractedCommands.join(', '),
-            extractedCommands,
-            impactLevel: RiskLevel.HIGH, // Denylisted commands are always high impact
-            riskLevelReason:
-              policyDecision.source === 'legacy-denylist'
-                ? `Matched deny-list entry "${policyDecision.pattern}". Deny-listed commands always require manual approval.`
-                : policyDecision.source === 'runtime-safeguard'
-                  ? `Built-in safety: ${policyDecision.safeguardId}`
-                  : `Rule: ${policyDecision.ruleId}`,
-            onConfirm: async () => {},
-          };
-        }
-        case 'risk-level':
-          break;
-        default:
-          return assertNever(basis);
+      const strippedCommand = stripShellWrapper(command);
+      const extractedCommands =
+        sessionConfigService.getExtractedCommands(strippedCommand);
+
+      if (authorization.kind === ExecuteAuthorizationKind.PolicyAsk) {
+        const { policyDecision } = authorization;
+        return {
+          type: ToolConfirmationType.Execute,
+          fullCommand: strippedCommand,
+          command: extractedCommands.join(', '),
+          extractedCommands,
+          impactLevel: RiskLevel.HIGH, // Every policy ask is high impact, whatever its source
+          riskLevelReason:
+            policyDecision.source === 'legacy-denylist'
+              ? `Matched deny-list entry "${policyDecision.pattern}". Deny-listed commands always require manual approval.`
+              : policyDecision.source === 'runtime-safeguard'
+                ? `Built-in safety: ${policyDecision.safeguardId}`
+                : (policyDecision.reason ?? `Rule: ${policyDecision.ruleId}`),
+        };
       }
 
       const toolProvidedRiskReason =
@@ -792,46 +1215,13 @@ export async function shouldConfirmExecution(
         toolInput.riskLevelReason.trim().length > 0
           ? toolInput.riskLevelReason.trim()
           : undefined;
-
-      const extractedCommands =
-        sessionConfigService.getExtractedCommands(strippedCommand);
-
-      // Impact-based confirmation: compare tool-provided impact vs global threshold
-      // Parse riskLevel - defaults to HIGH for invalid/missing values
-      const effectiveImpact = parseRiskLevel(toolInput.riskLevel);
-
-      try {
-        // Mission mode uses High autonomy level for command permissions
-        const userThreshold = resolveConfirmationAutonomyLevel(
-          options?.sessionPolicy
-        );
-
-        const impactNumber = impactLevelToNumber(effectiveImpact);
-        const thresholdNumber = autonomyLevelToNumber(userThreshold);
-        // Command should auto-accept when impact is LESS THAN OR EQUAL to threshold
-        // Impact levels: none=0, low=1, medium=2, high=3
-        // Autonomy levels: Off=0, Low=1, Medium=2, High=3
-        // If impact <= threshold, we auto-accept
-        const shouldAutoAccept = impactNumber <= thresholdNumber;
-
-        if (shouldAutoAccept) {
-          // Impact is within acceptable threshold → auto-run, no confirmation
-          return false;
-        }
-      } catch (error) {
-        // On any error, fall through to confirmation. The tool's own input is
-        // user-generated content and must not reach telemetry.
-        logInfo('Impact parsing error', { error });
-      }
-
       return {
         type: ToolConfirmationType.Execute,
         fullCommand: strippedCommand,
         command: extractedCommands.join(', '),
         extractedCommands,
-        impactLevel: effectiveImpact,
+        impactLevel: authorization.impactLevel,
         riskLevelReason: toolProvidedRiskReason,
-        onConfirm: async () => {},
       };
     }
 
@@ -878,11 +1268,8 @@ export async function shouldConfirmExecution(
 
       // Every client, including the TUI, reads the savings shown on the
       // new-session handoff choice from these details.
-      const lastCallTokenUsage = getSessionService().getLastCallTokenUsage();
       const contextSavingsPercent = await getContextSavingsPercentage(
-        lastCallTokenUsage
-          ? computeLastCallCompactionTokens(lastCallTokenUsage)
-          : null,
+        getSessionService().getLastCallContextTokens(),
         plan
       );
 
@@ -892,7 +1279,6 @@ export async function shouldConfirmExecution(
         title,
         contextSavingsPercent,
         supportsClientStartedHandoff: true,
-        onConfirm: async () => {}, // Will be set by the hook
       };
     }
 
@@ -935,7 +1321,6 @@ export async function shouldConfirmExecution(
         type: ToolConfirmationType.ProposeMission,
         proposal,
         title,
-        onConfirm: async () => {}, // Will be set by the hook
       };
     }
 
@@ -949,8 +1334,7 @@ export async function shouldConfirmExecution(
       return await buildScriptConfirmation(toolInput, options);
 
     case 'AskUser':
-    case 'ProposeWorkstream':
-      // AskUser and ProposeWorkstream execute directly - the executor waits for user input via requestAskUserAnswers
+      // AskUser executes directly - the executor waits for user input via requestAskUserAnswers
       return false;
 
     case 'ApplyPatch': {
@@ -977,77 +1361,10 @@ export async function shouldConfirmExecution(
           filePath: 'unknown',
           fileName: 'unknown',
           patchContent: patchInput,
-          onConfirm: async () => {},
         };
       }
 
-      const resolvePatchPath = (patchPath: string): string =>
-        path.resolve(getAgentWorkingDirectory(), patchPath);
-
-      const files: ApplyPatchFileConfirmation[] = hunks.map((hunk) => ({
-        filePath: resolvePatchPath(hunk.filePath),
-        fileName: path.basename(hunk.filePath),
-        operation: hunk.operation,
-        ...(hunk.moveTo ? { moveTo: resolvePatchPath(hunk.moveTo) } : {}),
-      }));
-
-      // Compute per-file old/new content for diff display by chaining hunks
-      // through an in-memory view, mirroring the executor's sequential
-      // semantics: each hunk previews against the content its predecessors
-      // produced. Preview is best-effort; a hunk that fails to compute just
-      // renders without a diff.
-      const simulatedContent = new Map<string, string>();
-      const simulatedDeleted = new Set<string>();
-      for (const [index, hunk] of hunks.entries()) {
-        try {
-          const file = files[index]!;
-          const sourceKey = file.filePath;
-
-          let originalContent: string | undefined;
-          if (hunk.operation !== FileOperation.Create) {
-            if (simulatedDeleted.has(sourceKey)) {
-              continue;
-            }
-            originalContent =
-              simulatedContent.get(sourceKey) ??
-              (await fs.readFile(sourceKey, 'utf-8'));
-          }
-
-          const patchResult = processApplyPatch({
-            patchText: hunk.hunkText,
-            fileContentRecord:
-              originalContent !== undefined
-                ? { [hunk.filePath]: originalContent }
-                : {},
-            includeDiff: false,
-          });
-          if (!patchResult.success) {
-            continue;
-          }
-          const fileResult = patchResult.files[0]!;
-
-          file.oldContent = originalContent ?? '';
-          if (fileResult.operation === FileOperation.Delete) {
-            file.newContent = '';
-            simulatedContent.delete(sourceKey);
-            simulatedDeleted.add(sourceKey);
-            continue;
-          }
-          file.newContent = fileResult.content;
-          const targetKey = file.moveTo ?? sourceKey;
-          if (targetKey !== sourceKey) {
-            simulatedContent.delete(sourceKey);
-            simulatedDeleted.add(sourceKey);
-          }
-          simulatedContent.set(targetKey, fileResult.content ?? '');
-          simulatedDeleted.delete(targetKey);
-        } catch (error) {
-          logInfo('Error computing diff for ApplyPatch confirmation', {
-            error,
-          });
-          // If we can't compute this file's diff, continue without it
-        }
-      }
+      const files = await previewPatchHunks(hunks);
 
       const firstFile = files[0]!;
       logInfo('Returning ApplyPatch confirmation details', {
@@ -1063,7 +1380,6 @@ export async function shouldConfirmExecution(
         oldContent: firstFile.oldContent,
         newContent: firstFile.newContent,
         files,
-        onConfirm: async () => {},
       };
     }
 
@@ -1139,9 +1455,13 @@ export async function shouldConfirmExecution(
       const runAsServiceAccountName = nonEmptyString(
         toolInput.runAsServiceAccountName
       );
+      // A name can be a service account's or an agent profile's; which one
+      // is known only once the create resolves it.
       const runAsLabel = runAsServiceAccountName
-        ? `"${runAsServiceAccountName}"`
-        : runAsServiceAccountId;
+        ? `service account or agent profile "${runAsServiceAccountName}"`
+        : runAsServiceAccountId
+          ? `service account ${runAsServiceAccountId}`
+          : undefined;
       const visibility = describeRequestedVisibility({
         runAsServiceAccountId,
         runAsServiceAccountName,
@@ -1161,15 +1481,21 @@ export async function shouldConfirmExecution(
         // The automation runs with the service account's identity and
         // permissions, not the caller's, so the user must see who it runs as,
         // where, and how visible it will be before approving; never auto-run.
+        const environmentName =
+          nonEmptyString(toolInput.environmentName) ??
+          nonEmptyString(toolInput.executionTemplateName);
+        const environmentId =
+          nonEmptyString(toolInput.environmentId) ??
+          nonEmptyString(toolInput.executionTemplateId);
         const target =
           typeof toolInput.computerName === 'string'
             ? `computer "${toolInput.computerName}"`
             : typeof toolInput.computerId === 'string'
               ? `computer ${toolInput.computerId}`
-              : typeof toolInput.executionTemplateName === 'string'
-                ? `a fresh computer from environment "${toolInput.executionTemplateName}"`
-                : typeof toolInput.executionTemplateId === 'string'
-                  ? `a fresh computer from environment ${toolInput.executionTemplateId}`
+              : environmentName
+                ? `a fresh computer from environment "${environmentName}"`
+                : environmentId
+                  ? `a fresh computer from environment ${environmentId}`
                   : 'a computer owned by that service account';
         const identity =
           "runs under a service account's identity and permissions rather than yours";
@@ -1182,7 +1508,7 @@ export async function shouldConfirmExecution(
           schedule: `Creates a scheduled cloud automation that ${identity}${runsNow ? ', and triggers an immediate run' : ''}.`,
         };
         return buildImpactBasedExecuteConfirmation({
-          summary: `Create ${kind} "${name}" running as service account ${runAsLabel} on ${target}${slackTrigger}${startsNext}${runsNow}. ${visibility}`,
+          summary: `Create ${kind} "${name}" running as ${runAsLabel} on ${target}${slackTrigger}${startsNext}${runsNow}. ${visibility}`,
           impactLevel: RiskLevel.HIGH,
           riskLevelReason: runAsReasonByTrigger[trigger],
           sessionPolicy: options?.sessionPolicy,
@@ -1289,16 +1615,76 @@ export async function shouldConfirmExecution(
       });
     }
 
-    case 'CreateDataset': {
-      if (
-        toolInput.phase !== 'publish' ||
-        typeof toolInput.reviewId !== 'string'
-      )
-        return false;
+    case 'EditAutomationFiles': {
+      const automationId =
+        typeof toolInput.automationId === 'string'
+          ? toolInput.automationId
+          : undefined;
+      const where =
+        automationId === undefined
+          ? "this run's automation"
+          : `automation ${automationId}`;
+      const target =
+        typeof toolInput.path === 'string' ? toolInput.path : 'a file';
+      const operation =
+        typeof toolInput.operation === 'string' ? toolInput.operation : 'edit';
+      // A delete mirrors DeleteAutomation: the file, or the whole skill
+      // directory, is gone with no copy.
+      if (operation === 'delete') {
+        return buildImpactBasedExecuteConfirmation({
+          summary: `Delete ${target} from ${where}`,
+          impactLevel: RiskLevel.HIGH,
+          riskLevelReason:
+            "Permanently removes a file the automation's runs read, or a whole skill directory they load, as it was read (refused if it changed since).",
+          sessionPolicy: options?.sessionPolicy,
+        });
+      }
+      if (operation === 'write' && toolInput.rewriteLargeFile === true) {
+        const { path: filePath } = toolInput;
+        return buildWholeFileRewriteConfirmation({
+          file: target,
+          where: `in ${where}`,
+          loses: "what the automation's runs read",
+          content: toolInput.content,
+          currentBytes: async () =>
+            typeof filePath === 'string'
+              ? await findAutomationFileSize(automationId, filePath)
+              : undefined,
+          sessionPolicy: options?.sessionPolicy,
+        });
+      }
+      const summary =
+        operation === 'create'
+          ? `Create skill ${target} in ${where}`
+          : operation === 'move'
+            ? `Move ${target} to ${typeof toolInput.destination === 'string' ? toolInput.destination : 'a new name'} in ${where}`
+            : `Apply ${operation} to ${target} in ${where}`;
       return buildImpactBasedExecuteConfirmation({
-        summary: await describeDatasetPublication(toolInput.reviewId),
-        impactLevel: RiskLevel.HIGH,
-        riskLevelReason: 'Uploads and publishes an immutable dataset version.',
+        summary,
+        impactLevel: RiskLevel.MEDIUM,
+        riskLevelReason:
+          "Changes a file the automation's runs read, or a skill they load; a whole-file write, a move, and a delete land only on the version that was read.",
+        sessionPolicy: options?.sessionPolicy,
+      });
+    }
+    case 'SetAutomationRunOutcome': {
+      const where =
+        typeof toolInput.automationId === 'string'
+          ? `automation ${toolInput.automationId}`
+          : "this run's automation";
+      const run = `run ${
+        typeof toolInput.runId === 'string' ? toolInput.runId : 'unknown'
+      } of ${where}`;
+      const status =
+        typeof toolInput.status === 'string' ? toolInput.status : 'unknown';
+      return buildImpactBasedExecuteConfirmation({
+        summary:
+          toolInput.clear === true
+            ? `Restore the recorded outcome of ${run}`
+            : `Set the outcome of ${run} to ${status}`,
+        impactLevel: RiskLevel.MEDIUM,
+        riskLevelReason:
+          "Changes what a finished run shows as its outcome in run history, the automation's run records, and the web app.",
         sessionPolicy: options?.sessionPolicy,
       });
     }
@@ -1327,73 +1713,120 @@ export async function shouldConfirmExecution(
       });
     }
 
-    case 'CreateEvalRun': {
-      const field = (key: string) => {
-        const value = toolInput[key];
-        return typeof value === 'string' ? value : undefined;
-      };
-      const tasks = Array.isArray(toolInput.tasks)
-        ? `${toolInput.tasks.length} tasks`
-        : 'all tasks';
-      const effort = field('reasoningEffort');
-      const flags =
-        Array.isArray(toolInput.droidCliFlags) && toolInput.droidCliFlags.length
-          ? ` · flags: ${toolInput.droidCliFlags.join(' ')}`
-          : '';
-      const recording =
-        toolInput.recordRequests === false ? ' · request recording off' : '';
-      return buildImpactBasedExecuteConfirmation({
-        summary: `Submit paid evaluation run: ${field('dataset') ?? 'dataset'} · ${field('model') ?? 'model'}${effort ? ` (${effort})` : ''} · ${tasks}${flags}${recording}`,
-        impactLevel: RiskLevel.HIGH,
-        riskLevelReason:
-          'Starts a paid evaluation run that executes the agent on every selected task.',
-        sessionPolicy: options?.sessionPolicy,
-      });
-    }
-
-    case 'SaveEvalPreset': {
-      const name =
-        typeof toolInput.name === 'string' ? `"${toolInput.name}"` : 'preset';
-      const dataset =
-        typeof toolInput.dataset === 'string' ? toolInput.dataset : 'dataset';
-      const tasks = Array.isArray(toolInput.taskNames)
-        ? `${toolInput.taskNames.length} tasks`
-        : 'all tasks';
-      // A replace stores exactly these, so empty lists and absent notes are
-      // named to show that the call clears them.
-      const list = (value: unknown, separator: string) =>
-        Array.isArray(value) && value.length ? value.join(separator) : 'none';
-      // The TUI shortens a long summary from the middle, so notes are sized
-      // rather than excerpted to keep name, dataset, tasks, skills and flags
-      // readable. Approval text has no i18n; en-US fixes the thousands
-      // separator to match the editor's "10,000-character limit" copy.
-      const notes =
-        typeof toolInput.notes === 'string'
-          ? `${toolInput.notes.trim().length.toLocaleString('en-US')} chars`
-          : 'none';
-      const action =
-        typeof toolInput.presetId === 'string'
-          ? `Replace organization evaluation preset ${toolInput.presetId} with`
-          : 'Create organization evaluation preset';
-      return buildImpactBasedExecuteConfirmation({
-        summary: `${action} ${name}: ${dataset} · ${tasks} · skills: ${list(toolInput.skills, ', ')} · flags: ${list(toolInput.droidCliFlags, ' ')} · notes: ${notes}`,
-        impactLevel: RiskLevel.MEDIUM,
-        riskLevelReason:
-          'Writes an evaluation preset that everyone in the organization can see and run.',
-        sessionPolicy: options?.sessionPolicy,
-      });
-    }
-
     // Reading the agent list and exchanging messages between mission
     // sessions is the mission's normal traffic; interrupting an agent only
     // ends its current turn, and renaming or archiving one only changes how
     // it is listed; an archived agent is restored by the next message.
+    // PR auto-fix settings only decide which of the workstream's own PR
+    // updates reach its agents, and the user can flip them back any time.
+    // Tasks are the workstream's own records in its shared folder, which
+    // keeps a deleted task's history. ListSessions and ViewSession only read the
+    // caller's own sessions, and MessageSession only queues a message on one,
+    // signed as coming from the top-level session. Watch and Unwatch only
+    // change which of them the top-level session hears about.
+    // Messaging the human only adds to this session's own chat, and
+    // RequestAttention only reads the doc it points the human at.
     case TOOL_LLM_ID_LIST_AGENTS:
     case TOOL_LLM_ID_SEND_MESSAGE:
+    case TOOL_LLM_ID_MESSAGE_USER:
     case TOOL_LLM_ID_INTERRUPT_AGENT:
     case TOOL_LLM_ID_RENAME_AGENT:
     case TOOL_LLM_ID_ARCHIVE_AGENT:
+    case TOOL_LLM_ID_SET_PR_AUTOFIX:
+    case TOOL_LLM_ID_SET_WORKSTREAM_PR_AUTOFIX:
+    case TOOL_LLM_ID_CREATE_TASK:
+    case TOOL_LLM_ID_READ_TASK:
+    case TOOL_LLM_ID_LIST_TASKS:
+    case TOOL_LLM_ID_UPDATE_TASK:
+    case TOOL_LLM_ID_DELETE_TASK:
+    case TOOL_LLM_ID_REQUEST_ATTENTION:
+    case DROID_TOOL_NAMES.ListSessions:
+    case DROID_TOOL_NAMES.ViewSession:
+    case DROID_TOOL_NAMES.MessageSession:
+    case DROID_TOOL_NAMES.Watch:
+    case DROID_TOOL_NAMES.Unwatch:
       return false;
+
+    // An answer decides on the user's behalf what another session may do,
+    // such as running a command it asked permission for.
+    case DROID_TOOL_NAMES.AnswerPrompt: {
+      if (isWithinAutonomyThreshold(RiskLevel.HIGH, options?.sessionPolicy)) {
+        return false;
+      }
+      const parsed = AnswerPromptInputSchema.safeParse(toolInput);
+      const field = (value: unknown) =>
+        typeof value === 'string' ? formatLaunchField(value) : 'unknown';
+      const input = parsed.success ? parsed.data : undefined;
+      // Input the tool would refuse answers nothing, so only the session shows.
+      const details = input
+        ? await describeAnswerPrompt(input)
+        : { sessionTitle: null, lines: [] };
+      // The call refuses an approval only a person in that session may give,
+      // so asking the user to confirm it would approve nothing.
+      if (details === null) return false;
+      const session = details.sessionTitle
+        ? toEscapedJsonString(details.sessionTitle)
+        : `session ${field(input?.sessionId ?? toolInput.sessionId)}`;
+      return toExecuteConfirmation({
+        summary: [`Answer a prompt in ${session}`, ...details.lines].join(
+          '\n\n'
+        ),
+        impactLevel: RiskLevel.HIGH,
+        riskLevelReason:
+          'Answers a permission prompt or question in one of your sessions as if you had, which can let it run the tool call it asked about.',
+      });
+    }
+
+    // Started work belongs to the user and keeps running after the
+    // top-level session stops, on a computer the user picked or this one.
+    case TOOL_LLM_ID_START_SESSION: {
+      // Read through the tool's own schema so the prompt shows the trimmed
+      // values the tool runs with.
+      const parsed = StartSessionInputSchema.safeParse(toolInput);
+      const input = parsed.success ? parsed.data : undefined;
+      const titleText =
+        input?.title ??
+        (typeof toolInput.title === 'string' ? toolInput.title : undefined);
+      const title = titleText ? ` ${toEscapedJsonString(titleText)}` : '';
+      return buildImpactBasedExecuteConfirmation({
+        summary: `Start session${title} on ${describeStartPlace(input ?? {})}`,
+        impactLevel: RiskLevel.MEDIUM,
+        riskLevelReason:
+          'Starts a new session you own that keeps running, and spending, after this one stops.',
+        sessionPolicy: options?.sessionPolicy,
+      });
+    }
+    case TOOL_LLM_ID_START_WORKSTREAM: {
+      const parsed = StartWorkstreamInputSchema.safeParse(toolInput);
+      const input = parsed.success ? parsed.data : undefined;
+      const name =
+        input?.title ??
+        (typeof toolInput.title === 'string' ? toolInput.title : 'Untitled');
+      const machines = (input?.machines ?? []).map(({ label, target }) => {
+        switch (target.kind) {
+          case MissionMachineTargetKind.Computer:
+            return `- ${label}: computer ${formatLaunchField(target.computerId)}`;
+          case MissionMachineTargetKind.Template:
+            return `- ${label}: a new computer from Factory Environment ${formatLaunchField(target.templateId)} for each agent`;
+          default:
+            return assertNever(target);
+        }
+      });
+      return buildImpactBasedExecuteConfirmation({
+        summary: [
+          `Start workstream ${toEscapedJsonString(name)} on ${describeStartPlace(input?.target ?? {})}`,
+          ...(machines.length > 0 ? ['', 'Machines:', ...machines] : []),
+          '',
+          'Brief:',
+          input?.brief ??
+            (typeof toolInput.brief === 'string' ? toolInput.brief.trim() : ''),
+        ].join('\n'),
+        impactLevel: RiskLevel.HIGH,
+        riskLevelReason:
+          'Starts a workstream you own whose orchestrator runs agents of its own, possibly on other computers, and keeps running after this session stops.',
+        sessionPolicy: options?.sessionPolicy,
+      });
+    }
 
     case TOOL_LLM_ID_WEB_SEARCH: {
       const query =
@@ -1421,124 +1854,194 @@ export async function shouldConfirmExecution(
       });
     }
 
-    default: {
-      const connectorTool = getRegisteredConnectorTool(toolName);
-      if (connectorTool) {
-        const impactLevel =
-          connectorTool.readOnly === true ? RiskLevel.LOW : RiskLevel.HIGH;
-
-        try {
-          const userThreshold = resolveConfirmationAutonomyLevel(
-            options?.sessionPolicy
-          );
-          if (
-            impactLevelToNumber(impactLevel) <=
-            autonomyLevelToNumber(userThreshold)
-          ) {
-            return false;
-          }
-        } catch (error) {
-          logInfo('Connector tool autonomy check error', { error, toolName });
-        }
-
-        // McpTool confirmation type keeps connector calls on the same render
-        // canon as MCP: the batch prompt shows a tool approval (not a shell
-        // command) and the id never enters the Execute permission set that
-        // hides completed-call headers after approve. serverName /
-        // actualToolName are intentionally omitted: they exist to key MCP
-        // persistent permissions, and connectors have no permission store, so
-        // omitting them makes every persistence path a natural no-op.
-        return {
-          type: ToolConfirmationType.McpTool,
-          toolName,
-          impactLevel,
-          onConfirm: async () => {},
-        };
-      }
-
-      const parsedMcpToolName = mcpToolNameOf(tool);
-      if (parsedMcpToolName) {
-        // Determine impact level: named override > URL rule > curated mapping > annotations
-        const autonomyOverride = resolveMcpAutonomyOverride(
-          parsedMcpToolName.serverName,
-          parsedMcpToolName.actualToolName
+    case sendInboxMessageCliTool.llmId: {
+      // The user's own copy is the note they asked for. A copy for anyone
+      // else leaves the conversation under the user's name, so they see who
+      // gets it before it goes, unless their autonomy level runs high-impact
+      // actions unprompted. Only a list of names can be shown to name the
+      // user alone; anything else is asked about, whatever the executor
+      // makes of it.
+      const recipients: unknown[] = Array.isArray(toolInput.recipients)
+        ? toolInput.recipients
+        : [toolInput.recipients];
+      const others = recipients
+        .map((recipient) =>
+          typeof recipient === 'string' ? recipient.trim() : String(recipient)
+        )
+        .filter(
+          (recipient) =>
+            recipient.length > 0 &&
+            recipient.toLowerCase() !== INBOX_MESSAGE_SELF_RECIPIENT
         );
-        const impactLevel =
-          autonomyOverride ??
-          (await resolveMcpToolImpactLevel(parsedMcpToolName));
+      if (others.length === 0) return false;
+      const title = nonEmptyString(
+        typeof toolInput.title === 'string' ? toolInput.title.trim() : undefined
+      );
+      return buildImpactBasedExecuteConfirmation({
+        summary: `Send inbox message${title ? ` "${title}"` : ''} to ${others.join(', ')}`,
+        impactLevel: RiskLevel.HIGH,
+        riskLevelReason:
+          "Delivers a message the agent composed to other people's inboxes, and by email under their preferences.",
+        sessionPolicy: options?.sessionPolicy,
+      });
+    }
 
-        // 1. Check persistent permissions first (cross-session approval)
-        try {
-          const { getMcpPermissionService } =
-            await import('@/services/mcp/McpPermissionService');
-          const { resolveCurrentMcpServerIdentity } =
-            await import('@/services/mcp/mcpServerIdentity');
-          const mcpPermissionService = getMcpPermissionService();
-          const currentServerIdentity = await resolveCurrentMcpServerIdentity(
-            parsedMcpToolName.serverName
-          );
+    // A native tool without a rule of its own runs without asking.
+    default:
+      return false;
+  }
+}
 
-          if (
-            mcpPermissionService.isToolPersistentlyApproved(
-              parsedMcpToolName.serverName,
-              parsedMcpToolName.actualToolName,
-              impactLevel,
-              currentServerIdentity
-            )
-          ) {
-            logInfo(
-              '[shouldConfirmExecution] MCP tool auto-approved via persistent permission',
-              {
-                // eslint-disable-next-line factory/no-nested-log-metadata -- MCP permission-check context consumed as a unit
-                value: {
-                  serverName: parsedMcpToolName.serverName,
-                  toolName: parsedMcpToolName.actualToolName,
-                  impactLevel,
-                },
-              }
-            );
-            return false; // Auto-approve based on persistent permission
-          }
-        } catch (error) {
-          logWarn(
-            '[shouldConfirmExecution] Error checking MCP persistent permissions',
-            {
-              error,
-              toolName,
-            }
-          );
-          // Fall through to autonomy-based check on error
-        }
-
-        // 2. Check autonomy-based approval (session-level)
-        try {
-          const impactNumber = impactLevelToNumber(impactLevel);
-          // Mission mode uses High autonomy level for MCP tool permissions
-          const userThreshold = resolveConfirmationAutonomyLevel(
-            options?.sessionPolicy
-          );
-          const thresholdNumber = autonomyLevelToNumber(userThreshold);
-          // If impact <= threshold, we auto-accept
-          if (impactNumber <= thresholdNumber) {
-            return false;
-          }
-        } catch (error) {
-          logInfo('MCP tool autonomy check error', { error, toolName });
-        }
-
-        // 3. Require confirmation - include server/tool names for "Allow always" option
-        return {
-          type: ToolConfirmationType.McpTool,
-          toolName,
-          impactLevel,
-          serverName: parsedMcpToolName.serverName,
-          actualToolName: parsedMcpToolName.actualToolName,
-          onConfirm: async () => {},
-        };
-      }
-
-      // Unknown tools don't need confirmation by default
+/**
+ * The confirmation a call to a tool an MCP server, a connector, or an editor
+ * serves takes, decided by the registration rather than the name it holds.
+ */
+async function confirmNonNativeTool(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  tool: FactoryTool,
+  options?: ShouldConfirmExecutionOptions
+): Promise<ShownToolConfirmation | false> {
+  const unkeyedImpactLevel = unkeyedToolImpactLevel(toolInput, tool);
+  if (unkeyedImpactLevel) {
+    if (isWithinAutonomyThreshold(unkeyedImpactLevel, options?.sessionPolicy)) {
       return false;
     }
+    // McpTool confirmation type keeps these calls on the same render
+    // canon as MCP: the batch prompt shows a tool approval (not a shell
+    // command) and the id never enters the Execute permission set that
+    // hides completed-call headers after approve. serverName /
+    // actualToolName are omitted: they key MCP persistent permissions,
+    // which these tools have no server identity for, so omitting them
+    // withholds "Always allow" and makes every persistence path a no-op.
+    return {
+      type: ToolConfirmationType.McpTool,
+      toolName,
+      impactLevel: unkeyedImpactLevel,
+    };
   }
+
+  const parsedMcpToolName = mcpToolNameOf(tool);
+  if (parsedMcpToolName) {
+    // Determine impact level: named override > URL rule > curated mapping > annotations
+    const autonomyOverride = resolveMcpAutonomyOverride(
+      parsedMcpToolName.serverName,
+      parsedMcpToolName.actualToolName
+    );
+    const impactLevel =
+      autonomyOverride ??
+      (await resolveMcpToolImpactLevel(
+        parsedMcpToolName,
+        options?.mcpInvocation
+      ));
+
+    // 1. Check persistent permissions first (cross-session approval)
+    try {
+      const { getMcpPermissionService } =
+        await import('@/services/mcp/McpPermissionService');
+      const mcpPermissionService = getMcpPermissionService();
+      const currentServerIdentity = await resolveCurrentMcpServerIdentity(
+        parsedMcpToolName.serverName
+      );
+
+      if (
+        mcpPermissionService.isToolPersistentlyApproved(
+          parsedMcpToolName.serverName,
+          parsedMcpToolName.actualToolName,
+          impactLevel,
+          currentServerIdentity
+        )
+      ) {
+        logInfo(
+          '[shouldConfirmExecution] MCP tool auto-approved via persistent permission',
+          {
+            // eslint-disable-next-line factory/no-nested-log-metadata -- MCP permission-check context consumed as a unit
+            value: {
+              serverName: parsedMcpToolName.serverName,
+              toolName: parsedMcpToolName.actualToolName,
+              impactLevel,
+            },
+          }
+        );
+        return false; // Auto-approve based on persistent permission
+      }
+    } catch (error) {
+      logWarn(
+        '[shouldConfirmExecution] Error checking MCP persistent permissions',
+        {
+          error,
+          toolName,
+        }
+      );
+      // Fall through to autonomy-based check on error
+    }
+
+    // 2. Check autonomy-based approval (session-level)
+    if (isWithinAutonomyThreshold(impactLevel, options?.sessionPolicy)) {
+      return false;
+    }
+
+    // 3. Require confirmation - include server/tool names for "Allow always" option
+    return {
+      type: ToolConfirmationType.McpTool,
+      toolName,
+      impactLevel,
+      serverName: parsedMcpToolName.serverName,
+      actualToolName: parsedMcpToolName.actualToolName,
+    };
+  }
+
+  // Unknown tools don't need confirmation by default
+  return false;
+}
+
+/**
+ * Check if a tool execution should require user confirmation. `tool` is the
+ * registration dispatch resolved for `toolName`, so MCP policy reads the
+ * server that will run the call and never re-resolves the name. Connector
+ * tools are gated through the process-global registry
+ * (`getRegisteredConnectorToolOf`), so their lookup does not depend on the
+ * ambient current session.
+ *
+ * Native rules are keyed by name, so only a native registration reaches them.
+ * Another source's tool can hold a native name the session never registered:
+ * under airgap there is no native `CreateAutomation`, and an editor tool named
+ * `CreateAutomation` would otherwise take that rule instead of the editor's.
+ */
+export async function shouldConfirmExecution(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  tool: FactoryTool,
+  options?: ShouldConfirmExecutionOptions
+): Promise<ShownToolConfirmation | false> {
+  if (getSessionService().skipsConfirmations()) {
+    return false;
+  }
+
+  if (isDroidCommandTool(tool)) {
+    // The runner rejects this same parse failure before any side effect.
+    const parsed = tool.droidCommand.input.safeParse(toolInput);
+    if (!parsed.success) return false;
+    const confirmation = tool.droidCommand.confirmation?.(parsed.data);
+    if (
+      !confirmation ||
+      isWithinAutonomyThreshold(
+        confirmation.impactLevel,
+        options?.sessionPolicy
+      )
+    ) {
+      return false;
+    }
+    const { approved, ...prompt } = await confirmation.describe();
+    const details = toExecuteConfirmation({
+      impactLevel: confirmation.impactLevel,
+      ...prompt,
+    });
+    if (approved !== undefined) shownCommandApprovals.set(details, approved);
+    return details;
+  }
+
+  return tool.source === 'native'
+    ? confirmNativeTool(toolName, toolInput, options)
+    : confirmNonNativeTool(toolName, toolInput, tool, options);
 }

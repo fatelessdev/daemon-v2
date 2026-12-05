@@ -108,13 +108,6 @@ const GOOGLE_URLS = [
 ];
 
 /**
- * Hosts Google's favicon service (`https://www.google.com/s2/favicons`)
- * redirects to (`t0.gstatic.com` through `t3.gstatic.com`). CSP checks every
- * redirect target, so a web link's site icon needs them as image sources.
- */
-const GOOGLE_FAVICON_URLS = ['https://*.gstatic.com'];
-
-/**
  * WorkOS CDN URLs.
  */
 const WORKOS_CDN_URLS = ['https://workoscdn.com'];
@@ -133,15 +126,24 @@ export const SCM_AVATAR_URLS = [
 ];
 
 /**
- * Hosts serving pull-request attachments through short-lived, self-authorizing
- * URLs (GitHub's signed `private-user-images` links). Media too large for the
- * backend image proxy loads from them directly, so the backend hands out
- * direct URLs only on these origins. App-specific img-src and media-src
- * addition for web and desktop CSPs; should NOT be in BASE_CSP_SOURCES.
+ * Provider hosts serving pull-request attachments through short-lived,
+ * self-authorizing URLs (GitHub's signed `private-user-images` links). Media
+ * too large for the backend image proxy loads from them directly; the only
+ * other direct URLs the backend hands out are its own streaming URLs, which
+ * the API origins in img-src and media-src cover. App-specific img-src and
+ * media-src addition for web and desktop CSPs; should NOT be in
+ * BASE_CSP_SOURCES.
  */
 export const SCM_ATTACHMENT_MEDIA_URLS = [
   'https://private-user-images.githubusercontent.com',
 ];
+
+/**
+ * Host of Slack workspace custom emoji images, which load without auth and
+ * show in the Slack reaction trigger's emoji picker. App-specific img-src
+ * addition for web and desktop CSPs; should NOT be in BASE_CSP_SOURCES.
+ */
+export const SLACK_CUSTOM_EMOJI_IMAGE_URLS = ['https://emoji.slack-edge.com'];
 
 /**
  * E2B sandbox environment URLs.
@@ -154,8 +156,9 @@ const E2B_URLS = [
 
 /**
  * The dedicated wiki asset buckets, one per data-residency region and tier.
- * Names must match what `infra/env/prod/data/s3.tf` provisions; the EU
- * buckets carry Terraform's `bucket_namespace = true` suffix
+ * Names must match the buckets in the Factory Managed data stacks
+ * (`infra/stacks/factory-managed/aws/data/{development,production}/s3.tf`);
+ * the EU buckets carry Terraform's `bucket_namespace = true` suffix
  * (`<name>-<account>-<region>-an`). Keys are `FactoryRegion` values spelled
  * out because this file cannot import the enum.
  *
@@ -222,7 +225,7 @@ export const S3_FILE_TRANSFER_URLS = [
 /**
  * Factory-hosted backend API origins for every environment and region.
  */
-export const FACTORY_API_ORIGINS = [
+const FACTORY_API_ORIGINS = [
   'https://dev.api.factory.ai',
   'https://staging.api.factory.ai',
   'https://preprod.api.factory.ai',
@@ -248,15 +251,9 @@ const FACTORY_API_URLS = [
 const IPAPI_URLS = ['https://ipapi.co'];
 
 /**
- * Conjure static-site hosting for published Software Factory workstream
- * dashboards, embedded as an iframe on the workstream page.
- */
-const CONJURE_URLS = ['https://*.conjure.factory.ai'];
-
-/**
  * Relay HTTP(S) and WebSocket URLs for computer relay connections.
  */
-const RELAY_URLS = [
+export const RELAY_URLS = [
   'https://relay.factory.ai',
   'https://relay-dev.factory.ai',
   'wss://relay.factory.ai',
@@ -290,7 +287,7 @@ export const OTEL_URLS = ['http://localhost:4318'];
  * Factory-controlled Prem API origins. Kept in the shared connect-src base so
  * web, packaged desktop, and desktop's build-time CSP cannot drift.
  */
-const FACTORY_PREM_API_URLS = [
+export const FACTORY_PREM_API_URLS = [
   'https://dev.prem.factory.ai',
   'https://dev.prem.eu.factory.ai',
   'https://staging.prem.factory.ai',
@@ -326,7 +323,6 @@ export const BASE_CSP_SOURCES = {
     'blob:',
     'data:',
     ...GOOGLE_URLS,
-    ...GOOGLE_FAVICON_URLS,
     ...GOOGLE_ANALYTICS_URLS,
     ...GOOGLE_ADS_URLS,
     ...LINKEDIN_URLS,
@@ -367,19 +363,22 @@ export const BASE_CSP_SOURCES = {
     "'self'",
     'http://localhost:37643', // Production daemon port (local preview proxy)
     'http://localhost:41723', // Dev daemon port (local preview proxy)
-    // Published Software Factory dashboards are embedded through the backend
-    // proxy (`/api/v1/software-factory/dashboard/...`), which serves them with
-    // its own sandbox CSP, so the API origins must be framable. The localhost
-    // entries cover the same proxy on a local backend, which is the API host
-    // the app resolves in development.
     ...FACTORY_API_URLS,
     ...LOCALHOST_URLS,
-    ...CONJURE_URLS,
     ...GOOGLE_URLS,
     ...FIREBASE_URLS,
     ...STRIPE_FRAME_URLS,
   ],
-  mediaSrc: ["'self'", 'blob:', 'data:'],
+  mediaSrc: [
+    "'self'",
+    'blob:',
+    'data:',
+    // Pull-request media too large for the inline image proxy, with no
+    // self-authorizing provider URL, streams from the Factory API
+    // (/api/v1/pull-requests/media/<token>) into <video> and <img>. As with
+    // img-src, these origins are already trusted in connectSrc.
+    ...FACTORY_API_URLS,
+  ],
   objectSrc: ["'none'"],
   baseUri: ["'self'"],
   formAction: ["'self'"],

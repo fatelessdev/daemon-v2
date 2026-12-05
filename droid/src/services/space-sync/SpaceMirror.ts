@@ -3,14 +3,21 @@ import * as path from 'path';
 
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 
-import { TranscriptSyncOutcome } from '@/services/space-sync/enums';
 import {
+  LocalCopyGap,
+  LocalCopyKind,
+  TranscriptSyncOutcome,
+} from '@/services/space-sync/enums';
+import {
+  CopyGapTracker,
   ensureDirectory,
   ensurePrivateDirectory,
+  listTempFiles,
   makeWritable,
   permissionBits,
   readJsonFile,
   removeAll,
+  removeTempFiles,
   withFileLock,
   writeFileAtomic,
   writeJsonFile,
@@ -21,6 +28,7 @@ import {
   MirrorStateSchema,
 } from '@/services/space-sync/schema';
 import type {
+  CopyGapCounts,
   MirrorSyncResult,
   SpaceLayout,
   SpaceSyncApi,
@@ -42,12 +50,15 @@ export class SpaceMirror {
 
   private queue: Promise<unknown> = Promise.resolve();
 
+  private readonly gaps: CopyGapTracker;
+
   constructor(
     readonly spaceId: string,
     private readonly api: SpaceSyncApi,
     root?: string
   ) {
     this.layout = getSpaceLayout(spaceId, root);
+    this.gaps = new CopyGapTracker(spaceId, LocalCopyKind.Transcripts);
   }
 
   private get statePath(): string {
@@ -104,14 +115,22 @@ export class SpaceMirror {
       sessions: {},
     };
     const sessions: ContextSession[] = [];
+    let omittedSessions = 0;
     let cursor: string | undefined;
     do {
       const page = await this.api.listSessions(cursor);
       sessions.push(...page.items);
+      omittedSessions += page.omittedItems ?? 0;
       cursor = page.nextCursor;
     } while (cursor);
 
     await ensureDirectory(this.layout.sessionsDir);
+    // Another process may have crashed mid-write since the last pass.
+    const temps = await removeTempFiles(
+      this.spaceId,
+      await listTempFiles(this.layout.sessionsDir)
+    );
+    if (temps > 0) result.orphanTempsRemoved = temps;
     await writeFileAtomic(
       path.join(this.layout.sessionsDir, 'index.json'),
       `${JSON.stringify(
@@ -132,8 +151,12 @@ export class SpaceMirror {
       READ_ONLY_MODE
     );
 
+    let invalidSessionIds = 0;
     for (const session of sessions) {
-      if (!isContextId(session.sessionId)) continue;
+      if (!isContextId(session.sessionId)) {
+        invalidSessionIds++;
+        continue;
+      }
       const outcome = await this.syncSession(session, state);
       if (outcome === TranscriptSyncOutcome.Redownloaded)
         result.redownloaded.push(session.sessionId);
@@ -142,7 +165,22 @@ export class SpaceMirror {
         await writeJsonFile(this.statePath, state);
       }
     }
+    if (invalidSessionIds > 0) result.invalidSessionIds = invalidSessionIds;
+    if (omittedSessions > 0) result.omittedSessions = omittedSessions;
+    this.reportGaps(invalidSessionIds, omittedSessions);
     return result;
+  }
+
+  /** Logs the pass's gaps, by count only, when they changed since the last pass logged. */
+  private reportGaps(invalidSessionIds: number, omittedSessions: number): void {
+    const counts: CopyGapCounts = {};
+    if (invalidSessionIds > 0) {
+      counts[LocalCopyGap.InvalidSessionId] = invalidSessionIds;
+    }
+    if (omittedSessions > 0) {
+      counts[LocalCopyGap.OmittedListingEntries] = omittedSessions;
+    }
+    this.gaps.report(counts, invalidSessionIds);
   }
 
   private async syncSession(

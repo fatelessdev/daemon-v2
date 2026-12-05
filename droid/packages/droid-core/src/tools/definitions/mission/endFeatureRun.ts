@@ -3,13 +3,13 @@ import {
   TOOL_LLM_ID_END_FEATURE_RUN,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import {
   endFeatureRunLlmSchema,
   endFeatureRunSchema,
   endFeatureRunResultSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 export const endFeatureRunTool = createTool({
   id: 'end-feature-run',

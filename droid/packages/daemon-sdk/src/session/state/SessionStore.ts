@@ -1,6 +1,7 @@
 import {
   AgentTurnCompletionReason,
   McpStatus,
+  type AttentionRequest,
   ToolExecutionLifecyclePhase,
   mergeToolExecutionLifecyclePhase,
   type DecompSessionType,
@@ -8,6 +9,7 @@ import {
   type LlmRetryInfo,
   type LoadSessionResult,
   type McpServerStatusInfo,
+  type QueuedMessageSnapshotItem,
   type SandboxStatus,
   type SessionBackgroundProcessesSnapshot,
   type SessionTitleUpdateType,
@@ -22,6 +24,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { TOOL_LLM_ID_TODO_WRITE } from '@factory/droid-sdk-core/protocol/tools';
 
+import { freezeMessage } from '../../default-helpers';
 import {
   areToolStreamingUpdatesEqual,
   getToolResultBlocks,
@@ -30,8 +33,8 @@ import {
   isPersistedHookMessage,
   logInfo,
   logWarn,
-  MetaError,
 } from '../../deps';
+import { MetaError } from '../../errors';
 import { SessionNotInitializedError } from '../errors';
 import { MessageThreadUpdateGranularity, SessionStateEvent } from './enums';
 
@@ -44,6 +47,7 @@ import type {
 } from '../types';
 import type {
   SessionBackgroundProcessesState,
+  SessionQueueSnapshotState,
   SessionStateEventEmitter,
 } from './types';
 import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
@@ -52,12 +56,18 @@ import type {
   SessionTag,
   TokenUsage,
 } from '@factory/droid-sdk-core/protocol/session';
-import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
+import type {
+  FactoryDroidMessage,
+  MessageReaction,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import type { MissionModelSettings } from '@factory/droid-sdk-core/protocol/settings';
 import type {
   AutonomyLevel,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
+
+const NO_MESSAGE_REACTIONS: readonly MessageReaction[] = [];
+const NO_ATTENTION_REQUESTS: readonly AttentionRequest[] = [];
 
 interface SessionStoreParams {
   sessionId: string;
@@ -71,10 +81,12 @@ interface SessionStoreParams {
   onToolProgressUpdate?: ToolProgressNotifier;
   onStateEvent?: SessionStateEventEmitter;
   /**
-   * When true (CLI progressive rendering), messages before the compaction
-   * boundary are pruned from memory on setUiRenderCutoff. They remain durable
+   * When true (CLI progressive rendering), messages before the cutoff's
+   * compaction anchor are pruned from memory, and the anchor stays, unshown,
+   * as the position the kept rows are ordered against. They remain durable
    * on disk (the daemon is authoritative) and are re-hydrated on reload.
-   * Defaults to false so non-CLI consumers retain the full transcript.
+   * Defaults to false; `MultiSessionStateManager` turns it on unless its
+   * consumer opts out, as desktop and web do to keep the full transcript.
    */
   enableProgressiveUiRendering?: boolean;
 }
@@ -99,6 +111,27 @@ export function canonicalizeSessionMessages(
 }
 
 /**
+ * Whether a transcript row can be a message a client submitted. LLM-only
+ * user rows (turn context, reminders, a compaction's SessionStart context)
+ * are written by the harness, and rename notices by the daemon, so they never
+ * are, even when their text matches a submitted message.
+ */
+export function isSubmittedUserMessage(message: FactoryDroidMessage): boolean {
+  return (
+    message.role === MessageRole.User &&
+    message.visibility !== MessageVisibility.LLMOnly &&
+    message.sessionRename === undefined
+  );
+}
+
+export function isUserOnlySystemMessage(message: FactoryDroidMessage): boolean {
+  return (
+    message.role === MessageRole.System &&
+    message.visibility === MessageVisibility.UserOnly
+  );
+}
+
+/**
  * Transcript-only events participate in display order but not conversation
  * ancestry. Keeping this distinction in the store prevents UI receipts from
  * becoming parents or moving behind later conversation messages.
@@ -106,14 +139,46 @@ export function canonicalizeSessionMessages(
 export function isTranscriptSidebandMessage(
   message: FactoryDroidMessage
 ): boolean {
-  return (
-    isPersistedHookMessage(message) ||
-    (message.role === MessageRole.System &&
-      message.visibility === MessageVisibility.UserOnly)
-  );
+  return isPersistedHookMessage(message) || isUserOnlySystemMessage(message);
 }
 
 type LoopState = NonNullable<LoadSessionResult['loopState']>;
+
+/**
+ * Flushes queued by every store, run together in one animation frame
+ * callback. React batches the subscriber updates raised in one task into one
+ * render, so every streaming session renders in a single pass before the
+ * frame paints, instead of one pass per session per frame.
+ */
+const frameFlushes = new Set<() => void>();
+
+let frameRequestId: number | null = null;
+
+function runFrameFlushes(): void {
+  frameRequestId = null;
+  // Cleared before running: a flush that throws leaves the rest unqueued,
+  // and their stores queue again on their next change instead of stalling.
+  const flushes = [...frameFlushes];
+  frameFlushes.clear();
+  for (const flush of flushes) flush();
+}
+
+function hasAnimationFrames(): boolean {
+  return typeof globalThis.requestAnimationFrame === 'function';
+}
+
+function queueFrameFlush(flush: () => void): void {
+  frameFlushes.add(flush);
+  frameRequestId ??= globalThis.requestAnimationFrame(runFrameFlushes);
+}
+
+function dequeueFrameFlush(flush: () => void): void {
+  if (!frameFlushes.delete(flush) || frameFlushes.size > 0) return;
+  if (frameRequestId !== null) {
+    globalThis.cancelAnimationFrame?.(frameRequestId);
+    frameRequestId = null;
+  }
+}
 
 function getToolResolutionState(messages: FactoryDroidMessage[]): {
   settledToolUseIds: Set<string>;
@@ -244,9 +309,16 @@ export class SessionStore implements IToolProgressStore {
 
   private compactionThresholdCheckEnabled: boolean | null = null;
 
+  /** Undefined when the session cannot use Fusion (or the daemon predates it). */
+  private fusion: boolean | undefined = undefined;
+
   private migrationActive = false;
 
   private migrationDirectory: string | null = null;
+
+  private sharedFolderPath: string | null = null;
+
+  private contentsCloudSync = false;
 
   private hasPendingStandardRestore = false;
 
@@ -260,6 +332,8 @@ export class SessionStore implements IToolProgressStore {
 
   private availableModels: AvailableModelConfig[] | null = null;
 
+  private availableModelsRevision = 0;
+
   private mcpServers: McpServerStatusInfo[] = [];
 
   private mcpStatus: McpStatus = McpStatus.NotInitialized;
@@ -267,6 +341,8 @@ export class SessionStore implements IToolProgressStore {
   private lastCallTokenUsage: NonNullable<
     SessionTokenUsageChangedNotification['lastCallTokenUsage']
   > | null = null;
+
+  private contextUsageRatio: number | null = null;
 
   private tokenUsage: TokenUsage | null = null;
 
@@ -297,6 +373,28 @@ export class SessionStore implements IToolProgressStore {
 
   private backgroundProcessesRevision = 0;
 
+  // The whole queue as the session's runner last reported it, every member's
+  // prompts in the order the session takes them, stamped with this client's
+  // receive time. Null until the runner reports it; older runners never do.
+  private queueSnapshot: SessionQueueSnapshotState | null = null;
+
+  private queueSnapshotRevision = 0;
+
+  // The doc requests the session's runner last reported as waiting on the
+  // human. The runner holds at most one per session today.
+  private attentionRequests: readonly AttentionRequest[] =
+    NO_ATTENTION_REQUESTS;
+
+  private attentionRequestsRevision = 0;
+
+  // Each message's reactions, as the session's runner last reported them.
+  private messageReactions = new Map<string, readonly MessageReaction[]>();
+
+  private messageReactionsRevision = 0;
+
+  // The revision of each message's last live reaction update.
+  private readonly messageReactionsChangedAt = new Map<string, number>();
+
   private loopState: LoopState | null = null;
 
   // ============ UI Render State ============
@@ -304,10 +402,6 @@ export class SessionStore implements IToolProgressStore {
   private uiRenderCutoffMessageId: string | null = null;
 
   private settledHydrationFloorMessageId: string | undefined;
-
-  // Count of messages pruned by compaction so the "Previous N messages hidden"
-  // indicator survives even though the pruned messages are no longer present.
-  private uiRenderHiddenMessageCount = 0;
 
   private readonly isProgressiveUiRenderingEnabled: boolean;
 
@@ -345,15 +439,11 @@ export class SessionStore implements IToolProgressStore {
 
   private streamingNotifyTimer: ReturnType<typeof setTimeout> | null = null;
 
-  private streamingNotifyFrame: number | null = null;
-
   private pendingStreamingNotify = false;
 
   private static readonly STREAMING_NOTIFY_FALLBACK_MS = 16;
 
   private coalescedNotifyTimer: ReturnType<typeof setTimeout> | null = null;
-
-  private coalescedNotifyFrame: number | null = null;
 
   private pendingCoalescedEvents = new Set<SessionStateEvent>();
 
@@ -428,45 +518,33 @@ export class SessionStore implements IToolProgressStore {
     this.scheduleCoalescedNotify();
   }
 
+  private readonly flushCoalescedNotify = (): void => {
+    this.coalescedNotifyTimer = null;
+    const events = [...this.pendingCoalescedEvents];
+    this.pendingCoalescedEvents.clear();
+    for (const event of events) {
+      this.emitStateEvent(event);
+    }
+    const toolUseIds = [...this.pendingToolProgressNotifyIds];
+    this.pendingToolProgressNotifyIds.clear();
+    for (const toolUseId of toolUseIds) {
+      this.onToolProgressUpdate?.(this.sessionId, toolUseId);
+    }
+  };
+
   private scheduleCoalescedNotify(): void {
-    if (
-      this.coalescedNotifyTimer !== null ||
-      this.coalescedNotifyFrame !== null
-    ) {
+    if (hasAnimationFrames()) {
+      queueFrameFlush(this.flushCoalescedNotify);
       return;
     }
-
-    const notify = () => {
-      this.coalescedNotifyTimer = null;
-      this.coalescedNotifyFrame = null;
-      const events = [...this.pendingCoalescedEvents];
-      this.pendingCoalescedEvents.clear();
-      for (const event of events) {
-        this.emitStateEvent(event);
-      }
-      const toolUseIds = [...this.pendingToolProgressNotifyIds];
-      this.pendingToolProgressNotifyIds.clear();
-      for (const toolUseId of toolUseIds) {
-        this.onToolProgressUpdate?.(this.sessionId, toolUseId);
-      }
-    };
-
-    if (typeof globalThis.requestAnimationFrame === 'function') {
-      this.coalescedNotifyFrame = globalThis.requestAnimationFrame(notify);
-      return;
-    }
-
-    this.coalescedNotifyTimer = setTimeout(
-      notify,
+    this.coalescedNotifyTimer ??= setTimeout(
+      this.flushCoalescedNotify,
       SessionStore.COALESCED_NOTIFY_FALLBACK_MS
     );
   }
 
   private clearCoalescedNotifySchedule(): void {
-    if (this.coalescedNotifyFrame !== null) {
-      globalThis.cancelAnimationFrame?.(this.coalescedNotifyFrame);
-      this.coalescedNotifyFrame = null;
-    }
+    dequeueFrameFlush(this.flushCoalescedNotify);
     if (this.coalescedNotifyTimer !== null) {
       clearTimeout(this.coalescedNotifyTimer);
       this.coalescedNotifyTimer = null;
@@ -533,78 +611,47 @@ export class SessionStore implements IToolProgressStore {
 
   /**
    * Notify subscribers that opted in to chunk-level assistant text/thinking
-   * updates. This does not notify regular store listeners.
+   * updates: the rows showing a streaming block. This does not notify regular
+   * store listeners, and it never announces a new message or block; those are
+   * coarse updates.
    *
-   * Listener callbacks are coalesced to at most one per animation frame
-   * (16ms timer fallback) while every delta still lands in store state and
-   * bumps streamingVersion immediately. This is the only transcript-wide
-   * invalidation granularity: it bounds how often consumers rebuild snapshots
-   * and re-derive the transcript. Markdown renders the received snapshot
-   * without a separate reveal-rate limiter; its fades do not queue text.
+   * Listener callbacks are coalesced to at most one per animation frame,
+   * shared by every store (16ms timer fallback outside browsers), while every
+   * delta still lands in store state and bumps streamingVersion immediately.
    */
   notifyStreamingChange(): void {
     this.streamingVersion++;
     this.pendingStreamingNotify = true;
-    this.scheduleStreamingNotify();
+    if (hasAnimationFrames()) {
+      queueFrameFlush(this.flushStreamingNotify);
+      return;
+    }
+    this.streamingNotifyTimer ??= setTimeout(
+      this.flushStreamingNotify,
+      SessionStore.STREAMING_NOTIFY_FALLBACK_MS
+    );
   }
 
   /**
    * Flush pending chunk-level streaming subscribers immediately. Used when a
    * completion or state transition should show the latest accumulated stream
-   * without waiting for the next presentation granularity.
+   * without waiting for the next frame.
    */
   flushStreamingChanges(): void {
-    if (
-      !this.pendingStreamingNotify &&
-      this.streamingNotifyTimer === null &&
-      this.streamingNotifyFrame === null
-    ) {
-      return;
-    }
-
+    if (!this.pendingStreamingNotify) return;
     this.clearStreamingNotifySchedule();
+    this.flushStreamingNotify();
+  }
+
+  private readonly flushStreamingNotify = (): void => {
+    this.streamingNotifyTimer = null;
+    if (!this.pendingStreamingNotify) return;
     this.pendingStreamingNotify = false;
     this.emitMessageThreadUpdated(MessageThreadUpdateGranularity.Streaming);
-  }
-
-  private scheduleStreamingNotify(): void {
-    if (
-      this.streamingNotifyTimer !== null ||
-      this.streamingNotifyFrame !== null
-    ) {
-      return;
-    }
-
-    const notify = () => {
-      this.streamingNotifyTimer = null;
-      this.streamingNotifyFrame = null;
-      if (!this.pendingStreamingNotify) return;
-      this.pendingStreamingNotify = false;
-      this.emitMessageThreadUpdated(MessageThreadUpdateGranularity.Streaming);
-    };
-
-    if (typeof globalThis.requestAnimationFrame === 'function') {
-      // Let the frame paint before React subscribers begin transcript work.
-      // A zero-delay task preserves frame-rate coalescing while giving queued
-      // input a chance to render ahead of an expensive streaming update.
-      this.streamingNotifyFrame = globalThis.requestAnimationFrame(() => {
-        this.streamingNotifyFrame = null;
-        this.streamingNotifyTimer = setTimeout(notify, 0);
-      });
-      return;
-    }
-
-    this.streamingNotifyTimer = setTimeout(
-      notify,
-      SessionStore.STREAMING_NOTIFY_FALLBACK_MS
-    );
-  }
+  };
 
   private clearStreamingNotifySchedule(): void {
-    if (this.streamingNotifyFrame !== null) {
-      globalThis.cancelAnimationFrame?.(this.streamingNotifyFrame);
-      this.streamingNotifyFrame = null;
-    }
+    dequeueFrameFlush(this.flushStreamingNotify);
     if (this.streamingNotifyTimer !== null) {
       clearTimeout(this.streamingNotifyTimer);
       this.streamingNotifyTimer = null;
@@ -632,7 +679,11 @@ export class SessionStore implements IToolProgressStore {
    * Set the session messages (clears existing messages first).
    * Note: sessionId is immutable and cannot be changed.
    */
-  setSession(sessionId: string, session: Session): void {
+  setSession(
+    sessionId: string,
+    session: Session,
+    { keepLiveTurn = false }: { keepLiveTurn?: boolean } = {}
+  ): void {
     // Validate that we're not trying to change the session ID
     if (sessionId !== this.sessionId) {
       throw new MetaError(
@@ -641,24 +692,21 @@ export class SessionStore implements IToolProgressStore {
       );
     }
 
-    const existingCutoffMessageId = this.uiRenderCutoffMessageId;
-    this.settledHydrationFloorMessageId = getSettledHydrationFloorMessageId(
-      session.messages
-    );
+    if (!keepLiveTurn) {
+      this.settledHydrationFloorMessageId = getSettledHydrationFloorMessageId(
+        session.messages
+      );
+    }
     this.messages.clear();
     this.messageOrder = [];
-    this.uiRenderHiddenMessageCount = 0;
 
     // Full-load callers canonicalize once before deriving any related state.
     session.messages.forEach((msg) => {
-      this.messages.set(msg.id, { ...msg });
+      this.storeMessage({ ...msg });
       this.messageOrder.push(msg.id);
     });
     this.recomputeLastConversationMessageId();
-
-    if (existingCutoffMessageId && this.isProgressiveUiRenderingEnabled) {
-      this.pruneMessagesBeforeCutoff(existingCutoffMessageId);
-    }
+    this.pruneMessagesBeforeCutoff();
 
     this.messagesVersion++;
     this.notify(SessionStateEvent.MessageThreadUpdated);
@@ -680,7 +728,7 @@ export class SessionStore implements IToolProgressStore {
     // messages and messageOrder hold the same id set, so Map.has replaces the
     // old O(n) messageOrder.includes scan on every add.
     const alreadyStored = this.messages.has(storedMessage.id);
-    this.messages.set(storedMessage.id, storedMessage);
+    this.storeMessage(storedMessage);
 
     if (alreadyStored) {
       logInfo(
@@ -702,6 +750,7 @@ export class SessionStore implements IToolProgressStore {
           this.recomputeLastConversationMessageId();
         }
       }
+      this.pruneMessagesBeforeCutoff();
     }
 
     if (options?.silent) {
@@ -710,6 +759,11 @@ export class SessionStore implements IToolProgressStore {
       this.messagesVersion++;
       this.notify(SessionStateEvent.MessageThreadUpdated);
     }
+  }
+
+  /** The only write to `messages`: each write replaces the stored object. */
+  private storeMessage(message: FactoryDroidMessage): void {
+    this.messages.set(message.id, freezeMessage(message));
   }
 
   private normalizeConversationParent(
@@ -813,7 +867,7 @@ export class SessionStore implements IToolProgressStore {
         ...existing,
         ...updates,
       };
-      this.messages.set(messageId, updatedMessage);
+      this.storeMessage(updatedMessage);
       let movedBySequence = false;
       if (existing.seq === undefined && updatedMessage.seq !== undefined) {
         // An unconfirmed row just got its persisted seq: re-slot it so a
@@ -832,6 +886,9 @@ export class SessionStore implements IToolProgressStore {
       ) {
         this.recomputeLastConversationMessageId();
       }
+      if (movedBySequence) {
+        this.pruneMessagesBeforeCutoff();
+      }
       if (options?.silent) {
         this.hasPendingSilentMessageChanges = true;
       } else {
@@ -846,13 +903,19 @@ export class SessionStore implements IToolProgressStore {
   }
 
   /**
-   * Get all messages (returns a copy)
+   * All messages in transcript order. Stored messages are never mutated:
+   * every write replaces the stored object, so readers get the stored objects
+   * themselves and an unchanged message keeps its identity across reads.
+   * A raw read: under a cutoff it holds the hidden anchor and the TodoWrite
+   * exchange kept before it, which display reads leave out.
    */
   getMessages(): FactoryDroidMessage[] {
-    return this.messageOrder
-      .map((id) => this.messages.get(id))
-      .filter((msg): msg is FactoryDroidMessage => msg !== undefined)
-      .map((msg) => ({ ...msg }));
+    const messages: FactoryDroidMessage[] = [];
+    for (const id of this.messageOrder) {
+      const message = this.messages.get(id);
+      if (message) messages.push(message);
+    }
+    return messages;
   }
 
   truncateMessages(maxMessages: number): void {
@@ -894,11 +957,11 @@ export class SessionStore implements IToolProgressStore {
   }
 
   /**
-   * Get a specific message by ID
+   * The stored message with this ID, as `getMessages` returns it: the stored
+   * object itself, so change it through `updateMessage`, never in place.
    */
   getMessage(messageId: string): FactoryDroidMessage | undefined {
-    const message = this.messages.get(messageId);
-    return message ? { ...message } : undefined;
+    return this.messages.get(messageId);
   }
 
   /**
@@ -963,8 +1026,7 @@ export class SessionStore implements IToolProgressStore {
     }
     const lastMessageId = this.messageOrder[this.messageOrder.length - 1];
     if (lastMessageId === undefined) return undefined;
-    const lastMessage = this.messages.get(lastMessageId);
-    return lastMessage ? { ...lastMessage } : undefined;
+    return this.messages.get(lastMessageId);
   }
 
   /**
@@ -976,8 +1038,7 @@ export class SessionStore implements IToolProgressStore {
     if (!lastMessageId) {
       return undefined;
     }
-    const message = this.messages.get(lastMessageId);
-    return message ? { ...message } : undefined;
+    return this.messages.get(lastMessageId);
   }
 
   getRecentMessages(maxMessages: number): FactoryDroidMessage[] {
@@ -987,13 +1048,12 @@ export class SessionStore implements IToolProgressStore {
       .map((messageId) => this.messages.get(messageId))
       .filter(
         (message): message is FactoryDroidMessage => message !== undefined
-      )
-      .map((message) => ({ ...message }));
+      );
   }
 
   /**
-   * Messages from newest to oldest, uncopied, so a caller that stops early
-   * doesn't pay for the whole history on every store change.
+   * Messages from newest to oldest, so a caller that stops early doesn't pay
+   * for the whole history on every store change.
    */
   *iterateMessagesNewestFirst(): Generator<Readonly<FactoryDroidMessage>> {
     for (let index = this.messageOrder.length - 1; index >= 0; index -= 1) {
@@ -1015,8 +1075,7 @@ export class SessionStore implements IToolProgressStore {
       .filter(
         (msg): msg is FactoryDroidMessage =>
           msg !== undefined && msg.role === role
-      )
-      .map((msg) => ({ ...msg }));
+      );
   }
 
   /**
@@ -1066,7 +1125,7 @@ export class SessionStore implements IToolProgressStore {
   /**
    * Set the model ID
    */
-  setModelId(modelId: string): void {
+  setModelId(modelId: string | null): void {
     this.modelId = modelId;
     this.notify(SessionStateEvent.SettingsUpdated);
   }
@@ -1081,7 +1140,7 @@ export class SessionStore implements IToolProgressStore {
   /**
    * Set the reasoning effort
    */
-  setReasoningEffort(reasoningEffort: string): void {
+  setReasoningEffort(reasoningEffort: string | null): void {
     this.reasoningEffort = reasoningEffort;
     this.notify(SessionStateEvent.SettingsUpdated);
   }
@@ -1116,7 +1175,7 @@ export class SessionStore implements IToolProgressStore {
   /**
    * Set the interaction mode
    */
-  setInteractionMode(interactionMode: DroidInteractionMode): void {
+  setInteractionMode(interactionMode: DroidInteractionMode | null): void {
     this.interactionMode = interactionMode;
     this.notify(SessionStateEvent.SettingsUpdated);
   }
@@ -1131,7 +1190,7 @@ export class SessionStore implements IToolProgressStore {
   /**
    * Set the autonomy level
    */
-  setAutonomyLevel(autonomyLevel: AutonomyLevel): void {
+  setAutonomyLevel(autonomyLevel: AutonomyLevel | null): void {
     this.autonomyLevel = autonomyLevel;
     this.notify(SessionStateEvent.SettingsUpdated);
   }
@@ -1197,13 +1256,27 @@ export class SessionStore implements IToolProgressStore {
     return this.missionSettings;
   }
 
-  setCompactionThresholdCheckEnabled(enabled: boolean): void {
+  setCompactionThresholdCheckEnabled(enabled: boolean | null): void {
     this.compactionThresholdCheckEnabled = enabled;
     this.notify(SessionStateEvent.SettingsUpdated);
   }
 
   getCompactionThresholdCheckEnabled(): boolean | null {
     return this.compactionThresholdCheckEnabled;
+  }
+
+  setFusion(fusion: boolean | undefined): void {
+    // Every settings notification re-sends fusion, so an unchanged value must
+    // not wake settings listeners.
+    if (this.fusion === fusion) {
+      return;
+    }
+    this.fusion = fusion;
+    this.notify(SessionStateEvent.SettingsUpdated);
+  }
+
+  getFusion(): boolean | undefined {
+    return this.fusion;
   }
 
   /** Older CLIs report activation without a directory. */
@@ -1219,6 +1292,26 @@ export class SessionStore implements IToolProgressStore {
 
   getMigrationDirectory(): string | null {
     return this.migrationDirectory;
+  }
+
+  /** The local shared folder of the workstream this session orchestrates. */
+  setSharedFolderPath(folderPath: string | null): void {
+    this.sharedFolderPath = folderPath;
+    this.notify(SessionStateEvent.SettingsUpdated);
+  }
+
+  getSharedFolderPath(): string | null {
+    return this.sharedFolderPath;
+  }
+
+  /** Whether the daemon reported that the session's contents sync to the cloud. */
+  setContentsCloudSync(value: boolean): void {
+    this.contentsCloudSync = value;
+    this.notify(SessionStateEvent.SettingsUpdated);
+  }
+
+  getContentsCloudSync(): boolean {
+    return this.contentsCloudSync;
   }
 
   setHasPendingStandardRestore(value: boolean): void {
@@ -1347,6 +1440,103 @@ export class SessionStore implements IToolProgressStore {
     return this.backgroundProcessesRevision;
   }
 
+  setQueueSnapshot(snapshot: QueuedMessageSnapshotItem[] | null): void {
+    // A clear still counts as an update, so a load in flight drops the
+    // snapshot it captured before the clear.
+    this.queueSnapshotRevision += 1;
+    if (snapshot === null && this.queueSnapshot === null) {
+      return;
+    }
+    this.queueSnapshot = snapshot
+      ? { messages: snapshot, receivedAtMs: Date.now() }
+      : null;
+    this.notify(SessionStateEvent.QueuedMessagesUpdated);
+  }
+
+  getQueueSnapshot(): SessionQueueSnapshotState | null {
+    return this.queueSnapshot;
+  }
+
+  /** Bumped on every update, so a load can tell a newer one arrived. */
+  getQueueSnapshotRevision(): number {
+    return this.queueSnapshotRevision;
+  }
+
+  setAttentionRequests(requests: readonly AttentionRequest[]): void {
+    this.attentionRequestsRevision += 1;
+    if (requests.length === 0 && this.attentionRequests.length === 0) {
+      return;
+    }
+    this.attentionRequests =
+      requests.length === 0 ? NO_ATTENTION_REQUESTS : requests;
+    this.notify(SessionStateEvent.AttentionRequestsUpdated);
+  }
+
+  getAttentionRequests(): readonly AttentionRequest[] {
+    return this.attentionRequests;
+  }
+
+  /** Bumped on every update, so a load can tell a newer one arrived. */
+  getAttentionRequestsRevision(): number {
+    return this.attentionRequestsRevision;
+  }
+
+  /** The reactions on `messageId`, in the order they were added. */
+  getMessageReactions(messageId: string): readonly MessageReaction[] {
+    return this.messageReactions.get(messageId) ?? NO_MESSAGE_REACTIONS;
+  }
+
+  /** Bumped on every update, so a load can tell which messages changed since. */
+  getMessageReactionsRevision(): number {
+    return this.messageReactionsRevision;
+  }
+
+  /** Replace one message's reactions with the list its runner reported. */
+  setMessageReactionsForMessage(
+    messageId: string,
+    reactions: readonly MessageReaction[]
+  ): void {
+    this.messageReactionsRevision += 1;
+    this.messageReactionsChangedAt.set(
+      messageId,
+      this.messageReactionsRevision
+    );
+    if (reactions.length > 0) {
+      this.messageReactions.set(messageId, reactions);
+    } else {
+      this.messageReactions.delete(messageId);
+    }
+    this.notify(SessionStateEvent.MessageReactionsUpdated);
+  }
+
+  /**
+   * Take every message's reactions from a load's snapshot, except messages
+   * whose reactions changed after `revisionBeforeLoad`: those updates are
+   * newer than what the snapshot captured.
+   */
+  applyLoadedMessageReactions(
+    reactions: readonly MessageReaction[],
+    revisionBeforeLoad: number
+  ): void {
+    const loaded = new Map<string, MessageReaction[]>();
+    for (const reaction of reactions) {
+      const list = loaded.get(reaction.messageId);
+      if (list) list.push(reaction);
+      else loaded.set(reaction.messageId, [reaction]);
+    }
+    const isNewer = (messageId: string) =>
+      (this.messageReactionsChangedAt.get(messageId) ?? 0) > revisionBeforeLoad;
+    const next = new Map<string, readonly MessageReaction[]>();
+    for (const [messageId, list] of loaded) {
+      if (!isNewer(messageId)) next.set(messageId, list);
+    }
+    for (const [messageId, list] of this.messageReactions) {
+      if (isNewer(messageId)) next.set(messageId, list);
+    }
+    this.messageReactions = next;
+    this.notify(SessionStateEvent.MessageReactionsUpdated);
+  }
+
   setLoopState(loopState: LoopState | null): void {
     this.loopState = loopState;
     this.notify(SessionStateEvent.SessionMetadataUpdated);
@@ -1367,6 +1557,21 @@ export class SessionStore implements IToolProgressStore {
    * Set the available models
    */
   setAvailableModels(models: AvailableModelConfig[]): void {
+    this.availableModelsRevision += 1;
+    this.availableModels = models;
+    this.notify(SessionStateEvent.SettingsUpdated);
+  }
+
+  /** Bumped on every update, so a load can tell a newer list arrived. */
+  getAvailableModelsRevision(): number {
+    return this.availableModelsRevision;
+  }
+
+  /**
+   * Reapplies the list a state reset cleared. Not an update: the revision
+   * stays, so a load still applies its own list unless a push superseded it.
+   */
+  restoreAvailableModels(models: AvailableModelConfig[]): void {
     this.availableModels = models;
     this.notify(SessionStateEvent.SettingsUpdated);
   }
@@ -1391,19 +1596,26 @@ export class SessionStore implements IToolProgressStore {
    * Clear all mutable session data (messages, terminals, metadata).
    * Preserves immutable sessionId and machineId.
    * Also clears settings like modelId, reasoningEffort, autonomy settings,
-   * specMode settings, mission settings, and cwd.
+   * specMode settings, mission settings, and cwd. `keepLiveTurn` keeps the
+   * running turn's retry status, tool progress and tool phases, which no
+   * message page carries.
    */
-  clearMessages(): void {
+  clearMessages({
+    keepLiveTurn = false,
+  }: { keepLiveTurn?: boolean } = {}): void {
     this.clearStreamingNotifySchedule();
     this.pendingStreamingNotify = false;
     this.clearCoalescedNotifySchedule();
     this.pendingCoalescedEvents.clear();
-    this.pendingToolProgressNotifyIds.clear();
+    if (!keepLiveTurn) {
+      this.pendingToolProgressNotifyIds.clear();
+      this.settledHydrationFloorMessageId = undefined;
+    } else if (this.pendingToolProgressNotifyIds.size > 0) {
+      this.scheduleCoalescedNotify();
+    }
     this.messages.clear();
     this.messageOrder = [];
     this.lastConversationMessageId = undefined;
-    this.settledHydrationFloorMessageId = undefined;
-    this.uiRenderHiddenMessageCount = 0;
     this.messagesVersion++;
     this.sessionMetadata.clear();
     this.terminals.clear();
@@ -1418,14 +1630,19 @@ export class SessionStore implements IToolProgressStore {
     this.specModeReasoningEffort = null;
     this.missionSettings = null;
     this.compactionThresholdCheckEnabled = null;
+    this.fusion = undefined;
     this.migrationActive = false;
     this.migrationDirectory = null;
+    this.sharedFolderPath = null;
+    this.contentsCloudSync = false;
     this.hasPendingStandardRestore = false;
     this.cwd = null;
     this.availableModels = null;
-    this.clearLlmRetryStatus();
-    this.clearAllToolProgress();
-    this.toolExecutionPhases.clear();
+    if (!keepLiveTurn) {
+      this.clearLlmRetryStatus();
+      this.clearAllToolProgress();
+      this.toolExecutionPhases.clear();
+    }
     this.notify(SessionStateEvent.MessageThreadUpdated);
   }
 
@@ -1653,6 +1870,14 @@ export class SessionStore implements IToolProgressStore {
   }
 
   /**
+   * Share of the context window the last call filled (0-1). Meters read it
+   * when the last call's token counts arrived hidden as zeros.
+   */
+  getContextUsageRatio(): number | null {
+    return this.contextUsageRatio;
+  }
+
+  /**
    * Set token usage. `inclusiveTokenUsage` carries the same figure rolled up
    * with the session's subagents; omit it when the daemon did not report one.
    */
@@ -1668,9 +1893,11 @@ export class SessionStore implements IToolProgressStore {
   setLastCallTokenUsage(
     tokenUsage: NonNullable<
       SessionTokenUsageChangedNotification['lastCallTokenUsage']
-    > | null
+    > | null,
+    contextUsageRatio: number | null = null
   ): void {
     this.lastCallTokenUsage = tokenUsage;
+    this.contextUsageRatio = contextUsageRatio;
     this.notify(SessionStateEvent.SessionMetadataUpdated);
   }
 
@@ -1784,15 +2011,8 @@ export class SessionStore implements IToolProgressStore {
 
   updateHookExecution(
     hookId: string,
-    update: {
+    update: Pick<HookExecutionData, 'hookPreventedAction' | 'hookResults'> & {
       hookStatus: 'completed' | 'error';
-      hookPreventedAction?: boolean;
-      hookResults?: Array<{
-        exitCode: number;
-        stdout: string;
-        stderr: string;
-        suppressOutput?: boolean;
-      }>;
     },
     options?: { notify?: boolean }
   ): boolean {
@@ -1855,16 +2075,26 @@ export class SessionStore implements IToolProgressStore {
 
   setUiRenderCutoff(messageId: string | null): void {
     this.uiRenderCutoffMessageId = messageId;
-    if (messageId === null) {
-      this.uiRenderHiddenMessageCount = 0;
-    } else if (this.isProgressiveUiRenderingEnabled) {
-      this.pruneMessagesBeforeCutoff(messageId);
-    }
+    this.pruneMessagesBeforeCutoff();
+    // The display read omits the active anchor, so the cutoff alone changes
+    // what it returns.
+    this.messagesVersion++;
     this.notify(SessionStateEvent.MessageThreadUpdated);
   }
 
-  getUiRenderCutoff(): string | null {
-    return this.uiRenderCutoffMessageId;
+  /**
+   * The cutoff's anchor while this pruning store holds its row: history
+   * through it is hidden, so no display read returns that row or a row stored
+   * before it. Null when the store holds no such row, whatever the cutoff
+   * names.
+   */
+  getHiddenThroughMessageId(): string | null {
+    const anchorMessageId = this.uiRenderCutoffMessageId;
+    return this.isProgressiveUiRenderingEnabled &&
+      anchorMessageId !== null &&
+      this.messages.has(anchorMessageId)
+      ? anchorMessageId
+      : null;
   }
 
   /**
@@ -1876,23 +2106,18 @@ export class SessionStore implements IToolProgressStore {
   }
 
   /**
-   * Number of messages permanently dropped from this store by compaction
-   * pruning. Used to render the "Previous N messages hidden" indicator since
-   * the pruned messages are no longer present to be counted positionally.
-   */
-  getUiRenderHiddenMessageCount(): number {
-    return this.uiRenderHiddenMessageCount;
-  }
-
-  /**
-   * Drop messages strictly before the compaction boundary to bound memory on
-   * long-lived CLI sessions. Pruned content stays durable on disk (the daemon
-   * is authoritative) and is re-hydrated on reload. The most recent
-   * TodoWrite-bearing message before the boundary is retained so the todo
+   * Drop messages strictly before the cutoff's compaction anchor to bound
+   * memory on long-lived CLI sessions. Pruned content stays durable on disk
+   * (the daemon is authoritative) and is re-hydrated on reload. The most recent
+   * TodoWrite-bearing message up to the anchor is retained so the todo
    * panel, which scans the store for the last TodoWrite, keeps working.
    */
-  private pruneMessagesBeforeCutoff(cutoffMessageId: string): void {
-    const cutoffIndex = this.messageOrder.indexOf(cutoffMessageId);
+  private pruneMessagesBeforeCutoff(): void {
+    const cutoffMessageId = this.getHiddenThroughMessageId();
+    const cutoffIndex =
+      cutoffMessageId === null
+        ? -1
+        : this.messageOrder.indexOf(cutoffMessageId);
     if (cutoffIndex <= 0) {
       return;
     }
@@ -1900,8 +2125,8 @@ export class SessionStore implements IToolProgressStore {
     const idsBeforeCutoff = this.messageOrder.slice(0, cutoffIndex);
 
     let lastTodoId: string | null = null;
-    for (let i = idsBeforeCutoff.length - 1; i >= 0; i--) {
-      const messageId = idsBeforeCutoff[i];
+    for (let i = cutoffIndex; i >= 0; i--) {
+      const messageId = this.messageOrder[i];
       if (messageId === undefined) continue;
       const msg = this.messages.get(messageId);
       if (msg && SessionStore.messageHasTodoWrite(msg)) {
@@ -1964,7 +2189,6 @@ export class SessionStore implements IToolProgressStore {
     ) {
       this.recomputeLastConversationMessageId();
     }
-    this.uiRenderHiddenMessageCount += removed;
     this.messagesVersion++;
   }
 

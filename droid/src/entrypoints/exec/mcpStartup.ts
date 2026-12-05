@@ -1,7 +1,7 @@
+import { ExecInputFormat as InputFormat } from '@factory/droid-sdk-core/protocol/shared';
 import { logException } from '@factory/logging';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 
-import { InputFormat } from '@/commands/enums';
 import { ExecCommandOptions } from '@/commands/types';
 import { getMcpService } from '@/services/mcp/McpService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -29,7 +29,7 @@ interface ExecMcpStartupDependencies {
   waitForSettle: () => Promise<boolean>;
   startBackgroundTask: typeof startBackgroundStartupTask;
   runBlockingPhase: typeof runBlockingStartupPhase;
-  blockOnMcpLoad: boolean;
+  blockOnStartupLoad: boolean;
 }
 
 /**
@@ -40,7 +40,7 @@ interface ExecMcpStartupDependencies {
  * start point both hosts share. `McpService.start()` is idempotent, so the
  * process host's second call joins the in-flight start instead of duplicating
  * it. Always detached: the runner is already listening on its wire when this
- * runs, so awaiting here would gate nothing. The `blockOnMcpLoad` per-turn
+ * runs, so awaiting here would gate nothing. The `blockOnStartupLoad` per-turn
  * gate in the runner is what holds a turn for a settled catalog.
  */
 export function startJsonRpcHostMcpInitialization(
@@ -79,13 +79,13 @@ export async function startExecMcpInitialization(
     waitForSettle: () => getMcpService().waitForStartupSettled(),
     startBackgroundTask: startBackgroundStartupTask,
     runBlockingPhase: runBlockingStartupPhase,
-    blockOnMcpLoad: getSettingsService().getBlockOnMcpLoad(),
+    blockOnStartupLoad: getSettingsService().getBlockOnStartupLoad(),
   }
 ): Promise<void> {
   const shouldJoin =
     options.listTools === true ||
     options.inputFormat === InputFormat.StreamJson ||
-    dependencies.blockOnMcpLoad ||
+    dependencies.blockOnStartupLoad ||
     hasExplicitToolCatalogOverrides(options);
 
   if (!shouldJoin) {

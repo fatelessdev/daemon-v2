@@ -5,8 +5,10 @@ import {
 } from '@factory/droid-core/llms/errors';
 import {
   AskUserResultSchema,
+  DROID_RUNNING_STATES,
   DroidClientMethod,
   DroidWorkingState,
+  projectDroidMessageForPeer,
   SessionNotificationType,
   ToolConfirmationOutcome,
   ToolConfirmationDetailsSchema,
@@ -17,8 +19,9 @@ import {
   RequestPermissionResultSchema,
   type ToolConfirmationInfo,
   type ToolConfirmationListItem,
+  type WorkingStateActivity,
   type SessionNotificationParams,
-  type SessionNotificationEvent,
+  type DisconnectEvent,
   type SettingsUpdatedNotification,
   type CreateMessageNotification,
   type ToolResultNotification,
@@ -31,6 +34,8 @@ import {
   type PickOptionsResult,
   PickOptionsResultSchema,
   type SandboxStatus,
+  type AvailableModelConfig,
+  type SessionBackgroundProcessesSnapshot,
   SessionTitleUpdateType,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
@@ -46,6 +51,13 @@ import {
   type TraceContextMeta,
   type JsonRpcMessage,
 } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  EXIT_SPEC_MODE_PLAN_DRAFT_INPUT_KEY,
+  EXIT_SPEC_MODE_PLAN_DRAFT_TRUNCATED_INPUT_KEY,
+  parseAskUserAnswerMessageId,
+  parseAskUserReceiptMessageId,
+  TOOL_LLM_ID_EXIT_SPEC_MODE,
+} from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo, logWarn } from '@factory/logging';
 import { ToolAbortError } from '@factory/logging/errors';
 import {
@@ -56,6 +68,7 @@ import {
 } from '@factory/logging/tracing';
 import { isNewSessionOutcome } from '@factory/utils';
 import { getAllowedAutonomyLevels } from '@factory/utils/autonomy';
+import { projectProgressUpdatesAsText } from '@factory/utils/messages';
 
 import type { PermissionResponse, ToolConfirmationBatch } from '@/agent/types';
 import {
@@ -69,8 +82,22 @@ import {
   subscribeToMultipleAgentEvents,
 } from '@/events/AgentEventBus';
 import { MAX_FIRST_USER_MESSAGE_TITLE_LENGTH } from '@/events/constants';
-import { countOwedBackgroundWork } from '@/exec/owedWork';
+import { TurnPhase } from '@/exec/enums';
+import {
+  countOwedBackgroundWork,
+  hasQueuedBackgroundCompletion,
+  isAwaitingOwnBackgroundWork,
+  reportedActivity,
+} from '@/exec/owedWork';
 import type { JsonRpcWire } from '@/exec/wire/types';
+import { HookStopError } from '@/hooks/errors';
+import { getScriptRunsIfStarted } from '@/repl/ScriptRuns';
+import { captureAgentLiveness } from '@/runtime/agent/AgentRuntimeScope';
+import type { QueuedAskUserResponse } from '@/services/askUser/types';
+import {
+  closeQueuedAskUserSet,
+  releaseQueuedAskUserRequest,
+} from '@/services/AskUserAnswerStore';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import { BACKGROUND_PROCESSES_NOTIFICATION_DEBOUNCE_MS } from '@/services/constants';
 import { missionAgentAttentionKind } from '@/services/mission-v2/session';
@@ -96,11 +123,83 @@ interface PendingAskUserRequest {
   timestamp: number;
 }
 
+/**
+ * Every tool id a permission request covers. The resolver confirms these ids
+ * back to the daemon, which drops its buffered answer for each of them.
+ */
+function requestedToolUseIds(request: RequestPermissionRequest): string[] {
+  return request.params.toolUses.map(({ toolUse }) => toolUse.id);
+}
+
+/**
+ * The session's background processes as its clients list them: the commands
+ * the tracker holds, then the Script runs that outlived their call.
+ */
+export function sessionBackgroundProcesses(
+  sessionId: string
+): SessionBackgroundProcessesSnapshot {
+  const snapshot = backgroundProcessTracker.getSessionSnapshot(sessionId);
+  const scripts =
+    getScriptRunsIfStarted()?.backgroundProcesses(sessionId) ?? [];
+  return { ...snapshot, processes: [...snapshot.processes, ...scripts] };
+}
+
+/**
+ * A queued question set: the agent does not wait on it, so it neither
+ * changes the working state nor asks for attention, and it stays pending
+ * across turns and interrupts until the user submits it.
+ */
+function isQueuedAskUserRequest(pending: PendingAskUserRequest): boolean {
+  return pending.request.params.blocking === false;
+}
+
+/**
+ * Progress merges into the input it streamed so far, so a finished spec plan
+ * would otherwise keep resending the draft it replaces on every later update.
+ */
+function withoutSupersededSpecPlanDraft(
+  toolName: string,
+  input: Record<string, unknown>
+): Record<string, unknown> {
+  if (
+    toolName !== TOOL_LLM_ID_EXIT_SPEC_MODE ||
+    typeof input.plan !== 'string' ||
+    (!(EXIT_SPEC_MODE_PLAN_DRAFT_INPUT_KEY in input) &&
+      !(EXIT_SPEC_MODE_PLAN_DRAFT_TRUNCATED_INPUT_KEY in input))
+  ) {
+    return input;
+  }
+  const finished = { ...input };
+  delete finished[EXIT_SPEC_MODE_PLAN_DRAFT_INPUT_KEY];
+  delete finished[EXIT_SPEC_MODE_PLAN_DRAFT_TRUNCATED_INPUT_KEY];
+  return finished;
+}
+
 interface PendingPickOptionsRequest {
   sessionId: string;
   request: PickOptionsRequest;
   timestamp: number;
 }
+
+const IDLE_RECHECK_MS = 500;
+
+/** What the daemon is told of a session's working state. */
+interface WorkingStateReport {
+  state: DroidWorkingState;
+  activity: WorkingStateActivity | undefined;
+  /** Only an Idle carries it: the background work it still owes. */
+  backgroundWork: number | undefined;
+}
+
+/**
+ * How a session the daemon was told nothing about reads: plain Idle, owing
+ * nothing.
+ */
+const UNTOLD_REPORT: WorkingStateReport = {
+  state: DroidWorkingState.Idle,
+  activity: undefined,
+  backgroundWork: 0,
+};
 
 /**
  * JsonRpcProtocolAdapter translates AgentEventBus events to JSON-RPC protocol.
@@ -111,7 +210,11 @@ interface PendingPickOptionsRequest {
  *
  * Usage:
  * ```typescript
- * const adapter = new JsonRpcProtocolAdapter(sessionController, wire);
+ * const adapter = new JsonRpcProtocolAdapter(
+ *   sessionController,
+ *   wire,
+ *   () => turnPhase
+ * );
  * // Events from agentEventBus are automatically translated to JSON-RPC
  *
  * // Handle permission requests
@@ -125,6 +228,30 @@ export class JsonRpcProtocolAdapter {
   private unsubscribe: (() => void) | null = null;
 
   private unregisterWorkingStatePublisher: () => void = () => {};
+
+  private unregisterOwnBackgroundWorkSource: () => void = () => {};
+
+  private unregisterIdleReconciler: () => void = () => {};
+
+  /** The report the daemon was last told, and for which session. */
+  private told: (WorkingStateReport & { sessionId: string }) | undefined;
+
+  /** The one timer that runs {@link reconcile} again. */
+  private recheck: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Whether this adapter still reports the session's Idle. Reporting ends at
+   * {@link dispose} or at the agent's scope disposal, whichever comes first.
+   * In-process, the agent's exit returns into the runner's tail, which
+   * commits the rest after stop() disposed this adapter; a re-check armed
+   * there would fire once the scope is disposed, where reading the session
+   * throws.
+   */
+  private isLive = captureAgentLiveness();
+
+  private peerFactoryProtocolVersion: string | undefined;
+
+  private unsubscribePeerVersion: () => void;
 
   private pendingToolCalls = new Map<
     string,
@@ -145,22 +272,74 @@ export class JsonRpcProtocolAdapter {
     PendingPickOptionsRequest
   >();
 
+  /**
+   * The latest running state the working-state owner published during the
+   * current turn, restored once the turn's last prompt settles without a
+   * state of its own. Derived only from the owner's change events, so an
+   * equal-valued loop write that emits nothing can never leave it stale.
+   */
+  private turnWorkingState: DroidWorkingState | undefined;
+
+  private queuedAskUserResponseHandler:
+    | ((response: QueuedAskUserResponse) => void)
+    | undefined;
+
   private unsubscribeBackgroundProcesses: () => void = () => {};
 
   private backgroundProcessesTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** A tracker change that no snapshot has reported yet. */
+  private backgroundProcessesUnsent = false;
 
   /** The last background-process set sent, so an unchanged set is not resent. */
   private lastBackgroundProcessesKey: string | undefined;
 
   constructor(
     private sessionController: SessionController,
-    private readonly wire: JsonRpcWire
+    private readonly wire: JsonRpcWire,
+    private readonly getTurnPhase: () => TurnPhase
   ) {
+    this.unsubscribePeerVersion = wire.onMessage((message) => {
+      this.peerFactoryProtocolVersion = message.factoryProtocolVersion;
+    });
     this.setupEventSubscriptions();
   }
 
+  // Projects for the daemon's version on purpose: an older daemon cannot filter,
+  // so this protects the 1.8.x desktops behind it, at the cost of the held row
+  // for a current viewer behind a pre-1.320.0 daemon.
   private write(data: JsonRpcMessage): void {
-    this.wire.write(data);
+    const projected = projectDroidMessageForPeer(
+      data,
+      this.peerFactoryProtocolVersion
+    );
+    if (projected) this.wire.write(projected);
+  }
+
+  /**
+   * Writes a request of this adapter's own. It is pending before the write,
+   * because the peer can answer inside it, and a write that fails leaves
+   * pending what was there before it.
+   */
+  private writePending<
+    R extends AskUserRequest | PickOptionsRequest | RequestPermissionRequest,
+  >(
+    pending: Map<string, { sessionId: string; request: R; timestamp: number }>,
+    sessionId: string,
+    request: R
+  ): void {
+    const earlier = pending.get(request.id);
+    pending.set(request.id, { sessionId, request, timestamp: Date.now() });
+    try {
+      this.write(request);
+    } catch (error) {
+      if (earlier) {
+        pending.set(request.id, earlier);
+      } else {
+        pending.delete(request.id);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -174,6 +353,13 @@ export class JsonRpcProtocolAdapter {
       getSessionService().registerDaemonWorkingStatePublisher(
         (sessionId, state) => this.emitWorkingStateChanged(sessionId, state)
       );
+    this.unregisterOwnBackgroundWorkSource =
+      getSessionService().registerOwnBackgroundWorkSource(
+        isAwaitingOwnBackgroundWork
+      );
+    this.unregisterIdleReconciler = getSessionService().registerIdleReconciler(
+      () => this.reconcile()
+    );
     this.unsubscribeBackgroundProcesses =
       backgroundProcessTracker.subscribeToChanges(() =>
         this.scheduleBackgroundProcessesNotification()
@@ -192,10 +378,13 @@ export class JsonRpcProtocolAdapter {
       },
 
       [AgentEvent.ThinkingTextDelta]: (params) => {
+        // Clients show a progress update as assistant text.
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
           sessionId: params.sessionId,
           notification: {
-            type: SessionNotificationType.THINKING_TEXT_DELTA,
+            type: params.progressUpdate
+              ? SessionNotificationType.ASSISTANT_TEXT_DELTA
+              : SessionNotificationType.THINKING_TEXT_DELTA,
             messageId: params.messageId,
             blockIndex: params.blockIndex,
             textDelta: params.textDelta,
@@ -225,6 +414,17 @@ export class JsonRpcProtocolAdapter {
       },
 
       [AgentEvent.ThinkingBlockComplete]: (params) => {
+        if (params.progressUpdate) {
+          this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+            sessionId: params.sessionId,
+            notification: {
+              type: SessionNotificationType.ASSISTANT_TEXT_COMPLETE,
+              messageId: params.messageId,
+              blockIndex: params.blockIndex,
+            },
+          });
+          return;
+        }
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
           sessionId: params.sessionId,
           notification: {
@@ -237,19 +437,27 @@ export class JsonRpcProtocolAdapter {
       },
 
       [AgentEvent.WorkingStateChanged]: (params) => {
+        if (
+          DROID_RUNNING_STATES.has(params.state) &&
+          this.getTurnPhase() === TurnPhase.Running &&
+          params.sessionId === (this.sessionController.getSessionId() ?? '')
+        ) {
+          this.turnWorkingState = params.state;
+        }
         const sessionService = getSessionService();
-        if (params.state === DroidWorkingState.Idle) {
-          // An automation run's Task children can hold its Idle from the
-          // daemon, which the run reports ExecutingTool to in its place.
-          if (sessionService.holdIdleForChildren(params.sessionId)) {
-            this.emitWorkingStateChanged(
-              params.sessionId,
-              DroidWorkingState.ExecutingTool
-            );
-            return;
-          }
-        } else {
+        if (params.state !== DroidWorkingState.Idle) {
           sessionService.turnReportedToDaemon(params.sessionId);
+          this.emitWorkingStateChanged(params.sessionId, params.state);
+          return;
+        }
+        // An automation run's Task children can hold its Idle from the
+        // daemon, which the run reports ExecutingTool to in its place.
+        if (sessionService.holdIdleForChildren(params.sessionId)) {
+          this.emitWorkingStateChanged(
+            params.sessionId,
+            DroidWorkingState.ExecutingTool
+          );
+          return;
         }
         this.emitWorkingStateChanged(params.sessionId, params.state);
       },
@@ -260,6 +468,9 @@ export class JsonRpcProtocolAdapter {
           notification: {
             type: SessionNotificationType.AGENT_TURN_COMPLETED,
             reason: params.reason,
+            stopReason: params.stopReason,
+            stoppedScriptCalls: params.stoppedScriptCalls,
+            naturalStop: params.naturalStop,
             turnId: params.turnId,
             tokenUsage: params.tokenUsage,
             cumulativeTokenUsage: params.cumulativeTokenUsage,
@@ -277,7 +488,8 @@ export class JsonRpcProtocolAdapter {
             type: SessionNotificationType.SESSION_COMPACTED,
             summaryId: params.summaryId,
             removedCount: params.removedCount,
-            visibleBoundaryMessageId: params.visibleBoundaryMessageId,
+            visibleBoundaryMessageId: null,
+            hiddenThroughMessageId: params.hiddenThroughMessageId,
           },
         });
       },
@@ -296,6 +508,19 @@ export class JsonRpcProtocolAdapter {
         });
       },
 
+      [AgentEvent.ChildSessionSettled]: (params) => {
+        this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+          sessionId: params.parentSessionId,
+          notification: {
+            type: SessionNotificationType.CHILD_SESSION_SETTLED,
+            childSessionId: params.childSessionId,
+            toolUseId: params.toolUseId,
+            status: params.status,
+            timestamp: Date.now(),
+          },
+        });
+      },
+
       [AgentEvent.ToolCallStart]: (params) => {
         this.pendingToolCalls.set(params.id, {
           name: params.name,
@@ -308,9 +533,12 @@ export class JsonRpcProtocolAdapter {
       [AgentEvent.ToolCallProgress]: (params) => {
         const pending = this.pendingToolCalls.get(params.id);
         if (pending) {
-          pending.input = params.replaceInput
-            ? params.partialInput
-            : { ...pending.input, ...params.partialInput };
+          pending.input = withoutSupersededSpecPlanDraft(
+            pending.name,
+            params.replaceInput
+              ? params.partialInput
+              : { ...pending.input, ...params.partialInput }
+          );
           this.emitToolCallNotification(params.id, pending.name, pending.input);
         }
       },
@@ -325,6 +553,13 @@ export class JsonRpcProtocolAdapter {
       },
 
       [AgentEvent.ToolResult]: (params) => {
+        // A client lists a background command under its running tool call
+        // until a snapshot lists it, so a result written ahead of an unsent
+        // tracker change leaves the command listed by neither.
+        if (this.backgroundProcessesUnsent) {
+          this.backgroundProcessesUnsent = false;
+          this.emitBackgroundProcessesChanged();
+        }
         const toolResultNotification: ToolResultNotification = {
           type: SessionNotificationType.TOOL_RESULT,
           toolUseId: params.toolUseId,
@@ -332,6 +567,7 @@ export class JsonRpcProtocolAdapter {
           content: params.content,
           isError: params.isError,
           ...(params.respondedBy && { respondedBy: params.respondedBy }),
+          ...(params.modelOnly && { modelOnly: true }),
         };
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
           sessionId: params.sessionId,
@@ -347,6 +583,17 @@ export class JsonRpcProtocolAdapter {
             toolUseId: params.toolUseId,
             toolName: params.toolName,
             phase: params.phase,
+          },
+        });
+      },
+
+      [AgentEvent.ScriptOracleChanged]: (params) => {
+        this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+          sessionId: params.sessionId,
+          notification: {
+            type: SessionNotificationType.SCRIPT_ORACLE_CHANGED,
+            scriptToolUseId: params.scriptToolUseId,
+            oracle: params.oracle,
           },
         });
       },
@@ -433,6 +680,9 @@ export class JsonRpcProtocolAdapter {
         const errorMessage = err?.message ?? String(params.error);
         const errorName =
           params.error instanceof Error ? params.error.name : 'Error';
+        // A hook's stop reason is prose its author wrote, never a provider
+        // failure to read a status or a timeout from.
+        const isHookStop = params.error instanceof HookStopError;
 
         // Suppress the raw error notification only when the backend
         // explicitly opted into rendering this 402 to the user via the
@@ -441,7 +691,7 @@ export class JsonRpcProtocolAdapter {
         // don't want clients to render a duplicate copy. Non-displayable
         // 402s (legacy backends, unexpected shapes, etc.) still surface
         // as a normal error notification so the client sees something.
-        if (isFactoryDisplayable402(params.error)) {
+        if (!isHookStop && isFactoryDisplayable402(params.error)) {
           return;
         }
 
@@ -455,9 +705,10 @@ export class JsonRpcProtocolAdapter {
         const notification: ErrorNotification = {
           type: SessionNotificationType.ERROR,
           message: params.userMessage ?? errorMessage,
-          errorType: isTimeoutError(params.error)
-            ? DroidErrorType.TIMEOUT_ERROR
-            : DroidErrorType.ERROR,
+          errorType:
+            !isHookStop && isTimeoutError(params.error)
+              ? DroidErrorType.TIMEOUT_ERROR
+              : DroidErrorType.ERROR,
           timestamp: new Date().toISOString(),
           error: { name: errorName, message: errorMessage },
         };
@@ -500,6 +751,7 @@ export class JsonRpcProtocolAdapter {
           params.sessionId,
           params.requestId
         );
+        this.resolveQueuedAskUserSet(params.message.id);
       },
 
       [AgentEvent.McpStatusChanged]: (params) => {
@@ -535,6 +787,7 @@ export class JsonRpcProtocolAdapter {
         // loadSession results.
         this.pendingAskUserRequests.delete(params.requestId);
         this.syncSessionAttention();
+        this.commitPromptWorkingState();
       },
 
       [AgentEvent.PickOptionsRequest]: (params) => {
@@ -542,8 +795,13 @@ export class JsonRpcProtocolAdapter {
       },
 
       [AgentEvent.PickOptionsResponse]: (params) => {
-        // Same cleanup role as the AskUserResponse subscription above.
+        // Same cleanup role as the AskUserResponse subscription above. Every
+        // way a picker ends emits this response once, so this is where every
+        // client is told, and a client that did not answer it drops it by id
+        // instead of waiting for the owning tool call's result.
         this.pendingPickOptionsRequests.delete(params.requestId);
+        this.notifyAskUserResolved([params.requestId]);
+        this.commitPromptWorkingState();
       },
 
       [AgentEvent.SettingsUpdated]: (params) => {
@@ -556,12 +814,24 @@ export class JsonRpcProtocolAdapter {
         });
       },
 
-      [AgentEvent.QueuedMessagesDiscarded]: (params) => {
+      [AgentEvent.QueuedMessagesDiscarded]: ({
+        drainedRequestIds,
+        messages,
+      }) => {
+        // Older clients read one combined `text` and, when the notice covers
+        // a single prompt, its `requestId`.
+        const requestId =
+          messages.length === 1 ? messages[0]?.requestId : undefined;
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
           notification: {
             type: SessionNotificationType.QUEUED_MESSAGES_DISCARDED,
-            text: params.text,
-            ...(params.requestId && { requestId: params.requestId }),
+            drainedRequestIds,
+            messages,
+            text: messages
+              .map((message) => message.text)
+              .filter(Boolean)
+              .join('\n'),
+            ...(requestId !== undefined && { requestId }),
           },
         });
       },
@@ -578,13 +848,10 @@ export class JsonRpcProtocolAdapter {
       options: string[];
     }>;
     sessionId: string;
+    blocking?: false;
   }): void {
-    // Emit state change to waiting for confirmation
-    this.sessionController.setWorkingState(
-      DroidWorkingState.WaitingForToolConfirmation
-    );
-
-    const request = OtelTracing.trace(
+    const queued = params.blocking === false;
+    OtelTracing.trace(
       SpanName.CLI_REQUEST_ASK_USER,
       (span) => {
         span.addEvent(SpanEvent.SENDING);
@@ -602,13 +869,12 @@ export class JsonRpcProtocolAdapter {
           params: {
             toolCallId: params.toolCallId,
             questions: params.questions,
+            ...(queued && { blocking: false }),
           },
           ...(_meta.traceparent ? { _meta } : {}),
         };
 
-        this.write(req);
-
-        return req;
+        this.writePending(this.pendingAskUserRequests, params.sessionId, req);
       },
       {
         attributes: {
@@ -617,18 +883,67 @@ export class JsonRpcProtocolAdapter {
       }
     );
 
-    this.pendingAskUserRequests.set(params.requestId, {
-      sessionId: params.sessionId,
-      request,
-      timestamp: Date.now(),
-    });
-    this.syncSessionAttention();
+    // An answer written inside the write has already moved the state on.
+    if (!queued && this.pendingAskUserRequests.has(params.requestId)) {
+      this.syncSessionAttention();
+      this.commitPromptWorkingState();
+    }
 
     logInfo('[JsonRpcAdapter] Ask-user request forwarded', {
       requestId: params.requestId,
       toolCallId: params.toolCallId,
       count: params.questions.length,
     });
+  }
+
+  /**
+   * Receives the user's answers to (or dismissal of) a queued AskUser
+   * request, sent as its ASK_USER response or cancel.
+   */
+  setQueuedAskUserResponseHandler(
+    handler: ((response: QueuedAskUserResponse) => void) | undefined
+  ): void {
+    this.queuedAskUserResponseHandler = handler;
+  }
+
+  /** Tells every attached client to drop these AskUser and picker requests. */
+  notifyAskUserResolved(requestIds: readonly string[]): void {
+    this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+      notification: {
+        type: SessionNotificationType.ASK_USER_RESOLVED,
+        requestIds: [...requestIds],
+      },
+    });
+  }
+
+  /**
+   * The record of a queued set in the transcript, or the receipt that saves
+   * the user's response (or the set's superseding) ahead of it, resolves the
+   * set, and nothing else does: clients drop its request only once the
+   * resolution is durable. A superseded set's request is still live, and
+   * goes with it: no answer to it is taken.
+   */
+  resolveQueuedAskUserSet(messageId: string): void {
+    const toolCallId =
+      parseAskUserAnswerMessageId(messageId) ??
+      parseAskUserReceiptMessageId(messageId);
+    const set = toolCallId && closeQueuedAskUserSet(toolCallId);
+    if (set && set.requestId !== undefined) {
+      this.pendingAskUserRequests.delete(set.requestId);
+      this.notifyAskUserResolved([set.requestId]);
+    }
+  }
+
+  /**
+   * Forgets queued AskUser requests another session asked: they are not this
+   * session's to show, and loading that session again re-asks them.
+   */
+  dropQueuedAskUserRequestsOutsideSession(sessionId: string): void {
+    for (const [requestId, pending] of this.pendingAskUserRequests) {
+      if (isQueuedAskUserRequest(pending) && pending.sessionId !== sessionId) {
+        this.pendingAskUserRequests.delete(requestId);
+      }
+    }
   }
 
   handleAskUserResponse(requestId: string, result: AskUserResult): boolean {
@@ -644,12 +959,22 @@ export class JsonRpcProtocolAdapter {
     }
 
     this.pendingAskUserRequests.delete(requestId);
+
+    if (isQueuedAskUserRequest(pending)) {
+      // A cancel is a dismissal, also from a client that rendered the set as
+      // a blocking question; it must not stop the agent. The request is done:
+      // a second response to it finds nothing.
+      this.queuedAskUserResponseHandler?.({
+        toolCallId: pending.request.params.toolCallId,
+        ...(result.cancelled !== true && { answers: result.answers }),
+        ...(result.respondedBy && { respondedBy: result.respondedBy }),
+      });
+      return true;
+    }
+
     this.syncSessionAttention();
 
-    // Return to streaming state
-    this.sessionController.setWorkingState(
-      DroidWorkingState.StreamingAssistantMessage
-    );
+    this.commitPromptWorkingState(DroidWorkingState.StreamingAssistantMessage);
 
     agentEventBus.emit(AgentEvent.AskUserResponse, {
       requestId,
@@ -672,12 +997,23 @@ export class JsonRpcProtocolAdapter {
       return false;
     }
 
+    if (isQueuedAskUserRequest(pending)) {
+      // Nobody answered or dismissed the set, so it stays pending, but no
+      // client can answer this request any more; the session's next load
+      // asks the set again.
+      this.pendingAskUserRequests.delete(requestId);
+      releaseQueuedAskUserRequest(pending.request.params.toolCallId, requestId);
+      logWarn('[JsonRpcAdapter] Queued ask-user request failed', {
+        requestId,
+        failureReason: formatToolRoundtripFailure(failure),
+      });
+      return true;
+    }
+
     this.pendingAskUserRequests.delete(requestId);
     this.syncSessionAttention();
 
-    this.sessionController.setWorkingState(
-      DroidWorkingState.StreamingAssistantMessage
-    );
+    this.commitPromptWorkingState(DroidWorkingState.StreamingAssistantMessage);
 
     agentEventBus.emit(AgentEvent.AskUserResponse, {
       requestId,
@@ -699,11 +1035,7 @@ export class JsonRpcProtocolAdapter {
     sessionId: string;
     params: PickOptionsRequestParams;
   }): void {
-    this.sessionController.setWorkingState(
-      DroidWorkingState.WaitingForToolConfirmation
-    );
-
-    const request = OtelTracing.trace(
+    OtelTracing.trace(
       SpanName.CLI_REQUEST_PICK_OPTIONS,
       (span) => {
         span.addEvent(SpanEvent.SENDING);
@@ -722,9 +1054,11 @@ export class JsonRpcProtocolAdapter {
           ...(_meta.traceparent ? { _meta } : {}),
         };
 
-        this.write(req);
-
-        return req;
+        this.writePending(
+          this.pendingPickOptionsRequests,
+          params.sessionId,
+          req
+        );
       },
       {
         attributes: {
@@ -733,11 +1067,10 @@ export class JsonRpcProtocolAdapter {
       }
     );
 
-    this.pendingPickOptionsRequests.set(params.requestId, {
-      sessionId: params.sessionId,
-      request,
-      timestamp: Date.now(),
-    });
+    // An answer written inside the write has already moved the state on.
+    if (this.pendingPickOptionsRequests.has(params.requestId)) {
+      this.commitPromptWorkingState();
+    }
 
     logInfo('[JsonRpcAdapter] Pick-options request forwarded', {
       requestId: params.requestId,
@@ -761,9 +1094,7 @@ export class JsonRpcProtocolAdapter {
 
     this.pendingPickOptionsRequests.delete(requestId);
 
-    this.sessionController.setWorkingState(
-      DroidWorkingState.StreamingAssistantMessage
-    );
+    this.commitPromptWorkingState(DroidWorkingState.StreamingAssistantMessage);
 
     agentEventBus.emit(AgentEvent.PickOptionsResponse, {
       requestId,
@@ -789,9 +1120,7 @@ export class JsonRpcProtocolAdapter {
 
     this.pendingPickOptionsRequests.delete(requestId);
 
-    this.sessionController.setWorkingState(
-      DroidWorkingState.StreamingAssistantMessage
-    );
+    this.commitPromptWorkingState(DroidWorkingState.StreamingAssistantMessage);
 
     agentEventBus.emit(AgentEvent.PickOptionsResponse, {
       requestId,
@@ -831,9 +1160,7 @@ export class JsonRpcProtocolAdapter {
     // still-live permission out of the queue, so suppress it for conflicts.
     const isConflictFailure = failure.code === JsonRpcErrorCode.CONFLICT;
 
-    this.sessionController.setWorkingState(
-      DroidWorkingState.StreamingAssistantMessage
-    );
+    this.commitPromptWorkingState(DroidWorkingState.StreamingAssistantMessage);
 
     agentEventBus.emit(AgentEvent.PermissionResponse, {
       requestId,
@@ -844,14 +1171,10 @@ export class JsonRpcProtocolAdapter {
     });
 
     if (!isConflictFailure) {
-      this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-        notification: {
-          type: SessionNotificationType.PERMISSION_RESOLVED,
-          requestId,
-          toolUseIds: [],
-          selectedOption: ToolConfirmationOutcome.Cancel,
-        },
-      });
+      this.emitPermissionResolved(
+        pending.request,
+        ToolConfirmationOutcome.Cancel
+      );
     }
 
     logWarn('[JsonRpcAdapter] Permission request failed', {
@@ -1022,7 +1345,10 @@ export class JsonRpcProtocolAdapter {
     // is overridden (hidden sections stripped above).
     const notification: CreateMessageNotification = {
       type: SessionNotificationType.CREATE_MESSAGE,
-      message: { ...message, content: visibleContent },
+      message: projectProgressUpdatesAsText({
+        ...message,
+        content: visibleContent,
+      }),
       // Include requestId for user messages so frontend can clear the queued message
       ...(requestId && { requestId }),
     };
@@ -1050,13 +1376,8 @@ export class JsonRpcProtocolAdapter {
     options: ToolConfirmationListItem[];
     sessionId: string;
   }): void {
-    // Emit state change to waiting for confirmation
-    this.sessionController.setWorkingState(
-      DroidWorkingState.WaitingForToolConfirmation
-    );
-
     // Trace the permission request send operation
-    const request = OtelTracing.trace(
+    OtelTracing.trace(
       SpanName.CLI_REQUEST_PERMISSION,
       (span) => {
         span.addEvent(SpanEvent.SENDING);
@@ -1088,10 +1409,12 @@ export class JsonRpcProtocolAdapter {
           ...(_meta.traceparent ? { _meta } : {}),
         };
 
-        // Emit request to stdout
-        this.write(req);
-
-        return req;
+        // Tracked so PermissionResponse is emitted when the client responds
+        this.writePending(
+          this.pendingPermissionRequests,
+          params.sessionId,
+          req
+        );
       },
       {
         attributes: {
@@ -1100,13 +1423,11 @@ export class JsonRpcProtocolAdapter {
       }
     );
 
-    // Track the request so we can emit PermissionResponse when client responds
-    this.pendingPermissionRequests.set(params.requestId, {
-      sessionId: params.sessionId,
-      request,
-      timestamp: Date.now(),
-    });
-    this.syncSessionAttention();
+    // An answer written inside the write has already moved the state on.
+    if (this.pendingPermissionRequests.has(params.requestId)) {
+      this.syncSessionAttention();
+      this.commitPromptWorkingState();
+    }
 
     logInfo('[JsonRpcAdapter] Permission request forwarded', {
       requestId: params.requestId,
@@ -1127,6 +1448,7 @@ export class JsonRpcProtocolAdapter {
       requestId?: string;
       sessionId?: string;
       associatedSessionIds?: string[];
+      workerSessionId?: string;
       signal?: AbortSignal;
     }
   ): Promise<PermissionResponse> {
@@ -1134,71 +1456,9 @@ export class JsonRpcProtocolAdapter {
     const sessionId =
       options?.sessionId ?? this.sessionController.getSessionId() ?? 'unknown';
 
-    // Emit state change to waiting for confirmation
-    this.sessionController.setWorkingState(
-      DroidWorkingState.WaitingForToolConfirmation
-    );
-
-    // Trace the permission request send operation
-    const request = OtelTracing.trace(
-      SpanName.CLI_REQUEST_PERMISSION,
-      (span) => {
-        span.addEvent(SpanEvent.SENDING);
-
-        // Inject trace context from the span's context (now active)
-        const _meta: TraceContextMeta = {};
-        OtelTracing.injectContext(_meta, OtelTracing.getCurrentContext());
-
-        const req: RequestPermissionRequest = {
-          type: 'request',
-          jsonrpc: JSONRPC_VERSION,
-          factoryApiVersion: LEGACY_FACTORY_API_VERSION,
-          factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
-          method: DroidClientMethod.REQUEST_PERMISSION,
-          id: requestId,
-          params: {
-            toolUses: batch.toolUses.map((info) => ({
-              toolUse: {
-                type: MessageContentBlockType.ToolUse,
-                id: info.toolUseId,
-                name: info.toolName,
-                input: info.toolInput,
-              },
-              confirmationType: info.confirmationType,
-              details: ToolConfirmationDetailsSchema.parse(info.details),
-            })),
-            options: batch.options,
-            ...(options?.associatedSessionIds
-              ? { associatedSessionIds: options.associatedSessionIds }
-              : {}),
-          },
-          ...(_meta.traceparent ? { _meta } : {}),
-        };
-
-        // Emit request to stdout
-        this.write(req);
-
-        return req;
-      },
-      {
-        attributes: {
-          [SpanAttribute.RPC_METHOD]: DroidClientMethod.REQUEST_PERMISSION,
-        },
-      }
-    );
-
-    // Track the request
-    this.pendingPermissionRequests.set(requestId, {
-      sessionId,
-      request,
-      timestamp: Date.now(),
-    });
-    this.syncSessionAttention();
-
-    // Listen for the response via event bus
     return new Promise<PermissionResponse>((resolve, reject) => {
       let settled = false;
-      let handleAbort: () => void;
+      let handleAbort: (() => void) | undefined;
       const handleResponse = (
         payload: AgentEventPayloads[AgentEvent.PermissionResponse]
       ) => {
@@ -1207,7 +1467,9 @@ export class JsonRpcProtocolAdapter {
         }
         settled = true;
         agentEventBus.off(AgentEvent.PermissionResponse, handleResponse);
-        options?.signal?.removeEventListener('abort', handleAbort);
+        if (handleAbort) {
+          options?.signal?.removeEventListener('abort', handleAbort);
+        }
 
         if (payload.failure) {
           reject(new Error(formatToolRoundtripFailure(payload.failure)));
@@ -1230,30 +1492,87 @@ export class JsonRpcProtocolAdapter {
 
         resolve(permissionResponse);
       };
-      handleAbort = () => {
+      // Listening before the write: the peer can answer inside it.
+      agentEventBus.on(AgentEvent.PermissionResponse, handleResponse);
+      let request: RequestPermissionRequest;
+      try {
+        request = OtelTracing.trace(
+          SpanName.CLI_REQUEST_PERMISSION,
+          (span) => {
+            span.addEvent(SpanEvent.SENDING);
+
+            // Inject trace context from the span's context (now active)
+            const _meta: TraceContextMeta = {};
+            OtelTracing.injectContext(_meta, OtelTracing.getCurrentContext());
+
+            const req: RequestPermissionRequest = {
+              type: 'request',
+              jsonrpc: JSONRPC_VERSION,
+              factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+              factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+              method: DroidClientMethod.REQUEST_PERMISSION,
+              id: requestId,
+              params: {
+                toolUses: batch.toolUses.map((info) => ({
+                  toolUse: {
+                    type: MessageContentBlockType.ToolUse,
+                    id: info.toolUseId,
+                    name: info.toolName,
+                    input: info.toolInput,
+                  },
+                  confirmationType: info.confirmationType,
+                  details: ToolConfirmationDetailsSchema.parse(info.details),
+                })),
+                options: batch.options,
+                ...(options?.associatedSessionIds
+                  ? { associatedSessionIds: options.associatedSessionIds }
+                  : {}),
+                ...(options?.workerSessionId
+                  ? { workerSessionId: options.workerSessionId }
+                  : {}),
+              },
+              ...(_meta.traceparent ? { _meta } : {}),
+            };
+
+            this.writePending(this.pendingPermissionRequests, sessionId, req);
+
+            return req;
+          },
+          {
+            attributes: {
+              [SpanAttribute.RPC_METHOD]: DroidClientMethod.REQUEST_PERMISSION,
+            },
+          }
+        );
+      } catch (error) {
+        agentEventBus.off(AgentEvent.PermissionResponse, handleResponse);
+        reject(error);
+        return;
+      }
+      if (settled) {
+        return;
+      }
+      this.syncSessionAttention();
+      this.commitPromptWorkingState();
+
+      const abort = () => {
         if (settled) {
           return;
         }
         settled = true;
         agentEventBus.off(AgentEvent.PermissionResponse, handleResponse);
-        options?.signal?.removeEventListener('abort', handleAbort);
+        options?.signal?.removeEventListener('abort', abort);
         if (this.pendingPermissionRequests.delete(requestId)) {
           this.syncSessionAttention();
-          this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-            notification: {
-              type: SessionNotificationType.PERMISSION_RESOLVED,
-              requestId,
-              toolUseIds: [],
-              selectedOption: ToolConfirmationOutcome.Cancel,
-            },
-          });
+          this.commitPromptWorkingState();
+          this.emitPermissionResolved(request, ToolConfirmationOutcome.Cancel);
         }
         reject(new ToolAbortError());
       };
-      agentEventBus.on(AgentEvent.PermissionResponse, handleResponse);
-      options?.signal?.addEventListener('abort', handleAbort, { once: true });
+      handleAbort = abort;
+      options?.signal?.addEventListener('abort', abort, { once: true });
       if (options?.signal?.aborted) {
-        handleAbort();
+        abort();
       }
     });
   }
@@ -1266,6 +1585,14 @@ export class JsonRpcProtocolAdapter {
     const clientSpecHandoff = this.clientSpecHandoff;
     this.clientSpecHandoff = undefined;
     return clientSpecHandoff;
+  }
+
+  /**
+   * Tells the client this droid reads no further requests, so it routes the
+   * session's next request elsewhere while the transport winds down.
+   */
+  emitDisconnect(): void {
+    this.emitNotification(DroidClientMethod.DISCONNECT, {});
   }
 
   emitSpecHandoffSessionCreated(params: {
@@ -1284,6 +1611,27 @@ export class JsonRpcProtocolAdapter {
           specHandoffId: params.specHandoffId,
         }),
         timestamp: Date.now(),
+      },
+    });
+  }
+
+  /**
+   * Tells every client of the session that nothing more is owed to one
+   * add_user_message request and no completion will name its turn. The caller
+   * names the session, because a load can replace the current one while a
+   * request is being settled.
+   */
+  emitUserMessageSettled(params: {
+    sessionId: string;
+    requestId: string;
+    turnId: string;
+  }): void {
+    this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+      sessionId: params.sessionId,
+      notification: {
+        type: SessionNotificationType.USER_MESSAGE_SETTLED,
+        requestId: params.requestId,
+        turnId: params.turnId,
       },
     });
   }
@@ -1315,15 +1663,13 @@ export class JsonRpcProtocolAdapter {
     this.syncSessionAttention();
 
     const isCancelled = outcome === ToolConfirmationOutcome.Cancel;
-    const pendingToolIds = pending.request.params.toolUses.map(
-      (toolUse) => toolUse.toolUse.id
-    );
+    const pendingToolIds = requestedToolUseIds(pending.request);
     const resolvedApprovedToolIds = isCancelled
       ? []
       : (approvedToolIds ?? pendingToolIds);
 
     // Approval resumes tool execution; cancel hands control back to the agent loop.
-    this.sessionController.setWorkingState(
+    this.commitPromptWorkingState(
       isCancelled
         ? DroidWorkingState.StreamingAssistantMessage
         : DroidWorkingState.ExecutingTool
@@ -1352,16 +1698,7 @@ export class JsonRpcProtocolAdapter {
       permissionResponsePayload
     );
 
-    // Emit PERMISSION_RESOLVED notification to frontend client
-    this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-      notification: {
-        type: SessionNotificationType.PERMISSION_RESOLVED,
-        requestId,
-        toolUseIds: resolvedApprovedToolIds,
-        selectedOption: outcome,
-        ...(respondedBy && { respondedBy }),
-      },
-    });
+    this.emitPermissionResolved(pending.request, outcome, respondedBy);
 
     return true;
   }
@@ -1387,20 +1724,18 @@ export class JsonRpcProtocolAdapter {
       });
 
       // Emit PERMISSION_RESOLVED notification to frontend client
-      this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-        notification: {
-          type: SessionNotificationType.PERMISSION_RESOLVED,
-          requestId,
-          toolUseIds: [],
-          selectedOption: ToolConfirmationOutcome.Cancel,
-        },
-      });
+      this.emitPermissionResolved(
+        pending.request,
+        ToolConfirmationOutcome.Cancel
+      );
     }
     this.pendingPermissionRequests.clear();
   }
 
+  /** Queued question sets survive: the agent never waits on them. */
   rejectAllPendingAskUserRequests(): void {
     for (const [requestId, pending] of this.pendingAskUserRequests.entries()) {
+      if (isQueuedAskUserRequest(pending)) continue;
       logInfo('[JsonRpcAdapter] Rejecting pending ask-user request', {
         requestId,
       });
@@ -1416,6 +1751,87 @@ export class JsonRpcProtocolAdapter {
   }
 
   /**
+   * The only writer of the state a prompt's opening or settlement leaves.
+   * A prompt can outlive the turn that opened it (a background Script's
+   * nested call, a relayed child prompt), and no agent loop resumes after
+   * such a prompt, so nothing else would end its state. With no turn the
+   * session rests. A compression owns the state until it releases, so a
+   * prompt opened or settled under it leaves Compacting. Otherwise a waiting
+   * prompt shows Waiting; once the last one settles, a running turn takes the
+   * settlement's state, or its own latest one when it has none (a
+   * withdrawal), and admitted work publishes its own when it starts or drains.
+   */
+  private commitPromptWorkingState(inTurnState?: DroidWorkingState): void {
+    const phase = this.getTurnPhase();
+    if (phase === TurnPhase.None) {
+      this.commitRestingWorkingState();
+      return;
+    }
+    if (
+      this.sessionController.getWorkingState() ===
+      DroidWorkingState.CompactingConversation
+    ) {
+      return;
+    }
+    if (this.hasPendingPrompts()) {
+      this.sessionController.setWorkingState(
+        DroidWorkingState.WaitingForToolConfirmation
+      );
+    } else if (phase === TurnPhase.Running) {
+      const next = inTurnState ?? this.turnWorkingState;
+      if (next) this.sessionController.setWorkingState(next);
+    }
+  }
+
+  /**
+   * Whether a request this adapter sent still waits for its response: a
+   * permission, a question set, blocking or queued, or an option pick. A
+   * response does something only when it answers one of these.
+   */
+  hasOutstandingRequests(): boolean {
+    return (
+      this.pendingPermissionRequests.size > 0 ||
+      this.pendingAskUserRequests.size > 0 ||
+      this.pendingPickOptionsRequests.size > 0
+    );
+  }
+
+  /** The prompts the agent waits on; a queued question set is not one. */
+  hasPendingPrompts(): boolean {
+    return (
+      this.pendingPermissionRequests.size > 0 ||
+      this.blockingAskUserRequestCount() > 0 ||
+      this.pendingPickOptionsRequests.size > 0
+    );
+  }
+
+  private blockingAskUserRequestCount(): number {
+    let count = 0;
+    for (const pending of this.pendingAskUserRequests.values()) {
+      if (!isQueuedAskUserRequest(pending)) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Commits the state a session holds while no turn runs, and ends the turn
+   * whose states were being recorded. Every turn boundary runs this: the run
+   * and resume finally, the runner's queue-removal settles, and a prompt that
+   * settles with no turn. The controller announces only a state that
+   * changed, so an Idle committed over an Idle is reconciled here: this is
+   * where an admitted request that started no turn releases the session.
+   */
+  commitRestingWorkingState(): void {
+    this.sessionController.setWorkingState(
+      this.hasPendingPrompts()
+        ? DroidWorkingState.WaitingForToolConfirmation
+        : DroidWorkingState.Idle
+    );
+    this.turnWorkingState = undefined;
+    this.reconcile();
+  }
+
+  /**
    * A permission outranks a question, matching the roster the orchestrator
    * reads; the session service decides whether the session publishes it.
    * Best effort: reporting must never interrupt the prompt it describes. Stop
@@ -1426,7 +1842,7 @@ export class JsonRpcProtocolAdapter {
       getSessionService().syncSessionAttention(
         missionAgentAttentionKind({
           permissionRequests: this.pendingPermissionRequests.size,
-          askUserRequests: this.pendingAskUserRequests.size,
+          askUserRequests: this.blockingAskUserRequestCount(),
         })
       );
     } catch (error) {
@@ -1506,6 +1922,30 @@ export class JsonRpcProtocolAdapter {
     );
   }
 
+  /**
+   * Tell the client a permission request is settled. Every exit — a response,
+   * a cancel, an abort, a round-trip failure, a reject-all — goes through here
+   * so the envelope, the all-ids projection and its reason stay in one place.
+   */
+  private emitPermissionResolved(
+    request: RequestPermissionRequest,
+    outcome: ToolConfirmationOutcome,
+    respondedBy?: MessageAuthor
+  ): void {
+    this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+      notification: {
+        type: SessionNotificationType.PERMISSION_RESOLVED,
+        requestId: request.id,
+        // The field lists every id the request resolved, denied and cancelled
+        // ones included: DaemonSessionController drops its buffered answer for
+        // each of them once the daemon confirms the resolution.
+        toolUseIds: requestedToolUseIds(request),
+        selectedOption: outcome,
+        ...(respondedBy && { respondedBy }),
+      },
+    });
+  }
+
   private emitToolCallNotification(
     id: string,
     name: string,
@@ -1549,70 +1989,168 @@ export class JsonRpcProtocolAdapter {
 
   /**
    * Tells the daemon the session's working state. Authentication is reported
-   * as thinking, with the activity alongside. Going idle carries the
-   * background work the session still waits on.
+   * as thinking, and an Idle still owed background work as Idle, each with
+   * the activity alongside. Going idle also carries the count of background
+   * work the session still waits on.
    */
   private emitWorkingStateChanged(
     sessionId: string,
     state: DroidWorkingState
   ): void {
+    this.tell(sessionId, {
+      state,
+      activity: reportedActivity(sessionId, state),
+      backgroundWork:
+        state === DroidWorkingState.Idle
+          ? countOwedBackgroundWork(sessionId)
+          : undefined,
+    });
+  }
+
+  private tell(sessionId: string, report: WorkingStateReport): void {
     this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
       sessionId,
       notification: {
         type: SessionNotificationType.DROID_WORKING_STATE_CHANGED,
         newState:
-          state === DroidWorkingState.Authenticating
+          report.state === DroidWorkingState.Authenticating
             ? DroidWorkingState.Thinking
-            : state,
-        activity:
-          state === DroidWorkingState.Authenticating ? state : undefined,
-        ...(state === DroidWorkingState.Idle && {
-          backgroundWork: countOwedBackgroundWork(sessionId),
+            : report.state,
+        activity: report.activity,
+        ...(report.backgroundWork !== undefined && {
+          backgroundWork: report.backgroundWork,
         }),
       },
     });
+    this.told = { sessionId, ...report };
   }
 
-  /** Coalesces a burst of tracker changes into one snapshot. */
+  /**
+   * The one teller of an Idle that already stands. A turn tells the Idle it
+   * ends with; what that Idle owes can then change with no turn, either way:
+   * work that cleared (abandoned work, a reaped child, a background command
+   * past its keep-alive budget) or work that came back (a child let past a
+   * permission prompt). So everything such a change can come through runs
+   * this: the resting commit, a child signal, a change of the tracked
+   * commands, a load, and the runner wherever a request, a turn or a
+   * compaction takes the session out of rest. It runs again on a timer
+   * while the resting session owes work that can end unannounced.
+   *
+   * It tells the Idle the session's work adds up to now, when that differs
+   * from what the daemon was last told, and only for a session at rest. A
+   * turn tells its own states from its admission on, and so does a
+   * completion queued as the session's next turn, which its producer holds
+   * past the runner's phase: a client takes any Idle as a finished turn, so
+   * one told under either would end that turn for it. Whatever releases
+   * the session runs the resting commit, so nothing is re-checked under a
+   * turn. A pending prompt or an automation run's held Idle stands in place
+   * of the Idle.
+   */
+  reconcile(): void {
+    const unsettled = this.isLive() && this.tellRestingIdle();
+    clearTimeout(this.recheck);
+    this.recheck = unsettled
+      ? setTimeout(() => this.reconcile(), IDLE_RECHECK_MS).unref()
+      : undefined;
+  }
+
+  /**
+   * {@link reconcile}'s reading of the session; returns whether the answer
+   * can still change with nothing to announce it. Telling the Idle rewrites
+   * the background process store, which throws on persistence failures: a
+   * failed report leaves what was told in place, to be told again.
+   */
+  private tellRestingIdle(): boolean {
+    const sessionId = this.sessionController.getSessionId();
+    if (
+      !sessionId ||
+      this.getTurnPhase() !== TurnPhase.None ||
+      this.sessionController.getWorkingState() !== DroidWorkingState.Idle ||
+      getSessionService().isDaemonIdleHeld(sessionId)
+    ) {
+      return false;
+    }
+    try {
+      if (hasQueuedBackgroundCompletion(sessionId)) return true;
+      const activity = reportedActivity(sessionId, DroidWorkingState.Idle);
+      const report: WorkingStateReport = {
+        state: DroidWorkingState.Idle,
+        activity,
+        backgroundWork: countOwedBackgroundWork(sessionId),
+      };
+      const told =
+        this.told?.sessionId === sessionId ? this.told : UNTOLD_REPORT;
+      if (
+        told.state !== report.state ||
+        told.activity !== report.activity ||
+        told.backgroundWork !== report.backgroundWork
+      ) {
+        // A mission agent's hosted status follows the same work, and nothing
+        // else tells it that the session's own work ended without a turn. It
+        // goes first: a failed read then leaves the Idle untold, and the
+        // re-check repeats both.
+        getSessionService().syncHostedChildStatus(sessionId);
+        this.tell(sessionId, report);
+      }
+      return activity !== undefined;
+    } catch (error) {
+      logWarn("[JsonRpcAdapter] Failed to reconcile the session's Idle", {
+        sessionId,
+        cause: error,
+      });
+      return true;
+    }
+  }
+
+  /**
+   * Coalesces a burst of tracker changes into one snapshot, then reconciles
+   * the Idle with the commands that are left. The first tool result after a
+   * change inside the window sends the snapshot early; the window still ends
+   * with its own read.
+   */
   private scheduleBackgroundProcessesNotification(): void {
+    this.backgroundProcessesUnsent = true;
     if (this.backgroundProcessesTimer) return;
     this.backgroundProcessesTimer = setTimeout(() => {
       this.backgroundProcessesTimer = undefined;
-      // Reading the snapshot rewrites the tracker store, which throws on
-      // persistence failures; a missed footer refresh must not crash the run.
-      try {
-        this.emitBackgroundProcessesChanged();
-      } catch (error) {
-        logWarn('[JsonRpcAdapter] Failed to report background processes', {
-          cause: error,
-        });
-      }
+      this.backgroundProcessesUnsent = false;
+      this.emitBackgroundProcessesChanged();
+      this.reconcile();
     }, BACKGROUND_PROCESSES_NOTIFICATION_DEBOUNCE_MS);
     this.backgroundProcessesTimer.unref?.();
   }
 
   private emitBackgroundProcessesChanged(): void {
-    const sessionId = this.sessionController.getSessionId();
-    if (!sessionId) return;
-    const snapshot = backgroundProcessTracker.getSessionSnapshot(sessionId);
-    const key = JSON.stringify({ sessionId, processes: snapshot.processes });
-    if (key === this.lastBackgroundProcessesKey) return;
-    this.lastBackgroundProcessesKey = key;
-    this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-      sessionId,
-      notification: {
-        type: SessionNotificationType.BACKGROUND_PROCESSES_CHANGED,
-        ...snapshot,
-      },
-    });
+    // Reading the snapshot rewrites the tracker store, which throws on
+    // persistence failures; a missed footer refresh must not crash the run.
+    try {
+      const sessionId = this.sessionController.getSessionId();
+      if (!sessionId) return;
+      const snapshot = sessionBackgroundProcesses(sessionId);
+      const key = JSON.stringify({ sessionId, processes: snapshot.processes });
+      if (key === this.lastBackgroundProcessesKey) return;
+      this.lastBackgroundProcessesKey = key;
+      this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
+        sessionId,
+        notification: {
+          type: SessionNotificationType.BACKGROUND_PROCESSES_CHANGED,
+          ...snapshot,
+        },
+      });
+    } catch (error) {
+      logWarn('[JsonRpcAdapter] Failed to report background processes', {
+        cause: error,
+      });
+    }
   }
 
   /**
    * Emit a JSON-RPC notification
    */
   private emitNotification(
-    method: DroidClientMethod.SESSION_NOTIFICATION,
-    params: SessionNotificationParams
+    ...[method, params]:
+      | [DroidClientMethod.SESSION_NOTIFICATION, SessionNotificationParams]
+      | [DroidClientMethod.DISCONNECT, DisconnectEvent['params']]
   ): void {
     // Trace the notification send operation
     OtelTracing.trace(
@@ -1624,7 +2162,7 @@ export class JsonRpcProtocolAdapter {
         const _meta: TraceContextMeta = {};
         OtelTracing.injectContext(_meta, OtelTracing.getCurrentContext());
 
-        const notification: SessionNotificationEvent = {
+        this.write({
           jsonrpc: JSONRPC_VERSION,
           type: 'notification',
           factoryApiVersion: LEGACY_FACTORY_API_VERSION,
@@ -1632,15 +2170,16 @@ export class JsonRpcProtocolAdapter {
           method,
           params,
           ...(_meta.traceparent ? { _meta } : {}),
-        };
-        this.write(notification);
+        });
 
         span.addEvent(SpanEvent.SENT);
       },
       {
         attributes: {
           [SpanAttribute.RPC_METHOD]: method,
-          [SpanAttribute.NOTIFICATION_TYPE]: params.notification.type,
+          ...(method === DroidClientMethod.SESSION_NOTIFICATION && {
+            [SpanAttribute.NOTIFICATION_TYPE]: params.notification.type,
+          }),
         },
       }
     );
@@ -1652,6 +2191,7 @@ export class JsonRpcProtocolAdapter {
   private emitSettingsUpdatedNotification(
     updates: Partial<SessionSettings> & {
       sandbox?: SandboxStatus;
+      availableModels?: AvailableModelConfig[];
     },
     requestId?: string
   ): void {
@@ -1721,14 +2261,29 @@ export class JsonRpcProtocolAdapter {
         }),
         migrationActive: currentSettings.migrationActive,
         migrationDirectory: currentSettings.migrationDirectory,
+        ...(updates.sharedFolderPath !== undefined && {
+          sharedFolderPath: updates.sharedFolderPath,
+        }),
         hasPendingStandardRestore: currentSettings.hasPendingStandardRestore,
+        // Always from current state: Spec mode and eligibility change it
+        // without a Fusion update, and absence tells clients to hide Fusion.
+        ...(currentSettings.fusion !== undefined && {
+          fusion: currentSettings.fusion,
+        }),
         ...(updates.sandbox !== undefined && { sandbox: updates.sandbox }),
+        ...(updates.availableModels !== undefined && {
+          availableModels: updates.availableModels,
+        }),
       },
     };
 
     this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
       notification,
     });
+  }
+
+  emitAvailableModelsUpdated(availableModels: AvailableModelConfig[]): void {
+    this.emitSettingsUpdatedNotification({ availableModels });
   }
 
   emitSettingsUpdatedAck(requestId: string): void {
@@ -1742,12 +2297,21 @@ export class JsonRpcProtocolAdapter {
    * Clean up subscriptions
    */
   dispose(): void {
+    this.unsubscribePeerVersion();
     this.unsubscribeBackgroundProcesses();
     this.unsubscribeBackgroundProcesses = () => {};
     clearTimeout(this.backgroundProcessesTimer);
     this.backgroundProcessesTimer = undefined;
     this.unregisterWorkingStatePublisher();
     this.unregisterWorkingStatePublisher = () => {};
+    this.unregisterOwnBackgroundWorkSource();
+    this.unregisterOwnBackgroundWorkSource = () => {};
+    this.unregisterIdleReconciler();
+    this.unregisterIdleReconciler = () => {};
+    clearTimeout(this.recheck);
+    this.recheck = undefined;
+    this.told = undefined;
+    this.isLive = () => false;
     if (this.unsubscribe) {
       this.unsubscribe();
       this.unsubscribe = null;

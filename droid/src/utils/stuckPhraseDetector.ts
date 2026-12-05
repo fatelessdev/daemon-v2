@@ -1,28 +1,27 @@
+import { createHash } from 'node:crypto';
+
 import {
   ContentBlock,
   FactoryDroidMessage,
-  FactoryDroidMessageWithCaching,
   MessageContentBlockType,
   MessageRole,
-  MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logInfo } from '@factory/logging';
 import { isRouterModel } from '@factory/utils/llm';
+import { SYSTEM_REMINDER_MESSAGE_ID_PREFIX } from '@factory/utils/session';
 
-import { isInjectedSummaryMessage } from '@/hooks/compaction/CompactionManager';
 import {
   isSessionModelUpgradeAvailable,
   resolveUpgradeTarget,
 } from '@/models/sessionModelUpgrade';
+import { ConversationStateManager } from '@/services/ConversationStateManager';
 import { getSessionService } from '@/services/SessionService';
 import {
   STUCK_PHRASE_NUDGE_TEXT,
   STUCK_THRESHOLD,
   STUCK_WINDOW_TURNS,
 } from '@/utils/constants';
-import { extractMessageText } from '@/utils/conversationCopy';
 import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
-import { generateUUID } from '@/utils/uuid';
 
 // Phrases derived from first-principles stuckness categories
 // (approach-reset, reconsideration, mid-thought correction, failure
@@ -107,17 +106,15 @@ export function hasRecentUpgradeInvocation(
   return false;
 }
 
-export function shouldInjectUpgradeNudge(
-  history: FactoryDroidMessage[]
-): boolean {
+export function isUpgradeNudgeDue(history: FactoryDroidMessage[]): boolean {
   if (hasRecentUpgradeInvocation(history)) return false;
   return countStuckPhraseSignals(history) >= STUCK_THRESHOLD;
 }
 
 /**
- * Newest real user message id, used as the one-shot latch key for the
- * stuck-phrase nudge: it fires at most once per user turn and a later user
- * message re-arms it.
+ * Id of the user turn `history` is in, used as the one-shot latch key for
+ * the stuck-phrase nudge: it fires at most once per user turn and a later
+ * user message re-arms it.
  *
  * Deliberately anchors on the user turn rather than the assistant messages
  * that carry the stuck signal. That signal lives in a rolling window of
@@ -125,67 +122,80 @@ export function shouldInjectUpgradeNudge(
  * echo-prone routed models the assistant repeats its reminder handling
  * ("...I have not expressed difficulty...") every send; latching on the
  * user turn collapses a genuine stuck streak to a single nudge instead of
- * one per response. Reminder-only synthetic user messages (text blocks that
- * are empty once system reminders are stripped) never anchor the turn, so
- * an injected nudge cannot shift the anchor and re-arm itself; attachment-
- * only prompts (image/document blocks without text) are real turns and do.
- * The injected compaction summary never anchors either: it is rebuilt with a
- * fresh id on every send, so latching on it would re-arm the nudge on every
- * request after a mid-turn compaction.
+ * one per response. The turn is the one a tool call records and a load
+ * rebuilds, so a resumed run asks the transcript for the id the live run
+ * stored under.
  */
-export function findStuckNudgeSeedMessageId(
+function findStuckNudgeSeedMessageId(
   history: FactoryDroidMessage[]
 ): string | undefined {
-  for (let i = history.length - 1; i >= 0; i--) {
-    const msg = history[i];
-    if (msg.role !== MessageRole.User) continue;
-    if (!msg.id || isInjectedSummaryMessage(msg)) continue;
-    if (extractMessageText(msg)) return msg.id;
-    if (
-      Array.isArray(msg.content) &&
-      msg.content.some((block) => block.type !== MessageContentBlockType.Text)
-    ) {
-      return msg.id;
-    }
-  }
-  return undefined;
+  return history.findLast((row) =>
+    ConversationStateManager.isVisibleUserTurnMessage(row)
+  )?.id;
+}
+
+/** Marks an upgrade nudge's message id; the key of the turn it nudged follows it. */
+const UPGRADE_NUDGE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}upgrade-nudge:`;
+
+/**
+ * Id of the one nudge row a user turn gets. A fixed-length key, so any seed
+ * id fits the server's message id limit, hashed from the id's UTF-16 code
+ * units: UTF-8 would give every lone surrogate the same bytes.
+ */
+function upgradeNudgeMessageId(seedMessageId: string): string {
+  const key = createHash('sha256')
+    .update(seedMessageId, 'utf16le')
+    .digest('hex');
+  return `${UPGRADE_NUDGE_ID_PREFIX}${key.slice(0, 16)}`;
 }
 
 /**
- * Appends an uncached message without changing the prepared prefix.
- * No-op when no upgrade target is defined or
+ * The upgrade nudge owed to the request assembled from `history`, the
+ * retained transcript: the id of the one row its user turn gets and that
+ * row's text. The caller stores the row before it assembles the request.
+ *
+ * Nothing is owed when no upgrade target is defined or
  * when the current turn is not router-driven: the cached router pick is
  * retained while either slot is still Auto Model, so explicit-model turns
  * (e.g. spec mode with a pinned model) must not receive upgrade nudges.
  *
- * The nudge is one-shot per seed: the current user turn nudges at most
- * once (latched via session settings so restarts and resumes do not
- * re-fire), while a later turn nudges again. Nothing is injected when the
- * upgrade chain cannot actually be used (org policy, availability) -- an
- * unsatisfiable nudge only bloats context and, on models that echo
- * reminder handling, leaks into output.
+ * The nudge is one-shot per seed, and its row is the latch: the current user
+ * turn nudges at most once (the transcript holds the row, so restarts and
+ * resumes do not re-fire), while a later turn nudges again. Planning records
+ * nothing, so a row that was not stored is planned again for the next
+ * request. Nothing is owed when the upgrade chain cannot actually be used
+ * (org policy, availability) -- an unsatisfiable nudge only bloats context
+ * and, on models that echo reminder handling, leaks into output.
+ *
+ * Nothing is owed while `history` ends in an assistant row. The request
+ * drops a trailing assistant row, and a reply the loop rejected without
+ * storing it stays there: a nudge stored behind it would send that reply.
  */
-export async function maybeInjectUpgradeNudge(
-  history: FactoryDroidMessageWithCaching[]
-): Promise<FactoryDroidMessageWithCaching[]> {
+export async function planUpgradeNudge(
+  history: FactoryDroidMessage[]
+): Promise<{ messageId: string; text: string } | undefined> {
   const sessionService = getSessionService();
   if (!isRouterModel(sessionService.getDisplayActiveModel())) {
-    return history;
+    return undefined;
   }
   const effective = sessionService.getEffectiveFactoryRouterModel();
   if (!isSessionModelUpgradeAvailable(effective)) {
-    return history;
+    return undefined;
   }
 
-  if (!shouldInjectUpgradeNudge(history)) {
-    return history;
+  if (history.at(-1)?.role === MessageRole.Assistant) {
+    return undefined;
+  }
+  if (!isUpgradeNudgeDue(history)) {
+    return undefined;
   }
   const seedMessageId = findStuckNudgeSeedMessageId(history);
-  if (
-    seedMessageId === undefined ||
-    seedMessageId === sessionService.getStuckNudgeSeedMessageId()
-  ) {
-    return history;
+  if (seedMessageId === undefined) {
+    return undefined;
+  }
+  const messageId = upgradeNudgeMessageId(seedMessageId);
+  if (sessionService.hasPersistedMessage(messageId)) {
+    return undefined;
   }
 
   // Resolved lazily so the common no-nudge send stays synchronous-cheap.
@@ -203,31 +213,8 @@ export async function maybeInjectUpgradeNudge(
       sessionId: sessionService.getCurrentSessionId() ?? undefined,
       reason: resolution.reason,
     });
-    return history;
+    return undefined;
   }
 
-  sessionService.setStuckNudgeSeedMessageId(seedMessageId);
-
-  logInfo('[Model-Router] Injected upgrade nudge', {
-    sessionId: sessionService.getCurrentSessionId() ?? undefined,
-    reason: 'stuck_phrase',
-  });
-
-  const now = Date.now();
-  return [
-    ...history,
-    {
-      id: generateUUID(),
-      role: MessageRole.User,
-      content: [
-        {
-          type: MessageContentBlockType.Text,
-          text: wrapInSystemReminder(STUCK_PHRASE_NUDGE_TEXT),
-        },
-      ],
-      visibility: MessageVisibility.LLMOnly,
-      createdAt: now,
-      updatedAt: now,
-    },
-  ];
+  return { messageId, text: wrapInSystemReminder(STUCK_PHRASE_NUDGE_TEXT) };
 }

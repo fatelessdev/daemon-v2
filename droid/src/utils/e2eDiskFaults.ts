@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { DiskBand } from '@factory/droid-sdk-core/computers';
+
 /**
  * Disk-full fault injection for e2e suites. When FACTORY_E2E_DISK_FAULT_FILE
  * names a JSON control file, every write that would allocate space under one
@@ -8,6 +10,11 @@ import path from 'node:path';
  * tests fill and free the volume mid-run by rewriting the file. Each injected
  * failure is appended to `<file>.hits` so a test can prove the fault reached
  * the writer it targets.
+ * `statfs` reports zero headroom for `fullPaths` and 5 GiB of 100 GiB for
+ * `lowPaths`, so admission and reminders use the real sampler and banding.
+ * Every other path reads 30 GiB free. FACTORY_E2E_DISK_HEALTHY alone patches
+ * only `statfs`, so the runner's own free space never changes a scenario and
+ * no write is wrapped.
  *
  * The compiled binary binds named and namespace `fs` imports at link time, so
  * only calls made through the default export see these patches. Tests assert
@@ -17,64 +24,99 @@ import path from 'node:path';
 
 interface DiskFaultControl {
   fullPaths: string[];
+  lowPaths?: string[];
 }
 
 type PathArg = fs.PathLike | number;
 
 const controlFile = process.env.FACTORY_E2E_DISK_FAULT_FILE;
+const assumeHealthy = process.env.FACTORY_E2E_DISK_HEALTHY === '1';
 
-function fullRoots(): string[] {
-  if (!controlFile || !fs.existsSync(controlFile)) return [];
+function volumeBand(target: string): DiskBand | undefined {
+  if (!controlFile || !fs.existsSync(controlFile)) return undefined;
   // Tests replace the file whole (write, then rename), so a read never sees
   // it half-written.
-  const { fullPaths } = JSON.parse(
+  const { fullPaths, lowPaths = [] } = JSON.parse(
     fs.readFileSync(controlFile, 'utf8')
   ) as DiskFaultControl;
-  return fullPaths.map((root) => path.resolve(root));
+  const resolved = path.resolve(target);
+  const matches = (roots: string[]) =>
+    roots.some((root) => {
+      const absolute = path.resolve(root);
+      return (
+        resolved === absolute || resolved.startsWith(`${absolute}${path.sep}`)
+      );
+    });
+  return matches(fullPaths)
+    ? DiskBand.Full
+    : matches(lowPaths)
+      ? DiskBand.Low
+      : undefined;
 }
 
-function isOnFullVolume(target: string): boolean {
-  const resolved = path.resolve(target);
-  return fullRoots().some(
-    (root) => resolved === root || resolved.startsWith(`${root}${path.sep}`)
+// Captured before any patch below, so a recorded hit never reaches a wrapper.
+const real = {
+  appendFileSync: fs.appendFileSync,
+  closeSync: fs.closeSync,
+  copyFileSync: fs.copyFileSync,
+  mkdirSync: fs.mkdirSync,
+  openSync: fs.openSync,
+  writeFileSync: fs.writeFileSync,
+  writeSync: fs.writeSync,
+  promises: {
+    appendFile: fs.promises.appendFile,
+    copyFile: fs.promises.copyFile,
+    mkdir: fs.promises.mkdir,
+    statfs: fs.promises.statfs,
+    writeFile: fs.promises.writeFile,
+  },
+};
+
+function recordHit(syscall: string, target: string): void {
+  real.appendFileSync(
+    `${controlFile}.hits`,
+    `${JSON.stringify({ syscall, path: target })}\n`
   );
 }
 
-if (controlFile) {
-  const real = {
-    appendFileSync: fs.appendFileSync,
-    closeSync: fs.closeSync,
-    copyFileSync: fs.copyFileSync,
-    mkdirSync: fs.mkdirSync,
-    openSync: fs.openSync,
-    writeFileSync: fs.writeFileSync,
-    writeSync: fs.writeSync,
-    promises: {
-      appendFile: fs.promises.appendFile,
-      copyFile: fs.promises.copyFile,
-      mkdir: fs.promises.mkdir,
-      writeFile: fs.promises.writeFile,
+const pathOf = (target: fs.PathLike): string =>
+  target instanceof URL ? target.pathname : target.toString();
+
+if (controlFile || assumeHealthy) {
+  Object.assign(fs.promises, {
+    statfs: async (target: fs.PathLike) => {
+      const stats = await real.promises.statfs(target);
+      const resolved = pathOf(target);
+      const band = volumeBand(resolved) ?? DiskBand.Ok;
+      const full = band === DiskBand.Full;
+      if (band !== DiskBand.Ok) recordHit('statfs', resolved);
+      return {
+        ...stats,
+        bsize: 4096,
+        blocks: (100 * 1024 ** 3) / 4096,
+        bavail: full
+          ? 0
+          : ((band === DiskBand.Low ? 5 : 30) * 1024 ** 3) / 4096,
+        files: 100_000,
+        ffree: full ? 0 : 30_000,
+      };
     },
-  };
-  const hitsFile = `${controlFile}.hits`;
+  });
+}
+
+if (controlFile) {
   // Open descriptors by path: a descriptor opened before the volume filled
   // fails on its next write, as it would on a real disk.
   const descriptorPaths = new Map<number, string>();
 
   const targetPath = (target: PathArg): string | undefined =>
-    typeof target === 'number'
-      ? descriptorPaths.get(target)
-      : target instanceof URL
-        ? target.pathname
-        : target.toString();
+    typeof target === 'number' ? descriptorPaths.get(target) : pathOf(target);
 
   const failIfFull = (syscall: string, target: PathArg): void => {
     const resolved = targetPath(target);
-    if (resolved === undefined || !isOnFullVolume(resolved)) return;
-    real.appendFileSync(
-      hitsFile,
-      `${JSON.stringify({ syscall, path: resolved })}\n`
-    );
+    if (resolved === undefined || volumeBand(resolved) !== DiskBand.Full)
+      return;
+    recordHit(syscall, resolved);
     throw Object.assign(new Error('ENOSPC: no space left on device'), {
       errno: -28,
       code: 'ENOSPC',

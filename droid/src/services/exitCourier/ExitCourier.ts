@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 
-import treeKill from 'tree-kill';
-
+import { FactoryTelemetryConsent } from '@factory/common/shared';
 import { logWarn } from '@factory/logging';
 import { getTelemetryIngestUrl } from '@factory/logging/node';
 import {
@@ -9,17 +9,18 @@ import {
   getActiveOrganizationId,
   getAuthToken,
 } from '@factory/runtime/auth';
-import { loadCachedOrgTelemetrySettingsForOrganization } from '@factory/runtime/settings/org-settings-disk-cache';
+import { SettingsManager } from '@factory/runtime/settings';
 import { fetch, isNonRetryableHttpStatus } from '@factory/utils/api';
 import { assertNever, getErrorKind } from '@factory/utils/errors';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import { sleep } from '@factory/utils/time';
 
 import { readRequestOrganizationId } from '@/api/BackendClient';
 import { getAuthHeaders } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getCloudSyncService } from '@/services/CloudSyncService';
-import { CloudSyncOperation } from '@/services/enums';
+import { CloudSyncOperation, OwnedFamilyReapOutcome } from '@/services/enums';
 import {
   EXIT_REAP_MAX_AGE_MS,
   EXIT_SPOOL_MAX_AGE_MS,
@@ -38,30 +39,53 @@ import {
   writeExitCourierReport,
   writeSealedSpool,
 } from '@/services/exitCourier/ExitSpool';
+import { CustomerSinkSourceSchema } from '@/services/exitCourier/schemas';
 import type {
   CloudSyncRequest,
+  CustomerEnvelope,
   ExitCourierReport,
   ExitEnvelope,
 } from '@/services/exitCourier/types';
+import { waitForFactoryTelemetryConsent } from '@/telemetry/consent';
 import {
   getMetricsUrl,
   getTracesUrl,
-  resolveCustomerSink,
+  resolveCustomerExportSink,
+  resolveCustomerSinkSource,
   resolveFactoryCollectorEndpoint,
 } from '@/telemetry/customer/CustomerOtelClient';
+import { filterFactorySkillMetricBody } from '@/telemetry/customer/FactorySkillMetricExporter';
 import { resolveProductEndpoint } from '@/telemetry/product/productMetrics';
 import { getFactoryTracesUrl } from '@/telemetry/system/CliOtelTracingClient';
+import { WindowsFamilySweepOutcome } from '@/utils/enums';
+import { indexProcessTable, readProcessTable } from '@/utils/processTable';
+import { endTree, reconcileFamily } from '@/utils/processTree';
+import type {
+  OwnedTree,
+  ProcessIdentity,
+  ProcessTableIndex,
+} from '@/utils/types';
 import { sweepWindowsProcessFamily } from '@/utils/windowsShell';
 
 import type { WhoamiResponse } from '@factory/common/api/cli';
 import type { RuntimeAuthConfig } from '@factory/runtime/auth';
 
 type HttpEnvelope = Extract<ExitEnvelope, { kind: ExitEnvelopeKind.Http }>;
+/** One HTTP POST, to a Factory collector or the customer's. */
+type RequestEnvelope = HttpEnvelope | CustomerEnvelope;
 type CloudSyncEnvelope = Extract<
   ExitEnvelope,
   { kind: ExitEnvelopeKind.CloudSync }
 >;
 type ReapEnvelope = Extract<ExitEnvelope, { kind: ExitEnvelopeKind.Reap }>;
+
+/**
+ * Every `http` line goes to one of Factory's collectors, which Factory
+ * telemetry consent governs.
+ */
+function isFactoryTelemetry(envelope: Readonly<ExitEnvelope>): boolean {
+  return envelope.kind === ExitEnvelopeKind.Http;
+}
 
 const RETRY_BASE_DELAY_MS = 500;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -90,12 +114,10 @@ class DeliveryTally {
 /**
  * Where `destination` is and what it is sent with, from this process's own
  * configuration: a spool line names no URL or credential of its own.
- * Undefined when the destination is not configured here.
  */
 async function resolveDestination(
-  destination: ExitDestination,
-  organizationId: string | null
-): Promise<{ url: string; headers: Record<string, string> } | undefined> {
+  destination: HttpEnvelope['destination']
+): Promise<{ url: string; headers: Record<string, string> }> {
   switch (destination) {
     case ExitDestination.FactoryEvents: {
       const token = await getAuthToken(getRuntimeAuthConfig());
@@ -121,22 +143,6 @@ async function resolveDestination(
         url: getMetricsUrl(resolveProductEndpoint()),
         headers: JSON_HEADERS,
       };
-    case ExitDestination.CustomerTraces:
-    case ExitDestination.CustomerMetrics: {
-      const managed =
-        organizationId === null
-          ? null
-          : loadCachedOrgTelemetrySettingsForOrganization(organizationId);
-      const sink = resolveCustomerSink(managed ?? undefined);
-      if (!sink) return undefined;
-      return {
-        url:
-          destination === ExitDestination.CustomerTraces
-            ? getTracesUrl(sink.endpoint)
-            : getMetricsUrl(sink.endpoint),
-        headers: { ...JSON_HEADERS, ...sink.headers },
-      };
-    }
     default:
       return assertNever(destination);
   }
@@ -147,15 +153,17 @@ async function resolveDestination(
  * request the server rejects outright is dropped, as the live path drops it.
  */
 async function deliverHttp(
-  envelope: HttpEnvelope,
+  envelope: RequestEnvelope,
+  target: Awaited<ReturnType<typeof resolveDestination>>,
   deadlineMs: number
 ): Promise<ExitDeliveryOutcome> {
-  const target = await resolveDestination(
-    envelope.destination,
-    envelope.organizationId
-  );
-  if (!target) return ExitDeliveryOutcome.Dropped;
-  const body = Buffer.from(envelope.bodyBase64, 'base64');
+  const originalBody = Buffer.from(envelope.bodyBase64, 'base64');
+  const filteredBody =
+    envelope.destination === ExitDestination.FactoryMetrics
+      ? filterFactorySkillMetricBody(originalBody)
+      : originalBody;
+  if (!filteredBody) return ExitDeliveryOutcome.Dropped;
+  const body = Buffer.from(filteredBody);
   for (let attempt = 0; ; attempt += 1) {
     const remainingMs = deadlineMs - Date.now();
     if (remainingMs <= 0) return ExitDeliveryOutcome.Requeued;
@@ -184,6 +192,73 @@ async function deliverHttp(
     if (Date.now() + delayMs >= deadlineMs) return ExitDeliveryOutcome.Requeued;
     await sleep(delayMs);
   }
+}
+
+/**
+ * Delivers the customer telemetry one run admitted, on this process's org
+ * policy as its settings manager loads it for a starting process, asked for
+ * only when there is some to deliver. The collector is the one
+ * `resolveCustomerExportSink` answers for that policy. A line goes there
+ * only when it was sealed under the source that configures it; any other
+ * is dropped, as all are when there is none, counted in one warning.
+ * Every line is requeued while the policy is not authoritative by
+ * `deadlineMs`, and while nothing names the source of its telemetry block,
+ * as an API answer to a credential whose identity cannot be read names none.
+ */
+async function deliverCustomerTelemetry(
+  envelopes: readonly CustomerEnvelope[],
+  deadlineMs: number
+): Promise<{ envelope: CustomerEnvelope; outcome: ExitDeliveryOutcome }[]> {
+  if (envelopes.length === 0) return [];
+  const manager = SettingsManager.getInstance();
+  try {
+    await withTimeout(
+      manager.waitForOrgSettingsHydration(),
+      Math.max(0, deadlineMs - Date.now())
+    );
+  } catch (error) {
+    if (!isTimeoutError(error)) throw error;
+  }
+  const { orgSettings, orgSettingsSource } = manager.getOrgAuthoritySnapshot();
+  const telemetry = orgSettings?.general?.telemetry;
+  const source = resolveCustomerSinkSource(telemetry, orgSettingsSource);
+  if (!manager.isOrgPolicyAuthoritative() || !source) {
+    return envelopes.map((envelope) => ({
+      envelope,
+      outcome: ExitDeliveryOutcome.Requeued,
+    }));
+  }
+  const sink = resolveCustomerExportSink(telemetry);
+  // A sealed source was read through this schema; this one is compared so.
+  const current = CustomerSinkSourceSchema.parse(source);
+  const targetOf = (envelope: CustomerEnvelope) =>
+    sink && isDeepStrictEqual(envelope.source, current)
+      ? {
+          url:
+            envelope.destination === ExitDestination.CustomerTraces
+              ? getTracesUrl(sink.endpoint)
+              : getMetricsUrl(sink.endpoint),
+          headers: { ...JSON_HEADERS, ...sink.headers },
+        }
+      : undefined;
+  const dropped = envelopes.filter((envelope) => !targetOf(envelope)).length;
+  if (dropped > 0) {
+    logWarn(
+      '[ExitCourier] Dropped customer telemetry sealed under a source that configures no usable collector in this process now',
+      { count: dropped }
+    );
+  }
+  return Promise.all(
+    envelopes.map(async (envelope) => {
+      const target = targetOf(envelope);
+      return {
+        envelope,
+        outcome: target
+          ? await deliverHttp(envelope, target, deadlineMs)
+          : ExitDeliveryOutcome.Dropped,
+      };
+    })
+  );
 }
 
 function isSessionCreate({ operation }: CloudSyncRequest): boolean {
@@ -243,27 +318,75 @@ function mergeCloudSync(
   };
 }
 
-interface RequeueableRequest {
-  createdAtMs: number;
-  bytes: number;
-  request: CloudSyncRequest;
+/**
+ * Undelivered work, with the envelope a cloud sync write is resealed in:
+ * the one it was held in, or the one shared by the writes replay did not
+ * deliver.
+ */
+type Requeueable =
+  | { envelope: RequestEnvelope }
+  | { request: CloudSyncRequest; into: CloudSyncEnvelope };
+
+function createdAtOf(item: Requeueable): number {
+  return 'envelope' in item
+    ? item.envelope.createdAtMs
+    : item.request.createdAtMs;
 }
 
-/** Undelivered work as one spool would hold it, with its size on disk. */
-type Requeueable =
-  | { createdAtMs: number; bytes: number; envelope: HttpEnvelope }
-  | RequeueableRequest;
+/** What `writeSealedSpool` writes for `envelope`: its JSON and line ending. */
+function lineBytes(envelope: ExitEnvelope): number {
+  return Buffer.byteLength(JSON.stringify(envelope)) + 1;
+}
 
-/** The newest of `items` that fit the requeue budget. */
-function withinRequeueBudget(items: readonly Requeueable[]): Requeueable[] {
-  const kept: Requeueable[] = [];
+/**
+ * The newest of `items` whose spool, as `writeSealedSpool` writes it, fits
+ * the requeue budget. An HTTP envelope is charged its line. A cloud sync
+ * write is charged its JSON, plus the comma before it when its envelope
+ * already holds a kept write, or else the line of its envelope with no
+ * writes.
+ */
+function withinRequeueBudget(items: readonly Requeueable[]): Set<Requeueable> {
+  const kept = new Set<Requeueable>();
+  const opened = new Set<CloudSyncEnvelope>();
   let bytes = 0;
-  for (const item of [...items].sort((a, b) => b.createdAtMs - a.createdAtMs)) {
-    bytes += item.bytes;
+  for (const item of [...items].sort(
+    (a, b) => createdAtOf(b) - createdAtOf(a)
+  )) {
+    if ('envelope' in item) {
+      bytes += lineBytes(item.envelope);
+    } else {
+      bytes +=
+        Buffer.byteLength(JSON.stringify(item.request)) +
+        (opened.has(item.into) ? 1 : lineBytes({ ...item.into, requests: [] }));
+      opened.add(item.into);
+    }
     if (bytes > EXIT_SPOOL_REQUEUE_MAX_BYTES) break;
-    kept.push(item);
+    kept.add(item);
   }
   return kept;
+}
+
+/** The envelopes that reseal `kept`, writes in the order `items` holds them. */
+function requeueEnvelopes(
+  items: readonly Requeueable[],
+  kept: ReadonlySet<Requeueable>
+): ExitEnvelope[] {
+  const http: RequestEnvelope[] = [];
+  const writes = new Map<CloudSyncEnvelope, CloudSyncRequest[]>();
+  for (const item of items) {
+    if (!kept.has(item)) continue;
+    if ('envelope' in item) {
+      http.push(item.envelope);
+      continue;
+    }
+    const requests = writes.get(item.into) ?? [];
+    requests.push(item.request);
+    writes.set(item.into, requests);
+  }
+  return [
+    ...http,
+    ...[...writes].map(([into, requests]) => ({ ...into, requests })),
+  ];
 }
 
 function signalsGroup({ processGroup }: ReapEnvelope): boolean {
@@ -271,44 +394,84 @@ function signalsGroup({ processGroup }: ReapEnvelope): boolean {
 }
 
 /** EPERM means the pid now belongs to someone else, which is never ours. */
-function isRunning(envelope: ReapEnvelope): boolean {
+function isPidHeld({ pid }: ReapEnvelope): boolean {
   try {
-    process.kill(signalsGroup(envelope) ? -envelope.pid : envelope.pid, 0);
+    process.kill(pid, 0);
     return true;
   } catch {
     return false;
   }
 }
 
-function signalTree(
-  envelope: ReapEnvelope,
-  signal: NodeJS.Signals
-): Promise<void> {
-  if (signalsGroup(envelope)) {
-    try {
-      process.kill(-envelope.pid, signal);
-    } catch (error) {
-      if (getErrorCode(error) !== 'ESRCH') {
-        logWarn('[ExitCourier] Could not signal a process group', {
-          signal,
-          errnoCode: getErrorCode(error),
-        });
-      }
-    }
-    return Promise.resolve();
+/** The process table for a reap, or undefined when it cannot be read. */
+async function readTableForReap(): Promise<ProcessTableIndex | undefined> {
+  try {
+    const rows = await readProcessTable({ memory: false });
+    // A machine always has running processes: an empty read is a broken
+    // reader, not one that shows every owned process gone.
+    return rows.length > 0 ? indexProcessTable(rows) : undefined;
+  } catch (error) {
+    logWarn('[ExitCourier] Could not read the process table for a reap', {
+      errnoCode: getErrorCode(error),
+    });
+    return undefined;
   }
-  // The tree, not just its root: once the root is gone its children are
-  // reparented and can no longer be found from it.
-  return new Promise((resolve) => {
-    treeKill(envelope.pid, signal, () => resolve());
-  });
 }
 
-async function signalTreeWithGrace(envelope: ReapEnvelope): Promise<void> {
-  if (!isRunning(envelope)) return;
-  await signalTree(envelope, 'SIGTERM');
-  await sleep(envelope.graceMs);
-  if (isRunning(envelope)) await signalTree(envelope, 'SIGKILL');
+/**
+ * The tree a reap hands over: its root, or the group the root leads, and
+ * the descendants its owner recorded, of which `endTree` leaves those a read
+ * shows in the group to the group signal. Each read also links what runs
+ * below a recorded descendant, and below a root of no group while it still
+ * runs. A group's members are ended by its signal, so nothing is linked
+ * directly below a root that leads one: a member its owner never recorded
+ * that leaves the group after its owner is gone, and that no recorded
+ * descendant started, is not ended.
+ */
+function treeOfEnvelope(envelope: ReapEnvelope): OwnedTree {
+  const root = { pid: envelope.pid, startToken: envelope.startToken };
+  const leadsGroup = signalsGroup(envelope);
+  let family: ProcessIdentity[] = [...(envelope.descendants ?? [])];
+  return {
+    root,
+    leadsGroup,
+    read: async () => {
+      const table = await readTableForReap();
+      if (table) {
+        family = Array.from(
+          reconcileFamily(
+            leadsGroup ? undefined : root,
+            family,
+            table,
+            () => false
+          ).values()
+        );
+      }
+      return table;
+    },
+    descendants: () => family,
+    spares: () => false,
+    stillOwned: () => true,
+  };
+}
+
+/**
+ * Ends a handed-over tree as its owner would have (`endTree`). Delivered
+ * once the OS has taken a signal sent to it, or when nothing of it shows
+ * running. Otherwise Dropped: a tree no signal to which the OS took and
+ * that does not show it has ended, as a root of no group handed over
+ * without a start token while its PID answers, or one whose row cannot be
+ * read.
+ */
+async function endHandedOverTree(
+  envelope: ReapEnvelope
+): Promise<ExitDeliveryOutcome.Delivered | ExitDeliveryOutcome.Dropped> {
+  const { outcome, signalled } = await endTree(treeOfEnvelope(envelope), {
+    graceMs: envelope.graceMs,
+  });
+  return signalled || outcome === OwnedFamilyReapOutcome.None
+    ? ExitDeliveryOutcome.Delivered
+    : ExitDeliveryOutcome.Dropped;
 }
 
 /**
@@ -319,21 +482,31 @@ async function signalTreeWithGrace(envelope: ReapEnvelope): Promise<void> {
  * root's start and now. Now is the only exit bound the courier has, so a
  * pid reused and released again within the reap's short life would have its
  * children adopted too: a stray command outliving its session is the worse
- * failure.
+ * failure. The courier holds no handle to the root, so a running pid may
+ * already belong to someone else; the root existed when its reap was
+ * written, so a holder created after that is never taken for it.
  */
 async function sweepWindowsTree(envelope: ReapEnvelope): Promise<void> {
-  const rootExited = !isRunning(envelope);
-  await sweepWindowsProcessFamily(envelope.pid, {
+  const outcome = await sweepWindowsProcessFamily(envelope.pid, {
     startedAtMs: envelope.startedAtMs,
-    rootExited,
-    rootExitedAtMs: rootExited ? Date.now() : undefined,
+    rootExited: !isPidHeld(envelope),
+    rootExitedAtMs: Date.now(),
+    rootKnownAtMs: envelope.createdAtMs,
   });
+  if (outcome !== WindowsFamilySweepOutcome.Verified) {
+    logWarn('[ExitCourier] Could not verify a Windows reap', {
+      pid: envelope.pid,
+      outcome,
+    });
+  }
 }
 
 /**
  * Ends each handed-off process tree as its owner would have: SIGTERM, then
- * SIGKILL once its grace has passed. A reap old enough that its pid may have
- * been reused, or stamped in the future, is dropped; a reap is never
+ * SIGKILL once its grace has passed, each sent only while the tree shows as
+ * the one handed over. A reap too old to be worth delivering, or stamped in
+ * the future, is dropped, as is one whose tree the OS takes no signal to
+ * and that does not show it has ended (`endHandedOverTree`); a reap is never
  * requeued.
  */
 async function deliverReaps(
@@ -349,12 +522,14 @@ async function deliverReaps(
     ExitDeliveryOutcome.Dropped,
     envelopes.length - live.length
   );
-  await Promise.all(
-    live.map(
-      process.platform === 'win32' ? sweepWindowsTree : signalTreeWithGrace
-    )
+  const outcomes = await Promise.all(
+    live.map(async (envelope) => {
+      if (process.platform !== 'win32') return endHandedOverTree(envelope);
+      await sweepWindowsTree(envelope);
+      return ExitDeliveryOutcome.Delivered;
+    })
   );
-  tally.add(ExitEnvelopeKind.Reap, ExitDeliveryOutcome.Delivered, live.length);
+  for (const outcome of outcomes) tally.add(ExitEnvelopeKind.Reap, outcome);
 }
 
 /**
@@ -383,6 +558,12 @@ async function readDeliveryOrganizationId(
  * courier; the claimed files are removed only after that, so a courier that
  * dies midway loses nothing and at worst delivers twice. The run's tallies
  * are left for the next session to log.
+ *
+ * Factory telemetry is dropped once telemetry consent is denied, and on
+ * customer-prem deployments regardless of consent. It was
+ * sealed while consent allowed it, but a telemetry-only spool waits for the
+ * next session's courier, so an opt-out made in between still applies. It is
+ * delivered while the answer is still unknown when the courier stops waiting.
  */
 export async function deliverExitSpools(deadlineMs: number): Promise<void> {
   const nowMs = Date.now();
@@ -410,57 +591,67 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
   // key is its own whatever is selected; the identity answer goes by the
   // selection, as whoami requests do.
   const config = getRuntimeAuthConfig();
-  const [organizationId, selectedOrganizationId] = await Promise.all([
-    readDeliveryOrganizationId(config),
-    getActiveOrganizationId(config),
-  ]);
+  const customerPrem = config.deployment?.kind === 'customer-prem';
+  const [organizationId, selectedOrganizationId, factoryConsent] =
+    await Promise.all([
+      readDeliveryOrganizationId(config),
+      getActiveOrganizationId(config),
+      envelopes.some(isFactoryTelemetry)
+        ? waitForFactoryTelemetryConsent()
+        : undefined,
+    ]);
   const http: HttpEnvelope[] = [];
+  const customer: CustomerEnvelope[] = [];
   const cloudSync: CloudSyncEnvelope[] = [];
   const undelivered: Requeueable[] = [];
-  // Work held while the organization cannot be read keeps the envelope it
-  // was sealed in, and ages out and counts against the budget like the rest.
-  const held = new Map<CloudSyncEnvelope, RequeueableRequest[]>();
   for (const envelope of envelopes) {
+    // Customer-hosted (customer-prem) installs never send Factory telemetry,
+    // so a sealed batch bound for any Factory destination is dropped rather
+    // than replayed, whatever consent said when it was sealed. Each source
+    // leg already suppresses itself on prem; this replay gate is the
+    // backstop for batches sealed before that, or by an older process. The
+    // deployment kind is read from the loaded config itself, as
+    // CustomerOtelClient does.
+    if (
+      (factoryConsent === FactoryTelemetryConsent.Denied || customerPrem) &&
+      isFactoryTelemetry(envelope)
+    ) {
+      tally.add(envelope.kind, ExitDeliveryOutcome.Dropped);
+      continue;
+    }
     if (
       organizationId === undefined &&
       envelope.kind !== ExitEnvelopeKind.Reap
     ) {
-      if (envelope.kind === ExitEnvelopeKind.Http) {
+      if (envelope.kind !== ExitEnvelopeKind.CloudSync) {
         if (isWithinAge(envelope.createdAtMs, nowMs, EXIT_SPOOL_MAX_AGE_MS)) {
-          undelivered.push({
-            createdAtMs: envelope.createdAtMs,
-            bytes: envelope.bodyBase64.length,
-            envelope,
-          });
+          undelivered.push({ envelope });
         } else {
           tally.add(envelope.kind, ExitDeliveryOutcome.Dropped);
         }
         continue;
       }
-      const items: RequeueableRequest[] = [];
+      // Work held while the organization cannot be read keeps the envelope
+      // it was sealed in, and ages out and counts against the budget like
+      // the rest.
       for (const request of envelope.requests) {
         if (isWithinAge(request.createdAtMs, nowMs, EXIT_SPOOL_MAX_AGE_MS)) {
-          items.push({
-            createdAtMs: request.createdAtMs,
-            // deepcode ignore HTTPSourceWithUncheckedType: request is a CloudSyncRequest whose body is a z.string() validated when the spool is read, not HTTP input
-            bytes: request.body.length,
-            request,
-          });
+          undelivered.push({ request, into: envelope });
         } else {
           tally.add(envelope.kind, ExitDeliveryOutcome.Dropped);
         }
       }
-      held.set(envelope, items);
-      undelivered.push(...items);
       continue;
     }
     switch (envelope.kind) {
       case ExitEnvelopeKind.Http:
+      case ExitEnvelopeKind.CustomerHttp:
         if (
           envelope.organizationId === organizationId &&
           isWithinAge(envelope.createdAtMs, nowMs, EXIT_SPOOL_MAX_AGE_MS)
         ) {
-          http.push(envelope);
+          if (envelope.kind === ExitEnvelopeKind.Http) http.push(envelope);
+          else customer.push(envelope);
         } else {
           tally.add(envelope.kind, ExitDeliveryOutcome.Dropped);
         }
@@ -491,13 +682,18 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
       whoami: merged.whoami,
     });
   }
-  const [httpResults, replayed] = await Promise.all([
+  const [httpResults, customerResults, replayed] = await Promise.all([
     Promise.all(
       http.map(async (envelope) => ({
         envelope,
-        outcome: await deliverHttp(envelope, deadlineMs),
+        outcome: await deliverHttp(
+          envelope,
+          await resolveDestination(envelope.destination),
+          deadlineMs
+        ),
       }))
     ),
+    deliverCustomerTelemetry(customer, deadlineMs),
     merged.requests.length > 0
       ? getCloudSyncService().replay(
           merged.requests,
@@ -506,13 +702,9 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
       : { remaining: [], dropped: 0 },
     reaping,
   ]);
-  for (const { envelope, outcome } of httpResults) {
+  for (const { envelope, outcome } of [...httpResults, ...customerResults]) {
     if (outcome === ExitDeliveryOutcome.Requeued) {
-      undelivered.push({
-        createdAtMs: envelope.createdAtMs,
-        bytes: envelope.bodyBase64.length,
-        envelope,
-      });
+      undelivered.push({ envelope });
     } else {
       tally.add(envelope.kind, outcome);
     }
@@ -527,47 +719,31 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
     ExitDeliveryOutcome.Dropped,
     replayed.dropped
   );
-  for (const request of replayed.remaining) {
-    undelivered.push({
-      createdAtMs: request.createdAtMs,
-      // deepcode ignore HTTPSourceWithUncheckedType: request is a CloudSyncRequest whose body is a z.string() validated when the spool is read, not HTTP input
-      bytes: request.body.length,
-      request,
-    });
+  // Replay ran only under an organization that could be read.
+  if (organizationId !== undefined) {
+    const into: CloudSyncEnvelope = {
+      kind: ExitEnvelopeKind.CloudSync,
+      createdAtMs: nowMs,
+      organizationId,
+      requests: [],
+      whoami: merged.whoami,
+    };
+    for (const request of replayed.remaining) {
+      undelivered.push({ request, into });
+    }
   }
   const requeued = withinRequeueBudget(undelivered);
-  const requeuedSet = new Set(requeued);
   for (const item of undelivered) {
     tally.add(
-      'envelope' in item ? ExitEnvelopeKind.Http : ExitEnvelopeKind.CloudSync,
-      requeuedSet.has(item)
+      'envelope' in item ? item.envelope.kind : ExitEnvelopeKind.CloudSync,
+      requeued.has(item)
         ? ExitDeliveryOutcome.Requeued
         : ExitDeliveryOutcome.Dropped
     );
   }
-  const heldItems = new Set([...held.values()].flat());
-  const requeuedCloudSync = requeued.flatMap((item) =>
-    'request' in item && !heldItems.has(item) ? [item.request] : []
-  );
-  const requeue: ExitEnvelope[] = requeued.flatMap((item) =>
-    'envelope' in item ? [item.envelope] : []
-  );
-  for (const [envelope, items] of held) {
-    const requests = items
-      .filter((item) => requeuedSet.has(item))
-      .map(({ request }) => request);
-    if (requests.length > 0) requeue.push({ ...envelope, requests });
+  if (requeued.size > 0) {
+    writeSealedSpool(requeueEnvelopes(undelivered, requeued));
   }
-  if (requeuedCloudSync.length > 0 && organizationId !== undefined) {
-    requeue.push({
-      kind: ExitEnvelopeKind.CloudSync,
-      createdAtMs: nowMs,
-      organizationId,
-      requests: requeuedCloudSync,
-      whoami: merged.whoami,
-    });
-  }
-  if (requeue.length > 0) writeSealedSpool(requeue);
   writeExitCourierReport(tally.report(unparseable));
   for (const file of claimed) rmSync(file, { force: true });
 }

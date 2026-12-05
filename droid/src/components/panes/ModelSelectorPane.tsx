@@ -1,21 +1,31 @@
 import { Box } from 'ink';
 import { createContext, useContext, useRef, useState } from 'react';
 
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { DroidInteractionMode } from '@factory/droid-sdk-core/protocol/shared';
+import { FUSION_PRESET } from '@factory/utils/llm';
 
 import { CustomModelsContext } from '@/components/custom-models/CustomModelsContext';
 import { ModelSelector } from '@/components/ModelSelector';
 import type { ModelSelectorPaneWiring } from '@/components/panes/types';
 import { ReasoningEffortSelector } from '@/components/ReasoningEffortSelector';
+import type { ModelSelectorFusionOption } from '@/components/types';
+import { useFeatureFlagValue } from '@/feature-flags/hooks';
 import { useStandardModelAvailability } from '@/hooks/useStandardModelAvailability';
 import { getI18n } from '@/i18n';
 import {
   getReasoningEffortDisplayName,
   getTuiModelConfig,
 } from '@/models/config';
+import { getFusionIneligibility } from '@/models/fusion';
 import { PaneKind } from '@/panes/enums';
 import type { PaneComponentProps } from '@/panes/types';
+import { getSessionService } from '@/services/SessionService';
+import {
+  getRemoteSessionModels,
+  getSessionModelReasoning,
+} from '@/utils/modelUtils';
 
 import type { UserModelSelection } from '@factory/common/llm';
 import type { ReactElement } from 'react';
@@ -31,6 +41,7 @@ export const ModelSelectorPaneContext =
 /** The reasoning-effort sub-view target, or null while on the model list. */
 type PendingEffort =
   | { kind: 'main'; model: string }
+  | { kind: 'fusion'; model: string }
   | { kind: 'spec'; model: string }
   | {
       kind: 'mission';
@@ -38,23 +49,15 @@ type PendingEffort =
       model: string;
     };
 
-function getSupportedEfforts(
-  model: string,
-  wiring: ModelSelectorPaneWiring
-): ReasoningEffort[] {
-  return (
-    wiring.sessionModels?.find((sessionModel) => sessionModel.id === model)
-      ?.supportedReasoningEfforts ??
-    getTuiModelConfig(model).supportedReasoningEfforts
-  );
-}
-
 function resolvePendingCurrentEffort(
   pending: PendingEffort,
   wiring: ModelSelectorPaneWiring
 ): ReasoningEffort {
   if (pending.kind === 'spec') {
     return wiring.specReasoningEffort ?? ReasoningEffort.None;
+  }
+  if (pending.kind === 'fusion' && wiring.sessionFusion !== true) {
+    return FUSION_PRESET.lead.reasoningEffort;
   }
   if (pending.kind === 'mission') {
     if (pending.target === 'worker') {
@@ -65,6 +68,31 @@ function resolvePendingCurrentEffort(
     }
   }
   return wiring.mainReasoningEffort ?? ReasoningEffort.None;
+}
+
+/**
+ * A live daemon session decides with the Fusion state it reports; absent
+ * means the session cannot use Fusion or its daemon predates it. Before the
+ * daemon session exists, the local check decides and a pending choice shows
+ * as current.
+ */
+function resolveFusionOption({
+  flagEnabled,
+  sessionFusion,
+  hasLiveDaemonSession,
+}: {
+  flagEnabled: boolean;
+  sessionFusion: boolean | undefined;
+  hasLiveDaemonSession: boolean;
+}): ModelSelectorFusionOption | undefined {
+  if (!flagEnabled) return undefined;
+  if (hasLiveDaemonSession && sessionFusion !== undefined) {
+    return { active: sessionFusion };
+  }
+  if (getFusionIneligibility(getSessionService()) !== undefined) {
+    return undefined;
+  }
+  return hasLiveDaemonSession ? undefined : { active: sessionFusion === true };
 }
 
 function computeDefaultDescription(
@@ -107,6 +135,9 @@ export function ModelSelectorPane({
   // re-arms the selector.
   const applyingRef = useRef(false);
   const standardModelAvailability = useStandardModelAvailability();
+  const fusionFlagEnabled = useFeatureFlagValue(
+    FactoryFeatureFlags.SubagentOpus55Fusion
+  );
 
   if (!wiring) {
     return <Box />;
@@ -122,6 +153,9 @@ export function ModelSelectorPane({
         if (pending.kind === 'main') {
           await wiring.applyMainModel(pending.model, effort);
           onClose();
+        } else if (pending.kind === 'fusion') {
+          await wiring.applyFusion(effort);
+          onClose();
         } else if (pending.kind === 'spec') {
           await wiring.applySpecModel(pending.model, effort);
           onClose();
@@ -134,10 +168,15 @@ export function ModelSelectorPane({
       }
     };
 
+    const reasoning = getSessionModelReasoning(
+      pending.model,
+      wiring.modelSource
+    );
     return (
       <ReasoningEffortSelector
         currentEffort={resolvePendingCurrentEffort(pending, wiring)}
-        supportedEfforts={getSupportedEfforts(pending.model, wiring)}
+        supportedEfforts={reasoning.supportedReasoningEfforts}
+        disabledEfforts={reasoning.disabledReasoningEfforts}
         onSelect={(effort) => {
           void handleEffortSelect(effort);
         }}
@@ -153,7 +192,8 @@ export function ModelSelectorPane({
   // the custom-model manager act on this machine: saving one of its custom
   // models would leave this machine defaulting to a model it has no
   // configuration for, and the manager would edit this machine's models.
-  const isLocalCatalog = wiring.sessionModels === undefined;
+  const isLocalCatalog = wiring.modelSource.machine === 'local';
+  const sessionModels = getRemoteSessionModels(wiring.modelSource);
   const localCustomModels = isLocalCatalog ? customModels : undefined;
   const additionalOptions = localCustomModels
     ? [
@@ -171,7 +211,10 @@ export function ModelSelectorPane({
     target: 'orchestrator' | 'worker' | 'validator',
     model: string
   ) => {
-    if (getSupportedEfforts(model, wiring).length > 1) {
+    if (
+      getSessionModelReasoning(model, wiring.modelSource)
+        .supportedReasoningEfforts.length > 1
+    ) {
       setPending({ kind: 'mission', target, model });
       return;
     }
@@ -194,7 +237,7 @@ export function ModelSelectorPane({
         currentModel={currentModel}
         currentReasoningEffort={currentReasoningEffort}
         paneHeight={height}
-        sessionModels={wiring.sessionModels}
+        sessionModels={sessionModels}
         standardModelAvailability={standardModelAvailability}
         missionMode
         initialTab={wiring.missionInitialTab}
@@ -234,7 +277,10 @@ export function ModelSelectorPane({
       ) => void | Promise<void>
     ) =>
     async (model: UserModelSelection): Promise<void> => {
-      if (getSupportedEfforts(model, wiring).length > 1) {
+      if (
+        getSessionModelReasoning(model, wiring.modelSource)
+          .supportedReasoningEfforts.length > 1
+      ) {
         openEffortSubView(model);
         return;
       }
@@ -249,6 +295,34 @@ export function ModelSelectorPane({
         applyingRef.current = false;
       }
     };
+
+  const fusionOption = resolveFusionOption({
+    flagEnabled: fusionFlagEnabled,
+    sessionFusion: wiring.sessionFusion,
+    hasLiveDaemonSession: wiring.hasLiveDaemonSession(),
+  });
+
+  // Like its lead model, Fusion asks for an effort when the lead has several.
+  const handleFusionSelect = async (): Promise<void> => {
+    const leadModelId = FUSION_PRESET.lead.modelId;
+    if (
+      getSessionModelReasoning(leadModelId, wiring.modelSource)
+        .supportedReasoningEfforts.length > 1
+    ) {
+      setPending({ kind: 'fusion', model: leadModelId });
+      return;
+    }
+    if (applyingRef.current) {
+      return;
+    }
+    applyingRef.current = true;
+    try {
+      await wiring.applyFusion();
+      onClose();
+    } finally {
+      applyingRef.current = false;
+    }
+  };
 
   const handleMainSelect = makeSelectHandler(
     (model) => setPending({ kind: 'main', model }),
@@ -266,12 +340,13 @@ export function ModelSelectorPane({
       currentModel={currentModel}
       currentReasoningEffort={currentReasoningEffort}
       paneHeight={height}
-      sessionModels={wiring.sessionModels}
+      sessionModels={sessionModels}
       standardModelAvailability={standardModelAvailability}
       mainReasoningEffort={wiring.mainReasoningEffort}
       specModeModel={wiring.specModeModel ?? null}
       specModeReasoningEffort={wiring.specReasoningEffort}
       isOrchestratorModelSelector={wiring.isMissionMode}
+      hideTabs={wiring.hideTabs}
       initialTab={
         wiring.interactionMode === DroidInteractionMode.Spec ? 'spec' : 'main'
       }
@@ -305,6 +380,19 @@ export function ModelSelectorPane({
       onSelect={(model) => {
         void handleMainSelect(model);
       }}
+      fusion={
+        fusionOption && { ...fusionOption, isDefault: wiring.defaultFusion }
+      }
+      onFusionSelect={() => {
+        void handleFusionSelect();
+      }}
+      onSetFusionAsDefault={
+        isLocalCatalog
+          ? (effort) => {
+              void wiring.setFusionDefault(effort);
+            }
+          : undefined
+      }
       onCancel={onClose}
     />
   );

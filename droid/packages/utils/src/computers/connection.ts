@@ -1,4 +1,5 @@
 import {
+  ComputerProviderStatus,
   ComputerProviderType,
   ComputerSource,
   ComputerStatus,
@@ -36,6 +37,23 @@ export function getComputerTemplateId(
  */
 export function isByomProvider(providerType: string | undefined): boolean {
   return providerType === ComputerProviderType.Byom;
+}
+
+const GONE_PROVIDER_STATUSES: ReadonlySet<ComputerProviderStatus> = new Set([
+  ComputerProviderStatus.Terminating,
+  ComputerProviderStatus.Terminated,
+  ComputerProviderStatus.Failed,
+]);
+
+/** Whether a computer failed or is going away, so nothing can start on it. */
+export function isComputerFailedOrGone({
+  status,
+  providerStatus,
+}: Pick<Computer, 'status' | 'providerStatus'>): boolean {
+  return (
+    status === ComputerStatus.Error ||
+    (providerStatus != null && GONE_PROVIDER_STATUSES.has(providerStatus))
+  );
 }
 
 /**
@@ -119,6 +137,21 @@ export function getComputerStartFolder(computer: {
 }
 
 /**
+ * Which of two computers on one host stands for it: an active computer beats
+ * an inactive one; otherwise the lower id wins.
+ */
+export function isPreferredHostComputer(
+  candidate: Pick<Computer, 'id' | 'status'>,
+  existing: Pick<Computer, 'id' | 'status'>
+): boolean {
+  const candidateActive = candidate.status === ComputerStatus.Active;
+  const existingActive = existing.status === ComputerStatus.Active;
+  return candidateActive === existingActive
+    ? candidate.id < existing.id
+    : candidateActive;
+}
+
+/**
  * Build a `hostId -> computer` lookup. When a host has more than one computer,
  * an active one wins; otherwise the lowest id is kept so the choice is stable.
  *
@@ -129,17 +162,11 @@ export function getComputerStartFolder(computer: {
 export function buildComputerByHostId<
   T extends Pick<Computer, 'id' | 'hostId' | 'status'>,
 >(computers: readonly T[] | undefined): Map<string, T> {
-  const isActive = (computer: T) => computer.status === ComputerStatus.Active;
-  const isPreferred = (candidate: T, existing: T) =>
-    isActive(candidate) === isActive(existing)
-      ? candidate.id < existing.id
-      : isActive(candidate);
-
   const map = new Map<string, T>();
   for (const computer of computers ?? []) {
     if (!computer.hostId) continue;
     const existing = map.get(computer.hostId);
-    if (!existing || isPreferred(computer, existing)) {
+    if (!existing || isPreferredHostComputer(computer, existing)) {
       map.set(computer.hostId, computer);
     }
   }

@@ -30,9 +30,6 @@ function statusBannerConfig(
 const STATUS_BANNER_BY_AGENT_STATE = {
   [AgentStatusState.Idle]: undefined,
   [AgentStatusState.Thinking]: statusBannerConfig(' Thinking... '),
-  [AgentStatusState.Compressing]: statusBannerConfig(
-    ' Compressing history... '
-  ),
   [AgentStatusState.Streaming]: statusBannerConfig(' Streaming... '),
   [AgentStatusState.PendingTool]: statusBannerConfig(' Invoking tools... '),
   [AgentStatusState.ToolConfirmation]: statusBannerConfig(
@@ -40,7 +37,7 @@ const STATUS_BANNER_BY_AGENT_STATE = {
   ),
   [AgentStatusState.ExecutingTool]: statusBannerConfig(' Executing... '),
 } as const satisfies Record<
-  AgentStatusState,
+  Exclude<AgentStatusState, AgentStatusState.Compressing>,
   TuiSpinnerStatusBannerConfig | undefined
 >;
 
@@ -98,7 +95,9 @@ export function resolveTuiSpinnerStatusBanner({
   }
 
   if (sessionStatus === AgentStatusState.Compressing) {
-    return STATUS_BANNER_BY_AGENT_STATE[AgentStatusState.Compressing];
+    return statusBannerConfig(
+      ` ${getI18n().t('common:compaction.compacting')} `
+    );
   }
 
   if (isPendingSpecEditConfirmation) {

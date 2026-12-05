@@ -13,6 +13,9 @@ import { MetaError } from '@factory/logging/errors';
 import { assertNever, getErrorCode } from '@factory/utils/errors';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { arePathsEqual } from '../../../shell/src/path-comparison';
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
+import { FactorySettingsFolder } from '../FactorySettingsFolder';
 import { ConfigSyncIdentity } from './ConfigSyncIdentity';
 import { ConfigSyncState } from './ConfigSyncState';
 import {
@@ -20,14 +23,15 @@ import {
   CONFIG_SYNC_MAX_FOLLOWS_BYTES,
   CONFIG_SYNC_PLUGIN_REFERENCE_FILE,
 } from './constants';
-import { ConfigSyncError } from './errors';
+import { ConfigImportBlockCause } from './enums';
+import { ConfigImportBlockedError, ConfigSyncError } from './errors';
 import {
   assertConfigDirectory,
   createConfigDirectory,
   parseConfigDocument,
-  readConfigFile,
   readConfigFileSync,
   serializeConfigDocument,
+  statConfigFileIfPresent,
   withConfigFileLock,
   writeConfigFile,
 } from './files';
@@ -41,14 +45,12 @@ import {
 import {
   configLocationPath,
   configPayload,
+  equalConfigFiles,
   equalConfigStates,
   parseConfigSnapshot,
   configPluginBindingPath,
 } from './utils';
 import { assertValidConfigItem } from './validation';
-import { arePathsEqual } from '../../../shell/src/path-comparison';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
-import { FactorySettingsFolder } from '../FactorySettingsFolder';
 
 import type {
   ConfigBaseRecord,
@@ -61,6 +63,7 @@ import type {
   ConfigWorkspaceObservation,
   ConfigInstallPlan,
   ConfigWorkingCopy,
+  ConfigIdentity,
   ConfigIdentityLocation,
   ConfigPluginReference,
   ConfigObservedFollow,
@@ -70,6 +73,10 @@ import type {
   ConfigWorkspaceInstallation,
 } from './types';
 import type { ConfigPayloadFile } from '@factory/common/api/config-sync';
+
+type ConfigSubscriptions = ReturnType<typeof ConfigFollowsReadSchema.parse> & {
+  items: ConfigFollow[];
+};
 
 /** Account-scoped follows and merge bases. Payloads live in ordinary configuration folders. */
 export class ConfigSyncWorkspace {
@@ -96,6 +103,11 @@ export class ConfigSyncWorkspace {
   >();
 
   private readonly sourceBases: ConfigSyncState;
+
+  private subscriptionsCache?: {
+    bytes: Buffer | undefined;
+    document: ConfigSubscriptions;
+  };
 
   private readonly followedObservations = new WeakMap<
     ConfigWorkspaceObservation,
@@ -170,19 +182,29 @@ export class ConfigSyncWorkspace {
 
   private async subscriptions(guard?: ConfigCommitGuard) {
     await this.initialize(guard);
-    const pending = readConfigFile({
+    const file = readConfigFileSync({
       rootPath: this.directory,
       relativePath: 'follows.json',
       maxBytes: CONFIG_SYNC_MAX_FOLLOWS_BYTES,
       allowMissing: true,
     });
-    const file = await (guard
-      ? waitForCloudOperation(pending, guard.signal)
-      : pending);
+    return this.parseSubscriptions(file?.bytes);
+  }
+
+  /** Cache parsing, never the disk read or its path/descriptor checks. */
+  private parseSubscriptions(bytes: Buffer | undefined): ConfigSubscriptions {
+    const cached = this.subscriptionsCache;
     if (
-      file &&
+      cached &&
+      (bytes === undefined
+        ? cached.bytes === undefined
+        : cached.bytes?.equals(bytes))
+    )
+      return structuredClone(cached.document);
+    if (
+      bytes &&
       parseConfigDocument(
-        file.bytes,
+        bytes,
         ConfigFollowsReadSchema.pick({ schemaVersion: true })
       ).schemaVersion !== 1
     )
@@ -190,8 +212,8 @@ export class ConfigSyncWorkspace {
         'Configuration subscriptions require a newer Droid version',
         ConfigSyncFailureReason.UpgradeRequired
       );
-    const document = file
-      ? parseConfigDocument(file.bytes, ConfigFollowsReadSchema)
+    const document = bytes
+      ? parseConfigDocument(bytes, ConfigFollowsReadSchema)
       : { schemaVersion: 1, items: [] };
     if (
       new Set(document.items.map((item) => item.itemId)).size !==
@@ -212,7 +234,9 @@ export class ConfigSyncWorkspace {
         );
       return { ...item, category: category.data };
     });
-    return { ...document, items };
+    const parsed = { ...document, items };
+    this.subscriptionsCache = { bytes, document: parsed };
+    return structuredClone(parsed);
   }
 
   async list(guard?: ConfigCommitGuard): Promise<ConfigFollow[]> {
@@ -302,13 +326,26 @@ export class ConfigSyncWorkspace {
     return await this.bases.load(this.installation(item), guard);
   }
 
+  private reusableInstall(
+    record: ConfigBaseRecord | undefined,
+    directory: string
+  ): boolean {
+    const working = record?.working;
+    return (
+      !!working &&
+      !working.isDeleted &&
+      !record?.pendingActivation &&
+      arePathsEqual(working.directory, directory)
+    );
+  }
+
   private skillDirectory(root: string, name: string): string | undefined {
     return /^[a-z0-9-]+$/.test(name)
       ? path.join(root, 'skills', name)
       : undefined;
   }
 
-  /** Only unoccupied default skill directories can enter a concurrent installation cohort. */
+  /** Independent default skill directories can share a cohort; existing copies need an installation record. */
   async parallelSkillDirectory({
     item,
     state,
@@ -332,14 +369,18 @@ export class ConfigSyncWorkspace {
     const directory = this.skillDirectory(configRoot, metadata.data.name);
     if (!directory) return undefined;
     await assertConfigDirectory(directory, true);
+    const record = await this.load(item);
     const existing = await fs.promises
       .lstat(directory)
       .catch((error: unknown) => {
         if (getErrorCode(error) === 'ENOENT') return undefined;
         throw error;
       });
-    if (existing || (await this.load(item))) return undefined;
-    const pending = await readConfigFile({
+    if (existing || record) {
+      if (!existing?.isDirectory() || !this.reusableInstall(record, directory))
+        return undefined;
+    }
+    const pending = readConfigFileSync({
       rootPath: this.directory,
       relativePath: `${item.itemId}.pending.json`,
       maxBytes: CONFIG_SYNC_MAX_BASE_BYTES,
@@ -351,15 +392,23 @@ export class ConfigSyncWorkspace {
   /** A classification made before admission cannot redirect a concurrent writer. */
   assertParallelSkillPlan(plan: ConfigInstallPlan, directory: string): void {
     const selected = this.plans.get(plan);
+    const record = selected?.observed.record;
+    const observedMatches = record
+      ? this.reusableInstall(record, directory) &&
+        selected?.observed.current !== undefined
+      : selected?.observed.current === undefined;
+    const destination =
+      selected?.working.kind === 'files'
+        ? selected.working.directory
+        : selected?.observed.directory;
     if (
       !selected ||
       selected.observed.item.category !== ConfigItemCategory.Skill ||
       selected.observed.item.source ||
-      selected.observed.record ||
-      selected.observed.current ||
+      !observedMatches ||
       selected.pendingActivation ||
-      selected.working.kind !== 'files' ||
-      !arePathsEqual(selected.working.directory, directory) ||
+      destination === undefined ||
+      !arePathsEqual(destination, directory) ||
       readConfigFileSync({
         rootPath: this.directory,
         relativePath: `${plan.itemId}.pending.json`,
@@ -379,11 +428,11 @@ export class ConfigSyncWorkspace {
       .digest('hex');
   }
 
-  private async pendingInstallation(
+  private pendingInstallation(
     item: ConfigFollow,
     record: ConfigBaseRecord | undefined
   ) {
-    const file = await readConfigFile({
+    const file = readConfigFileSync({
       rootPath: this.directory,
       relativePath: `${item.itemId}.pending.json`,
       maxBytes: CONFIG_SYNC_MAX_BASE_BYTES,
@@ -508,7 +557,7 @@ export class ConfigSyncWorkspace {
     if (working.isDeleted) return { isDeleted: true };
     const files = [];
     for (const file of working.manifest) {
-      const captured = await readConfigFile({
+      const captured = readConfigFileSync({
         rootPath: working.directory,
         relativePath: file.path,
         maxBytes: CONFIG_SYNC_MAX_FILE_BYTES,
@@ -519,7 +568,7 @@ export class ConfigSyncWorkspace {
         configPayload(file.path, captured.bytes, captured.isExecutable)
       );
     }
-    const pending = await this.pendingInstallation(item, record);
+    const pending = this.pendingInstallation(item, record);
     if (pending?.directory === working.directory)
       files.push(
         ...this.recoveredFiles(
@@ -538,6 +587,71 @@ export class ConfigSyncWorkspace {
           isDeleted: false,
           snapshot: parseConfigSnapshot({ metadata: working.metadata, files }),
         };
+  }
+
+  /** Inspect every payload target before reporting a user-resolvable refusal. */
+  private admitInitialImport(
+    identities: ConfigSyncIdentity,
+    location: ConfigIdentityLocation,
+    entrypoint: string,
+    paths: readonly string[],
+    identity: ConfigIdentity
+  ): ConfigIdentity | undefined {
+    const { incompatible, owner, bindingAt, canRelink, previousPath } =
+      identities.readImportBindings(location, identity);
+    let owned =
+      owner &&
+      (owner.itemId !== identity.itemId || owner.category !== identity.category)
+        ? entrypoint
+        : undefined;
+    let occupied: string | undefined;
+    for (const relative of paths) {
+      const file = statConfigFileIfPresent(location.directory, relative);
+      if (file) occupied ??= relative;
+      if (owned || incompatible) continue;
+      const binding = bindingAt(relative);
+      if (!binding || binding.itemId === identity.itemId) continue;
+      if (relative === location.bindingPath || binding.path === relative) {
+        // A loose entrypoint reserves its portable marker key even without a file.
+        owned = relative;
+      } else if (file) {
+        // Attachments do not claim marker keys; an alias must name the same file.
+        const bound = statConfigFileIfPresent(location.directory, binding.path);
+        if (
+          bound &&
+          file.ino !== 0 &&
+          file.dev === bound.dev &&
+          file.ino === bound.ino
+        )
+          owned = relative;
+      }
+    }
+    if (owned !== undefined)
+      throw new ConfigImportBlockedError(
+        ConfigImportBlockCause.OtherOwner,
+        path.join(location.directory, owned)
+      );
+    if (incompatible)
+      throw new ConfigImportBlockedError(
+        ConfigImportBlockCause.FolderLayout,
+        location.directory
+      );
+    if (previousPath !== undefined)
+      throw new ConfigImportBlockedError(
+        ConfigImportBlockCause.SameItemBinding,
+        path.join(location.directory, previousPath)
+      );
+    if (!canRelink)
+      throw new ConfigImportBlockedError(
+        ConfigImportBlockCause.MarkerRejected,
+        location.directory
+      );
+    if (occupied !== undefined)
+      throw new ConfigImportBlockedError(
+        ConfigImportBlockCause.OccupiedFile,
+        path.join(location.directory, occupied)
+      );
+    return owner;
   }
 
   private assertFiles(
@@ -560,11 +674,12 @@ export class ConfigSyncWorkspace {
             actual.bytes.toString('base64') !== before.contentBase64 ||
             actual.isExecutable !== before.isExecutable
           : actual !== undefined
-      )
+      ) {
         throw new ConfigSyncError(
           'Configuration changed before writing; refresh and review again',
           ConfigSyncFailureReason.LocalChanged
         );
+      }
     }
   }
 
@@ -729,9 +844,7 @@ export class ConfigSyncWorkspace {
         maxBytes: CONFIG_SYNC_MAX_FOLLOWS_BYTES,
         allowMissing: true,
       });
-      const document = file
-        ? parseConfigDocument(file.bytes, ConfigFollowsReadSchema)
-        : undefined;
+      const document = this.parseSubscriptions(file?.bytes);
       const current =
         document?.schemaVersion === 1
           ? document.items.filter(
@@ -1020,8 +1133,9 @@ export class ConfigSyncWorkspace {
             ? expectedLocal.snapshot.files
             : [];
         const after = state.isDeleted ? [] : state.snapshot.files;
-        const pending = await this.pendingInstallation(item, expectedRecord);
-        if (pending?.directory === directory)
+        const pending = this.pendingInstallation(item, expectedRecord);
+        const recovering = pending?.directory === directory;
+        if (recovering)
           before = [
             ...before,
             ...this.recoveredFiles(
@@ -1039,8 +1153,6 @@ export class ConfigSyncWorkspace {
             path.dirname(path.join(directory, relative))
           );
         await guard.beforeCommit();
-        this.assertFiles(directory, before, paths);
-        guard.assertCanCommit();
         const metadata = !state.isDeleted
           ? ConfigRuntimeMetadataSchema.parse(state.snapshot.metadata)
           : expectedRecord?.working && !expectedRecord.working.isDeleted
@@ -1050,27 +1162,47 @@ export class ConfigSyncWorkspace {
                   expectedLocal.snapshot.metadata
                 )
               : undefined;
-        if (metadata) {
-          const location = {
-            directory,
-            ...(item.category === ConfigItemCategory.Skill
-              ? {}
-              : { bindingPath: metadata.entrypoint }),
-          };
-          const identities = new ConfigSyncIdentity();
-          const identity = await identities.read(location, item.category);
-          if (identity && identity.itemId !== item.itemId)
-            throw new MetaError(
-              'Another configuration owns this local destination'
-            );
-          if (!state.isDeleted)
-            await identities.relink({
+        const location = metadata
+          ? {
+              directory,
+              ...(item.category === ConfigItemCategory.Skill
+                ? {}
+                : { bindingPath: metadata.entrypoint }),
+            }
+          : undefined;
+        const identities = new ConfigSyncIdentity();
+        const initialImport = !expectedRecord && !expectedLocal && !recovering;
+        let destinationIdentity: ConfigIdentity | undefined;
+        if (initialImport && location && metadata) {
+          guard.assertCanCommit();
+          destinationIdentity = this.admitInitialImport(
+            identities,
+            location,
+            metadata.entrypoint,
+            paths,
+            item
+          );
+        } else {
+          this.assertFiles(directory, before, paths);
+          if (location)
+            destinationIdentity = await identities.read(
               location,
-              identity: item,
-              expected: identity,
-              guard,
-            });
+              item.category
+            );
         }
+        guard.assertCanCommit();
+        if (destinationIdentity && destinationIdentity.itemId !== item.itemId) {
+          throw new MetaError(
+            'Another configuration owns this local destination'
+          );
+        }
+        if (location && !state.isDeleted)
+          await identities.relink({
+            location,
+            identity: item,
+            expected: destinationIdentity,
+            guard,
+          });
         const pendingFile = path.join(
           this.directory,
           `${item.itemId}.pending.json`
@@ -1115,6 +1247,13 @@ export class ConfigSyncWorkspace {
           const file = after.find((entry) => entry.path === relative);
           const target = path.join(directory, relative);
           this.assertFiles(directory, before, [relative]);
+          if (
+            equalConfigFiles(
+              before.find((entry) => entry.path === relative),
+              file
+            )
+          )
+            continue;
           if (file) {
             writeFileAtomicSync(
               target,
@@ -1268,7 +1407,7 @@ export class ConfigSyncWorkspace {
       !expectedLocal.isDeleted
     ) {
       // Discovery normalizes hooks, but commit guards compare the actual on-disk bytes.
-      const hookFile = await readConfigFile({
+      const hookFile = readConfigFileSync({
         rootPath: directory,
         relativePath: 'hooks.json',
         maxBytes: CONFIG_SYNC_MAX_FILE_BYTES,

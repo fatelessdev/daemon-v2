@@ -29,7 +29,7 @@ export function readSavedEnvironmentNames(): Map<string, string> {
     `${filePath}.bak`,
     isEnvironmentNamesFile,
     () => ({ names: {} }),
-    { restoreFromBackup: false }
+    { readOnly: true }
   );
   return new Map(Object.entries(file.names));
 }

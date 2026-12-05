@@ -1,20 +1,69 @@
 import { z } from 'zod';
 
-import { DroidHookEventSchema } from '@factory/droid-sdk-core/protocol/droid';
-import { ModelID, ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
-  ManagedCustomModelSchema as PublicManagedCustomModelSchema,
+  DroidHookEventSchema,
+  type DroidHookEvent,
+} from '@factory/droid-sdk-core/protocol/droid';
+import {
+  ModelID,
+  ReasoningEffort,
+  ROUTER_MODEL_IDS,
+  type BuiltInModelID,
+} from '@factory/droid-sdk-core/protocol/llm';
+import {
+  createCustomModelSchemas,
   McpOAuthConfigSchema,
   SandboxModeSchema,
   MissionModelSettingsSchema,
   SettingsLevel,
+  ModelProviderWriteSchema,
 } from '@factory/droid-sdk-core/protocol/settings';
 import {
+  AnthropicConversationCacheMode,
   AutonomyLevel,
   AutonomyMode,
   DroidInteractionModeSchema,
+  filterInvalidArrayEntries,
+  tolerantPinnedOptional,
+  wireRole,
 } from '@factory/droid-sdk-core/protocol/shared';
 
+import { PERSONA_CONNECTOR_SLUGS } from '../api/connectors/constants';
+import { MAX_EVAL_TASK_CONCURRENCY } from '../api/evaluations/constants';
+import { ImageModelId } from '../api/image-models/enums';
+import { AuditSource } from '../api/organization/audit';
+import {
+  OpenAiPspConsentRequestSchema,
+  OpenAiPspConsentResponseSchema,
+} from '../api/organization/compliance-restrictions/schemas';
+import {
+  OrgMcpServersConfigSchema,
+  OrgMcpServersSchema,
+  SetOrgMcpServerRequestSchema,
+} from '../api/organization/mcp-servers/schemas';
+import { TranscriptionModelId } from '../api/transcription-models/enums';
+import { LocalSignalsIssueTrackerSchema } from '../api/v0/local-signals/schemas';
+import { UpdateComputerAccessRequestSchema } from '../api/v0/organization/computer-access/schema';
+import {
+  LogoAnimationMode,
+  ToolOutputDisplay,
+  ToolResultDisplay,
+  TuiDisplay,
+} from '../cli/enums';
+import {
+  API_KEY_MAX_LIFETIME_MAX_DAYS,
+  API_KEY_MAX_LIFETIME_MIN_DAYS,
+} from '../factoryApiKeys/constants';
+import { ONBOARDING_WORK_ROLES } from '../organization/constants';
+import { FactoryTier } from '../organization/enums';
+import { OnboardingWorkRole } from '../organization/onboarding/enums';
+import { MODEL_EXPLICIT_OPT_IN_INTENDED_USE_MAX_LENGTH } from '../policy/constants';
+import { ModelExplicitOptInRequirementKind } from '../policy/enums';
+import { StrictPermissionRulesConfigSchema } from '../policy/ruleSchemas';
+import {
+  TolerantPolicyModelIdArraySchema,
+  UserModelPolicySchema,
+} from '../policy/schemas';
 import {
   ADVANCED_ANALYTICS_CONSENT_VERSION,
   ENV_VAR_REFERENCE_REGEX_SOURCE,
@@ -23,7 +72,9 @@ import {
   FACTORY_ROUTER_RULE_GUIDANCE_MAX_LENGTH,
   FACTORY_ROUTER_RULE_WHEN_MAX_LENGTH,
   FACTORY_ROUTER_RULES_MAX_COUNT,
+  HOOK_TIMEOUT_MAX_SECONDS,
   MAX_OUTPUT_STYLE_PROMPT_BYTES,
+  MODEL_ALLOW_LIST_NAMES_NO_RECOGNIZED_MODEL_MESSAGE,
   UNRESOLVABLE_ENV_VAR_SIGIL_REGEX_SOURCE,
 } from './constants';
 import {
@@ -37,24 +88,9 @@ import {
   SubagentSoundMode,
   TodoDisplayMode,
 } from './enums';
-import { PERSONA_CONNECTOR_SLUGS } from '../api/connectors/constants';
-import { ImageModelId } from '../api/image-models/enums';
-import { AuditSource } from '../api/organization/audit';
-import { TranscriptionModelId } from '../api/transcription-models/enums';
-import { LocalSignalsIssueTrackerSchema } from '../api/v0/local-signals/schemas';
-import { LogoAnimationMode, ToolResultDisplay } from '../cli/enums';
-import { ONBOARDING_WORK_ROLES } from '../organization/constants';
-import { FactoryTier } from '../organization/enums';
-import { OnboardingWorkRole } from '../organization/onboarding/enums';
-import { MODEL_EXPLICIT_OPT_IN_INTENDED_USE_MAX_LENGTH } from '../policy/constants';
-import { ModelExplicitOptInRequirementKind } from '../policy/enums';
-import { StrictPermissionRulesConfigSchema } from '../policy/ruleSchemas';
-import {
-  TolerantPolicyModelIdArraySchema,
-  UserModelPolicySchema,
-} from '../policy/schemas';
 
 import type { LocalSignalsIssueTracker } from '../api/v0/local-signals/types';
+import type { ValidationError } from './types';
 
 // =============================================================================
 // Session Default Settings Schema
@@ -72,12 +108,47 @@ export const InternalCustomModelFieldsSchema = z.object({
     ),
 });
 
-export const ManagedCustomModelObjectSchema =
-  PublicManagedCustomModelSchema.innerType().extend(
-    InternalCustomModelFieldsSchema.shape
-  );
+// Supplied to the SDK-core custom-model contracts rather than defined there,
+// so the public SDK bundle never carries the `ModelID` values.
+const BuiltInModelIDSchema = z.custom<BuiltInModelID>(
+  (value) =>
+    typeof value === 'string' &&
+    Object.values(ModelID).some((modelId) => modelId === value) &&
+    !ROUTER_MODEL_IDS.some((routerId) => routerId === value),
+  {
+    message: 'Must be a supported built-in model ID.',
+  }
+);
 
-export const ManagedCustomModelSchema = PublicManagedCustomModelSchema.and(
+const customModelSchemas = createCustomModelSchemas(BuiltInModelIDSchema);
+
+/**
+ * Public configuration consumed by both authoring and runtime parsing.
+ * Internal harness settings extend this contract separately.
+ * Runtime must preserve this output, applying only runtime defaults and
+ * environment resolution. Historical tolerance belongs in its compatibility
+ * adapter, not in this contract.
+ * Reject unknown fields rather than silently dropping a pasted override.
+ * Environment references remain unresolved until the model is used.
+ */
+export const CustomModelConfigurationSchema = wireRole(
+  customModelSchemas.configuration,
+  'write'
+);
+
+/**
+ * The managed contract without the internal harness fields: V0's
+ * enterprise-controls schema derives from it, while runtime parsing reads
+ * `ManagedCustomModelSchema`.
+ */
+export const ManagedCustomModelWithoutInternalFieldsSchema =
+  customModelSchemas.managed;
+
+export const ManagedCustomModelObjectSchema = customModelSchemas.managed
+  .innerType()
+  .extend(InternalCustomModelFieldsSchema.shape);
+
+export const ManagedCustomModelSchema = customModelSchemas.managed.and(
   InternalCustomModelFieldsSchema
 );
 export const CustomModelsSchema = z.array(ManagedCustomModelSchema);
@@ -94,6 +165,8 @@ export const SessionDefaultSettingsSchema = z.object({
   ),
   specModeModel: z.string().optional(),
   specModeReasoningEffort: ReasoningEffortSchema.optional(),
+  /** New sessions start in Fusion; saved together with the Fusion lead as `model`. */
+  fusion: z.boolean().optional(),
 });
 
 // =============================================================================
@@ -143,6 +216,15 @@ export const ModelPolicySchema = z.object({
   allowFactoryRouterByok: z.boolean().optional(),
   factoryRouterByokOnly: z.boolean().optional(),
   /**
+   * Reasoning levels the org has disabled, by model id. A denylist: a model
+   * or level that is absent stays allowed. Unrecognized levels are dropped
+   * rather than failing the whole settings document, so a level added later
+   * never breaks a reader that predates it.
+   */
+  disabledReasoningEfforts: z
+    .record(z.string(), filterInvalidArrayEntries(ReasoningEffortSchema))
+    .optional(),
+  /**
    * Server-derived, never admin-set: the org has no active subscription, so
    * the LLM proxy rejects Factory-managed inference. Auto Model then routes
    * only to the user's own models.
@@ -177,40 +259,21 @@ const InstalledNpmMetadataSchema = z.object({
   integrity: z.string().optional(),
 });
 
-export const InstalledPluginEntrySchema = z.object({
-  scope: PluginScopeSchema,
-  installPath: z.string(),
-  version: z.string(),
-  installedAt: z.string(),
-  lastUpdated: z.string(),
-  // Source is a string identifier (e.g., "github:owner/repo" or marketplace name)
-  // Not MarketplaceSourceSchema to keep plugin tracking simple
-  source: z.string(),
-  marketplaceSourceHash: z
-    .string()
-    .regex(/^[0-9a-f]{64}$/)
-    .optional(),
-  // npm-source plugins additionally record the resolved package metadata
-  // so auto-update can detect new publishes for `latest`/range specs and so
-  // the installed cache identity ties to the npm version, not the wrapper
-  // marketplace's git revision.
-  npm: InstalledNpmMetadataSchema.optional(),
-  // Cloud-only installs load portable components, including executable hooks,
-  // but do not grant MCP or output styles. This is not an execution sandbox.
-  portableOnly: z.boolean().optional(),
-});
-
-export const InstalledPluginsRegistrySchema = z.object({
-  schemaVersion: z.number(),
-  plugins: z.record(z.array(InstalledPluginEntrySchema)),
-});
-
 // =============================================================================
 // Marketplace Schemas
 // =============================================================================
 
-// A Git branch or tag name. A full commit SHA must use the `sha` field.
-const GitRefSchema = z.string().trim().min(1);
+// A Git branch or tag name. A full commit SHA must use the `sha` field. Git
+// refuses ref names starting with `-`, and `git fetch` would read one as an
+// option.
+const GitRefSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(
+    (ref) => !ref.startsWith('-'),
+    'A branch or tag name can\'t start with "-". Remove the leading dash.'
+  );
 // A full 40-character Git commit SHA (matches Claude Code's plugin source schema).
 // The case classes are spelled out because OpenAPI `pattern` generation drops
 // the `i` flag, which would reject mixed-case SHAs at the API boundary.
@@ -219,9 +282,12 @@ const GitShaSchema = z
   .regex(/^[0-9a-fA-F]{40}$/, 'Expected a full 40-character commit SHA');
 // A github.com clone URL, browser link or SSH address, with optional userinfo.
 // Only the first two path segments are captured so a deep link such as
-// `/owner/repo/tree/main/dir` still resolves to the repository.
+// `/owner/repo/tree/main/dir` still resolves to the repository. A numeric
+// `:port` after a scheme host is never read as the owner, and git reads
+// everything after an SCP `:` as the path, so that form must name exactly
+// `owner/repo`.
 const GITHUB_REPOSITORY_URL_PATTERN =
-  /^(?:(?:git\+)?(?:https?|git|ssh):\/\/)?(?:[^@/]+@)?github\.com[:/]([^/]+)\/([^/]+)/i;
+  /^(?:(?:git\+)?(?:https?|git|ssh):\/\/(?:[^@/]+@)?github\.com(?:\/|:(?!\d+(?:\/|$)))|(?:[^@/]+@)?github\.com(?:\/|:(?=[^/]+\/[^/]+$)))([^/]+)\/([^/]+)/i;
 
 // Persisted `repo` values may be clone URLs, browser links, or carry a
 // trailing `.git`; all must canonicalize to `owner/repo` rather than be
@@ -315,6 +381,44 @@ export const MarketplaceSourceSchema = z.discriminatedUnion('source', [
   GitSubdirMarketplaceSourceSchema,
 ]);
 
+export const InstalledPluginEntrySchema = z.object({
+  scope: PluginScopeSchema,
+  installPath: z.string(),
+  version: z.string(),
+  installedAt: z.string(),
+  lastUpdated: z.string(),
+  // Source is a string identifier (e.g., "github:owner/repo" or marketplace name)
+  // Not MarketplaceSourceSchema to keep plugin tracking simple
+  source: z.string(),
+  marketplaceSourceHash: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
+  // The source outside the marketplace this artifact was cloned from, which
+  // load-time policy authorizes instead of the mutable current manifest. Null
+  // when the artifact came from the marketplace itself or npm. Absent (or
+  // unreadable) on older entries, which fall back to the manifest check.
+  externalSource: MarketplaceSourceSchema.nullable()
+    .optional()
+    .catch(undefined),
+  // The full commit an unpinned external source was cloned at, which its
+  // short `version` cannot fetch again. Absent for every other artifact.
+  externalCommit: GitShaSchema.optional().catch(undefined),
+  // npm-source plugins additionally record the resolved package metadata
+  // so auto-update can detect new publishes for `latest`/range specs and so
+  // the installed cache identity ties to the npm version, not the wrapper
+  // marketplace's git revision.
+  npm: InstalledNpmMetadataSchema.optional(),
+  // Cloud-only installs load portable components, including executable hooks,
+  // but do not grant MCP or output styles. This is not an execution sandbox.
+  portableOnly: z.boolean().optional(),
+});
+
+export const InstalledPluginsRegistrySchema = z.object({
+  schemaVersion: z.number(),
+  plugins: z.record(z.array(InstalledPluginEntrySchema)),
+});
+
 // POSIX root, Windows drive or UNC root, or a `~` home reference. Deliberately
 // a regex and not `path.isAbsolute`: this runs in the browser and on the
 // backend, where the authoring admin's platform is unknown, so a Windows
@@ -322,14 +426,22 @@ export const MarketplaceSourceSchema = z.discriminatedUnion('source', [
 // client-side counterpart (`isStableLocalMarketplaceSource` in
 // @factory/runtime/plugins) uses the platform's own `path.isAbsolute`, since
 // there the only question is how *this* machine will resolve the path.
-const STABLE_LOCAL_PATH_PATTERN = /^(?:\/|[A-Za-z]:[/\\]|\\\\|~(?:$|[/\\]))/;
+export const STABLE_LOCAL_PATH_PATTERN =
+  /^(?:\/|[A-Za-z]:[/\\]|\\\\|~(?:$|[/\\]))/;
 
 // Whether a local marketplace path names one fixed directory. A relative path
 // such as `./plugins` resolves against whatever directory the CLI happens to
 // run in, so it names a different marketplace per project and can never be
-// matched against a recorded registration source.
+// matched against a recorded registration source. The path is tested as
+// saved, untrimmed, because clients apply `path.isAbsolute` to the raw value.
 const isStableLocalMarketplacePath = (localPath: string): boolean =>
-  STABLE_LOCAL_PATH_PATTERN.test(localPath.trim());
+  STABLE_LOCAL_PATH_PATTERN.test(localPath);
+
+/** A source the strict allowlist can match; clients drop relative local paths. */
+const StableMarketplaceSourceSchema = MarketplaceSourceSchema.refine(
+  (source) =>
+    source.source !== 'local' || isStableLocalMarketplacePath(source.path)
+);
 
 // npm package names: scoped (`@scope/name`) or unscoped. Allow lowercase
 // letters, digits, `_`, `-`, `.`, and a single optional scope prefix.
@@ -398,6 +510,24 @@ export const NpmMarketplacePluginSourceSchema = z.object({
   authTokenEnvVar: NpmAuthTokenEnvVarSchema.optional(),
 });
 
+// Plugin-only source, like `npm`: a zip downloaded over HTTPS. Only the gated
+// install path parses it. Manifests read every archive entry as an unknown
+// source, so one malformed entry cannot reject the whole manifest on a client
+// where archive sources are off. URL, pin, and token-variable rules are
+// enforced by the installer (`installArchivePluginSource`).
+export const ArchiveMarketplacePluginSourceSchema = z.object({
+  source: z.literal('archive'),
+  url: z.string().trim().min(1),
+  sha256: z.string().trim().toLowerCase().optional(),
+  authTokenEnvVar: z.string().trim().optional(),
+});
+
+/** Plugin entry sources this client can install. */
+export const KnownMarketplacePluginSourceSchema = z.union([
+  MarketplaceSourceSchema,
+  NpmMarketplacePluginSourceSchema,
+]);
+
 export const MarketplaceEntrySchema = z.object({
   source: MarketplaceSourceSchema,
   installLocation: z.string(),
@@ -419,8 +549,7 @@ const knownSourceTypes = new Set([
 
 const MarketplacePluginSourceSchema = z.union([
   z.string(),
-  MarketplaceSourceSchema,
-  NpmMarketplacePluginSourceSchema,
+  KnownMarketplacePluginSourceSchema,
   z
     .object({ source: z.string() })
     .passthrough()
@@ -468,6 +597,19 @@ const ExtraMarketplaceEntrySchema = z.object({
   source: MarketplaceSourceSchema,
 });
 
+export const ValidationErrorSchema = z.object({
+  path: z.string(),
+  message: z.string(),
+});
+
+// Enum issues quote the rejected input; repair details must never echo a
+// stored source value back to the admin UI or logs.
+const describeEntryIssue = (issue: z.ZodIssue): string =>
+  issue.code === z.ZodIssueCode.invalid_enum_value ||
+  issue.code === z.ZodIssueCode.invalid_union_discriminator
+    ? `Use one of: ${issue.options.map(String).join(', ')}.`
+    : issue.message;
+
 // =============================================================================
 // MCP Policy Schema (for org-level MCP server access control)
 // =============================================================================
@@ -478,7 +620,8 @@ export const McpPolicySchema = z.object({
 });
 
 // =============================================================================
-// Mission Policy Schema (for org-level missions access control)
+// Mission Policy Schema (org-level access control: `missionPolicy` governs
+// Missions 1.0 and `workstreamPolicy` governs Workstreams)
 // =============================================================================
 
 export const MissionPolicySchema = z.object({
@@ -535,6 +678,8 @@ export const SandboxSettingsSchema = z.object({
   network: SandboxNetworkSettingsSchema.optional(),
 });
 
+const HookOnFailureSchema = z.enum(['continue', 'block']);
+
 export const HookCommandSchema = z.object({
   type: z.literal('command'),
   command: z.string(),
@@ -546,6 +691,15 @@ export const HookCommandSchema = z.object({
    * what the command does (e.g. prepending environment setup).
    */
   preserveRiskLevel: z.boolean().optional(),
+  /**
+   * Whether the action that triggered the hook goes ahead when the hook
+   * fails: `continue` (the default) or `block`, which blocks it as exit 2
+   * would. Stop and SubagentStop, where a block keeps the agent going, and
+   * events that cannot block ignore it. A stored or response read takes a
+   * value from a later release as unset instead of failing; settings load
+   * reports it as Defaulted.
+   */
+  onFailure: HookOnFailureSchema.optional().catch(undefined),
 });
 
 export const HookConfigSchema = z.object({
@@ -554,26 +708,240 @@ export const HookConfigSchema = z.object({
   hooks: z.array(HookCommandSchema),
 });
 
-const HookConfigArraySchema = z.array(HookConfigSchema);
+function refineRegExp(pattern: string, ctx: z.RefinementCtx): void {
+  try {
+    // Compiled only to surface syntax errors before dispatch matches against it.
+    RegExp(pattern);
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: error.message });
+      return;
+    }
+    throw error;
+  }
+}
+
+const HOOK_TIMEOUT_MESSAGE = `Expected a whole number of seconds from 1 to ${HOOK_TIMEOUT_MAX_SECONDS}`;
+
+/**
+ * A hook command as dispatch can run it. Applied where an entry is admitted
+ * (settings load) or authored (managed writes); stored and response schemas
+ * keep `HookCommandSchema`, so a value saved before these limits still parses.
+ * Validated like a request: settings load drops a command it cannot run and
+ * reads an invalid option as unset.
+ */
+export const LoadableHookCommandSchema = wireRole(
+  HookCommandSchema.extend({
+    timeout: z
+      .number({ invalid_type_error: HOOK_TIMEOUT_MESSAGE })
+      .refine(
+        (seconds) =>
+          Number.isInteger(seconds) &&
+          seconds >= 1 &&
+          seconds <= HOOK_TIMEOUT_MAX_SECONDS,
+        HOOK_TIMEOUT_MESSAGE
+      )
+      .optional(),
+    onFailure: HookOnFailureSchema.optional(),
+    // Refused, not stripped: a command kept without its `args` runs alone
+    // with the hook's JSON on stdin, so `"command": "bash"` would execute
+    // that JSON, here and on every released client. Exec form exists only in
+    // plugin hook files, which no settings source or managed write carries.
+    args: z
+      .never({
+        invalid_type_error:
+          '"args" (exec form) runs only in plugin hooks; write the whole command line in "command"',
+      })
+      .optional(),
+  }),
+  'write'
+);
+
+/**
+ * A command in a plugin's hook file, which follows Claude Code's format: with
+ * `args`, `command` names the executable, spawned directly with these
+ * arguments and no shell; without them, `command` runs in the shell.
+ */
+export const PluginHookCommandSchema = wireRole(
+  LoadableHookCommandSchema.extend({
+    args: z.array(z.string()).optional(),
+  }),
+  'write'
+);
+
+/** A matcher group whose commands are admitted one by one. */
+const HookConfigShapeSchema = HookConfigSchema.extend({
+  hooks: z.array(z.unknown()),
+});
+
+type LoadableHookConfigSchema = z.ZodType<
+  z.infer<typeof HookConfigShapeSchema>
+>;
+
+/** The closed value set of each non-tool matcher field, as Droid emits them. */
+const HOOK_MATCHER_VALUES = {
+  source: ['startup', 'resume', 'clear', 'compact'],
+  reason: ['clear', 'logout', 'prompt_input_exit', 'other'],
+  notification_type: [
+    'permission_prompt',
+    'idle_prompt',
+    'auth_success',
+    'elicitation_dialog',
+  ],
+  trigger: ['manual', 'auto'],
+} as const;
+export type HookMatcherValue<F extends keyof typeof HOOK_MATCHER_VALUES> =
+  (typeof HOOK_MATCHER_VALUES)[F][number];
+
+type HookMatcherField = 'tool_name' | keyof typeof HOOK_MATCHER_VALUES;
+
+// Claude Code's matcher grammar: a matcher made only of these characters is a
+// `|` or `,` separated list of exact names; any other matcher is an
+// unanchored regular expression.
+export const HOOK_EXACT_NAMES_MATCHER = /^[\w\- ,|]+$/;
+
+// `*`, the empty string, and exact-name lists are never compiled by dispatch.
+const HookMatcherSchema = z.string().superRefine((matcher, ctx) => {
+  if (
+    matcher !== '*' &&
+    matcher !== '' &&
+    !HOOK_EXACT_NAMES_MATCHER.test(matcher)
+  ) {
+    refineRegExp(matcher, ctx);
+  }
+});
+
+// Validated like a request: settings load rejects the groups it cannot run.
+// The marker sits on the instance, so each extension is marked on its own.
+const MatcherHookConfigSchema = wireRole(
+  HookConfigShapeSchema.extend({
+    matcher: HookMatcherSchema.optional(),
+  }),
+  'write'
+);
+
+const ToolHookConfigSchema = wireRole(
+  MatcherHookConfigSchema.extend({
+    commandRegex: z.string().superRefine(refineRegExp).optional(),
+  }),
+  'write'
+);
+
+interface HookEventMatching {
+  /** The hook input field matchers filter on, as in Claude Code. */
+  matcherField: HookMatcherField | undefined;
+  /** Every value `matcherField` can take, when it is a closed set. */
+  matcherValues: readonly string[] | undefined;
+  /**
+   * A matcher group as dispatch can run it. Patterns are compiled only where
+   * dispatch matches against them: elsewhere a pattern is inert, as in Claude
+   * Code.
+   */
+  configSchema: LoadableHookConfigSchema;
+}
+
+function hookEventMatching(matcherField?: HookMatcherField): HookEventMatching {
+  if (matcherField === 'tool_name') {
+    return {
+      matcherField,
+      matcherValues: undefined,
+      configSchema: ToolHookConfigSchema,
+    };
+  }
+  return {
+    matcherField,
+    matcherValues: matcherField && HOOK_MATCHER_VALUES[matcherField],
+    configSchema: matcherField
+      ? MatcherHookConfigSchema
+      : HookConfigShapeSchema,
+  };
+}
+
+/**
+ * How each hook event's matchers filter. Events without a matcher field
+ * ignore matchers. Exhaustive, so a new event must declare its field.
+ */
+export const HOOK_EVENT_MATCHING: Readonly<
+  Record<DroidHookEvent, HookEventMatching>
+> = {
+  PreToolUse: hookEventMatching('tool_name'),
+  PostToolUse: hookEventMatching('tool_name'),
+  Notification: hookEventMatching('notification_type'),
+  PreCompact: hookEventMatching('trigger'),
+  SessionStart: hookEventMatching('source'),
+  SessionEnd: hookEventMatching('reason'),
+  UserPromptSubmit: hookEventMatching(),
+  Stop: hookEventMatching(),
+  SubagentStop: hookEventMatching(),
+};
 
 // Event keys reference the canonical DroidHookEventSchema enum so they stay in
-// sync with the rest of the system. Non-strict like other nested
-// managed-settings objects; unknown event keys are warned about at the
-// ingestion boundary rather than rejected.
+// sync with the rest of the system.
+function hookEventsShape<Command extends z.ZodTypeAny>(command: Command) {
+  const configs = z
+    .array(HookConfigSchema.extend({ hooks: z.array(command) }))
+    .optional();
+  return {
+    [DroidHookEventSchema.enum.PreToolUse]: configs,
+    [DroidHookEventSchema.enum.PostToolUse]: configs,
+    [DroidHookEventSchema.enum.Notification]: configs,
+    [DroidHookEventSchema.enum.UserPromptSubmit]: configs,
+    [DroidHookEventSchema.enum.Stop]: configs,
+    [DroidHookEventSchema.enum.SubagentStop]: configs,
+    [DroidHookEventSchema.enum.PreCompact]: configs,
+    [DroidHookEventSchema.enum.SessionStart]: configs,
+    [DroidHookEventSchema.enum.SessionEnd]: configs,
+  } satisfies Record<DroidHookEvent, z.ZodTypeAny>;
+}
+
+// Non-strict like other nested managed-settings objects; unknown event keys
+// are warned about at the ingestion boundary rather than rejected.
 export const HookSettingsSchema = z.object({
-  [DroidHookEventSchema.enum.PreToolUse]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.PostToolUse]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.Notification]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.UserPromptSubmit]:
-    HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.Stop]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.SubagentStop]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.PreCompact]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.SessionStart]: HookConfigArraySchema.optional(),
-  [DroidHookEventSchema.enum.SessionEnd]: HookConfigArraySchema.optional(),
+  ...hookEventsShape(HookCommandSchema),
   hooksDisabled: z.boolean().optional(),
   showHookOutput: z.boolean().optional(),
 });
+
+/**
+ * Managed hooks as an admin may write them: every entry loadable and every key
+ * a known event, so the runtime never drops part of a saved policy. Stored and
+ * read schemas keep the tolerant `HookSettingsSchema`.
+ */
+export const StrictHookSettingsSchema = z.preprocess(
+  (hooks, ctx) => {
+    // Event names are a closed enum on this write. Stripped, a misspelled
+    // event saves as an empty policy, and no reader can report what is gone.
+    const unknownKeys =
+      typeof hooks === 'object' && hooks !== null
+        ? Object.keys(hooks).filter(
+            (key) => !Object.hasOwn(HookSettingsSchema.shape, key)
+          )
+        : [];
+    if (unknownKeys.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.unrecognized_keys,
+        keys: unknownKeys,
+      });
+    }
+    return hooks;
+  },
+  // Commands are parsed as loadable here, not refined after the tolerant
+  // parse: that parse strips keys, so a refused key such as `args` would be
+  // dropped from the saved command instead of reported.
+  HookSettingsSchema.extend(
+    hookEventsShape(LoadableHookCommandSchema)
+  ).superRefine((hooks, ctx) => {
+    for (const event of DroidHookEventSchema.options) {
+      hooks[event]?.forEach((group, groupIndex) => {
+        for (const issue of HOOK_EVENT_MATCHING[event].configSchema.safeParse(
+          group
+        ).error?.issues ?? []) {
+          ctx.addIssue({ ...issue, path: [event, groupIndex, ...issue.path] });
+        }
+      });
+    }
+  })
+);
 
 // =============================================================================
 // Session Retention Constants
@@ -581,6 +949,22 @@ export const HookSettingsSchema = z.object({
 
 export const SESSION_RETENTION_MIN_DAYS = 14;
 export const SESSION_RETENTION_MAX_DAYS = 365;
+
+/**
+ * Capped at `MAX_EVAL_TASK_CONCURRENCY` only on writes (see
+ * `StrictManagedSettingsSchema`), so a later release can raise the cap
+ * without stored values failing to parse here.
+ */
+const EvaluationsConcurrencyLimitSchema = z.number().int().min(1);
+
+/**
+ * Lower bound only: the write cap lives on `StrictManagedSettingsSchema` so a
+ * later release can raise it without stored values failing to parse here.
+ */
+const ApiKeyMaxLifetimeDaysSchema = z
+  .number()
+  .int()
+  .min(API_KEY_MAX_LIFETIME_MIN_DAYS);
 
 export const PERSONA_CONNECTORS_MAX_PER_ROLE = 20;
 export const PERSONA_PLUGINS_MAX_PER_ROLE = 20;
@@ -729,6 +1113,36 @@ export const CUSTOMER_TELEMETRY_FORMATS = ['legacy', 'genai'] as const;
 export const TELEMETRY_GRANULARITIES = ['user', 'aggregate'] as const;
 
 /**
+ * Shape of a customer metric-name prefix. Prefixed names must stay valid
+ * OpenTelemetry instrument names (`^[A-Za-z][A-Za-z0-9_./-]{0,254}$`), so the
+ * prefix starts with a letter and uses only that character set. The runtime
+ * validates `OTEL_TELEMETRY_METRIC_PREFIX` against this same pattern.
+ */
+export const TELEMETRY_METRIC_PREFIX_REGEX = /^[A-Za-z][A-Za-z0-9_./-]*$/;
+
+const TELEMETRY_METRIC_PREFIX_MAX_LENGTH = 64;
+
+/**
+ * Write-side shape of `telemetry.metricPrefix`. Reads accept any string so a
+ * stored value a newer rule rejects cannot fail the whole managed object; the
+ * CLI re-checks only the character rule, since the length cap is write policy
+ * that may be raised later. The empty string is how an admin clears a saved
+ * prefix: an omitted one is carried over from storage, because older clients
+ * drop the field on unrelated saves.
+ */
+const TelemetryMetricPrefixWriteSchema = z
+  .literal('')
+  .or(
+    z
+      .string()
+      .max(TELEMETRY_METRIC_PREFIX_MAX_LENGTH)
+      .regex(
+        TELEMETRY_METRIC_PREFIX_REGEX,
+        'Expected a letter followed by letters, digits, "_", ".", "-" or "/"'
+      )
+  );
+
+/**
  * Customer OpenTelemetry sink configuration.
  *
  * Org-managed only: consumers must read this from the Org settings level, not
@@ -812,6 +1226,19 @@ export const TelemetrySettingsSchema = z.object({
    */
   headers: z.record(z.string(), z.string()).optional(),
   /**
+   * Literal prefix prepended to every metric name sent to the customer
+   * endpoint, separator included (`pp.` turns `droid.session.count` into
+   * `pp.droid.session.count`). Factory's own collector always receives the
+   * unprefixed names, and span names are unaffected.
+   *
+   * The org-managed value wins over the `OTEL_TELEMETRY_METRIC_PREFIX` env
+   * var, which applies only when this is unset. Writes are validated by
+   * {@link StrictManagedSettingsSchema}; reads accept any string, and the CLI
+   * ignores one that is not a valid prefix. An empty string means no prefix
+   * and, like any org value, keeps the env var from applying.
+   */
+  metricPrefix: z.string().optional(),
+  /**
    * Metric flush interval in milliseconds. Capped at the Node timer maximum
    * (2^31 - 1): longer delays overflow and fire every millisecond instead,
    * inverting the configured intent into an export storm.
@@ -834,9 +1261,9 @@ export const FactoryRouterRuleSchema = z.object({
  * organization custom model id (`custom:...`) to add that endpoint as its
  * own candidate. `enabled` turns the model on or off for the router; `card`
  * is free text describing it (`strengths:` / `weaknesses:` /
- * `custom guidelines:`). A model outside
- * Factory's default pool only counts as enabled with a card, because the
- * classifier has nothing else to score it on. The card cap is enforced on
+ * `custom guidelines:`). A model outside Factory's default pool requires
+ * guidance unless it is a custom model inheriting a Factory card from its
+ * base model or upstream model name. The card cap is enforced on
  * write by `StrictManagedSettingsSchema`, not here, so a stored value always
  * parses.
  */
@@ -954,7 +1381,7 @@ export const OutputStyleSettingsSchema = z.object({
 });
 
 /** A provider status persisted by stable id and display name. */
-export const CycleTimeStatusRefSchema = z.object({
+const CycleTimeStatusRefSchema = z.object({
   id: z.string().trim().min(1),
   name: z.string().trim().min(1),
 });
@@ -1004,16 +1431,36 @@ export const CycleTimeBoundariesSchema = z.object({
   jira: z.record(z.string(), CycleTimeBoundarySchema).optional(),
 });
 
+/**
+ * MCP servers a directory group adds to the organization's MCP allowlist.
+ * Entries match servers the same way `McpPolicySchema.allowlist` does.
+ */
+export const DirectoryGroupMcpPolicySchema = z.object({
+  allowlist: z.array(z.string().trim().min(1)).min(1),
+});
+
 /** Settings an admin can scope to one directory group. */
 const DirectoryGroupOverrideSchema = z.object({
   modelPolicy: UserModelPolicySchema.optional(),
+  mcpPolicy: DirectoryGroupMcpPolicySchema.optional(),
+  /**
+   * A `RoutedModelVisibilityPolicy` that replaces the org's
+   * `routedModelVisibilityPolicy` for the group's members. Read as the stored
+   * string so a value from a newer release still shows up for admins to find
+   * and clear; resolution applies only recognized policies, so such a value
+   * leaves the org policy in place.
+   */
+  routedModelVisibilityPolicy: z.string().optional(),
 });
 
 /**
  * Per-group overrides keyed by stable WorkOS directory group id (the ids on
  * `FirestoreUserProfile.directoryGroups`). A user's own override beats every
  * group, and groups beat the org-wide value. Model access is the OR of every
- * group the user belongs to.
+ * group the user belongs to. MCP servers only add to an enforced org
+ * allowlist: a member may use every server the org or any of their groups
+ * allows, and groups never turn enforcement on or off. Auto Model visibility
+ * is the most permissive value among the user's groups.
  */
 export const GroupOverridesSchema = z.record(
   z.string(),
@@ -1028,6 +1475,11 @@ const ManagedSettingsBaseSchema = z.object({
   maxAutonomyLevel: z.nativeEnum(AutonomyLevel).optional(),
   subagentAutonomyLevel: SubagentAutonomyLevelSchema.optional(),
   subagentModelSettings: SubagentModelSettingsSchema.optional(),
+  /**
+   * Org-only. `true` makes the org's `subagentModelSettings` defaults that
+   * members may override; absent or `false` locks each tier the org sets.
+   */
+  allowSubagentModelOverrides: z.boolean().optional(),
   mcpAutonomyOverrides: z
     .record(
       z.string(),
@@ -1054,6 +1506,13 @@ const ManagedSettingsBaseSchema = z.object({
    * where shared folders stay available. Servers enforce it.
    */
   allowSharedFoldersWhenSyncOff: z.boolean().optional(),
+  /**
+   * Whether members may create new shared sessions and Multiplayer workstreams
+   * in the app. Unset, enterprise orgs keep creation off and every other plan
+   * keeps it on (`isSharedSessionCreationAllowed`). Joining existing shared
+   * sessions and chat delegations don't consult it. Servers enforce it.
+   */
+  allowSharedSessionCreation: z.boolean().optional(),
   /** Device-local preference sync, enabled by default; never included in cloud snapshots. */
   cloudConfigSync: z.boolean().optional(),
   /** Device-local pull consent for versioned configuration items; never grants publication. */
@@ -1130,7 +1589,9 @@ const ManagedSettingsBaseSchema = z.object({
   cycleTimeBoundaries: CycleTimeBoundariesSchema.optional(),
   includeCoAuthoredByDroid: z.boolean().optional(),
   enableDroidShield: z.boolean().optional(),
-  enableOneHourAnthropicCaching: z.boolean().optional(),
+  anthropicConversationCacheMode: z
+    .nativeEnum(AnthropicConversationCacheMode)
+    .optional(),
   /**
    * Org opt-in for Droid Shield 2.0 learned classification. The shield
    * classifier models are hidden from model pickers and admin model policy,
@@ -1149,6 +1610,8 @@ const ManagedSettingsBaseSchema = z.object({
   modelPolicy: ModelPolicySchema.optional(),
   mcpPolicy: McpPolicySchema.optional(),
   missionPolicy: MissionPolicySchema.optional(),
+  /** Narrows Workstreams (Missions 2.0) to chosen users; unset allows everyone. */
+  workstreamPolicy: MissionPolicySchema.optional(),
   userModelPolicies: z.record(z.string(), UserModelPolicySchema).optional(),
   groupOverrides: GroupOverridesSchema.optional(),
   enabledPlugins: z.record(z.boolean()).optional(),
@@ -1177,12 +1640,25 @@ const ManagedSettingsBaseSchema = z.object({
   disabledSkills: z.array(z.string()).optional(),
   extraKnownMarketplaces: z.record(ExtraMarketplaceEntrySchema).optional(),
   strictKnownMarketplaces: z.array(MarketplaceSourceSchema).optional(),
+  /**
+   * The one host each archive `authTokenEnvVar` may be sent to. Honored from
+   * user and org settings only, since a marketplace names the variable.
+   * Read verbatim; the installer normalizes each host when it compares.
+   */
+  pluginTokenHosts: z.record(z.string(), z.string()).optional(),
   networkPolicy: NetworkPolicySchema.optional(),
   sandbox: SandboxSettingsSchema.optional(),
   allowManagedHooksOnly: z.boolean().optional(),
   hooks: HookSettingsSchema.optional(),
   restrictMemberVisibility: z.boolean().optional(),
   restrictApiKeyCreationToManagers: z.boolean().optional(),
+  /**
+   * Longest lifetime, in days, a user-created Factory API key (human or
+   * service account) may be minted or rotated with. Keys requested without an
+   * expiry default to this cap; later expiries are refused. Unset means no
+   * cap. Applies at mint time only, so existing keys keep their expiry.
+   */
+  apiKeyMaxLifetimeDays: ApiKeyMaxLifetimeDaysSchema.optional(),
   /** Allows Local execution in the desktop app. Unset/true allows it; CLI and BYOM access are unaffected. */
   localComputersEnabled: z.boolean().optional(),
   managedComputersEnabled: z.boolean().optional(),
@@ -1193,10 +1669,29 @@ const ManagedSettingsBaseSchema = z.object({
   openComputeEnabled: z.boolean().optional(),
   /** Human users admitted while `openComputeEnabled` is not true. */
   openComputeAllowedEmails: z.array(z.string().trim()).optional(),
-  /** Org toggle for the evaluations, datasets, and Experiment Ledger APIs. Only true admits every member. */
+  /** Org toggle for the evaluations and datasets APIs. Only true admits every member. */
   evaluationsEnabled: z.boolean().optional(),
   /** Human users admitted while `evaluationsEnabled` is not true. */
   evaluationsAllowedEmails: z.array(z.string().trim()).optional(),
+  /**
+   * Most tasks one eval run may execute at once; unset uses
+   * `DEFAULT_EVAL_RUN_TASK_CONCURRENCY_LIMIT`.
+   */
+  evaluationsMaxConcurrentTasksPerRun:
+    EvaluationsConcurrencyLimitSchema.optional(),
+  /**
+   * Eval tasks one human may run at once across all of their live runs;
+   * unset uses `DEFAULT_EVAL_USER_TASK_CONCURRENCY_LIMIT`. Service
+   * principals are not limited.
+   */
+  evaluationsMaxConcurrentTasksPerUser:
+    EvaluationsConcurrencyLimitSchema.optional(),
+  /**
+   * Most credits one eval run is estimated to use, from the org's past runs of
+   * its dataset and model; a run estimated above it is not started. Unset
+   * admits every run.
+   */
+  evaluationsMaxEstimatedRunCredits: z.number().int().positive().optional(),
   disableAutoUpdate: z.boolean().optional(),
   personaSettings: PersonaSettingsSchema.optional(),
   sessionRetentionDays: z
@@ -1235,6 +1730,80 @@ const ManagedSettingsBaseSchema = z.object({
   telemetry: TelemetrySettingsSchema.optional(),
 });
 
+const MARKETPLACE_ENTRIES_FIELDS = [
+  'extraKnownMarketplaces',
+  'strictKnownMarketplaces',
+] as const;
+
+type MarketplaceEntriesField = (typeof MARKETPLACE_ENTRIES_FIELDS)[number];
+
+/**
+ * Parses a stored marketplace field one entry at a time, against the entry
+ * schema of its `ManagedSettingsBaseSchema` field. Reads keep the entries
+ * that parse, so one legacy record cannot invalidate the whole org document
+ * and with it every enterprise control; a dropped allowlist entry only
+ * narrows `strictKnownMarketplaces`. Writes stay strict. Returns `undefined`
+ * when the stored value is not the field's container shape.
+ */
+function partitionMarketplaceEntries(
+  field: MarketplaceEntriesField,
+  entries: unknown
+): { valid: unknown; quarantined: ValidationError[] } | undefined {
+  const container = ManagedSettingsBaseSchema.shape[field].unwrap();
+  const shape = (
+    container instanceof z.ZodArray
+      ? z.array(z.unknown())
+      : z.record(z.unknown())
+  ).safeParse(entries);
+  if (!shape.success) return undefined;
+  const quarantined: ValidationError[] = [];
+  const kept = Object.entries(shape.data).filter(([key, value]) => {
+    const parsed = container.element.safeParse(value);
+    if (!parsed.success) {
+      quarantined.push(
+        ...parsed.error.issues.map((issue) => ({
+          path: [field, key, ...issue.path].join('.'),
+          message: describeEntryIssue(issue),
+        }))
+      );
+    }
+    return parsed.success;
+  });
+  return {
+    valid: Array.isArray(shape.data)
+      ? kept.map(([, entry]) => entry)
+      : Object.fromEntries(kept),
+    quarantined,
+  };
+}
+
+// Preprocess, not transform: the generated OpenAPI spec documents the inner
+// schema, so the entry shape stays published. Callers pass the base field
+// schema because `shape[field]` under a generic field infers as ZodTypeAny,
+// which turns every downstream read type into `any`.
+function tolerantMarketplaceEntries<T extends z.ZodTypeAny>(
+  field: MarketplaceEntriesField,
+  baseSchema: T
+) {
+  return z.preprocess(
+    (entries) => partitionMarketplaceEntries(field, entries)?.valid ?? entries,
+    baseSchema
+  );
+}
+
+/**
+ * The issues of every marketplace entry the read schemas drop from stored
+ * settings, by schema path. Carries no source values.
+ */
+export const QuarantinedMarketplaceEntriesSchema = z
+  .record(z.unknown())
+  .transform((settings): ValidationError[] =>
+    MARKETPLACE_ENTRIES_FIELDS.flatMap(
+      (field) =>
+        partitionMarketplaceEntries(field, settings[field])?.quarantined ?? []
+    )
+  );
+
 const ManagedSettingsReadBaseSchema = ManagedSettingsBaseSchema.extend({
   preferredIssueProvider:
     ManagedSettingsBaseSchema.shape.preferredIssueProvider.catch(undefined),
@@ -1255,14 +1824,33 @@ const ManagedSettingsReadBaseSchema = ManagedSettingsBaseSchema.extend({
     .nativeEnum(RoutedModelVisibilityPolicy)
     .optional()
     .catch(undefined),
+  // A cache mode from a newer release reads as unset (5-minute default).
+  anthropicConversationCacheMode: z
+    .nativeEnum(AnthropicConversationCacheMode)
+    .optional()
+    .catch(undefined),
 });
+
+// A stored org source a tightened rule now rejects drops alone, because failing
+// the whole object would also drop unrelated org safeguards such as
+// allowManagedHooksOnly. An all-rejected allowlist reads as `[]`, which fails
+// closed for marketplaces. Org reads only: user settings keep rejecting.
+const ManagedMarketplaceSourcesReadShape = {
+  extraKnownMarketplaces: tolerantMarketplaceEntries(
+    'extraKnownMarketplaces',
+    ManagedSettingsBaseSchema.shape.extraKnownMarketplaces
+  ),
+  strictKnownMarketplaces: tolerantMarketplaceEntries(
+    'strictKnownMarketplaces',
+    ManagedSettingsBaseSchema.shape.strictKnownMarketplaces
+  ),
+};
 
 // `modelProviders` stays an unvalidated value at this layer: the settings
 // runtime reads it entry by entry, dropping unreadable ones, where the feature
-// gate is known. It is kept out of the
-// shared read base because the server's stored-revision schema is generated
-// into the public OpenAPI spec, and `StrictManagedSettingsSchema` must keep
-// rejecting the key.
+// gate is known. It is kept out of the shared read base because the server's
+// stored-revision schema is generated into the public OpenAPI spec. Strict
+// writes check provider shape only; organization rules belong to the server.
 const ByokProvidersSettingShape = {
   modelProviders: z.unknown().optional(),
 };
@@ -1275,7 +1863,16 @@ const ByokProvidersSettingShape = {
 const ManagedSettingsWithDeprecatedSchema =
   ManagedSettingsReadBaseSchema.extend({
     ...ByokProvidersSettingShape,
+    ...ManagedMarketplaceSourcesReadShape,
+    // One malformed hook entry must not drop the whole managed object, which
+    // would also drop allowManagedHooksOnly. The settings runtime admits hooks
+    // entry by entry and reports the rest; strict writes keep the typed schema.
+    hooks: z.unknown().optional(),
     chatWarningDescription: z.string().optional(),
+    // Response-only: the host sends the organization's MCP servers to members.
+    // An unreadable server is skipped and an unreadable value reads as
+    // absent, so neither drops the rest of the managed object.
+    orgMcpServers: tolerantPinnedOptional(OrgMcpServersSchema.optional()),
     allowBackgroundProcesses: z.unknown().optional(),
     // Superseded: the org-level opt-in flag was replaced by opt-out
     // `disableWeeklyUsageSummary` (admin summary) + per-user
@@ -1347,18 +1944,28 @@ function normalizeLegacyRoutedModelVisibility(value: unknown): unknown {
       };
 }
 
+/** Keys retired from managed settings that readers and writes ignore. */
+export const RETIRED_MANAGED_SETTINGS_KEYS = [
+  // App Permissions, now stored per organization outside managed settings.
+  'disabledUserIntegrations',
+  // Replaced by anthropicConversationCacheMode, without a migration.
+  'enableOneHourAnthropicCaching',
+] as const;
+
 /** Retired from settings: ignore old drafts without altering stored source data. */
 function omitRetiredManagedSettingsPolicy<T>(value: T): T {
   if (
     typeof value !== 'object' ||
     value === null ||
     Array.isArray(value) ||
-    !('disabledUserIntegrations' in value)
+    !RETIRED_MANAGED_SETTINGS_KEYS.some((key) => key in value)
   ) {
     return value;
   }
   const rest = { ...value };
-  Reflect.deleteProperty(rest, 'disabledUserIntegrations');
+  for (const key of RETIRED_MANAGED_SETTINGS_KEYS) {
+    Reflect.deleteProperty(rest, key);
+  }
   return rest;
 }
 
@@ -1388,8 +1995,20 @@ export const StoredRoutedModelVisibilitySchema = z
  */
 export const ResolvedManagedSettingsSchema =
   ManagedSettingsReadBaseSchema.extend({
+    ...ManagedMarketplaceSourcesReadShape,
     chatWarningDescription: z.string().optional(),
   }).passthrough();
+
+/**
+ * The stored computer-access keys the v0 computer-access route reads and
+ * Prem's `update-computer-access` write returns.
+ */
+export const ComputerAccessSettingsSchema = ResolvedManagedSettingsSchema.pick({
+  openComputeEnabled: true,
+  openComputeAllowedEmails: true,
+  managedComputersEnabled: true,
+  managedComputersAllowedEmails: true,
+});
 
 /**
  * Resolves whether raw stored settings represent a current Advanced Analytics
@@ -1399,16 +2018,23 @@ export const AdvancedAnalyticsConsentSchema = z
   .object({
     advancedAnalyticsEnabled: z.unknown().optional(),
     advancedAnalyticsConsentVersion: z.unknown().optional(),
-    localSignalsOptIn: z.unknown().optional(),
   })
   .transform(
     (settings) =>
       settings.advancedAnalyticsEnabled === true &&
-      (settings.advancedAnalyticsConsentVersion ===
-        ADVANCED_ANALYTICS_CONSENT_VERSION ||
-        settings.localSignalsOptIn === true)
+      settings.advancedAnalyticsConsentVersion ===
+        ADVANCED_ANALYTICS_CONSENT_VERSION
   );
 
+/**
+ * Client read schema for served settings: API responses, caches of them, and
+ * local org files. Consent is resolved once, where raw stored settings are
+ * read (`StoredManagedSettingsSchema`, `hasAdvancedAnalyticsConsent`), and
+ * served settings no longer carry the marker that check needs, so this schema
+ * keeps `advancedAnalyticsEnabled` as given. Checking consent again here would
+ * turn a served `true` into `false`, and a client that saves the parsed value
+ * back would silently turn the control off.
+ */
 export const ManagedSettingsSchema =
   ManagedSettingsWithDeprecatedSchema.transform(
     ({
@@ -1419,8 +2045,7 @@ export const ManagedSettingsSchema =
       localSignalsBackfillFromDate: _deprecatedLocalSignalsBackfillFromDate,
       routedModelVisibilityEnabled: _legacyRoutedModelVisibilityEnabled,
       routedModelVisibilityPolicy,
-      advancedAnalyticsConsentVersion,
-      advancedAnalyticsEnabled,
+      advancedAnalyticsConsentVersion: _consentMarker,
       ...rest
     }) => ({
       ...rest,
@@ -1428,15 +2053,6 @@ export const ManagedSettingsSchema =
         routedModelVisibilityPolicy,
         _legacyRoutedModelVisibilityEnabled
       ),
-      ...(advancedAnalyticsEnabled !== undefined
-        ? {
-            advancedAnalyticsEnabled: AdvancedAnalyticsConsentSchema.parse({
-              advancedAnalyticsEnabled,
-              advancedAnalyticsConsentVersion,
-              localSignalsOptIn: _deprecatedLocalSignalsOptIn,
-            }),
-          }
-        : {}),
     })
   );
 
@@ -1453,6 +2069,49 @@ const FactoryRouterCandidatesWriteSchema = z.record(
   })
 );
 
+const SubmittedModelAllowListSchema = z.object({
+  allowAllFactoryModels: z.unknown(),
+  allowedModelIds: TolerantPolicyModelIdArraySchema.innerType().nonempty(),
+});
+
+/**
+ * The org model policy as written. The allow list drops ids this server does
+ * not recognize, and `parseModelPolicy` reads an empty allow list as
+ * allow-all unless `allowAllFactoryModels` is false, so a save whose allow
+ * list names only unrecognized ids would lift the restriction it asked for.
+ * Such a save is rejected before the drop, even beside
+ * `allowAllFactoryModels: true`: a non-empty allow list restricts whatever
+ * that flag says. With `allowAllFactoryModels: false` the emptied list
+ * already denies every Factory model, so it is accepted. Readers keep
+ * dropping unrecognized ids, so stored policies from other builds still parse.
+ * The message never echoes the submitted ids.
+ */
+const ModelPolicyWriteSchema = z.preprocess(
+  (policy, ctx) => {
+    const submitted = SubmittedModelAllowListSchema.safeParse(policy);
+    if (
+      submitted.success &&
+      submitted.data.allowAllFactoryModels !== false &&
+      TolerantPolicyModelIdArraySchema.parse(submitted.data.allowedModelIds)
+        .length === 0
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['allowedModelIds'],
+        message: MODEL_ALLOW_LIST_NAMES_NO_RECOGNIZED_MODEL_MESSAGE,
+      });
+    }
+    return policy;
+  },
+  ModelPolicySchema.extend({
+    // Readers drop unknown levels; a write naming one is rejected so an admin
+    // never saves a rule that silently disables nothing.
+    disabledReasoningEfforts: z
+      .record(z.string(), z.array(ReasoningEffortSchema))
+      .optional(),
+  })
+);
+
 /**
  * Strict version of ManagedSettingsSchema that rejects unrecognized top-level keys.
  * Used for write paths (backend update endpoint, frontend admin UI validation)
@@ -1465,13 +2124,30 @@ const FactoryRouterCandidatesWriteSchema = z.record(
  *
  * Also rejects local `strictKnownMarketplaces` paths that no client can match
  * (see below). Write-only: `StoredManagedSettingsSchema` still accepts them, so
- * an org that already saved one keeps parsing the rest of its settings.
+ * an org that already saved one keeps parsing the rest of its settings. The
+ * same holds for an org allow list naming no recognized model
+ * ({@link ModelPolicyWriteSchema}).
  */
 export const StrictManagedSettingsSchema = z.preprocess(
   omitRetiredManagedSettingsPolicy,
   ManagedSettingsBaseSchema.extend({
+    modelPolicy: ModelPolicyWriteSchema.optional(),
+    hooks: StrictHookSettingsSchema.optional(),
+    modelProviders: z.array(ModelProviderWriteSchema).optional(),
     permissionRules: StrictPermissionRulesConfigSchema.optional(),
     factoryRouterCandidates: FactoryRouterCandidatesWriteSchema.optional(),
+    evaluationsMaxConcurrentTasksPerRun: EvaluationsConcurrencyLimitSchema.max(
+      MAX_EVAL_TASK_CONCURRENCY
+    ).optional(),
+    evaluationsMaxConcurrentTasksPerUser: EvaluationsConcurrencyLimitSchema.max(
+      MAX_EVAL_TASK_CONCURRENCY
+    ).optional(),
+    apiKeyMaxLifetimeDays: ApiKeyMaxLifetimeDaysSchema.max(
+      API_KEY_MAX_LIFETIME_MAX_DAYS
+    ).optional(),
+    telemetry: TelemetrySettingsSchema.extend({
+      metricPrefix: TelemetryMetricPrefixWriteSchema.optional(),
+    }).optional(),
   })
     .strict()
     // A relative local path resolves against the CLI's working directory, so the
@@ -1481,12 +2157,7 @@ export const StrictManagedSettingsSchema = z.preprocess(
     // typed the path intended.
     .superRefine((settings, ctx) => {
       settings.strictKnownMarketplaces?.forEach((source, index) => {
-        if (
-          source.source !== 'local' ||
-          isStableLocalMarketplacePath(source.path)
-        ) {
-          return;
-        }
+        if (StableMarketplaceSourceSchema.safeParse(source).success) return;
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ['strictKnownMarketplaces', index, 'path'],
@@ -1528,8 +2199,11 @@ export const ManagedSettingsLegacyInputSchema = z.preprocess(
  * predate `routedModelVisibilityPolicy` until an admin re-saves on a current page.
  * Member responses resolve it with `StoredRoutedModelVisibilitySchema`.
  */
-export const StoredManagedSettingsSchema =
-  ManagedSettingsReadBaseSchema.passthrough().transform(
+export const StoredManagedSettingsSchema = ManagedSettingsReadBaseSchema.extend(
+  ManagedMarketplaceSourcesReadShape
+)
+  .passthrough()
+  .transform(
     ({
       allowBackgroundProcesses: _deprecated,
       usageCapAlertsEnabled: _deprecatedUsageCapAlertsEnabled,
@@ -1546,7 +2220,6 @@ export const StoredManagedSettingsSchema =
             advancedAnalyticsEnabled: AdvancedAnalyticsConsentSchema.parse({
               advancedAnalyticsEnabled,
               advancedAnalyticsConsentVersion,
-              localSignalsOptIn: _deprecatedLocalSignalsOptIn,
             }),
           }
         : {}),
@@ -1556,11 +2229,6 @@ export const StoredManagedSettingsSchema =
 // =============================================================================
 // Managed Settings Response Schema (for API responses)
 // =============================================================================
-
-export const ValidationErrorSchema = z.object({
-  path: z.string(),
-  message: z.string(),
-});
 
 export const ManagedSettingsResponseSchema = z.discriminatedUnion('success', [
   z.object({
@@ -1574,6 +2242,11 @@ export const ManagedSettingsResponseSchema = z.discriminatedUnion('success', [
       .optional(),
     explicitOptInExemptModelIds: z.array(z.nativeEnum(ModelID)).optional(),
     hasStoredSettings: z.boolean().optional(),
+    /** Server-admitted provider consent; omitted by servers that do not support it. */
+    openAiPspConsent:
+      OpenAiPspConsentResponseSchema.shape.disclosure.optional(),
+    /** The admin's raw model policy does not reflect the organization's managed-inference lock. */
+    managedInferenceDisabledByCompliance: z.boolean().optional(),
     /**
      * Whether the org has CMEK enabled. Derived from org config (not an
      * admin-editable setting); surfaced so clients can gracefully disable
@@ -1586,9 +2259,11 @@ export const ManagedSettingsResponseSchema = z.discriminatedUnion('success', [
     /** Member response can resolve evaluations policy; omission identifies legacy servers. */
     evaluationsPolicySupported: z.boolean().optional(),
     /**
-     * Whether a compliance ban forces session contents sync off. Set only by
-     * the admin variant, whose stored settings do not reflect the ban; omitted
-     * when the server cannot tell.
+     * Whether a compliance ban forces session contents sync off. The admin
+     * variant's stored settings do not reflect the ban, and the member variant
+     * folds it into `cloudSessionSync`, so neither can tell otherwise.
+     * Omitted when the server cannot tell, and from member reads by servers
+     * that predate it.
      */
     cloudSyncDisabledByCompliance: z.boolean().optional(),
     /**
@@ -1596,6 +2271,22 @@ export const ManagedSettingsResponseSchema = z.discriminatedUnion('success', [
      * current IP". Set only by the admin variant; `null` if no header.
      */
     clientIp: z.string().nullable().optional(),
+    /** Stored marketplace entries the read dropped, for admin repair. Never carries source values. */
+    quarantinedMarketplaceEntries: z.array(ValidationErrorSchema).optional(),
+    /**
+     * Stored strict marketplace entries the read dropped. Set on member reads,
+     * absent when zero, so clients never act on a narrowed allowlist.
+     */
+    quarantinedStrictMarketplaceCount: z.number().int().positive().optional(),
+    /**
+     * The organization's MCP servers for their editor, keyed by name like the
+     * member read. Set only by the admin variant for the caller's own
+     * organization once the staged rollout admits it, and by a
+     * `set-org-mcp-server` write. Builds that read the earlier top-level
+     * `orgMcpServers` list do not know this key, so they hide the editor
+     * instead of failing.
+     */
+    orgMcpServersConfig: OrgMcpServersConfigSchema.optional(),
   }),
   z.object({
     success: z.literal(false),
@@ -1604,13 +2295,14 @@ export const ManagedSettingsResponseSchema = z.discriminatedUnion('success', [
 ]);
 
 export const ManagedSettingsUpdateRequestSchema = z.object({
-  // A removed command must not become a full save when its body also has settings.
-  operation: z
-    .unknown()
-    .optional()
-    .refine((value) => value === undefined, {
+  // A removed command must not become a full save when its body also has
+  // settings. Also the write request's discriminator: a full save is the
+  // branch without an operation.
+  operation: z.literal(undefined, {
+    errorMap: () => ({
       message: 'Full settings saves cannot include an operation.',
     }),
+  }),
   settings: z.preprocess(
     normalizeLegacyRoutedModelVisibility,
     StrictManagedSettingsSchema
@@ -1630,14 +2322,38 @@ export const ManagedSettingsUpdateRequestSchema = z.object({
     .optional(),
 });
 
-/** The compatibility command changes one field without replacing other policy. */
-export const ManagedSettingsWriteRequestSchema = z.union([
-  ManagedSettingsUpdateRequestSchema,
-  z.object({
-    operation: z.literal('set-open-compute-enabled'),
-    enabled: z.boolean(),
-  }),
-]);
+/**
+ * Operations change named fields without replacing other policy: the
+ * compatibility command sets the OpenCompute toggle,
+ * `update-computer-access` applies the v0 computer-access delta to the raw
+ * stored document, and `set-org-mcp-server` changes one organization MCP
+ * server. Discriminated so a rejected full save reports its own field paths
+ * rather than one pathless union failure.
+ */
+export const ManagedSettingsWriteRequestSchema = z.discriminatedUnion(
+  'operation',
+  [
+    ManagedSettingsUpdateRequestSchema,
+    z.object({
+      operation: z.literal('set-open-compute-enabled'),
+      enabled: z.boolean(),
+    }),
+    UpdateComputerAccessRequestSchema.extend({
+      operation: z.literal('update-computer-access'),
+    }),
+    ...OpenAiPspConsentRequestSchema.options,
+    SetOrgMcpServerRequestSchema,
+  ],
+  {
+    // The default lists the full save's absent tag as an empty option.
+    errorMap: (issue, ctx) => ({
+      message:
+        issue.code === z.ZodIssueCode.invalid_union_discriminator
+          ? "Unknown operation. Omit it for a full settings save, or use 'set-open-compute-enabled', 'update-computer-access', or 'set-org-mcp-server'."
+          : ctx.defaultError,
+    }),
+  }
+);
 
 /**
  * Storage-independent explicit-model opt-in metadata. Persistence adapters
@@ -1722,9 +2438,14 @@ export const GeneralSettingsSchema = ManagedSettingsReadBaseSchema.extend({
    * When true, every agent turn waits (bounded) for MCP servers to reach a
    * settled status before the LLM request starts, so MCP tools are available
    * from turn one. Sessions can also opt in per-session via the
-   * initialize_session `blockOnMcpLoad` param, which takes precedence.
+   * initialize_session `blockOnStartupLoad` param, which takes precedence.
    */
-  blockOnMcpLoad: z.boolean().optional(),
+  blockOnStartupLoad: z.boolean().optional(),
+  /**
+   * User-level only: organization MCP servers the member turned off, by
+   * mcp.json name. Turning one off never copies it into mcp.json.
+   */
+  disabledOrgMcpServers: z.array(z.string()).optional(),
   diffMode: z.nativeEnum(DiffMode).optional(),
   ideExtensionPromptedAt: z.record(z.number()).optional(),
   ideActivationNudgedForVersion: z.record(z.string()).optional(),
@@ -1739,12 +2460,33 @@ export const GeneralSettingsSchema = ManagedSettingsReadBaseSchema.extend({
   specSaveDir: z.string().optional(),
   todoDisplayMode: z.nativeEnum(TodoDisplayMode).optional(),
   toolResultDisplay: z.nativeEnum(ToolResultDisplay).optional(),
+  /**
+   * TUI tool output mode; local levels only. A mode from a newer release
+   * reads as unset, so the resolver falls back to `toolResultDisplay`
+   * instead of the file failing to parse.
+   */
+  toolOutputDisplay: z
+    .nativeEnum(ToolOutputDisplay)
+    .optional()
+    .catch(undefined),
   showThinkingInMainView: z.boolean().optional(),
+  inlineImages: z.boolean().optional(),
+  /**
+   * User-level only. A display from a newer release reads as unset, so the
+   * built-in default applies and general-settings writes keep working.
+   */
+  tuiDisplay: z.nativeEnum(TuiDisplay).optional().catch(undefined),
   streamAssistantResponses: z.boolean().optional(),
   keepSystemAwakeDuringMissions: z.boolean().optional(),
   showTokenUsageIndicator: z.boolean().optional(),
   missionOrchestratorReasoningEffort: ReasoningEffortSchema.optional(),
   droidCoreModel: z.string().optional(),
+  /**
+   * The inference provider the user chose per model, as the model key to the
+   * chosen catalog row id, oldest choice first. Written by the daemon's
+   * session-defaults update; not synced through cloud preferences.
+   */
+  modelProviderChoices: z.record(z.string(), z.string()).optional(),
   modelFavorites: z.array(z.string()).optional(),
   dismissedNewModels: z.array(z.string()).optional(),
   machineFavorites: z.array(z.string()).optional(),
@@ -1755,8 +2497,10 @@ export const GeneralSettingsSchema = ManagedSettingsReadBaseSchema.extend({
   overrideTerminalColors: z.boolean().optional(),
   hasSeenMissionOnboarding: z.boolean().optional(),
   reauthBannerShownTui: z.boolean().optional(),
+  hasUsedPromptStash: z.boolean().optional(),
   worktreeDirectory: z.string().optional(),
   worktreeAutoDeleteLimit: z.number().int().min(1).optional(),
+  maxDaemonSessions: z.number().int().min(1).optional(),
   windowZoomLevel: z.number().finite().optional(),
   remoteAccessEnabled: z.boolean().optional(),
   automationQuitWarningDismissed: z.boolean().optional(),
@@ -1767,7 +2511,6 @@ export const GeneralSettingsSchema = ManagedSettingsReadBaseSchema.extend({
   llmRequestTimeout: z.number().min(1000).optional(),
   subagentInactivityTimeout: z.number().min(1000).optional(),
   subagentSounds: z.nativeEnum(SubagentSoundMode).optional(),
-  preferredComputer: z.string().optional(),
   nerdFont: z.boolean().optional(),
   vimMode: z.boolean().optional(),
   compactionTokenLimit: z.number().optional(),
@@ -1832,7 +2575,9 @@ export const McpServerBaseSchema = z.discriminatedUnion('type', [
  * matching tools are exposed. `disabledTools` is a denylist and always wins
  * over `enabledTools`.
  *
- * `timeout` bounds each tool call. `connectTimeout` is the budget for
+ * `timeout` bounds a direct tool call. For a task, it bounds the call until
+ * the handle arrives, then each poll or result request, not the task's
+ * total runtime. `connectTimeout` is the budget for
  * connecting to the server, shared by its retries and fallbacks; it is not
  * a wall-clock bound on startup, and a wait for interactive authorization
  * does not spend it. If omitted, the default connection timeout applies.
@@ -1918,6 +2663,29 @@ export const DroidFrontmatterSchema = z.object({
     .optional(),
 });
 
+/** The Agent Skills specification caps `compatibility` at 500 characters. */
+const MAX_SKILL_COMPATIBILITY_LENGTH = 500;
+const SKILL_COMPATIBILITY_SEPARATOR = ', ';
+
+/**
+ * Joins a YAML list of strings into the single string the spec defines. YAML
+ * aliases can repeat one long scalar thousands of times at no parse cost, so
+ * the joined length, separators included, is measured before joining, and a
+ * list over the spec's limit is left unjoined for the string schema to reject.
+ */
+function joinSkillCompatibilityList(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  const entries: readonly unknown[] = value;
+  let joinedLength = 0;
+  for (const [index, entry] of entries.entries()) {
+    if (typeof entry !== 'string') return value;
+    joinedLength +=
+      entry.length + (index > 0 ? SKILL_COMPATIBILITY_SEPARATOR.length : 0);
+    if (joinedLength > MAX_SKILL_COMPATIBILITY_LENGTH) return value;
+  }
+  return entries.join(SKILL_COMPATIBILITY_SEPARATOR);
+}
+
 /**
  * Skill frontmatter schema aligned with the Agent Skills specification
  * (https://agentskills.io/specification).
@@ -1930,9 +2698,16 @@ export const SkillFrontmatterSchema = z.object({
   // --- agentskills.io spec fields (name and description are required per spec) ---
   name: z.string(),
   description: z.string(),
-  license: z.string().optional(),
-  compatibility: z.string().optional(),
-  metadata: z.record(z.unknown()).optional(),
+  // license, compatibility, and metadata are informational: a malformed value
+  // degrades to undefined instead of failing the parse and disabling the skill.
+  license: z.string().optional().catch(undefined),
+  // The spec says string, but YAML lists (`- factory-ai`) are common in
+  // published skills, so a list of strings is joined rather than rejected.
+  compatibility: z
+    .preprocess(joinSkillCompatibilityList, z.string())
+    .optional()
+    .catch(undefined),
+  metadata: z.record(z.unknown()).optional().catch(undefined),
   'allowed-tools': z.union([z.string(), z.array(z.string())]).optional(),
   // Cosmetic; a non-string value (e.g. YAML `version: 1.0`) degrades to
   // undefined instead of failing the whole frontmatter parse.

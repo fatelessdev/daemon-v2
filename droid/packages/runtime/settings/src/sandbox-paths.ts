@@ -11,6 +11,7 @@ import { logWarn } from '@factory/logging';
 import { getErrorKind } from '@factory/utils/errors';
 
 import { expandTilde } from '../../shell/src';
+import { isPathEqualOrDescendant } from '../../shell/src/path-comparison';
 
 import type { SandboxFilesystemSettings } from '@factory/common/settings';
 
@@ -67,7 +68,7 @@ export function isPathUnderEntry(
   filePath: string,
   resolvedEntry: string
 ): boolean {
-  return filePath === resolvedEntry || filePath.startsWith(`${resolvedEntry}/`);
+  return isPathEqualOrDescendant(filePath, resolvedEntry);
 }
 
 /**

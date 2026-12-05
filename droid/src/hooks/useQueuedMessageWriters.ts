@@ -10,13 +10,9 @@ import {
   type QueuedUserMessageState,
 } from '@factory/daemon-sdk';
 
+import type { RestorablePrompt } from '@/hooks/types';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import type {
-  ChatDraftAttachments,
-  ChatSubmitOptions,
-  ImageAttachment,
-} from '@/types/types';
-import { buildChatDraftAttachments } from '@/utils/chatDraftAttachments';
+import type { ChatSubmitOptions, ImageAttachment } from '@/types/types';
 import {
   buildQueuedPromptContent,
   extractQueuedPromptContent,
@@ -26,22 +22,15 @@ import { generateUUID } from '@/utils/uuid';
 
 interface UseQueuedMessageWritersParams {
   effectiveSessionId: string | null;
-  restoredQueuedHeadTextRef: MutableRefObject<string | null>;
   manualCompactionQueueSessionIdRef: MutableRefObject<string | null>;
-  setChatInputValue: (
-    value: string,
-    options?: { updateInput?: boolean }
-  ) => void;
-  setChatDraftAttachments: Dispatch<SetStateAction<ChatDraftAttachments>>;
+  restorePromptIntoChatDraft: (prompt: RestorablePrompt) => void;
   setQueuedReviewActive: Dispatch<SetStateAction<boolean>>;
 }
 
 export function useQueuedMessageWriters({
   effectiveSessionId,
-  restoredQueuedHeadTextRef,
   manualCompactionQueueSessionIdRef,
-  setChatInputValue,
-  setChatDraftAttachments,
+  restorePromptIntoChatDraft,
   setQueuedReviewActive,
 }: UseQueuedMessageWritersParams) {
   const getOrCreateSessionQueueManager = useCallback((sessionId: string) => {
@@ -135,15 +124,11 @@ export function useQueuedMessageWriters({
         return false;
       }
 
-      restoredQueuedHeadTextRef.current = text.trim() || null;
-      setChatInputValue(text);
-      setChatDraftAttachments(
-        buildChatDraftAttachments({ images: images ?? [], files: [] })
-      );
+      restorePromptIntoChatDraft({ text, images });
       setQueuedReviewActive(false);
       return true;
     },
-    [getOrCreateSessionQueueManager, setChatDraftAttachments, setChatInputValue]
+    [getOrCreateSessionQueueManager, restorePromptIntoChatDraft]
   );
 
   const queueManualCompactionMessage = useCallback(

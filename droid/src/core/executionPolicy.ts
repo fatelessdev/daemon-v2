@@ -4,7 +4,7 @@ import type { ExecutionPolicy } from '@/core/types';
 
 function createLiveExecutionPolicy(): ExecutionPolicy {
   return {
-    decideToolExecution: ({ toolInput }) => ({ kind: 'live', toolInput }),
+    decideToolExecution: () => ({ kind: 'live' }),
     allowsLoopGeneratedTurns: () => true,
   };
 }

@@ -1,5 +1,6 @@
 import { RetryStrategy } from '@factory/droid-core/llms/client/enums';
 import { createLlmClients } from '@factory/droid-core/llms/client/llmClients';
+import { findCustomModel } from '@factory/utils/models';
 
 import {
   canRotateProvider,
@@ -16,7 +17,24 @@ import type { CreateOneShotSendMessageClientOptions } from '@/services/types';
 import type {
   SendMessageClient,
   SendMessagePlatform,
+  SettingsLike,
 } from '@factory/droid-core/llms/client/types';
+
+function resolveSettings(
+  customModels: CreateOneShotSendMessageClientOptions['customModels']
+): SettingsLike {
+  const settings = getSettingsService();
+  if (!customModels) return settings;
+  const { models, origin } = customModels;
+  return {
+    getCustomModels: () => models,
+    getModelCredentials: () => models,
+    getModelPolicy: () => settings.getModelPolicy(),
+    getModelSource: (modelId) =>
+      findCustomModel(modelId, models) ? origin : undefined,
+    getLlmRequestTimeout: () => settings.getLlmRequestTimeout(),
+  };
+}
 
 /**
  * Build an isolated one-shot client for background and foreground auxiliary
@@ -40,6 +58,7 @@ export function createOneShotSendMessageClient(
   const retryStrategy = options?.retryStrategy ?? RetryStrategy.NonInteractive;
   const emitLlmRetryStatus = options?.emitLlmRetryStatus ?? false;
   const tools = options?.tools ?? { tools: [] };
+  const omitErrorDetailFromLogs = options?.omitErrorDetailFromLogs;
   const session = getSessionService();
   const capturedSessionId = session.getCurrentSessionId();
   const capturedPromptCacheSessionId = capturedSessionId
@@ -71,6 +90,7 @@ export function createOneShotSendMessageClient(
       // request path.
       useOpenAIResponsesWebSocket: () => false,
       ...(messageCallType && { messageCallType }),
+      ...(omitErrorDetailFromLogs && { omitErrorDetailFromLogs }),
       createProxyHeaders: (params) =>
         createProxyHeaders({
           ...params,
@@ -83,11 +103,11 @@ export function createOneShotSendMessageClient(
       {
         llmClientsRef,
         abortControllerRef: { current: null },
-        ideToolsRef: { current: null },
         getSystemPromptOverride: () => undefined,
-        // One-shot completions (titles, compaction, signals) are never styled.
+        // One-shot completions (titles, compaction, signals) are never styled
+        // and follow no personal instructions.
         getOutputStylePrompt: () => undefined,
-        isS3LoggingEnabled: () => false,
+        getPersonalInstructions: async () => undefined,
         session: {
           getModel: () => session.getModel(),
           setModel: (model) => session.setModel(model),
@@ -99,11 +119,14 @@ export function createOneShotSendMessageClient(
             session.getSpecModeReasoningEffort(),
           isSpecMode: () => session.isSpecMode(),
           getLockedApiProvider: () => routingSession.getLockedApiProvider(),
-          addTokenUsage: (usage, streaming) => {
-            if (isCurrentSession()) session.addTokenUsage(usage, streaming);
-          },
-          commitTurnTokenUsage: (usage, model) => {
-            if (isCurrentSession()) session.commitTurnTokenUsage(usage, model);
+          // The session's last-call usage sizes its context window, and a
+          // one-shot request is not a turn of the conversation. Its spend
+          // still reaches the session through the commit below.
+          addTokenUsage: () => {},
+          commitTurnTokenUsage: (usage, model, usageOptions) => {
+            if (isCurrentSession()) {
+              session.commitTurnTokenUsage(usage, model, usageOptions);
+            }
           },
           recordTimeToFirstToken: (ms) => {
             if (isCurrentSession()) session.recordTimeToFirstToken(ms);
@@ -119,8 +142,7 @@ export function createOneShotSendMessageClient(
               ? capturedPromptCacheSessionId
               : undefined),
         },
-        settings: getSettingsService(),
-        ide: { getIdeClient: () => undefined },
+        settings: resolveSettings(options?.customModels),
         getRetryStrategy: () => retryStrategy,
         getTools: () => tools,
       },
@@ -174,16 +196,12 @@ export function createOneShotSendMessageClient(
       nextClient?.client.clearPendingAbort();
       for (const client of activeClients) client.clearPendingAbort();
     },
-    resetPromptCacheSnapshot: (sessionId) => {
-      nextClient?.client.resetPromptCacheSnapshot(sessionId);
-      for (const client of activeClients)
-        client.resetPromptCacheSnapshot(sessionId);
-    },
     prepareMessagesWithCaching: (history, cachingOptions) =>
       getClient().client.prepareMessagesWithCaching(history, cachingOptions),
-    createSystemMessage: () => getClient().client.createSystemMessage(),
-    getAllTools: (sessionId, outputFormat) =>
-      getClient().client.getAllTools(sessionId, outputFormat),
+    createSystemMessage: (sessionId, pinOptions) =>
+      getClient().client.createSystemMessage(sessionId, pinOptions),
+    getAllTools: (sessionId, outputFormat, pinOptions) =>
+      getClient().client.getAllTools(sessionId, outputFormat, pinOptions),
     get isInitialized() {
       return nextClient?.client.isInitialized ?? false;
     },

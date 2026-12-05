@@ -17,12 +17,39 @@ export function truncateString(value: string, maxLength: number): string {
     return value;
   }
 
+  // Firefox before 125 has no Intl.Segmenter; there, only keep surrogate pairs
+  // whole.
+  if (!graphemeSegmenter && typeof Intl.Segmenter !== 'function') {
+    const lastCodeUnit = value.charCodeAt(limit - 1);
+    const splitsSurrogatePair =
+      lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff;
+    return value.slice(0, splitsSurrogatePair ? limit - 1 : limit);
+  }
   graphemeSegmenter ??= new Intl.Segmenter(undefined, {
     granularity: 'grapheme',
   });
+  // The boundary at or before the limit depends on nothing past the code
+  // point that starts there, so the rest of a long input is not segmented.
   const end =
-    graphemeSegmenter.segment(value).containing(limit)?.index ?? limit;
+    graphemeSegmenter.segment(value.slice(0, limit + 2)).containing(limit)
+      ?.index ?? limit;
   return value.slice(0, end);
+}
+
+/** The length of `text` in UTF-8 bytes, where there is no `Buffer` (the renderers). */
+export function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/**
+ * Whether `text` is more than `limitBytes` long in UTF-8. A UTF-16 code unit
+ * is at least one and at most three UTF-8 bytes, so only a text whose length
+ * falls between the two bounds is encoded to find out.
+ */
+export function exceedsUtf8Bytes(text: string, limitBytes: number): boolean {
+  if (text.length > limitBytes) return true;
+  if (text.length * 3 <= limitBytes) return false;
+  return utf8ByteLength(text) > limitBytes;
 }
 
 // Slicing by UTF-16 code units can leave an unpaired surrogate, which cannot be

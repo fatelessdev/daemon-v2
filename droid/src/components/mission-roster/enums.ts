@@ -30,6 +30,7 @@ export enum ComposerNavigationAction {
 export enum MissionRosterDialogKind {
   Stop = 'stop',
   Rename = 'rename',
+  Archive = 'archive',
 }
 
 /** A row of a mission's settings, in the order they list. */

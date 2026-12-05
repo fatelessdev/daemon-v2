@@ -91,11 +91,10 @@ function formatLegacyDroidSearchResultsHuman(
       Map<string, string[]>
     >();
     for (const hit of session.hits) {
-      if (hit.kind === SessionSearchDocKind.MessageText) {
-        const role = hit.messageRole ?? 'assistant';
-        const arr = messageSnippetsByRole.get(role) ?? [];
+      if (hit.kind === SessionSearchDocKind.MessageText && hit.messageRole) {
+        const arr = messageSnippetsByRole.get(hit.messageRole) ?? [];
         arr.push(...hit.snippets);
-        messageSnippetsByRole.set(role, arr);
+        messageSnippetsByRole.set(hit.messageRole, arr);
         continue;
       }
       if (
@@ -110,9 +109,15 @@ function formatLegacyDroidSearchResultsHuman(
         byName.set(toolName, arr);
         toolHitsByKind.set(hit.kind, byName);
       } else {
-        const arr = hitsByKind.get(hit.kind) ?? [];
+        // Message text nobody is credited with, a harness notice (marked in
+        // the transcript), shows as a document, as in the compact output.
+        const kind =
+          hit.kind === SessionSearchDocKind.MessageText
+            ? SessionSearchDocKind.Document
+            : hit.kind;
+        const arr = hitsByKind.get(kind) ?? [];
         arr.push(...hit.snippets);
-        hitsByKind.set(hit.kind, arr);
+        hitsByKind.set(kind, arr);
       }
     }
 
@@ -194,6 +199,64 @@ function formatLegacyDroidSearchResultsHuman(
   return lines.join('\n');
 }
 
+type CompactSession = FederatedSessionSearchResult['sessions'][number];
+type CompactHit = CompactSession['hits'][number];
+
+const oneLine = (text: string) =>
+  sanitizeTerminalDisplayText(text, { stripSgr: true })
+    .replace(/\s+/g, ' ')
+    .trim();
+
+function compactSessionHeader(
+  session: CompactSession,
+  modelOutput: boolean
+): string {
+  const title = oneLine(session.title ?? '');
+  const shortTitle = title.length > 60 ? `${title.slice(0, 59)}…` : title;
+  const total =
+    session.matchCount ??
+    (session.totals?.byKind === undefined
+      ? undefined
+      : Object.values(session.totals.byKind).reduce(
+          (sum, value) => sum + value,
+          0
+        ));
+  const date = modelOutput
+    ? new Date(session.updatedAt ?? Number.NaN)
+    : undefined;
+  const separator = modelOutput ? ';' : ' · ';
+  const details = [
+    ...(date && Number.isFinite(date.getTime())
+      ? [date.toISOString().slice(0, 10)]
+      : []),
+    ...(total === undefined ? (modelOutput ? [] : ['?']) : [total]),
+  ].join(separator);
+  return `${oneLine(session.sessionId)}${shortTitle ? ` ${shortTitle}` : ''}${details ? `${separator}${details}` : ''}`;
+}
+
+function compactHitKind(
+  hit: CompactHit,
+  modelOutput: boolean,
+  t: ReturnType<typeof getI18n>['t']
+): string {
+  if (hit.kind === SessionSearchDocKind.ToolUse) {
+    return modelOutput ? 'call' : t('common:sessionSearch.compactCall');
+  }
+  if (hit.kind === SessionSearchDocKind.ToolResult) {
+    return modelOutput ? 'result' : t('common:sessionSearch.compactResult');
+  }
+  const isDocument =
+    hit.kind === SessionSearchDocKind.Document ||
+    hit.docId.startsWith('session:');
+  if (!isDocument && hit.messageRole === 'user') {
+    return modelOutput ? 'user' : t('common:sessionSearch.compactUser');
+  }
+  if (!isDocument && hit.messageRole === 'assistant') {
+    return modelOutput ? 'assistant' : t('common:sessionSearch.compactDroid');
+  }
+  return modelOutput ? 'document' : t('common:sessionSearch.compactDocument');
+}
+
 /** Compact terminal output. Counts come from the search, never from displayed snippets. */
 /** Model output folds duplicate-only rows, keeps first anchors, and caps display, not candidates. */
 export function formatDroidSearchResultsHuman(
@@ -210,10 +273,6 @@ export function formatDroidSearchResultsHuman(
 ): string {
   if (legacy) return formatLegacyDroidSearchResultsHuman(results);
   const t = getI18n().t;
-  const oneLine = (text: string) =>
-    sanitizeTerminalDisplayText(text, { stripSgr: true })
-      .replace(/\s+/g, ' ')
-      .trim();
   const snippet = (text: string) => {
     let shown = '';
     let remaining = 120;
@@ -248,59 +307,13 @@ export function formatDroidSearchResultsHuman(
   for (const session of results.sessions) {
     const atLimit = displayed >= maxSessions;
     const headerIndex = lines.length;
-    const title = oneLine(session.title ?? '');
-    const shortTitle = title.length > 60 ? `${title.slice(0, 59)}…` : title;
-    const total =
-      session.matchCount ??
-      (session.totals?.byKind === undefined
-        ? undefined
-        : Object.values(session.totals.byKind).reduce(
-            (sum, value) => sum + value,
-            0
-          ));
-    const date = modelOutput
-      ? new Date(session.updatedAt ?? Number.NaN)
-      : undefined;
-    const separator = modelOutput ? ';' : ' · ';
-    const details = [
-      ...(date && Number.isFinite(date.getTime())
-        ? [date.toISOString().slice(0, 10)]
-        : []),
-      ...(total === undefined ? (modelOutput ? [] : ['?']) : [total]),
-    ].join(separator);
-    lines.push(
-      `${oneLine(session.sessionId)}${shortTitle ? ` ${shortTitle}` : ''}${details ? `${separator}${details}` : ''}`
-    );
+    lines.push(compactSessionHeader(session, modelOutput));
     const seenSnippets = modelOutput ? new Set<string>() : undefined;
     for (const hit of session.hits) {
       const anchor = hit.docId.startsWith('line:')
         ? `L${oneLine(hit.docId.slice(5))}`
         : `@${oneLine(hit.docId.replace(/^event:/, ''))}`;
-      const kind =
-        hit.kind === SessionSearchDocKind.ToolUse
-          ? modelOutput
-            ? 'call'
-            : t('common:sessionSearch.compactCall')
-          : hit.kind === SessionSearchDocKind.ToolResult
-            ? modelOutput
-              ? 'result'
-              : t('common:sessionSearch.compactResult')
-            : hit.kind === SessionSearchDocKind.Document ||
-                hit.docId.startsWith('session:')
-              ? modelOutput
-                ? 'document'
-                : t('common:sessionSearch.compactDocument')
-              : hit.messageRole === 'user'
-                ? modelOutput
-                  ? 'user'
-                  : t('common:sessionSearch.compactUser')
-                : hit.messageRole === 'assistant'
-                  ? modelOutput
-                    ? 'assistant'
-                    : t('common:sessionSearch.compactDroid')
-                  : modelOutput
-                    ? 'document'
-                    : t('common:sessionSearch.compactDocument');
+      const kind = compactHitKind(hit, modelOutput, t);
       const toolName = oneLine(hit.toolName ?? '');
       const tool =
         (hit.kind === SessionSearchDocKind.ToolUse ||

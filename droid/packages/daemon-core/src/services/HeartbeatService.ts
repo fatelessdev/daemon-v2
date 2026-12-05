@@ -7,19 +7,26 @@ import {
   DaemonHeartbeatResponse,
 } from '@factory/common/daemon';
 import {
+  COMPUTER_LOOP_LIFETIME_MS,
   DAEMON_HEARTBEAT_INTERVAL_MS,
   MachineType,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { OtelTracing, SpanName } from '@factory/logging/tracing';
+import { getCustomerPremOrigin } from '@factory/runtime/auth';
 
-import { FactoryApiClient } from './ApiClient';
 import { DroidRegistry } from '../droid/droid-registry';
 import { debugLog } from '../utils/debug-log';
+import { FactoryApiClient } from './ApiClient';
 
 import type { ComputerIdleUpdateHandler } from '../server/types';
-import type { ComputerScmCredentialReport } from '@factory/common/api/v0/computers';
+import type {
+  ComputerScmCredentialReport,
+  DiskReport,
+  RecordComputerActivityRequest,
+  RecordComputerActivityResponse,
+} from '@factory/common/api/v0/computers';
 import type { ResolvedHostIdentity } from '@factory/droid-sdk-core/protocol/host';
 import type { ApiResponse } from '@factory/utils/api';
 
@@ -55,12 +62,19 @@ interface HeartbeatServiceOptions {
   debug: boolean;
   intervalMs?: number;
   getLastServerActivityAt?: () => number;
+  /**
+   * Absent on a Computer whose updates are turned off or distributed by its
+   * administrator; such a Computer never updates while idle.
+   */
   onIdleUpdate?: ComputerIdleUpdateHandler;
   getHostIdentity?: () => Promise<ResolvedHostIdentity | undefined>;
   /** Local heartbeats must not fall back to a cached registration. */
   getFreshHostIdentity?: () => Promise<ResolvedHostIdentity | undefined>;
   /** SCM credential state to report, for daemons that install their own. */
   getScmCredentialReport?: () => ComputerScmCredentialReport;
+  /** This daemon's current disk report, undefined while the disk is unknown. */
+  getDiskReport?: () => DiskReport | undefined;
+  getWakeInMs?: () => number | null | undefined;
 }
 
 /**
@@ -104,7 +118,11 @@ export class HeartbeatService {
     | (() => ComputerScmCredentialReport)
     | undefined;
 
+  private readonly getDiskReport: (() => DiskReport | undefined) | undefined;
+
   private idleUpdateTriggered = false;
+
+  private readonly getWakeInMs: (() => number | null | undefined) | undefined;
 
   // Seeded one interval out so the first refresh fires after startup: a freshly
   // provisioned computer already has valid credentials.
@@ -113,6 +131,13 @@ export class HeartbeatService {
   private credentialRefreshInFlight = false;
 
   private credentialRefreshFailureCount = 0;
+
+  // Best-effort process memory, not a durable queue. Restart can lose an unacknowledged observation.
+  private pendingActivityAt: number | undefined;
+
+  private acknowledgedActivityAt = 0;
+
+  private activityRequestInFlight = false;
 
   constructor(opts: HeartbeatServiceOptions) {
     this.droidRegistry = opts.droidRegistry;
@@ -123,16 +148,25 @@ export class HeartbeatService {
     this.getHostIdentity = opts.getHostIdentity;
     this.getFreshHostIdentity = opts.getFreshHostIdentity;
     this.getScmCredentialReport = opts.getScmCredentialReport;
+    this.getDiskReport = opts.getDiskReport;
+    this.getWakeInMs = opts.getWakeInMs;
     this.machineType = opts.machineType ?? MachineType.Local;
     this.debug = opts.debug;
-    this.intervalMs = DAEMON_HEARTBEAT_INTERVAL_MS;
+    // Never slower than the default: the backend expires a machine that
+    // misses heartbeats at the default cadence.
+    this.intervalMs = Math.min(
+      opts.intervalMs ?? DAEMON_HEARTBEAT_INTERVAL_MS,
+      DAEMON_HEARTBEAT_INTERVAL_MS
+    );
     this.intervalId = null;
   }
 
   /**
    * Starts the heartbeat interval.
    * Ephemeral sandboxes only heartbeat when there is recent activity;
-   * Computers always heartbeat (see `sendHeartbeat`).
+   * Hosted Computers always heartbeat; customer Computers report activity and
+   * wake alarms. Both refresh computer credentials independently of recent
+   * activity.
    */
   start(): void {
     if (this.intervalId !== null) {
@@ -175,8 +209,8 @@ export class HeartbeatService {
    * interval, we skip the heartbeat and let E2B's own 5-minute timeout
    * expire the sandbox, keeping the idle tail at ~5-6 min.
    *
-   * Computers always heartbeat and report `idleMs` so the backend can signal
-   * activity and run any provider-specific idle lifecycle.
+   * Hosted Computers always heartbeat and report `idleMs`. Customer Computers
+   * send observed activity and wake alarms, and retry unacknowledged reports.
    */
   private async sendHeartbeat(): Promise<void> {
     switch (this.machineType) {
@@ -192,9 +226,7 @@ export class HeartbeatService {
       }
 
       case MachineType.Computer: {
-        // Computers always heartbeat so the backend can distinguish activity
-        // from idleness for each provider. The existing idle auto-update
-        // trigger is preserved.
+        // Preserve idle auto-update for both hosted and customer Computers.
         this.maybeTriggerComputerIdleUpdate();
         break;
       }
@@ -205,6 +237,17 @@ export class HeartbeatService {
           value: exhaustiveCheck,
         });
       }
+    }
+
+    if (
+      this.machineType === MachineType.Computer &&
+      getCustomerPremOrigin(this.apiClient.getRuntimeAuthConfig())
+    ) {
+      // Refresh handles its own failures and must not wait for activity or
+      // block activity reporting while the provider installs credentials.
+      void this.maybeRefreshComputerCredentials();
+      await this.postCustomerActivity();
+      return;
     }
 
     await this.postHeartbeat();
@@ -225,9 +268,8 @@ export class HeartbeatService {
    * fires within one heartbeat interval, we skip the heartbeat so E2B's own
    * 5-minute timeout can expire the sandbox.
    *
-   * Computers do NOT use this gate. They always heartbeat (see
-   * `sendHeartbeat`) so the backend can apply provider-specific lifecycle
-   * policy.
+   * Computers do NOT use this gate. Hosted Computers always heartbeat;
+   * customer Computers retry pending activity even after becoming idle.
    */
   private shouldSendRemoteHeartbeat(): boolean {
     if (this.droidRegistry.getDroidClientCount() === 0) {
@@ -253,7 +295,8 @@ export class HeartbeatService {
    *
    * Droid activity comes from the registry's activity clock, which the
    * registry keeps fresh while any session is in an active working state
-   * (thinking, streaming, executing a tool, or compacting). This covers
+   * (thinking, streaming, executing a tool, or compacting) or idle awaiting
+   * background work. This covers
    * long-running, low-chatter work (e.g. a lengthy tool call or an
    * orchestrated mission worker) and remains bounded by the per-session
    * inactivity timeout, which removes silently-stuck sessions.
@@ -278,26 +321,30 @@ export class HeartbeatService {
   }
 
   /**
+   * Whether an idle update may run and restart the daemon: no recent
+   * activity and no turn in progress. A turn waiting on a prompt leaves the
+   * activity clock stale, and a restart would end it.
+   */
+  private isIdleForUpdate(): boolean {
+    return (
+      !this.hasRecentActivity() && !this.droidRegistry.hasSessionInProgress()
+    );
+  }
+
+  /**
    * Preserves the idle auto-update behaviour for Computers without gating
-   * the heartbeat: on the first idle tick (no recent activity) it fires
-   * `onIdleUpdate` once; any fresh activity re-arms the trigger. The
+   * reporting: on the first idle tick it fires `onIdleUpdate` once; any
+   * fresh activity or turn in progress re-arms the trigger. The hosted
    * heartbeat itself is always sent regardless.
    */
   private maybeTriggerComputerIdleUpdate(): void {
-    if (this.hasRecentActivity()) {
+    if (!this.isIdleForUpdate()) {
       this.idleUpdateTriggered = false;
       return;
     }
 
     const onIdleUpdate = this.onIdleUpdate;
-    if (!onIdleUpdate) {
-      logWarn('Missing onIdleUpdate callback for Computer', {
-        machineId: this.machineId,
-      });
-      return;
-    }
-
-    if (this.idleUpdateTriggered) {
+    if (!onIdleUpdate || this.idleUpdateTriggered) {
       return;
     }
 
@@ -306,7 +353,7 @@ export class HeartbeatService {
     void (async () => {
       try {
         await OtelTracing.trace(SpanName.DAEMON_IDLE_UPDATE, () =>
-          onIdleUpdate(() => !this.hasRecentActivity())
+          onIdleUpdate(() => this.isIdleForUpdate())
         );
       } catch (error) {
         logException(
@@ -401,6 +448,91 @@ export class HeartbeatService {
   }
 
   /**
+   * Retries the last actual observation, even if the computer has since
+   * become idle. A daemon that tracks wake alarms reports on every tick, as a
+   * hosted heartbeat does: Prem takes each report as daemon liveness, which
+   * the wake decision and the clients' Computer liveness both read, and the
+   * report carries the current alarm (`null` clears it). An older Prem strips
+   * the alarm and touches OpenCompute with the real idle time, which does not
+   * hold the computer awake.
+   */
+  private async postCustomerActivity(): Promise<void> {
+    const observedAt = Math.max(
+      this.droidRegistry.getLastDroidActivityAt(),
+      this.getLastServerActivityAt?.() ?? 0
+    );
+    if (
+      Number.isFinite(observedAt) &&
+      observedAt > this.acknowledgedActivityAt
+    ) {
+      this.pendingActivityAt = Math.max(
+        this.pendingActivityAt ?? 0,
+        observedAt
+      );
+    }
+    if (this.activityRequestInFlight) return;
+    const pendingAt = this.pendingActivityAt;
+    const wakeInMs = this.readWakeInMs();
+    if (pendingAt === undefined && wakeInMs === undefined) return;
+    this.activityRequestInFlight = true;
+    try {
+      const body: RecordComputerActivityRequest = {
+        // An older Prem requires an observation. Prem keeps activity
+        // monotonic, so repeating the acknowledged one changes nothing.
+        observedAt: pendingAt ?? this.acknowledgedActivityAt,
+        ...(wakeInMs === undefined ? {} : { wakeInMs }),
+      };
+      await this.requestWithTimeout<
+        RecordComputerActivityResponse,
+        RecordComputerActivityRequest
+      >(
+        {
+          route: BackendRoute.RecordComputerActivity,
+          params: { computerId: this.machineId },
+        },
+        body,
+        HEARTBEAT_REQUEST_TIMEOUT_MS
+      );
+      if (pendingAt !== undefined) {
+        this.acknowledgedActivityAt = Math.max(
+          this.acknowledgedActivityAt,
+          pendingAt
+        );
+        if (this.pendingActivityAt === pendingAt) {
+          this.pendingActivityAt = undefined;
+        }
+      }
+    } catch (error) {
+      // Responses and credentials must not enter logs. The next heartbeat retries.
+      logWarn('Failed to report customer computer activity', {
+        machineId: this.machineId,
+        isError: error instanceof Error,
+      });
+    } finally {
+      this.activityRequestInFlight = false;
+    }
+  }
+
+  /**
+   * The alarm to report. A failed or incomplete read reports none, which
+   * keeps the stored alarm, rather than null, which clears it.
+   */
+  private readWakeInMs(): number | null | undefined {
+    try {
+      const wakeInMs = this.getWakeInMs?.();
+      return typeof wakeInMs === 'number'
+        ? Math.min(wakeInMs, COMPUTER_LOOP_LIFETIME_MS)
+        : wakeInMs;
+    } catch (error) {
+      logWarn('Failed to read the computer wake alarm', {
+        machineId: this.machineId,
+        isError: error instanceof Error,
+      });
+      return undefined;
+    }
+  }
+
+  /**
    * POST that aborts after `timeoutMs` so a stuck connection cannot hang
    * indefinitely. `fetch` has no built-in timeout, so an unbounded POST would
    * either starve the refresh (heartbeat) or wedge the in-flight guard
@@ -447,9 +579,18 @@ export class HeartbeatService {
       }
       if (this.machineType === MachineType.Computer) {
         request.idleMs = this.computeIdleMs();
+        const wakeInMs = this.getWakeInMs?.();
+        if (wakeInMs != null) {
+          request.wakeInMs = wakeInMs;
+        }
         if (this.getScmCredentialReport) {
           request.scmCredentials = this.getScmCredentialReport();
         }
+      }
+      // The disk band is per computer, so registered local hosts report too.
+      const disk = this.getDiskReport?.();
+      if (request.machineType === MachineType.Computer && disk) {
+        request.disk = disk;
       }
 
       if (this.debug) {

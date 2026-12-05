@@ -1,17 +1,19 @@
 import { performance } from 'node:perf_hooks';
 
 import {
-  MissionMachineTargetKind,
   MissionV2SessionKind,
+  WorkstreamTaskStatus,
 } from '@factory/common/session';
 import {
   ConnectionClosedError,
   RequestTimeoutError,
 } from '@factory/daemon-sdk';
 import { ConnectionFailureError } from '@factory/daemon-sdk/session';
+import { MissionMachineTargetKind } from '@factory/droid-sdk-core/protocol/session';
 import {
   TOOL_LLM_ID_INTERRUPT_AGENT,
   TOOL_LLM_ID_SEND_MESSAGE,
+  type TASK_WRITE_TOOL_LLM_IDS,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { Metrics, type MetricLabels } from '@factory/logging';
 import { ToolAbortError } from '@factory/logging/errors';
@@ -24,6 +26,7 @@ import {
   MissionAgentMachineKinds,
   MissionAgentSpawnFailureReason,
   MissionAgentSpawnPhase,
+  MissionMachineUnavailableReason,
   MissionMessageDeliveryFailureReason,
   MissionToolOutcome,
   type MissionV2StartTrigger,
@@ -35,11 +38,16 @@ import type {
   MissionMessageDeliveryProgress,
 } from '@/services/mission-v2/types';
 
-import type { MissionV2SessionTagMetadata } from '@factory/common/session';
+import type {
+  MissionV2SessionTagMetadata,
+  WorkstreamTask,
+} from '@factory/common/session';
 
 type MissionMessageToolName =
   | typeof TOOL_LLM_ID_SEND_MESSAGE
   | typeof TOOL_LLM_ID_INTERRUPT_AGENT;
+
+type TaskWriteToolName = (typeof TASK_WRITE_TOOL_LLM_IDS)[number];
 
 /** The `reason` a MetaError-style error carries in its metadata, if any. */
 function getErrorReason(error: unknown): string | undefined {
@@ -96,13 +104,20 @@ const SPAWN_FAILURE_BY_REASON = new Map<string, MissionAgentSpawnFailureReason>(
   [
     ['no_mission_machines', MissionAgentSpawnFailureReason.InvalidTarget],
     ['unknown_machine_label', MissionAgentSpawnFailureReason.InvalidTarget],
+    ['removed_machine_label', MissionAgentSpawnFailureReason.InvalidTarget],
+    ['one_machine_workstream', MissionAgentSpawnFailureReason.InvalidTarget],
     [
       'orchestrator_remote_access_disabled',
       MissionAgentSpawnFailureReason.OrchestratorUnroutable,
     ],
-    ['unknown_computer', MissionAgentSpawnFailureReason.ComputerUnusable],
-    ['remote_access_disabled', MissionAgentSpawnFailureReason.ComputerUnusable],
-    ['missing_relay_url', MissionAgentSpawnFailureReason.ComputerUnusable],
+    [
+      MissionMachineUnavailableReason.Deleted,
+      MissionAgentSpawnFailureReason.ComputerUnusable,
+    ],
+    [
+      MissionMachineUnavailableReason.MissingRelayUrl,
+      MissionAgentSpawnFailureReason.ComputerUnusable,
+    ],
     [
       'invalid_computer_response',
       MissionAgentSpawnFailureReason.ProvisionFailed,
@@ -115,12 +130,8 @@ const SPAWN_FAILURE_BY_REASON = new Map<string, MissionAgentSpawnFailureReason>(
       'agent_opening_prompt_undelivered',
       MissionAgentSpawnFailureReason.OpeningPromptUndelivered,
     ],
-    ['listeners_disabled', MissionAgentSpawnFailureReason.InvalidListener],
-    ['unknown_listener', MissionAgentSpawnFailureReason.InvalidListener],
-    [
-      'mission_space_unavailable',
-      MissionAgentSpawnFailureReason.SpaceUnavailable,
-    ],
+    ['task_id_required', MissionAgentSpawnFailureReason.TaskRequired],
+    ['task_not_found', MissionAgentSpawnFailureReason.TaskNotFound],
   ]
 );
 
@@ -133,7 +144,7 @@ export function classifyMissionAgentSpawnFailure(
   const reason = getErrorReason(error);
   // Thrown both for an existing computer in the Error state and for a
   // template computer that never became active.
-  if (reason === 'computer_provisioning_failed') {
+  if (reason === MissionMachineUnavailableReason.ProvisioningFailed) {
     return targetKind === MissionMachineTargetKind.Template
       ? MissionAgentSpawnFailureReason.ProvisionFailed
       : MissionAgentSpawnFailureReason.ComputerUnusable;
@@ -165,7 +176,12 @@ export async function trackMissionAgentSpawn<T>(
   {
     agentSessionId,
     signal,
-  }: { agentSessionId: string; signal: AbortSignal | undefined },
+    hasTaskId,
+  }: {
+    agentSessionId: string;
+    signal: AbortSignal | undefined;
+    hasTaskId: boolean;
+  },
   spawn: (progress: MissionAgentSpawnProgress) => Promise<T>
 ): Promise<T> {
   const startedAt = performance.now();
@@ -176,6 +192,7 @@ export async function trackMissionAgentSpawn<T>(
   const labels = (): MetricLabels => ({
     ...(targetKind ? { executionLocation: targetKind } : {}),
     missionWorkerSessionId: agentSessionId,
+    hasTaskId,
   });
   const stallTimer = setTimeout(() => {
     Metrics.addToCounter(Metric.MISSION_V2_AGENT_SPAWN_STALLED_COUNT, 1, {
@@ -252,20 +269,17 @@ const DELIVERY_FAILURE_BY_REASON = new Map<
     'agent_recipient_not_orchestrator',
     MissionMessageDeliveryFailureReason.Forbidden,
   ],
+  ['task_id_unavailable', MissionMessageDeliveryFailureReason.Forbidden],
   [
-    'unknown_computer',
+    MissionMachineUnavailableReason.Deleted,
     MissionMessageDeliveryFailureReason.AgentComputerUnusable,
   ],
   [
-    'remote_access_disabled',
+    MissionMachineUnavailableReason.MissingRelayUrl,
     MissionMessageDeliveryFailureReason.AgentComputerUnusable,
   ],
   [
-    'missing_relay_url',
-    MissionMessageDeliveryFailureReason.AgentComputerUnusable,
-  ],
-  [
-    'computer_provisioning_failed',
+    MissionMachineUnavailableReason.ProvisioningFailed,
     MissionMessageDeliveryFailureReason.AgentComputerUnusable,
   ],
 ]);
@@ -338,7 +352,13 @@ export function trackMissionMessageDelivery<T>(
   {
     toolName,
     signal,
-  }: { toolName: MissionMessageToolName; signal: AbortSignal | undefined },
+    hasTaskId,
+  }: {
+    toolName: MissionMessageToolName;
+    signal: AbortSignal | undefined;
+    /** Whether the message hands over a workstream task; SendMessage only. */
+    hasTaskId?: boolean;
+  },
   deliver: (
     sender: MissionV2SessionTagMetadata,
     progress: MissionMessageDeliveryProgress
@@ -357,6 +377,7 @@ export function trackMissionMessageDelivery<T>(
       const labels: MetricLabels = {
         toolName,
         outcome,
+        ...(hasTaskId !== undefined ? { hasTaskId } : {}),
         ...(errorType ? { errorType } : {}),
         ...(executionLocation ? { executionLocation } : {}),
         ...(agentSessionId ? { missionWorkerSessionId: agentSessionId } : {}),
@@ -388,4 +409,83 @@ export function trackMissionMessageDelivery<T>(
       throw error;
     }
   };
+}
+
+const TASK_STATUSES: ReadonlySet<string> = new Set(
+  Object.values(WorkstreamTaskStatus)
+);
+
+/** The link kinds a task write counts, each named by the key that marks it. */
+const TASK_LINK_KINDS = ['pr_url', 'session_id', 'document', 'url'] as const;
+
+/**
+ * Counts one task write by outcome. After a write that leaves a task, also
+ * records its status and how many links of each kind it holds. Labels carry
+ * only enums and the task id, never a title, notes or URL.
+ */
+function reportTaskWrite({
+  toolName,
+  outcome,
+  taskId,
+  task,
+}: {
+  toolName: TaskWriteToolName;
+  outcome: MissionToolOutcome;
+  taskId: string | undefined;
+  task: WorkstreamTask | undefined;
+}): void {
+  const labels: MetricLabels = { toolName, outcome };
+  if (taskId !== undefined) labels.taskId = taskId;
+  if (task)
+    labels.status = TASK_STATUSES.has(task.status) ? task.status : 'other';
+  Metrics.addToCounter(Metric.MISSION_V2_TASK_WRITE_COUNT, 1, labels);
+  if (!task) return;
+  for (const kind of TASK_LINK_KINDS) {
+    const count = task.links.filter((link) => kind in link).length;
+    Metrics.addToCounter(Metric.MISSION_V2_TASK_LINK_COUNT, count, {
+      toolName,
+      kind,
+      taskId: task.id,
+    });
+  }
+}
+
+/**
+ * Runs one task write and reports its outcome once. `writtenTask` names the
+ * task a successful write leaves, if any; a delete leaves none. A create has
+ * no `taskId` until its write picks one, so its failures carry none.
+ */
+export async function trackTaskWrite<T>(
+  {
+    toolName,
+    taskId,
+    signal,
+  }: {
+    toolName: TaskWriteToolName;
+    taskId?: string;
+    signal: AbortSignal | undefined;
+  },
+  write: () => Promise<T>,
+  writtenTask: (result: T) => WorkstreamTask | undefined
+): Promise<T> {
+  try {
+    const result = await write();
+    reportTaskWrite({
+      toolName,
+      outcome: MissionToolOutcome.Success,
+      taskId: writtenTask(result)?.id ?? taskId,
+      task: writtenTask(result),
+    });
+    return result;
+  } catch (error) {
+    reportTaskWrite({
+      toolName,
+      outcome: isAborted(error, signal)
+        ? MissionToolOutcome.Aborted
+        : MissionToolOutcome.Failure,
+      taskId,
+      task: undefined,
+    });
+    throw error;
+  }
 }

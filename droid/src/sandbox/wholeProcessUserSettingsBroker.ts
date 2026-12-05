@@ -1,38 +1,46 @@
 import { isDeepStrictEqual } from 'node:util';
 
 import { MetaError } from '@factory/logging/errors';
-import { SETTINGS_FILE_NAME } from '@factory/runtime/settings/constants';
 
+import { SANDBOX_POLICY_FILE_NAMES } from '@/sandbox/constants';
+import { UserSettingsFileRequestKind } from '@/sandbox/enums';
 import type { ProcessEnv } from '@/sandbox/types';
-import { getChildControlChannel } from '@/sandbox/wholeProcessControlChannel';
+import {
+  getChildControlChannel,
+  type WholeProcessControlChannel,
+} from '@/sandbox/wholeProcessControlChannel';
 import { extractSandboxCandidate } from '@/sandbox/wholeProcessSandboxSettings';
 import {
   parseStartupSettingsContent,
   readStartupSettingsFile,
 } from '@/utils/startupSettingsFiles';
 
-import type { UserSettingsFileWrite } from '@factory/runtime/settings';
+import type {
+  UserSettingsFileWrite,
+  UserSettingsFileWriteOutcome,
+} from '@factory/runtime/settings';
 
 const USER_SETTINGS_FILE_REQUEST_TIMEOUT_MS = 30_000;
 
 /**
- * The one thing a sealed child may not do to user settings.json: change what
- * the next whole-process seal reads from it. The seal treats a malformed file
- * as "no sandbox settings", so unreadable content is a policy change too.
- * Every other key (trusted folders, MCP servers, session defaults, model
- * fallbacks, custom models) is the child's to write.
+ * The one thing a sealed child may not do to a user settings file the seal
+ * reads: change what the next whole-process seal reads from it. The seal
+ * treats a malformed file as "no sandbox settings", so unreadable content is
+ * a policy change too. Every other key (trusted folders, MCP servers, hook
+ * preferences, session defaults, model fallbacks, custom models) is the
+ * child's to write.
  */
 async function assertSealProjectionUnchanged(
   write: UserSettingsFileWrite,
   currentPath: string
 ): Promise<void> {
-  if (write.file !== SETTINGS_FILE_NAME) {
+  if (!SANDBOX_POLICY_FILE_NAMES.some((name) => name === write.file)) {
     return;
   }
   const proposed = parseStartupSettingsContent(write.content);
   if (proposed.status !== 'loaded') {
     throw new MetaError(
-      'Sealed child proposed an unreadable user settings.json',
+      'Sealed child proposed an unreadable user settings file',
       { name: write.file }
     );
   }
@@ -53,34 +61,56 @@ async function assertSealProjectionUnchanged(
 
 /**
  * Supervisor-side handler for a sealed child's user-level settings commits.
- * settings.json, hooks.json, and mcp.json sit on the sandbox deny-write floor
- * because the pre-auth seal reads the sandbox policy from settings.json, so
- * the child cannot commit its own trust decisions, MCP edits, or session
- * defaults; it asks the supervisor instead. The frame is validated with the
- * settings package's own write schema (a file name, never a path) and held
- * to the seal's projection before it is applied through the process-local
- * writer, which in a sealed intermediate supervisor (a Task subagent's
- * parent) is itself the forwarding writer, so the commit climbs to the
- * unsandboxed root. The request arrives over the inherited control fd, which
+ * settings.json, settings.local.json, hooks.json, and mcp.json sit on the
+ * sandbox deny-write floor because the pre-auth seal reads the sandbox policy
+ * from the settings files, so the child cannot commit its own trust
+ * decisions, hook preferences, MCP edits, or session defaults; it asks the
+ * supervisor instead. The frame is validated with the settings package's own
+ * write schema for its kind (a file name, never a path) and held to the
+ * seal's projection before it is applied through the process-local writer,
+ * which in a sealed intermediate supervisor (a Task subagent's parent) is
+ * itself the forwarding writer, so the commit climbs to the unsandboxed
+ * root. That writer compares a guarded frame's `expected` at the rename, and
+ * the outcome rides back as the response payload so the child can rebuild
+ * its write. The request arrives over the inherited control fd, which
  * authenticates the child; no MAC is needed. The supervisor is off the
  * child's startup path, so it can afford the settings barrel for the schema.
  */
 export async function handleWholeProcessUserSettingsFileRequest(
+  kind: `${UserSettingsFileRequestKind}`,
   payload: unknown
-): Promise<void> {
+): Promise<UserSettingsFileWriteOutcome> {
   const [
-    { UserSettingsFileWriteSchema },
+    {
+      GuardedUserSettingsFileWriteRequestSchema,
+      UserSettingsFileWriteRequestSchema,
+    },
     { resolveUserSettingsFilePath, writeUserSettingsFile },
   ] = await Promise.all([
     import('@factory/runtime/settings'),
     import('@factory/runtime/settings/user-settings-files'),
   ]);
-  const write = UserSettingsFileWriteSchema.parse(payload);
+  const write = (
+    kind === UserSettingsFileRequestKind.Guarded
+      ? GuardedUserSettingsFileWriteRequestSchema
+      : UserSettingsFileWriteRequestSchema
+  ).parse(payload);
   await assertSealProjectionUnchanged(
     write,
     resolveUserSettingsFilePath(write.file)
   );
-  await writeUserSettingsFile(write);
+  return await writeUserSettingsFile(write);
+}
+
+/** Serves both commit kinds with the one handler; the kind picks the contract. */
+export function serveWholeProcessUserSettingsFiles(
+  channel: WholeProcessControlChannel
+): void {
+  for (const kind of Object.values(UserSettingsFileRequestKind)) {
+    channel.registerHandler(kind, (payload) =>
+      handleWholeProcessUserSettingsFileRequest(kind, payload)
+    );
+  }
 }
 
 /**
@@ -88,7 +118,10 @@ export async function handleWholeProcessUserSettingsFileRequest(
  * over the inherited control fd. Awaited at the seal so no settings write can
  * run before the writer is in place. A refusal propagates to the caller as
  * the write's failure, exactly like a local EROFS would, so the trust prompt
- * and settings UI report it instead of believing the write landed.
+ * and settings UI report it instead of believing the write landed. A write
+ * prepared from a snapshot goes out as the guarded kind, so a supervisor
+ * anywhere up the chain that predates the precondition refuses it instead of
+ * committing it unconditionally.
  */
 export async function installWholeProcessUserSettingsBroker(
   env: ProcessEnv
@@ -100,8 +133,10 @@ export async function installWholeProcessUserSettingsBroker(
   const { setUserSettingsFileWriter } =
     await import('@factory/runtime/settings/user-settings-files');
   setUserSettingsFileWriter((write) =>
-    channel.request<void>(
-      'user_settings_file',
+    channel.request<UserSettingsFileWriteOutcome>(
+      write.expected === undefined
+        ? UserSettingsFileRequestKind.Unguarded
+        : UserSettingsFileRequestKind.Guarded,
       write,
       USER_SETTINGS_FILE_REQUEST_TIMEOUT_MS
     )

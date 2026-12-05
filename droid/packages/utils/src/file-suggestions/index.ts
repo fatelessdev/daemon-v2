@@ -1,6 +1,6 @@
-import type { FileSuggestionDisplayParts } from './types';
+import type { FileSuggestionDisplayParts, PathEndingIndex } from './types';
 
-export type { FileSuggestionDisplayParts } from './types';
+export type { FileSuggestionDisplayParts, PathEndingIndex } from './types';
 
 // `\u00A0` is here because contentEditable inputs can insert a non-breaking
 // space where a plain space was typed, and `\u3000` because IMEs insert the
@@ -124,4 +124,114 @@ export function getFileSuggestionDisplayParts(
     filename: isDirectory ? `${basename}/` : basename,
     isDirectory,
   };
+}
+
+function getPathBasename(path: string): string {
+  return path.slice(path.lastIndexOf('/') + 1);
+}
+
+function stripTrailingSlashes(path: string): string {
+  return path.replace(/\/+$/, '');
+}
+
+function addToBasenameBucket(
+  buckets: Map<string, string[]>,
+  path: string
+): void {
+  const basename = getPathBasename(path);
+  const bucket = buckets.get(basename);
+  if (bucket) {
+    bucket.push(path);
+  } else {
+    buckets.set(basename, [path]);
+  }
+}
+
+/**
+ * Indexes normalized POSIX paths relative to one root. A path ending in `/`
+ * is a directory entry; `directoryPaths` adds directories reported apart
+ * from the files.
+ */
+export function buildPathEndingIndex(
+  filePaths: Iterable<string>,
+  directoryPaths: Iterable<string> = []
+): PathEndingIndex {
+  const files = new Set<string>();
+  const byBasename = new Map<string, string[]>();
+  const directories = new Set<string>();
+  const directoriesByBasename = new Map<string, string[]>();
+  // Every added directory brings its ancestors, so the walk can stop at the
+  // first one already indexed.
+  const addDirectory = (directory: string) => {
+    let current = directory;
+    while (current && !directories.has(current)) {
+      directories.add(current);
+      addToBasenameBucket(directoriesByBasename, current);
+      const slashIndex = current.lastIndexOf('/');
+      current = slashIndex === -1 ? '' : current.slice(0, slashIndex);
+    }
+  };
+  for (const directoryPath of directoryPaths) {
+    addDirectory(stripTrailingSlashes(directoryPath));
+  }
+  for (const filePath of filePaths) {
+    if (!filePath) continue;
+    if (filePath.endsWith('/')) {
+      addDirectory(stripTrailingSlashes(filePath));
+      continue;
+    }
+    if (files.has(filePath)) continue;
+    files.add(filePath);
+    addToBasenameBucket(byBasename, filePath);
+    const slashIndex = filePath.lastIndexOf('/');
+    if (slashIndex > 0) addDirectory(filePath.slice(0, slashIndex));
+  }
+  return { files, byBasename, directories, directoriesByBasename };
+}
+
+/**
+ * Whether no file link may name a POSIX path: an empty one, a network root,
+ * or a parent traversal, whose target hangs on symlinks no lexical check
+ * sees. The daemon refuses these, so the client renders them as plain text.
+ */
+export function isUnlinkablePath(path: string): boolean {
+  return (
+    path.trim() === '' ||
+    path.startsWith('//') ||
+    path.split('/').includes('..')
+  );
+}
+
+function matchPathEnding(
+  bucket: ReadonlyMap<string, readonly string[]>,
+  lookupPath: string
+): string[] {
+  return (
+    bucket
+      .get(getPathBasename(lookupPath))
+      ?.filter(
+        (indexedPath) =>
+          indexedPath === lookupPath || indexedPath.endsWith(`/${lookupPath}`)
+      ) ?? []
+  );
+}
+
+/**
+ * Indexed paths equal to `path` or ending with `/` + `path`, directories
+ * returned with a trailing `/`. A path ending in `/` matches directories
+ * only; any other path matches files and directories alike, since folders
+ * are usually written without the slash.
+ */
+export function findPathEndingMatches(
+  path: string,
+  index: PathEndingIndex
+): string[] {
+  const lookupPath = stripTrailingSlashes(path);
+  const directories = matchPathEnding(
+    index.directoriesByBasename,
+    lookupPath
+  ).map((match) => `${match}/`);
+  return lookupPath === path
+    ? [...matchPathEnding(index.byBasename, lookupPath), ...directories]
+    : directories;
 }

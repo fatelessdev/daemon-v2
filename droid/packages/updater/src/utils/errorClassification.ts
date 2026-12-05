@@ -9,6 +9,7 @@
 import { getErrorCode } from '@factory/utils/errors';
 
 import { UpdateErrorCategory } from '../enums';
+import { DownloadInterruptedError, UpdateVerificationError } from '../errors';
 
 const FILE_LOCKED_CODES = new Set(['EBUSY', 'ETXTBSY']);
 const PERMISSION_CODES = new Set(['EACCES', 'EPERM']);
@@ -57,6 +58,12 @@ const NETWORK_MESSAGE_PATTERNS = [
  * (e.g., fetch failures, checksum mismatches thrown as plain `Error`s).
  */
 export function classifyUpdateError(error: unknown): UpdateErrorCategory {
+  if (error instanceof UpdateVerificationError) {
+    return UpdateErrorCategory.VerificationFailed;
+  }
+  if (error instanceof DownloadInterruptedError) {
+    return UpdateErrorCategory.Network;
+  }
   const code = getErrorCode(error);
 
   if (code !== undefined) {

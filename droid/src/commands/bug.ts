@@ -7,12 +7,13 @@ import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getFactoryHome } from '@factory/runtime/cli';
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
-import { sanitizePathToDirectoryName } from '@factory/runtime/session-paths';
 import { buildBugReportZip } from '@factory/utils/bugReport';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
+import { deriveMissionWorkerSessionReferences } from '@factory/utils/mission';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import {
   SlashCommand,
   CommandContext,
@@ -24,9 +25,9 @@ import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { PaneKind } from '@/panes/enums';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
+import { getMissionFileService } from '@/services/mission/MissionFileService';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import type { SessionMetadata } from '@/services/types';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 
 import type { CustomModel } from '@factory/common/settings';
@@ -143,27 +144,6 @@ function parseLogTimestamp(line: string): Date | null {
 
   const parsed = new Date(timestampMatch[1]);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-
-function getSessionPathsForMetadata(
-  session: Pick<SessionMetadata, 'id' | 'cwd'>
-): {
-  sessionFilePath: string;
-  sessionSettingsPath: string;
-} {
-  const sessionsDir = path.join(
-    getFactoryHome(),
-    getFactoryDirName(),
-    'sessions'
-  );
-  const sessionDir = session.cwd
-    ? path.join(sessionsDir, sanitizePathToDirectoryName(session.cwd))
-    : sessionsDir;
-
-  return {
-    sessionFilePath: path.join(sessionDir, `${session.id}.jsonl`),
-    sessionSettingsPath: path.join(sessionDir, `${session.id}.settings.json`),
-  };
 }
 
 export function getBugReportLogPaths(): {
@@ -497,20 +477,36 @@ async function getSessionStartTime(sessionFilePath: string): Promise<Date> {
   }
 }
 
-function getSessionEndTime(
-  sessionFilePath: string,
-  fallbackEndTime?: Date
-): Date {
+function getSessionEndTime(sessionFilePath: string): Date {
   try {
     if (!fs.existsSync(sessionFilePath)) {
-      return fallbackEndTime ?? new Date();
+      return new Date();
     }
 
     const stats = fs.statSync(sessionFilePath);
-    return stats.mtime || stats.ctime || fallbackEndTime || new Date();
+    return stats.mtime || stats.ctime || new Date();
   } catch {
-    return fallbackEndTime ?? new Date();
+    return new Date();
   }
+}
+
+/**
+ * The mission's orchestrator and every worker its own files name. The session
+ * listing cannot answer this: it hides worker sessions.
+ */
+async function readMissionSessionIds(missionId: string): Promise<string[]> {
+  const missionFileService = getMissionFileService(missionId);
+  const [featuresFile, progressLog] = await Promise.all([
+    missionFileService.readFeatures(),
+    missionFileService.readProgressLog(),
+  ]);
+  const workers = deriveMissionWorkerSessionReferences({
+    features: featuresFile?.features ?? [],
+    progressLog,
+    rootSessionId: missionId,
+    includeFailedProgressLogWorkerSessionIds: true,
+  });
+  return [missionId, ...workers.map((worker) => worker.sessionId)];
 }
 
 function appendBugReportFileIfExists(
@@ -531,58 +527,31 @@ function appendBugReportFileIfExists(
 export async function getBugReportRelatedSessions(
   sessionId: string,
   sessionFilePath: string,
-  sessionSettingsPath: string | null
+  sessionSettingsPath: string | null,
+  missionId: string | undefined
 ): Promise<{
   missionId?: string;
   relatedSessions: BugReportSessionContext[];
 }> {
-  const sessionService = getSessionService() as ReturnType<
-    typeof getSessionService
-  > & {
-    getDecompMissionId?: () => string | undefined;
-    getCurrentSessionCwd?: () => string | undefined;
-    getAllSessions?: (options?: {
-      currentCwd?: string;
-      fetchOutsideCWD?: boolean;
-      maxOtherSessions?: number;
-    }) => Promise<SessionMetadata[]>;
-  };
-  const missionId = sessionService.getDecompMissionId?.();
-  const currentSessionCwd = sessionService.getCurrentSessionCwd?.();
-  const relatedSessionMetadata = new Map<
+  const sessionService = getSessionService();
+  const relatedSessionPaths = new Map<
     string,
-    {
-      sessionFilePath: string;
-      sessionSettingsPath: string | null;
-      fallbackEndTime?: Date;
-    }
-  >();
+    { sessionFilePath: string; sessionSettingsPath: string | null }
+  >([[sessionId, { sessionFilePath, sessionSettingsPath }]]);
 
-  relatedSessionMetadata.set(sessionId, {
-    sessionFilePath,
-    sessionSettingsPath,
-  });
-
-  if (missionId && sessionService.getAllSessions) {
+  // Related sessions only widen the report; failing to find them must not
+  // stop it.
+  if (missionId) {
     try {
-      const sessions = await sessionService.getAllSessions({
-        currentCwd: currentSessionCwd,
-        fetchOutsideCWD: true,
-      });
-
-      for (const session of sessions) {
-        const belongsToMission =
-          session.id === missionId || session.decompMissionId === missionId;
-        if (!belongsToMission) {
+      for (const relatedSessionId of await readMissionSessionIds(missionId)) {
+        if (relatedSessionPaths.has(relatedSessionId)) {
           continue;
         }
-
-        const paths = getSessionPathsForMetadata(session);
-        relatedSessionMetadata.set(session.id, {
-          sessionFilePath: paths.sessionFilePath,
-          sessionSettingsPath: paths.sessionSettingsPath,
-          fallbackEndTime: session.modifiedTime,
-        });
+        const files =
+          await sessionService.getVisibleSessionFiles(relatedSessionId);
+        if (files) {
+          relatedSessionPaths.set(relatedSessionId, files);
+        }
       }
     } catch (error) {
       logWarn('[bug] Failed to resolve related mission sessions', {
@@ -592,16 +561,13 @@ export async function getBugReportRelatedSessions(
   }
 
   const relatedSessions = await Promise.all(
-    Array.from(relatedSessionMetadata.entries()).map(
-      async ([relatedSessionId, metadata]) => ({
+    Array.from(relatedSessionPaths.entries()).map(
+      async ([relatedSessionId, paths]) => ({
         sessionId: relatedSessionId,
-        sessionFilePath: metadata.sessionFilePath,
-        sessionSettingsPath: metadata.sessionSettingsPath,
-        startTime: await getSessionStartTime(metadata.sessionFilePath),
-        endTime: getSessionEndTime(
-          metadata.sessionFilePath,
-          metadata.fallbackEndTime
-        ),
+        sessionFilePath: paths.sessionFilePath,
+        sessionSettingsPath: paths.sessionSettingsPath,
+        startTime: await getSessionStartTime(paths.sessionFilePath),
+        endTime: getSessionEndTime(paths.sessionFilePath),
       })
     )
   );
@@ -899,10 +865,9 @@ function collectBugReportFiles(
   relatedSessions?: BugReportSessionContext[],
   missionId?: string,
   customModels?: CustomModel[],
-  attachments?: BugReportFile[],
   tuiLogs?: string
 ): BugReportFile[] {
-  const files: BugReportFile[] = [...(attachments ?? [])];
+  const files: BugReportFile[] = [];
 
   if (userComment?.trim()) {
     files.push({
@@ -1028,8 +993,10 @@ function collectBugReportFiles(
 /**
  * Build a zip buffer from a list of files.
  */
-function buildZipFromFiles(files: BugReportFile[]): Buffer {
-  const zipData = buildBugReportZip(files);
+async function buildZipFromFiles(files: BugReportFile[]): Promise<Buffer> {
+  // The compiled binary bundles only its entrypoint, so there is no zip
+  // worker module for it to load.
+  const zipData = await buildBugReportZip(files, { onCallingThread: true });
   return Buffer.from(zipData.buffer, zipData.byteOffset, zipData.byteLength);
 }
 
@@ -1100,7 +1067,6 @@ export async function createZipBuffer(
   clientLogs?: string,
   relatedSessions?: BugReportSessionContext[],
   missionId?: string,
-  attachments?: BugReportFile[],
   tuiLogs?: string
 ): Promise<Buffer> {
   const effectiveRelatedSessions =
@@ -1157,7 +1123,6 @@ export async function createZipBuffer(
     effectiveRelatedSessions,
     missionId,
     customModels,
-    attachments,
     tuiLogs
   );
 
@@ -1350,8 +1315,8 @@ export const bugCommand: SlashCommand = {
 
     try {
       // Check for active session first (needed by both daemon and local paths)
-      const sessionService = getSessionService();
-      const currentSessionId = sessionService.getCurrentSessionId();
+      const session = getCommandSession(context);
+      const currentSessionId = session.sessionId;
 
       if (!currentSessionId) {
         openPane?.(PaneKind.Bug, {
@@ -1403,8 +1368,16 @@ export const bugCommand: SlashCommand = {
 
       // Local submit path -- either no daemon adapter is wired, or the
       // daemon path failed above. The shared submitBugReport helper handles
-      // log flushing, zipping, and uploading.
-      const sessionFilePath = sessionService.getSessionTranscriptPath();
+      // log flushing, zipping, and uploading. It reads only a transcript this
+      // client keeps; reporting the main chat's in place of another session's
+      // would report the wrong session.
+      const sessionFilePath = session.getTranscriptPath();
+      if (sessionFilePath === undefined) {
+        openPane?.(PaneKind.Bug, {
+          lines: buildBugLines({ status: 'failure' }),
+        });
+        return { handled: true, shouldRunAgent: false };
+      }
       if (!sessionFilePath) {
         openPane?.(PaneKind.Bug, {
           lines: buildBugLines({ status: 'sessionFileNotFound' }),

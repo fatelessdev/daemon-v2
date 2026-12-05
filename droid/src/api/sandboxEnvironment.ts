@@ -10,19 +10,26 @@ import { BackendClient } from '@/api/BackendClient';
 
 import type { SandboxEnvironment } from '@factory/common/api/v0/environments';
 
-const REQUEST_TIMEOUT_MS = 5_000;
-
 interface SandboxEnvironmentCatalogOptions {
   /**
    * List the Environments a service account can launch instead of the caller's
-   * own. The backend admits this only for a human Manager+ through
-   * resolveEffectiveOwner; other callers receive 403, never caller fallback.
+   * own. The backend admits this only for a human who may use the
+   * account, through resolveEffectiveOwner; other callers receive 403, never caller fallback.
    */
   serviceAccountId?: string;
   /** Fail unsent when signed out instead of sending without a credential. */
   requireCredentials?: boolean;
-  /** Overrides the default five-second request cap. */
-  timeoutMs?: number;
+  /** Cancels the request before its deadline, e.g. when the tool call stops. */
+  signal?: AbortSignal;
+}
+
+// The backend resolves repository access, builds, and source availability per
+// Environment before answering, so a healthy list routinely takes 4-9 s.
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function requestSignal(signal: AbortSignal | undefined): AbortSignal {
+  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 
 /** List the Factory Environments the caller can launch Computers from. */
@@ -35,9 +42,7 @@ export async function listSandboxEnvironments(
       options.serviceAccountId === undefined
         ? undefined
         : new URLSearchParams({ serviceAccountId: options.serviceAccountId }),
-    init: {
-      signal: AbortSignal.timeout(options.timeoutMs ?? REQUEST_TIMEOUT_MS),
-    },
+    init: { signal: requestSignal(options.signal) },
     requireCredentials: options.requireCredentials,
   });
   const result = ListSandboxEnvironmentsResponseSchema.safeParse(
@@ -60,7 +65,7 @@ export async function getSandboxEnvironment(
     const response = await new BackendClient().request({
       route: BackendRoute.GetSandboxEnvironment,
       params: { sandboxEnvironmentId },
-      init: { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+      init: { signal: requestSignal(undefined) },
     });
     const data = await response.json();
     const result = SandboxEnvironmentSchema.safeParse(data);

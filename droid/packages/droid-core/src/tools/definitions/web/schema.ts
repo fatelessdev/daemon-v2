@@ -1,12 +1,12 @@
 import { z } from 'zod';
 import zodToJsonSchema from 'zod-to-json-schema';
 
+import { CloudSyncSessionIdSchema } from '@factory/common/api/prem';
 import { ToolExecutionErrorType } from '@factory/common/session';
 
 import type { InputJSONSchema } from '../../types';
 
 const exaWebSearchToolResultItemSchema = z.object({
-  // The backend's Exa fallback forwards results unvalidated.
   title: z.string().nullable().optional(),
   url: z.string(),
   publishedDate: z.string().nullable().optional(),
@@ -170,23 +170,6 @@ export const webSearchToolInputSchema = z.union([
  */
 export type WebSearchExecutorInput = z.input<typeof webSearchToolInputSchema>;
 
-export type ExaWebSearchToolInput = {
-  query: string;
-  type?: 'keyword' | 'neural' | 'auto';
-  category?:
-    | 'company'
-    | 'research paper'
-    | 'news'
-    | 'pdf'
-    | 'github'
-    | 'tweet'
-    | 'personal site'
-    | 'linkedin profile'
-    | 'financial report';
-  numResults?: number;
-  text?: boolean;
-};
-
 export type WebSearchToolInput = YouWebSearchToolInput;
 
 export const youWebSearchToolInputJsonSchema = zodToJsonSchema(
@@ -256,6 +239,19 @@ export const GetUrlContentsResponseSchema = z.union([
 export type GetUrlContentsResponse = z.infer<
   typeof GetUrlContentsResponseSchema
 >;
+
+/**
+ * The client's get-url-contents request: the URL plus the calling session,
+ * which names the person behind a service account's Slack session.
+ * `sessionId` stays optional because clients from before the field send
+ * none.
+ */
+export const GetUrlContentsRequestSchema = z.object({
+  url: z.string(),
+  sessionId: CloudSyncSessionIdSchema.optional(),
+});
+
+export type GetUrlContentsRequest = z.input<typeof GetUrlContentsRequestSchema>;
 
 export const fetchUrlToolSchema = z.object({
   url: z.string().url().describe('The URL to scrape content from'),

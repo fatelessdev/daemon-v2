@@ -4,9 +4,10 @@ import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 
 import {
+  inheritedSettingsPath,
+  makeSettingsOption,
   markLaunchPath,
   readHomePath,
-  readTrimmedHomePath,
 } from '@/utils/commanderParsers';
 import { runBlockingStartupPhase } from '@/utils/startupTrace';
 
@@ -83,6 +84,9 @@ export function makeCommand(): Command {
       )
         .default(undefined)
         .hideHelp()
+    )
+    .addOption(
+      new Option('--fusion', 'Start the new session in Fusion').hideHelp()
     )
     .option(
       '--disable-builtin-skills',
@@ -213,6 +217,12 @@ export function makeCommand(): Command {
       '--validator-reasoning-effort <level>',
       'Reasoning effort for mission validation workers (only valid with --mission)'
     )
+    .addOption(
+      new Option(
+        '--workstream',
+        'Run as a workstream: an orchestrator that starts agents on this computer. Exits once it and every agent are idle'
+      ).hideHelp()
+    )
     .option(
       '--append-system-prompt <text>',
       'Append custom text to the end of the system prompt'
@@ -225,23 +235,14 @@ export function makeCommand(): Command {
         )
       )
     )
-    .addOption(
-      markLaunchPath(
-        new Option(
-          '--settings <path>',
-          'Path to runtime settings file merged for this process only'
-        ),
-        readTrimmedHomePath
-      )
-    )
+    .addOption(makeSettingsOption())
     .action(async (prompt, options, command) => {
       // Root --settings and --cwd apply to the run when exec was given neither;
       // dispatch has already entered the root --cwd and made it absolute.
-      for (const name of ['settings', 'cwd'] as const) {
-        if (!options[name]) {
-          const root = command.parent?.opts()?.[name];
-          if (root) options[name] = root;
-        }
+      options.settings = inheritedSettingsPath(command);
+      if (!options.cwd) {
+        const root = command.parent?.opts()?.cwd;
+        if (root) options.cwd = root;
       }
       // `--help` is an ordinary option here (Commander's own would print a
       // static page) so the model list can come from local state; it must

@@ -1,10 +1,16 @@
+import path from 'node:path';
+
 import { z } from 'zod';
 
 import { BackendRoute } from '@factory/common/api/backend';
 import {
+  RemoteDelegationAttachmentType,
   RemoteDelegationEventKind,
   REMOTE_DELEGATION_EVENT_MAX_BYTES,
+  REMOTE_DELEGATION_USER_MESSAGE_MAX_ATTACHMENTS,
+  REMOTE_DELEGATION_USER_MESSAGE_MAX_CHARS,
   RemoteDelegationDiffDeliverySchema,
+  type RemoteDelegationUserMessageEvent,
   type CodeChannelDiffConfig,
   RemoteDelegationLifecycleTagMetadata,
   RemoteDelegationEvent,
@@ -21,6 +27,12 @@ import {
   AgentTurnCompletionReason,
   DroidWorkingState,
 } from '@factory/droid-sdk-core/protocol/droid';
+import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
+import {
+  MessageContentBlockType,
+  MessageRole,
+  MessageVisibility,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logWarn } from '@factory/logging';
 import { FetchError, HttpStatusCode } from '@factory/logging/errors';
 import { isSessionCloudSyncExcluded } from '@factory/utils/session';
@@ -33,15 +45,14 @@ import {
 } from '@/events/AgentEventBus';
 import { CodeChannelDiffRefresh } from '@/services/CodeChannelDiffRefresh';
 import { stripPdfDataFromMessage } from '@/services/message-converters';
+import { SurfaceSyncAckSchema } from '@/services/schemas';
 import { isFailedTurnCompletionReason } from '@/utils/agentTurnCompletion';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
 import type { SessionSettings } from '@factory/common/session/settings';
-import type {
-  SessionOrigin,
-  SessionTag,
-} from '@factory/droid-sdk-core/protocol/session';
+import type { AddUserMessageParams } from '@factory/droid-sdk-core/protocol/droid';
+import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 const REMOTE_DELEGATION_FLUSH_TIMEOUT_MS = 5000;
@@ -96,6 +107,138 @@ export function getRemoteDelegationLifecycleTag(
   return { surface: surface as DelegationSurface, delegationId };
 }
 
+/**
+ * Clients a person types into. Prompts from these are what surface sync
+ * mirrors to a delegation's conversation; relayed surface messages (Slack,
+ * Linear, ...), automations, and API or SDK prompts are not.
+ */
+const APP_USER_MESSAGE_SOURCES = new Set<SessionOrigin>([
+  SessionOrigin.Web,
+  SessionOrigin.Desktop,
+  SessionOrigin.CliTui,
+]);
+
+type TypedUserMessageParams = Pick<
+  AddUserMessageParams,
+  | 'text'
+  | 'content'
+  | 'images'
+  | 'imagePaths'
+  | 'files'
+  | 'skipAgentLoop'
+  | 'role'
+  | 'visibility'
+  | 'userMessageSource'
+  | 'sender'
+  | 'author'
+  | 'mentions'
+> & { messageId: string };
+
+/**
+ * The surface sync event for a prompt as a person typed it, or `null` when
+ * the prompt is not one surface sync mirrors: anything but a visible user
+ * prompt typed in a Factory client by a person (not a peer session or a
+ * relayed surface author). Attachments keep only their type and name.
+ */
+export function toRemoteDelegationUserMessageEvent(
+  params: TypedUserMessageParams
+): RemoteDelegationUserMessageEvent | null {
+  if (
+    params.skipAgentLoop ||
+    (params.role ?? MessageRole.User) !== MessageRole.User ||
+    (params.visibility ?? MessageVisibility.Both) !== MessageVisibility.Both ||
+    params.sender !== undefined ||
+    params.author?.source !== undefined ||
+    params.userMessageSource === undefined ||
+    !APP_USER_MESSAGE_SOURCES.has(params.userMessageSource)
+  ) {
+    return null;
+  }
+  const attachments: NonNullable<
+    RemoteDelegationUserMessageEvent['attachments']
+  > = [
+    ...(params.content ?? []).flatMap((block) =>
+      block.type === MessageContentBlockType.Image
+        ? [
+            {
+              type: RemoteDelegationAttachmentType.Image,
+              mediaType: block.source.mediaType,
+            },
+          ]
+        : []
+    ),
+    ...(params.images ?? []).map((image) => ({
+      type: RemoteDelegationAttachmentType.Image,
+      mediaType: image.mediaType,
+    })),
+    ...(params.imagePaths ?? []).map((imagePath) => ({
+      type: RemoteDelegationAttachmentType.Image,
+      name: path.basename(imagePath),
+    })),
+    ...(params.files ?? []).map((file) => ({
+      type: RemoteDelegationAttachmentType.File,
+      mediaType: file.mediaType,
+      ...(file.name ? { name: file.name } : {}),
+    })),
+  ].slice(0, REMOTE_DELEGATION_USER_MESSAGE_MAX_ATTACHMENTS);
+  const text = params.text
+    .trim()
+    .slice(0, REMOTE_DELEGATION_USER_MESSAGE_MAX_CHARS);
+  if (!text && attachments.length === 0) {
+    return null;
+  }
+  return {
+    kind: RemoteDelegationEventKind.UserMessage,
+    messageId: params.messageId,
+    text,
+    ...(params.author
+      ? {
+          author: {
+            userId: params.author.userId,
+            ...(params.author.name ? { name: params.author.name } : {}),
+          },
+        }
+      : {}),
+    ...(params.mentions?.length
+      ? {
+          mentions: params.mentions.map(({ userId, name }) => ({
+            userId,
+            name,
+          })),
+        }
+      : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
+  };
+}
+
+async function readSurfaceSyncOn(response: Response): Promise<boolean> {
+  try {
+    const parsed = SurfaceSyncAckSchema.safeParse(await response.json());
+    return parsed.success && parsed.data.surfaceSyncOn === true;
+  } catch (error) {
+    logWarn('Failed to decode remote delegation surface sync acknowledgement', {
+      errorName: error instanceof Error ? error.name : 'unknown',
+    });
+    return false;
+  }
+}
+
+/** Surfaces that mirror prompts typed in the app, when surface sync is on. */
+const SURFACE_SYNC_SURFACES = new Set<DelegationSurface>([
+  DelegationSurface.Slack,
+]);
+
+function isSurfaceSyncProbe(
+  tag: RemoteDelegationLifecycleTagMetadata,
+  event: RemoteDelegationEvent
+): boolean {
+  return (
+    SURFACE_SYNC_SURFACES.has(tag.surface) &&
+    event.kind === RemoteDelegationEventKind.DroidStatus &&
+    event.status === DroidExecutionStatus.Running
+  );
+}
+
 function isAirgapEnabled(): boolean {
   try {
     return getRuntimeAuthConfig().airgapEnabled === true;
@@ -107,6 +250,18 @@ function isAirgapEnabled(): boolean {
 interface PostRemoteDelegationEventParams {
   sessionId: string;
   tag: RemoteDelegationLifecycleTagMetadata;
+}
+
+interface EnqueueEventOptions {
+  /** A diff delivery, acknowledged with the backend's verdict. */
+  delivery?: {
+    signal: AbortSignal;
+    acknowledge: (
+      result: RemoteDelegationEventResponse['diffDelivery']
+    ) => void;
+  };
+  /** Read when the event's turn in the queue comes; `false` drops it unsent. */
+  sendsWhen?: () => boolean;
 }
 
 interface ObservedDelegationSession extends PostRemoteDelegationEventParams {
@@ -141,6 +296,13 @@ export class RemoteDelegationService {
 
   /** Sessions whose stream ended with a terminal status (403/404/409). */
   private stoppedSessions = new Set<string>();
+
+  /**
+   * Sessions whose latest `Running` acknowledgement reported surface sync
+   * on. Every turn starts with `Running`, and per-session posts run in
+   * order, so a prompt's event reads the answer for its own turn.
+   */
+  private surfaceSyncOnSessions = new Set<string>();
 
   private readonly observedSessions = new Map<
     string,
@@ -268,7 +430,8 @@ export class RemoteDelegationService {
 
   private postEvent(
     params: PostRemoteDelegationEventParams,
-    event: RemoteDelegationEvent
+    event: RemoteDelegationEvent,
+    options?: EnqueueEventOptions
   ): Promise<void> {
     const finalization = this.observedSessions.get(
       params.sessionId
@@ -276,19 +439,16 @@ export class RemoteDelegationService {
     // Hold lifecycle events behind the final snapshot, but not its own delivery.
     // The bus does not await observers; this barrier preserves ordering at the sink.
     return finalization
-      ? this.track(finalization.then(() => this.enqueueEvent(params, event)))
-      : this.enqueueEvent(params, event);
+      ? this.track(
+          finalization.then(() => this.enqueueEvent(params, event, options))
+        )
+      : this.enqueueEvent(params, event, options);
   }
 
   private enqueueEvent(
     { sessionId, tag }: PostRemoteDelegationEventParams,
     event: RemoteDelegationEvent,
-    delivery?: {
-      signal: AbortSignal;
-      acknowledge: (
-        result: RemoteDelegationEventResponse['diffDelivery']
-      ) => void;
-    }
+    { delivery, sendsWhen }: EnqueueEventOptions = {}
   ): Promise<void> {
     if (isAirgapEnabled() || this.stoppedSessions.has(sessionId)) {
       return Promise.resolve();
@@ -303,9 +463,14 @@ export class RemoteDelegationService {
 
     const previous = this.sessionQueues.get(sessionId) ?? Promise.resolve();
     const queued = previous.then(async () => {
-      if (this.stoppedSessions.has(sessionId) || delivery?.signal.aborted) {
+      if (
+        this.stoppedSessions.has(sessionId) ||
+        delivery?.signal.aborted ||
+        (sendsWhen && !sendsWhen())
+      ) {
         return;
       }
+      const probesSurfaceSync = isSurfaceSyncProbe(tag, event);
       try {
         const serialized = JSON.stringify(body);
         if (
@@ -338,7 +503,15 @@ export class RemoteDelegationService {
             result.success ? result.data.diffDelivery : undefined
           );
         }
+        if (probesSurfaceSync) {
+          if (await readSurfaceSyncOn(response)) {
+            this.surfaceSyncOnSessions.add(sessionId);
+          } else {
+            this.surfaceSyncOnSessions.delete(sessionId);
+          }
+        }
       } catch (error) {
+        if (probesSurfaceSync) this.surfaceSyncOnSessions.delete(sessionId);
         const statusCode =
           error instanceof FetchError ? error.response.status : undefined;
         if (statusCode !== undefined) {
@@ -381,9 +554,11 @@ export class RemoteDelegationService {
   ): Promise<RemoteDelegationEventResponse['diffDelivery']> {
     let result: RemoteDelegationEventResponse['diffDelivery'];
     await this.enqueueEvent(params, event, {
-      signal,
-      acknowledge: (value) => {
-        result = value;
+      delivery: {
+        signal,
+        acknowledge: (value) => {
+          result = value;
+        },
       },
     });
     return result;
@@ -445,6 +620,33 @@ export class RemoteDelegationService {
       kind: RemoteDelegationEventKind.TurnFailed,
       reason,
       ...(userMessageSource ? { userMessageSource } : {}),
+    });
+  }
+
+  postPullRequestCreated(
+    params: PostRemoteDelegationEventParams,
+    url: string
+  ): Promise<void> {
+    return this.postEvent(params, {
+      kind: RemoteDelegationEventKind.PullRequestCreated,
+      url,
+    });
+  }
+
+  /**
+   * Mirrors a prompt typed in the app to the delegation's conversation. It
+   * is sent only when the backend acknowledged this turn's `Running` with
+   * surface sync on; otherwise the prompt never leaves the machine.
+   */
+  postUserMessage(
+    params: PostRemoteDelegationEventParams,
+    event: RemoteDelegationUserMessageEvent
+  ): Promise<void> {
+    if (!SURFACE_SYNC_SURFACES.has(params.tag.surface)) {
+      return Promise.resolve();
+    }
+    return this.postEvent(params, event, {
+      sendsWhen: () => this.surfaceSyncOnSessions.has(params.sessionId),
     });
   }
 

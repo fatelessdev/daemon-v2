@@ -75,7 +75,7 @@ export async function resolveAppendSystemPromptText(
       const content = await fs.readFile(filePath, 'utf-8');
       parts.push(content.trim());
     } catch (error) {
-      throw new MetaError('Failed to read --append-system-prompt-file:', {
+      throw new MetaError('Failed to read --append-system-prompt-file', {
         path: filePath,
         cause: error,
       });

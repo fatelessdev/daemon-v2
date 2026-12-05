@@ -19,6 +19,11 @@ export const EnvironmentVariable = {
   FACTORY_API_BASE_URL_EU: 'FACTORY_API_BASE_URL_EU',
   FACTORY_PREM_DEPLOYMENT_MODE: 'FACTORY_PREM_DEPLOYMENT_MODE',
   PREM_SESSION_SEARCH_V2_ENABLED: 'PREM_SESSION_SEARCH_V2_ENABLED',
+  PREM_CONTEXT_SESSION_RECORDS_ENABLED: 'PREM_CONTEXT_SESSION_RECORDS_ENABLED',
+  // Customer-hosted Prem kill switch for API-key `lastAuthenticatedAt`
+  // output: the key-list routes omit the timestamp while it is `true`, so a
+  // deployment can hide the field without a Statsig gate or a source edit.
+  PREM_HIDE_API_KEY_LAST_USED: 'PREM_HIDE_API_KEY_LAST_USED',
   FACTORY_APP_BASE_URL: 'FACTORY_APP_BASE_URL',
   FACTORY_DOWNLOADS_BUCKET: 'FACTORY_DOWNLOADS_BUCKET',
   FACTORY_DOWNLOADS_PREFIX: 'FACTORY_DOWNLOADS_PREFIX',
@@ -29,6 +34,13 @@ export const EnvironmentVariable = {
   // runtime escape hatch. Consumed via apps/cli getEnv().extras.
   FACTORY_DISABLE_INCREMENTAL_RENDERING:
     'FACTORY_DISABLE_INCREMENTAL_RENDERING',
+  // Force-disable inline images in the CLI transcript regardless of feature
+  // flag or user setting. Consumed via apps/cli getEnv().extras.
+  FACTORY_DISABLE_INLINE_IMAGES: 'FACTORY_DISABLE_INLINE_IMAGES',
+  // Keeps Workstream Control from turning on mouse reporting, so the terminal
+  // keeps native selection and scrollback there. Consumed via apps/cli
+  // getEnv().extras.
+  FACTORY_DISABLE_MOUSE: 'FACTORY_DISABLE_MOUSE',
   // Runtime escape hatch for the raw startup composer the CLI paints before
   // the React app mounts. Consumed by the TUI startup chain.
   FACTORY_DISABLE_EARLY_INPUT_SHELL: 'FACTORY_DISABLE_EARLY_INPUT_SHELL',
@@ -68,12 +80,6 @@ export const EnvironmentVariable = {
   // ran a walkthrough session can tell whether that session submitted one.
   FACTORY_PULL_REQUEST_MANIFEST_RESULT_FILE:
     'FACTORY_PULL_REQUEST_MANIFEST_RESULT_FILE',
-  // File that `droid pull-request manifest-begin` overwrites with the release
-  // request (`PullRequestLayerManifestLeaseRequest` JSON) for each lease it
-  // acquires, so the CI job that ran a walkthrough session can release a lease
-  // the session left held when it was cancelled or failed.
-  FACTORY_PULL_REQUEST_MANIFEST_LEASE_FILE:
-    'FACTORY_PULL_REQUEST_MANIFEST_LEASE_FILE',
   // Set to '1' by the parent on a sandboxed child process. Treated as an
   // enforcement-tightening signal only (e.g. fail closed on a required runtime
   // settings overlay); never trusted to relax or skip sandbox enforcement.
@@ -94,6 +100,9 @@ export const EnvironmentVariable = {
   // Accepts an absolute path to either the .node file itself or the package
   // root directory (e.g. <node_modules>/keytar).
   FACTORY_KEYTAR_PATH: 'FACTORY_KEYTAR_PATH',
+  // Directory containing a Windows sandbox runtime (wxc-exec.exe) to use
+  // instead of the one bundled into Windows builds.
+  FACTORY_MXC_BIN_DIR: 'FACTORY_MXC_BIN_DIR',
   // Path to a node_modules directory containing pre-installed versions of
   // Factory's packaged dependencies (@vscode/ripgrep, agent-browser, keytar).
   // When set, each dependency is resolved at its canonical sub-path under
@@ -120,6 +129,12 @@ export const EnvironmentVariable = {
   // backend. Test harnesses set this so daemons without credentials never
   // post; production users have no reason to.
   FACTORY_DISABLE_ATTENTION_PUBLISHING: 'FACTORY_DISABLE_ATTENTION_PUBLISHING',
+  // A daemon under E2E_MOCK_LLM keeps every session's attention on the
+  // machine (nobody answers a test harness's prompts, and the daemon is torn
+  // down before they could be). A suite that deliberately exercises attention
+  // publishing sets this to opt back in.
+  FACTORY_E2E_ALLOW_ATTENTION_PUBLISHING:
+    'FACTORY_E2E_ALLOW_ATTENTION_PUBLISHING',
 
   // Logging / Telemetry
   // Override the on-disk destination for the CLI telemetry log
@@ -156,6 +171,11 @@ export const EnvironmentVariable = {
   // worker sets the correct X-Factory-Client header on backend API calls.
   FACTORY_UPSTREAM_CLIENT_TYPE: 'FACTORY_UPSTREAM_CLIENT_TYPE',
   FACTORY_UPSTREAM_SDK: 'FACTORY_UPSTREAM_SDK',
+  // Private analytics launch provenance: '1' for an SDK-owned original
+  // process launch, '0' for a daemon worker (including embedded workers).
+  // Launchers set this after user/inherited env; not a billing wire field
+  // or an authentication/authorization signal.
+  FACTORY_EXEC_ORIGINAL_INVOCATION: 'FACTORY_EXEC_ORIGINAL_INVOCATION',
   // Dev backend API key for connector traffic. Only honored while the
   // connector_dev_backend_override gate is on for the signed-in user.
   FACTORY_CONNECTORS_DEV_API_KEY: 'FACTORY_CONNECTORS_DEV_API_KEY',
@@ -163,6 +183,11 @@ export const EnvironmentVariable = {
   // sessions they spawn so every CLI metric from the session carries
   // `droidExecRunType`; backend token usage joins to it by sessionId.
   DROID_EXEC_RUN_TYPE: 'DROID_EXEC_RUN_TYPE',
+  // Context-compression eval arms, read per agent: `model` or `guidance`
+  // selects how the model may ask to compress, and `1` turns on the context
+  // meter. Unset keeps threshold-only compaction.
+  DROID_COMPRESS_TRIGGER: 'DROID_COMPRESS_TRIGGER',
+  DROID_CONTEXT_METER: 'DROID_CONTEXT_METER',
 
   // Desktop CDP (Chrome DevTools Protocol) port and agent-browser endpoint for embedded browser pane
   FACTORY_DESKTOP_CDP_PORT: 'FACTORY_DESKTOP_CDP_PORT',
@@ -174,21 +199,34 @@ export const EnvironmentVariable = {
   // Daemon-specific
   FACTORYD_VERSION: 'FACTORYD_VERSION',
   FACTORYD_DISABLE_AUTO_UPDATE: 'FACTORYD_DISABLE_AUTO_UPDATE',
+  // Set in every terminal pane the daemon spawns, to the pane's
+  // `daemonTerminalMarker`, so a droid running in one is told apart in
+  // telemetry from one in a terminal the user owns: the daemon closing a pane
+  // hangs it up like a user closing a terminal.
+  FACTORY_DAEMON_TERMINAL: 'FACTORY_DAEMON_TERMINAL',
   // Pins the CLI/daemon auto-update blocking decision: 'true' forces a
-  // blocking update+restart (legacy managed workspaces), 'false' skips the
-  // boot-path check entirely (Droid Computers, where the idle updater owns
-  // updates). Unset leaves the decision to the update classifier.
+  // blocking install (legacy managed workspaces; whether the process then
+  // restarts is the entrypoint's call), 'false' skips the boot-path check
+  // entirely (Droid Computers, where the idle updater owns updates). Unset
+  // leaves the decision to the update classifier.
   DROID_FORCE_BLOCKING_UPDATE: 'DROID_FORCE_BLOCKING_UPDATE',
   FACTORY_OTEL_ENABLED: 'FACTORY_OTEL_ENABLED',
   ROLLBACK_ENABLED: 'ROLLBACK_ENABLED',
   REMOTE_MACHINE_ID: 'REMOTE_MACHINE_ID',
   FACTORY_MACHINE_TYPE: 'FACTORY_MACHINE_TYPE',
+  // Set by a Remote Control daemon (`droid daemon --remote-access`) to the
+  // Factory computer it serves, for itself and the sessions it starts. A BYOM
+  // computer declares no FACTORY_MACHINE_TYPE, so this is what marks it.
+  FACTORY_COMPUTER_ID: 'FACTORY_COMPUTER_ID',
   // Set on managed computers to `daemon-managed` when the daemon, not the
   // backend, installs SCM credentials.
   FACTORY_SCM_CREDENTIAL_MODE: 'FACTORY_SCM_CREDENTIAL_MODE',
   // Origin of the organization's Prem (Factory-managed or customer-hosted)
   // that serves a daemon-managed computer's SCM credentials.
   FACTORY_SCM_CREDENTIAL_PREM_ORIGIN: 'FACTORY_SCM_CREDENTIAL_PREM_ORIGIN',
+  // Customer Prem origin a provisioned computer must be selected for. When
+  // set, startup fails unless the saved deployment is that exact origin.
+  FACTORY_EXPECTED_PREM_ORIGIN: 'FACTORY_EXPECTED_PREM_ORIGIN',
   // Overrides the resolved home directory. Set by the desktop app when
   // spawning the daemon (with the Unicode-clean Electron-resolved home) and
   // by E2E tests for per-test isolation.
@@ -227,6 +265,7 @@ export const EnvironmentVariable = {
   NODE_ENV: 'NODE_ENV',
   NODE_EXTRA_CA_CERTS: 'NODE_EXTRA_CA_CERTS',
   TMUX: 'TMUX',
+  STY: 'STY',
   // Generic debug convention flag ('1' enables verbose failure output,
   // e.g. stack traces on fatal CLI startup errors).
   DEBUG: 'DEBUG',
@@ -275,6 +314,22 @@ export const EnvironmentVariable = {
   // hard per-operation ceiling is twice it. Used by tests to exercise both
   // bounds without waiting minutes.
   FACTORY_GIT_TIMEOUT_MS: 'FACTORY_GIT_TIMEOUT_MS',
+
+  // Override for the daemon heartbeat interval (milliseconds); values above
+  // the default are ignored. Used by tests to observe heartbeat ticks without
+  // waiting a full minute per tick.
+  FACTORY_DAEMON_HEARTBEAT_INTERVAL_MS: 'FACTORY_DAEMON_HEARTBEAT_INTERVAL_MS',
+
+  // Override for how long a workstream orchestrator waits after its end-turn
+  // before its check-in (milliseconds). Used by tests to exercise the
+  // check-in without waiting a day.
+  FACTORY_WORKSTREAM_CHECK_IN_DELAY_MS: 'FACTORY_WORKSTREAM_CHECK_IN_DELAY_MS',
+
+  // Override for how long session start waits on SessionStart hooks before
+  // continuing without them (milliseconds). Used by tests to exercise an
+  // over-budget hook without waiting a minute.
+  FACTORY_SESSION_START_HOOKS_WAIT_BUDGET_MS:
+    'FACTORY_SESSION_START_HOOKS_WAIT_BUDGET_MS',
 
   // Vercel / Next.js
   VERCEL_ENV: 'VERCEL_ENV',
@@ -373,6 +428,7 @@ export const EnvironmentVariable = {
   ADMIN_VERIFY_TIMEOUT_MS: 'ADMIN_VERIFY_TIMEOUT_MS',
   EXPORT_API_SECRET: 'EXPORT_API_SECRET',
   CRON_SECRET: 'CRON_SECRET',
+  FREE_COMPUTE_IP_HASH_SECRET: 'FREE_COMPUTE_IP_HASH_SECRET',
   FRAUD_DETECTION_PRODUCTION_PROJECT_ID:
     'FRAUD_DETECTION_PRODUCTION_PROJECT_ID',
   FRAUD_DETECTION_PRODUCTION_CLIENT_EMAIL:
@@ -420,17 +476,23 @@ export const EnvironmentVariable = {
   // file runs only after the workload cgroup join (toolShellEnv in
   // apps/cli/src/sandbox/env.ts). Internal; never set it yourself.
   FACTORY_DEFERRED_BASH_ENV: 'FACTORY_DEFERRED_BASH_ENV',
+  // The `<pid>-<start>` a Droid process names its checkout claims after
+  // instead of its own. Set by the process that seals it where the host
+  // cannot see its pid (the whole-process sandbox's PID namespace on Linux)
+  // to its own, which the sealed process cannot outlive, and inherited by
+  // everything the sealed process starts. Read by claimHolder in
+  // packages/runtime/git/src/checkoutOccupancy.ts. Internal; never set it
+  // yourself.
+  FACTORY_CHECKOUT_CLAIM_HOLDER: 'FACTORY_CHECKOUT_CLAIM_HOLDER',
   // Set by the evals harness on the `droid exec` process that attempts a
   // task, so telemetry can tag eval traffic the way it tags CI.
   // Consumed via apps/cli getEnv().extras.isEvaluationTrial.
   FACTORY_EVALUATION_TRIAL: 'FACTORY_EVALUATION_TRIAL',
 
   // Agent readiness
-  // Enables the store_agent_readiness_report tool even when the current
-  // droid is not AGENT_READINESS and enabledToolIds does not include it.
-  // Consumed by @factory/services/app/config via AppConfig.enableReadinessReport.
   // Set by apps/scripts/src/readiness-benchmarks (consistency tests) and
-  // apps/backend sandbox creation when the readiness flow is requested.
+  // apps/backend sandbox creation when the readiness flow is requested. The
+  // CLI no longer reads it: its readiness command is offered in every session.
   ENABLE_READINESS_REPORT: 'ENABLE_READINESS_REPORT',
 } as const;
 

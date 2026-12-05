@@ -15,12 +15,7 @@ import {
 } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
-import { canonicalizePremOrigin } from './config';
-import {
-  PremCredentialEnvelopeSchema,
-  PremCredentialRecordSchema,
-  PremCredentialsSchema,
-} from './schemas';
+import { withFileLock } from '../../../../file-lock/src';
 import { resolveCredentialsBaseDir } from '../../credentials/presence';
 import { ENCRYPTION_KEY_LENGTH } from '../../storage/common/constants';
 import {
@@ -28,7 +23,6 @@ import {
   encrypt,
   generateEncryptionKey,
 } from '../../storage/common/encryption';
-import { withFileLock } from '../../storage/common/fileLock';
 import { EncryptionKeyFile } from '../../storage/file/EncryptionKeyFile';
 import { KeyringAccessError } from '../../storage/keyring/errors';
 import { KeyringClient } from '../../storage/keyring/KeyringClient';
@@ -37,17 +31,23 @@ import {
   shouldUseSecurityCliKeyring,
 } from '../../storage/keyring/SecurityCliKeyring';
 import { parseJsonResponse } from '../common/parse-response';
+import { canonicalizePremOrigin } from './config';
+import {
+  PremCredentialEnvelopeSchema,
+  PremCredentialRecordSchema,
+  PremCredentialsSchema,
+} from './schemas';
 
-import type { PremCredentialEnvelope, PremCredentials } from './schemas';
-import type {
-  PremCredentialSnapshot,
-  PremCredentialTransaction,
-} from './types';
 import type {
   CredentialsStorageConfig,
   KeyFileStorageAdapter,
   KeyringStorageAdapter,
 } from '../../storage/common/types';
+import type { PremCredentialEnvelope, PremCredentials } from './schemas';
+import type {
+  PremCredentialSnapshot,
+  PremCredentialTransaction,
+} from './types';
 
 interface LoadedPremRecord {
   snapshot: PremCredentialSnapshot;

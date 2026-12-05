@@ -1,8 +1,25 @@
-import { LLM_PROXY_STREAM_DEADLINE_HEADER } from '@factory/common/api/llm-proxy';
+import {
+  LLM_PROXY_STREAM_DEADLINE_HEADER,
+  UsageClientAttributionWriteSchema,
+} from '@factory/common/api/llm-proxy';
 import {
   FACTORY_OPENAI_ORG_ID,
   OPENAI_PLATFORM_HEADER,
+  ROOT_TURN_ID_HEADER,
+  TURN_ID_HEADER,
+  TURN_TRIGGER_HEADER,
 } from '@factory/common/llm';
+import {
+  FACTORY_CLIENT_HEADER,
+  FACTORY_CLIENT_VERSION,
+  FACTORY_EXEC_INPUT_FORMAT_HEADER,
+  FACTORY_EXEC_OUTPUT_FORMAT_HEADER,
+  FACTORY_REQUEST_SURFACE_HEADER,
+  FACTORY_SDK_HEADER,
+} from '@factory/droid-sdk-core/protocol/droid';
+import { parseSdkClientMetadata } from '@factory/droid-sdk-core/protocol/shared';
+
+import type { UsageClientAttribution } from '@factory/common/api/llm-proxy';
 
 /**
  * Header hygiene for LLM proxies. Both the SaaS proxy (`apps/backend`) and the
@@ -77,6 +94,37 @@ export function prepareOpenAICompatibleUpstreamHeaders(
     requestHeaders,
     OPENAI_COMPATIBLE_UPSTREAM_HEADERS
   );
+}
+
+/**
+ * The turn facts a request carries in Factory headers, as raw input for
+ * `UsageClientAttributionWriteSchema`.
+ */
+export function getUsageTurnAttributionHeaderValues(headers: Headers) {
+  return {
+    turn_id: headers.get(TURN_ID_HEADER),
+    turn_trigger: headers.get(TURN_TRIGGER_HEADER),
+    root_turn_id: headers.get(ROOT_TURN_ID_HEADER),
+  };
+}
+
+/**
+ * Decodes the caller facts a request carries in Factory headers. Proxies read
+ * them from HTTP requests; a Responses WebSocket client sends the same decoded
+ * snapshot with each turn, so both transports attribute usage identically.
+ */
+export function getUsageClientAttributionFromHeaders(
+  headers: Headers
+): UsageClientAttribution {
+  return UsageClientAttributionWriteSchema.parse({
+    ...getUsageTurnAttributionHeaderValues(headers),
+    client_type: headers.get(FACTORY_CLIENT_HEADER),
+    client_version: headers.get(FACTORY_CLIENT_VERSION),
+    sdk: parseSdkClientMetadata(headers.get(FACTORY_SDK_HEADER) ?? ''),
+    request_surface: headers.get(FACTORY_REQUEST_SURFACE_HEADER),
+    exec_output_format: headers.get(FACTORY_EXEC_OUTPUT_FORMAT_HEADER),
+    exec_input_format: headers.get(FACTORY_EXEC_INPUT_FORMAT_HEADER),
+  });
 }
 
 /** Reads the stream deadline a proxy advertises; a malformed value counts as absent. */

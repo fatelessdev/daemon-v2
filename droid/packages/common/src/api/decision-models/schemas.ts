@@ -58,16 +58,14 @@ const DecisionQuestionSchema = z.discriminatedUnion('type', [
 ]);
 
 /**
- * Body of `POST /api/llm/decision/v1/evaluate`. Mirrors TypeSafe's System One
- * request so the official TypeSafe SDKs can target Factory unchanged, except
- * that the routes accept only registry aliases for `model`: pinned
- * `jev-<version>` ids get a 400.
+ * Body of `POST /api/llm/decision/v1/evaluate`. Routes accept only registered
+ * decision models; retired and unknown model IDs are rejected before dispatch.
  */
 export const DecisionModelEvaluateRequestSchema = z.object({
   model: z
     .string()
     .optional()
-    .describe('Decision model to use. Defaults to jev-latest.'),
+    .describe('Decision model to use. Defaults to gpt-6-luna-decisions.'),
   state: StructuredValueSchema.describe(
     'The content every question is evaluated against: plain text, or a JSON object/array (records, chat logs, application state).'
   ),
@@ -120,7 +118,7 @@ const DecisionModelUsageSchema = z
   .passthrough();
 
 /**
- * TypeSafe's System One response. Unknown fields on the envelope, answers,
+ * Factory decision response. Unknown fields on the envelope, answers,
  * and usage pass through unchanged to API callers and the DecisionModel tool;
  * an unknown answer `type` fails validation.
  */

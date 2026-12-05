@@ -1,3 +1,4 @@
+import { SANDBOX_ENVIRONMENT_REPOSITORY_SCRIPTS_MAX_BYTES } from './constants';
 import { SandboxEnvironmentStatus } from './enums';
 
 import type { SandboxEnvironment } from './types';
@@ -23,4 +24,19 @@ export function isSandboxEnvironmentLaunchable(
     environment.status === SandboxEnvironmentStatus.Ready &&
     getSandboxEnvironmentLaunchSource(environment).unavailable !== true
   );
+}
+
+const repositoryScriptEncoder = new TextEncoder();
+
+export function repositoryScriptBudgetError(
+  rows: readonly { script: string; check?: string | null }[]
+) {
+  let bytes = 0;
+  for (const { script, check } of rows) {
+    bytes +=
+      repositoryScriptEncoder.encode(script).length +
+      repositoryScriptEncoder.encode(check ?? '').length;
+    if (bytes > SANDBOX_ENVIRONMENT_REPOSITORY_SCRIPTS_MAX_BYTES)
+      return `Repository setup scripts and checks must total at most ${SANDBOX_ENVIRONMENT_REPOSITORY_SCRIPTS_MAX_BYTES / 1024} KiB.`;
+  }
 }

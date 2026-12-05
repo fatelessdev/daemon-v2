@@ -1,46 +1,16 @@
-import * as fs from 'fs';
+import { parse as parseJsonc, type ParseError } from 'jsonc-parser';
 
-import {
-  parse as parseJsonc,
-  printParseErrorCode,
-  type ParseError,
-} from 'jsonc-parser';
+import { readRegularFileTextSync } from '@factory/runtime/json-store';
+import { formatJsoncParseError } from '@factory/runtime/settings';
 
 import { getUserAndProjectMcpConfigPaths } from '@/services/mcp/mcpConfigPresence';
-
-export function offsetToLineCol(
-  content: string,
-  offset: number
-): { line: number; col: number } {
-  let line = 1;
-  let col = 1;
-  for (let i = 0; i < offset && i < content.length; i++) {
-    if (content[i] === '\n') {
-      line++;
-      col = 1;
-    } else {
-      col++;
-    }
-  }
-  return { line, col };
-}
-
-export function formatJsoncParseError(
-  content: string,
-  errors: ParseError[]
-): string {
-  const first = errors[0];
-  if (!first) return 'Invalid JSON/JSONC';
-  const { line, col } = offsetToLineCol(content, first.offset);
-  return `line ${line}, col ${col}: ${printParseErrorCode(first.error)}`;
-}
 
 export function findMcpConfigParseErrorSync(
   filePath: string
 ): { path: string; message: string } | null {
   let content: string;
   try {
-    content = fs.readFileSync(filePath, 'utf-8');
+    content = readRegularFileTextSync(filePath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     return {

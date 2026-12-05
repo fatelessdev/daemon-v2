@@ -7,6 +7,8 @@ import { getFactoryDirName } from '@factory/utils/environment';
 import { getErrorKind } from '@factory/utils/errors';
 import { sleep } from '@factory/utils/time';
 
+import { getFactoryHome } from '../../cli/src';
+import { getFlag } from '../../feature-flags/src';
 import { defaultCachePath, openIndexCache } from './cache';
 import {
   APPEND_REFRESH_DELAY_MS,
@@ -39,8 +41,6 @@ import { createSessionIndexStore } from './record';
 import { configureRipgrep, emptySearchResult, searchSessions } from './search';
 import { semanticSearchResult } from './semantic';
 import { embeddingPermitted } from './vectors';
-import { getFactoryHome } from '../../cli/src';
-import { getFlag } from '../../feature-flags/src';
 
 import type {
   SessionAppendFacts,
@@ -1373,20 +1373,10 @@ export function noteSessionIndexAppend(
  * covering refresh marker can make this process's first listing trust a row
  * that predates the write.
  */
-export function noteSessionIndexSettingsMutation({
-  sessionId,
-  settingsPath,
-  settings,
-}: Omit<SessionSettingsMutationFacts, 'settingsMtimeMs'> & {
-  /** The file just written; stat here so a failed stat cannot fail the write. */
-  settingsPath: string;
-}): void {
+export function noteSessionIndexSettingsMutation(
+  facts: SessionSettingsMutationFacts
+): void {
   try {
-    const facts = {
-      sessionId,
-      settings,
-      settingsMtimeMs: fs.statSync(settingsPath).mtimeMs,
-    };
     const store = readySessionIndexStore();
     if (store === undefined) {
       holdMutation(heldSettingsMutations, facts);
@@ -1408,7 +1398,7 @@ export function noteSessionIndexSettingsMutation({
       'Could not record a session settings mutation in the session index',
       {
         ...databaseFailureMetadata(error),
-        sessionId: loggableSessionId(sessionId),
+        sessionId: loggableSessionId(facts.sessionId),
       }
     );
   }

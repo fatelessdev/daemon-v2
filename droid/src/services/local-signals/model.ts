@@ -17,7 +17,6 @@ import {
 } from '@factory/utils/signals';
 
 import { isModelAllowed } from '@/models/availability';
-import { LOCAL_SIGNALS_TRIGGER_DEFINITIONS } from '@/services/local-signals/constants';
 import { ClassifierSkipReason } from '@/services/local-signals/enums';
 import type {
   ClassifierModelResolution,
@@ -52,12 +51,11 @@ export function isLocalSignalsClassificationEnabled(): boolean {
 
 /**
  * Add trusted org context after transcript truncation, leaving the window
- * untouched. The tracker comes from the served classifier config; the shared
- * helper owns the wording so signals-async sends the same context.
+ * untouched. The tracker comes from the served classifier config, which names
+ * one only while its Statsig gate is on; the shared helper owns the wording so
+ * signals-async sends the same context.
  */
 export function withIssueTrackerContext(content: string): string {
-  if (!getFlag(FactoryFeatureFlags.LocalSignalsIssueTrackerContext))
-    return content;
   return withIssueTrackerContextPrefix(
     content,
     readClassifierConfig().issueTracker
@@ -80,29 +78,12 @@ export function isLocalSignalsRubricEnabled(rubricId: string): boolean {
 }
 
 /**
- * Whether the backend accepts this trigger. A trigger that declares
- * `requiresBackendSupport` fires only when the served config lists it in
- * `supportedTriggers`; a backend that predates the list serves none, so the
- * trigger stays off there.
- */
-export function isLocalSignalsTriggerSupported(
-  triggerReason: LocalSignalsTriggerReason
-): boolean {
-  if (
-    !LOCAL_SIGNALS_TRIGGER_DEFINITIONS[triggerReason].requiresBackendSupport
-  ) {
-    return true;
-  }
-  return readClassifierConfig().supportedTriggers.includes(triggerReason);
-}
-
-/**
  * Whether this rubric runs on this trigger. A rubric listed in the org config's
  * `triggers` map runs on exactly the listed triggers, which may include
- * triggers outside its compiled-in defaults (e.g. `session_end`); `[]` turns
- * it off. A rubric absent from the map keeps its compiled-in triggers. The
- * caller must still enforce {@link isLocalSignalsRubricEnabled}, so the map
- * never bypasses a rollout gate.
+ * triggers outside its compiled-in defaults; `[]` turns it off. A rubric
+ * absent from the map keeps its compiled-in triggers. The caller must still
+ * enforce {@link isLocalSignalsRubricEnabled}, so the map never bypasses a
+ * rollout gate.
  */
 export function isLocalSignalsRubricTargeted({
   rubric,
@@ -221,13 +202,4 @@ export async function resolveClassifierModel(): Promise<ClassifierModelResolutio
     };
   }
   return { skipReason: reason };
-}
-
-/**
- * The rubric variant key from the server-served classifier config (the org's
- * `local_signals_config_v0` Dynamic Config). Empty when the config assigns
- * none; `resolveRubricSet` then uses the default rubric.
- */
-export function resolveClassifierRubricVariant(): string {
-  return readClassifierConfig().rubric;
 }

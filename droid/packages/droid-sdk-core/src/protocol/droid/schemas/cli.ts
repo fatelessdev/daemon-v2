@@ -1,21 +1,18 @@
 import z from 'zod';
 
-import { LoopStateSchema } from './loop';
-import { McpServerStatusInfoSchema, McpStatusSummarySchema } from './mcp';
-import {
-  ProgressLogEntrySchema,
-  MissionFeatureSchema,
-} from './mission-decomposition';
-import { ToolConfirmationListItemSchema } from './selectable-list-item';
 import { ReasoningEffort } from '../../llm';
+import { ModelMetadataSchema } from '../../models';
 import { SessionArtifactsSchema } from '../../session/artifacts/schema';
 import { TokenUsageSchema } from '../../session/settings/schema';
 import { SessionTagSchema } from '../../session/tags/schema';
 import {
   FactoryDroidMessageSchema,
   MessageAuthorSchema,
+  MessageReactionSchema,
+  PersistedHookResultSchema,
   ToolResultSchema,
   ToolUseSchema,
+  ScriptOracleStateSchema,
 } from '../../sessionV2/messages/schemas';
 import {
   MissionModelSettingsSchema,
@@ -29,25 +26,39 @@ import {
   JsonRpcBaseNotificationSchema,
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseSuccessSchema,
+  readableListSchema,
+  wireRole,
 } from '../../shared';
-import { validateSandboxEnvironmentTargetAliases } from '../../shared/schemas';
+import { filterInvalidArrayEntries } from '../../shared/schemas';
+import { TERMINAL_TASK_INVOCATION_STATUSES } from '../constants';
 import {
   AgentTurnCompletionReason,
+  AgentTurnStopReason,
   DroidClientMethod,
   DroidErrorType,
+  DroidIdleActivity,
   DroidWorkingState,
   LlmRetryReason,
   McpAuthOutcome,
   MissionState,
+  QueuePlacement,
   SessionNotificationType,
   SessionTitleUpdateType,
   SandboxOperationType,
   SandboxViolationReason,
   SandboxViolationType,
+  TaskInvocationStatus,
   ToolConfirmationOutcome,
   ToolConfirmationType,
   ToolExecutionLifecyclePhase,
 } from '../enums';
+import { LoopStateSchema } from './loop';
+import { McpServerStatusInfoSchema, McpStatusSummarySchema } from './mcp';
+import {
+  ProgressLogEntrySchema,
+  MissionFeatureSchema,
+} from './mission-decomposition';
+import { ToolConfirmationListItemSchema } from './selectable-list-item';
 
 const ToolResultNotificationSchema = ToolResultSchema.extend({
   type: z.literal(SessionNotificationType.TOOL_RESULT),
@@ -102,14 +113,24 @@ const ErrorNotificationSchema = z.object({
     .optional(),
 });
 
+/**
+ * Refines a reported working state. Old readers require a known state; this
+ * detail restores the precise one: Authenticating beside Thinking, or
+ * AwaitingBackgroundWork beside Idle. A reader that predates a value drops it
+ * and keeps the state it came with.
+ */
+export const WorkingStateActivitySchema = z
+  .union([
+    z.literal(DroidWorkingState.Authenticating),
+    z.nativeEnum(DroidIdleActivity),
+  ])
+  .optional()
+  .catch(undefined);
+
 const DroidWorkingStateChangedNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.DROID_WORKING_STATE_CHANGED),
   newState: z.nativeEnum(DroidWorkingState),
-  // Old readers require a known newState; this detail restores the precise state.
-  activity: z
-    .literal(DroidWorkingState.Authenticating)
-    .optional()
-    .catch(undefined),
+  activity: WorkingStateActivitySchema,
   // Sent when the session goes idle: the background work it still waits on,
   // background commands and Script runs still running and subagent results
   // still owed, any of which wakes it later. Older workers omit it.
@@ -120,7 +141,17 @@ export const SessionCompactedNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.SESSION_COMPACTED),
   summaryId: z.string(),
   removedCount: z.number().nonnegative(),
+  /**
+   * @deprecated Always null; read `hiddenThroughMessageId`. It named the first
+   * row after the anchor, which a store without that row could not resolve.
+   */
   visibleBoundaryMessageId: z.string().nullable(),
+  /**
+   * The previous LLM compaction's anchor: the screen hides it and every
+   * message before it. Null when that anchor does not resolve; older workers
+   * omit it.
+   */
+  hiddenThroughMessageId: z.string().nullable().optional(),
 });
 
 /** @deprecated Loop state notifications are superseded by daemon cron events. */
@@ -136,6 +167,21 @@ const PermissionResolvedNotificationSchema = z.object({
   selectedOption: z.nativeEnum(ToolConfirmationOutcome),
   /** Who answered, when not the session's account; stamped by the daemon. */
   respondedBy: MessageAuthorSchema.optional().catch(undefined),
+});
+
+/**
+ * Queued AskUser requests the session resolved once the user's answers or
+ * dismissal are durable (the set's receipt or its record is written), so
+ * every attached client can drop them.
+ * Also sent for a still-pending request asked again under a new id, so
+ * clients drop the old id, and for every PickOptions request the worker
+ * stops waiting on, whatever ended it. A worker names only its own
+ * session's requests, so clients drop a named request only from the
+ * sending session.
+ */
+const AskUserResolvedNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.ASK_USER_RESOLVED),
+  requestIds: z.array(z.string()),
 });
 
 const SettingsUpdatedNotificationSchema = z.object({
@@ -186,10 +232,29 @@ const SettingsUpdatedNotificationSchema = z.object({
      * absent while inactive and on older daemons.
      */
     migrationDirectory: z.string().optional(),
+    /**
+     * The orchestrator's local shared folder, as in the load response's
+     * settings; sent in the update the folder's creation sends, so a client
+     * that loaded the session earlier learns it. Absent otherwise.
+     */
+    sharedFolderPath: z.string().optional(),
     /** True while a Droid Core overage switch waits to restore Standard models; absent on older daemons. */
     hasPendingStandardRestore: z.boolean().optional().catch(undefined),
     /** Full list of artifacts the session has created so far, sent whenever it grows. */
     artifacts: SessionArtifactsSchema.optional(),
+    /**
+     * Full model list in the session load response's shape, sent when the
+     * session's custom models change after load; absent otherwise and on
+     * older CLIs.
+     */
+    availableModels: filterInvalidArrayEntries(ModelMetadataSchema)
+      .optional()
+      .catch(undefined),
+    /**
+     * Sent with every update while the session may use Fusion: true while
+     * active, false while available but off. Absent means clients hide it.
+     */
+    fusion: z.boolean().optional(),
   }),
 });
 
@@ -215,6 +280,26 @@ export const ChildSessionAvailableNotificationSchema = z.object({
   toolUseId: z.string().optional(),
   subagentType: z.string().optional(),
   description: z.string().optional(),
+  timestamp: z.number(),
+});
+
+export const ChildSessionSettledNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.CHILD_SESSION_SETTLED),
+  childSessionId: z.string(),
+  toolUseId: z.string().optional(),
+  /**
+   * Always terminal. A status this reader does not know still settles the
+   * child, and reads as a failure rather than claiming a success it cannot
+   * confirm.
+   */
+  status: z
+    .nativeEnum(TaskInvocationStatus)
+    .catch(TaskInvocationStatus.Failed)
+    .transform((status) =>
+      TERMINAL_TASK_INVOCATION_STATUSES.has(status)
+        ? status
+        : TaskInvocationStatus.Failed
+    ),
   timestamp: z.number(),
 });
 
@@ -286,12 +371,38 @@ export const SessionTokenUsageChangedNotificationSchema = z.object({
       outputTokens: TokenUsageSchema.shape.outputTokens.optional(),
     })
     .optional(),
+  // Share of the context window the latest call filled (0-1). Present
+  // whenever lastCallTokenUsage is known; meters fall back to it when the
+  // viewer may not see that call's token counts and they arrive as zeros.
+  contextUsageRatio: z.number().min(0).optional().catch(undefined),
 });
 
 /** Notification emitted after an agent turn reaches a terminal reason. */
 export const AgentTurnCompletedNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.AGENT_TURN_COMPLETED),
   reason: z.nativeEnum(AgentTurnCompletionReason),
+  /** Set only beside a ProcessExit reason the turn's own process recorded. */
+  stopReason: z.nativeEnum(AgentTurnStopReason).optional().catch(undefined),
+  /**
+   * Tool-use ids of the outer Script calls the turn's close left cancelled.
+   * A Task's ledger row keeps the list and is read through this field.
+   * Read entry by entry: an entry this reader cannot use is skipped. Never
+   * empty: where no call is named, or none can be read, the list is left
+   * out. Carried only by a session whose host reads its one turn (a Task
+   * child, a delegated worker), for the caller that takes the turn's result.
+   * Any other session leaves it out whatever its close cancelled.
+   */
+  stoppedScriptCalls: readableListSchema(z.string().min(1))
+    .transform((ids) => (ids.length > 0 ? ids : undefined))
+    .catch(undefined),
+  /**
+   * Set only beside a Completed reason: the provider reported the model's
+   * last response as a normal stop, that response called no tool, every Stop
+   * hook let the turn end, and no stop was requested. An ending that also
+   * reports Completed (a no-output cutoff, a tool that ends the turn, a
+   * truncated or filtered response) leaves it out.
+   */
+  naturalStop: z.literal(true).optional().catch(undefined),
   turnId: z.string().optional(),
   /**
    * Inclusive of any subagent sessions this turn delegated to. The
@@ -365,13 +476,9 @@ export const HookCommandSchema = z.object({
   timeout: z.number().optional(),
 });
 
-export const HookResultSchema = z.object({
-  exitCode: z.number(),
-  stdout: z.string(),
-  stderr: z.string(),
+export const HookResultSchema = PersistedHookResultSchema.extend({
   command: z.string().optional(),
   timeout: z.number().optional(),
-  suppressOutput: z.boolean().optional(),
 });
 
 export const DroidHookEventSchema = z.enum([
@@ -386,6 +493,43 @@ export const DroidHookEventSchema = z.enum([
   'SessionEnd',
 ]);
 
+/**
+ * The event-specific part of a hook's stdout JSON, nested under
+ * `hookSpecificOutput`: a PreToolUse permission decision and input rewrite,
+ * or context for the model. Validate a whole hook stdout with
+ * {@link DroidHookOutputSchema}, which embeds this; use this schema alone only
+ * to describe or build that nested object.
+ */
+export const DroidHookSpecificOutputSchema = z
+  .object({
+    hookEventName: DroidHookEventSchema.optional(),
+    permissionDecision: z.enum(['allow', 'deny', 'ask']).optional(),
+    permissionDecisionReason: z.string().optional(),
+    additionalContext: z.string().optional(),
+    updatedInput: z.record(z.unknown()).optional(),
+  })
+  .passthrough();
+
+/**
+ * The JSON a hook command prints on stdout to steer the session. Validated
+ * like a request, so its enums stay closed: output that fails the schema is
+ * never applied as a decision.
+ */
+export const DroidHookOutputSchema = wireRole(
+  z
+    .object({
+      continue: z.boolean().optional(),
+      stopReason: z.string().optional(),
+      suppressOutput: z.boolean().optional(),
+      systemMessage: z.string().optional(),
+      decision: z.enum(['block', 'approve']).optional(),
+      reason: z.string().optional(),
+      hookSpecificOutput: DroidHookSpecificOutputSchema.optional(),
+    })
+    .passthrough(),
+  'write'
+);
+
 const ToolCallNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.TOOL_CALL),
   toolUse: ToolUseSchema,
@@ -393,10 +537,57 @@ const ToolCallNotificationSchema = z.object({
 
 const QueuedMessagesDiscardedNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.QUEUED_MESSAGES_DISCARDED),
+  // Stop's drain. `messages` are the steering prompts it hands back, in queue
+  // order with their own text; `drainedRequestIds` are every request it took
+  // out of the daemon queue, those included, so a client pauses exactly the
+  // end-of-loop prompts the daemon no longer holds. Older daemons send
+  // neither: `text` is the handed-back texts joined with '\n' and `requestId`
+  // names a lone prompt. `text` stays for older clients. A malformed list
+  // reads as missing so the notice still applies as an older daemon's would.
+  // An empty `drainedRequestIds` marks the copy of a single hand-back sent
+  // for clients that predate queued_message_handed_back; newer clients skip
+  // it.
+  messages: z
+    .array(z.object({ requestId: z.string().optional(), text: z.string() }))
+    .optional()
+    .catch(undefined),
+  drainedRequestIds: z.array(z.string()).optional().catch(undefined),
   text: z.string(),
   requestId: z.string().optional(),
 });
 
+/**
+ * The daemon handed one queued prompt back unsent on its own (attachments it
+ * could not prepare, a hook veto, a failed completed-turn replay). The turn
+ * and the rest of the queue keep running. Older clients drop the unknown
+ * type and restore the prompt from the queued_messages_discarded copy sent
+ * with it.
+ */
+const QueuedMessageHandedBackNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK),
+  requestId: z.string(),
+  text: z.string(),
+  /**
+   * Why the daemon will not run the prompt, for the client to show beside the
+   * text it restores. Absent when the daemon has no reason to give.
+   */
+  message: z.string().optional(),
+});
+/**
+ * Nothing more is owed to one `add_user_message` request: every frame
+ * addressed to it came before this one. A worker sends it for a request that
+ * ends with no `agent_turn_completed` naming its turn: a resend that the
+ * stored prompt of a finished turn confirmed, which no turn follows; a
+ * queued prompt deleted before it ran, whose copy every client drops; and a
+ * prompt a running turn took in, right after that turn's completion, whose
+ * reason is the one stored for the prompt.
+ */
+const UserMessageSettledNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.USER_MESSAGE_SETTLED),
+  requestId: z.string(),
+  /** The message id the request named, as `agent_turn_completed` names it. */
+  turnId: z.string(),
+});
 /**
  * Keep-alive notification emitted while a long-running tool (e.g.
  * Execute/pytest) is actively running without producing new streaming
@@ -424,6 +615,12 @@ const ToolExecutionPhaseChangedNotificationSchema = z.object({
   phase: z.nativeEnum(ToolExecutionLifecyclePhase),
 });
 
+const ScriptOracleChangedNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.SCRIPT_ORACLE_CHANGED),
+  scriptToolUseId: z.string(),
+  oracle: ScriptOracleStateSchema,
+});
+
 /**
  * Emitted when an LLM request fails with a retryable error and a backoff retry
  * is scheduled. Surfaces otherwise-silent retries so a session in backoff does
@@ -433,7 +630,8 @@ const ToolExecutionPhaseChangedNotificationSchema = z.object({
 const LlmRetryNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.LLM_RETRY),
   attempt: z.number(),
-  reason: z.nativeEnum(LlmRetryReason),
+  // A reason this reader does not know still delivers the retry, as unknown.
+  reason: z.nativeEnum(LlmRetryReason).catch(LlmRetryReason.Unknown),
 });
 
 const HookExecutionStartedNotificationSchema = z.object({
@@ -465,7 +663,8 @@ const HookExecutionCompletedNotificationSchema = z.object({
 });
 
 /**
- * A background process a session started (a fire-and-forget Execute) that is
+ * A background process a session started (a fire-and-forget Execute, or a
+ * Script run that outlived its call, under its worker's `pid`) that is
  * still running on the machine hosting the session. `pid` and `outputFile`
  * refer to that machine, which may not be the client's.
  */
@@ -492,6 +691,76 @@ const BackgroundProcessesChangedNotificationSchema =
   SessionBackgroundProcessesSnapshotSchema.extend({
     type: z.literal(SessionNotificationType.BACKGROUND_PROCESSES_CHANGED),
   });
+
+/**
+ * One user prompt waiting in a session's queue. `author` is the person who
+ * sent it, set by the daemon from the sender's verified identity; it is absent
+ * for prompts sent by the session's own account. Attachments are counted, not
+ * sent.
+ */
+const QueuedMessageSnapshotItemSchema = z.object({
+  requestId: z.string(),
+  queuePlacement: z.nativeEnum(QueuePlacement),
+  author: MessageAuthorSchema.optional().catch(undefined),
+  text: z.string(),
+  imageCount: z.number(),
+  fileCount: z.number(),
+});
+
+/**
+ * Every user prompt waiting in the session's queue, in the order the session
+ * takes them, so every member of a shared session sees the same queue.
+ * Prompts from peer mission sessions and messages that start no turn are left
+ * out.
+ */
+export const QueuedMessagesSnapshotSchema = filterInvalidArrayEntries(
+  QueuedMessageSnapshotItemSchema
+);
+
+/** Sent after every change to the session's queue. Older daemons never send it. */
+const QueuedMessagesChangedNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.QUEUED_MESSAGES_CHANGED),
+  messages: QueuedMessagesSnapshotSchema,
+});
+
+/** A doc the agent asked the human to look at, until it is opened or dismissed. */
+export const AttentionRequestSchema = z.object({
+  requestId: z.string().min(1),
+  path: z.string().min(1),
+  heading: z.object({ slug: z.string(), text: z.string() }).nullable(),
+  note: z.string(),
+  /** Unix epoch milliseconds. */
+  requestedAt: z.number().int().nonnegative(),
+});
+
+/** The session's doc requests. An entry a reader cannot read is skipped. */
+export const AttentionRequestsSnapshotSchema = readableListSchema(
+  AttentionRequestSchema
+);
+
+/** Sent after every change to the session's doc requests. Older runners never send it. */
+const AttentionRequestsChangedNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.ATTENTION_REQUESTS_CHANGED),
+  requests: AttentionRequestsSnapshotSchema,
+});
+
+/**
+ * Every reaction a session's messages carry, in the order they were added.
+ * An entry a reader cannot read is skipped.
+ */
+export const MessageReactionsSnapshotSchema = readableListSchema(
+  MessageReactionSchema
+);
+
+/**
+ * Sent after every reaction change: `reactions` replaces everything
+ * `messageId` carried. Older runners never send it.
+ */
+const MessageReactionsChangedNotificationSchema = z.object({
+  type: z.literal(SessionNotificationType.MESSAGE_REACTIONS_CHANGED),
+  messageId: z.string(),
+  reactions: MessageReactionsSnapshotSchema,
+});
 
 export const SandboxStatusSchema = z.object({
   enabled: z.boolean(),
@@ -534,13 +803,22 @@ export const SessionNotificationSchemaList = [
   QueuedMessagesDiscardedNotificationSchema,
   ToolExecutionHeartbeatNotificationSchema,
   // Appended (not grouped with its title/settings siblings) so the positional
-  // N[] aliases in schemas/sdk-local.ts keep their canonical indices.
+  // N[] aliases in droid-sdk-ext's schemas/sdk-local/schema.ts keep their
+  // canonical indices.
   SessionWorkingDirectoryChangedNotificationSchema,
   LlmRetryNotificationSchema,
   ToolExecutionPhaseChangedNotificationSchema,
   AssistantMessageRetractedNotificationSchema,
   SpecHandoffSessionCreatedNotificationSchema,
+  QueuedMessageHandedBackNotificationSchema,
+  AskUserResolvedNotificationSchema,
   BackgroundProcessesChangedNotificationSchema,
+  ChildSessionSettledNotificationSchema,
+  ScriptOracleChangedNotificationSchema,
+  QueuedMessagesChangedNotificationSchema,
+  UserMessageSettledNotificationSchema,
+  MessageReactionsChangedNotificationSchema,
+  AttentionRequestsChangedNotificationSchema,
 ] as const;
 
 const SessionNotificationParamsSchema = z.object({
@@ -700,6 +978,7 @@ const ScriptToolConfirmationCallSchema = z.object({
   column: z.number(),
   toolInput: z.record(z.unknown()),
   confirmation: DirectToolConfirmationDetailsSchema,
+  /** @deprecated No CLI sends it; kept so older clients still parse. */
   alwaysAsk: z.boolean().optional(),
 });
 
@@ -724,6 +1003,11 @@ export const RequestPermissionRequestParamsSchema = z.object({
   toolUses: z.array(ToolConfirmationInfoSchema),
   options: z.array(ToolConfirmationListItemSchema),
   associatedSessionIds: z.array(z.string()).optional(),
+  /**
+   * The session whose agent asked for these tool uses, on a parent's relay
+   * of that session's prompt. A session's own request carries none.
+   */
+  workerSessionId: z.string().optional(),
 });
 
 export const RequestPermissionRequestSchema = JsonRpcBaseRequestSchema.extend({
@@ -735,53 +1019,35 @@ export const RequestPermissionRequestSchema = JsonRpcBaseRequestSchema.extend({
 // Ask User (multi-question user input)
 // ============================================================
 
-/**
- * Editable creation proposal carried by AskUser. Selected identities are
- * configuration requests, not delegation grants or permission to impersonate.
- */
-export const SoftwareFactoryWorkstreamProposalSchema = z
-  .object({
-    requestId: z.string().uuid(),
-    sessionId: z.string().trim().min(1).max(128),
-    title: z.string().trim().min(1).max(500),
-    goal: z.string().trim().min(1).max(5000),
-    driUserId: z.string().trim().min(1).max(128),
-    owningTeamId: z.string().trim().min(1).max(128).optional(),
-    serviceAccountId: z.string().trim().min(1).max(128).optional(),
-    machineId: z.string().trim().min(1).max(128).optional(),
-    executionTemplateId: z.string().trim().min(1).max(128).optional(),
-    environmentId: z.string().trim().min(1).max(128).optional(),
-    repos: z.array(z.string().trim().min(1).max(300)).max(100),
-    connectors: z.array(z.string().trim().min(1).max(128)).max(100),
-  })
-  .strip()
-  .superRefine((proposal, ctx) => {
-    const target = validateSandboxEnvironmentTargetAliases(proposal, ctx);
-    if (target === undefined) return;
-    if (Boolean(target.machineId) === Boolean(target.environmentId)) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Select one computer or Factory Environment',
-        path: ['machineId'],
-      });
-    }
-  });
-
 export const AskUserQuestionSchema = z.object({
   index: z.number(), // 1-based
   topic: z.string(),
   question: z.string(),
   options: z.array(z.string()),
+  /**
+   * What choosing each option means, index-aligned with `options`. Clients
+   * without description rendering show the labels alone.
+   */
+  optionDescriptions: z.array(z.string()).optional(),
   /** If true, the user can select multiple options for this question */
   multiSelect: z.boolean().optional(),
-  /** Editable workstream proposal; clients without the card use the question. */
-  workstreamProposal: SoftwareFactoryWorkstreamProposalSchema.optional(),
+  /**
+   * Why this question is asked and what the choice affects, shown under the
+   * question. Clients without context rendering show the question alone.
+   */
+  context: z.string().optional().catch(undefined),
 });
 
 export const AskUserRequestParamsSchema = z.object({
   /** The tool call id that initiated this AskUser request */
   toolCallId: z.string(),
   questions: z.array(AskUserQuestionSchema),
+  /**
+   * False for a queued question set: the agent keeps working and the answers
+   * are submitted later. Absent means blocking. Clients that do not know the
+   * field render it as a blocking question, whose answer still delivers.
+   */
+  blocking: z.boolean().optional().catch(undefined),
 });
 
 export const AskUserRequestSchema = JsonRpcBaseRequestSchema.extend({
@@ -901,9 +1167,21 @@ export const RequestPermissionResponseSchema = z.union([
   JsonRpcBaseResponseFailureSchema,
 ]);
 
+/**
+ * Sent by a droid that stops reading requests before its transport closes,
+ * such as a delegated session's droid exiting after its final turn, so its
+ * client routes the next request to a new droid instead of to this one.
+ */
+export const DisconnectNotificationSchema =
+  JsonRpcBaseNotificationSchema.extend({
+    method: z.literal(DroidClientMethod.DISCONNECT),
+    params: z.object({}),
+  });
+
 export const CliRequestOrNotificationSchema = z.discriminatedUnion('method', [
   SessionNotificationSchema,
   RequestPermissionRequestSchema,
   AskUserRequestSchema,
   PickOptionsRequestSchema,
+  DisconnectNotificationSchema,
 ]);

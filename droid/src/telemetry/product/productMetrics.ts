@@ -10,41 +10,44 @@
  */
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { ClientType } from '@factory/common/shared';
+import { ClientType, FactoryTelemetryConsent } from '@factory/common/shared';
 import { logInfo, logWarn, Metrics } from '@factory/logging';
 import { ProductOtelClient } from '@factory/logging/node';
 import { getAuthedUser } from '@factory/runtime/auth';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { resolveFactoryOtlpEndpoint } from '@factory/utils/environment';
 
 import { getEnv, getRuntimeAuthConfig } from '@/environment';
-import { ExitDestination } from '@/services/exitCourier/enums';
+import {
+  ExitDestination,
+  ExitEnvelopeKind,
+} from '@/services/exitCourier/enums';
 import {
   getFactoryTelemetryConsent,
   whenFactoryTelemetryConsentKnown,
 } from '@/telemetry/consent';
-import { ConsentGatedMetricExporter } from '@/telemetry/ConsentGatedMetricExporter';
-import { FactoryTelemetryConsent } from '@/telemetry/enums';
 import { createSpoolableMetricExporter } from '@/telemetry/spoolableOtlpExporters';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 
-// Same Cloud Run collector the customer OTel client targets (see
-// CustomerOtelClient); the product stream is separated by
-// service.namespace=factory-product, not by endpoint.
-const DEFAULT_PRODUCT_OTEL_ENDPOINT =
-  process.env.FACTORY_ENV === 'production'
-    ? 'https://otel-collector-123358924663.us-central1.run.app'
-    : 'https://otel-collector-dev-i2uucsj4hq-uc.a.run.app';
+// Read at module load: release builds define FACTORY_ENV at bundle time.
+const IS_PRODUCTION_BUILD = process.env.FACTORY_ENV === 'production';
 
 let client: ProductOtelClient | null = null;
 let starting = false;
 let shutDown = false;
 
+/**
+ * Defaults to the same collector as the customer OTel client's Factory leg
+ * (see CustomerOtelClient); the product stream is separated there by
+ * service.namespace=factory-product. OTEL_PRODUCT_ENDPOINT can route it to a
+ * different collector.
+ */
 export function resolveProductEndpoint(): string {
-  return (
-    process.env.OTEL_PRODUCT_ENDPOINT ||
-    process.env.OTEL_CUSTOMER_ENDPOINT ||
-    DEFAULT_PRODUCT_OTEL_ENDPOINT
-  );
+  return resolveFactoryOtlpEndpoint({
+    isProduction: IS_PRODUCTION_BUILD,
+    productEndpoint: process.env.OTEL_PRODUCT_ENDPOINT,
+    factoryEndpoint: process.env.OTEL_CUSTOMER_ENDPOINT,
+  });
 }
 
 function resolveExportInterval(): number | undefined {
@@ -70,7 +73,17 @@ export async function startProductMetricsAggregation(): Promise<void> {
   if (client || starting) return;
 
   try {
-    if (getRuntimeAuthConfig().airgapEnabled) return;
+    // Read the deployment kind from the config itself: the cached
+    // selection helper stays false until the config resolves, while this
+    // only depends on the load above having happened (CustomerOtelClient
+    // reads it the same way).
+    const config = getRuntimeAuthConfig();
+    if (config.airgapEnabled) return;
+    // Customer-hosted (customer-prem) installs never send Factory product
+    // metrics, the same rule the other Factory telemetry legs follow: no
+    // client is created, so nothing aggregates, exports, or spools for the
+    // courier to replay.
+    if (config.deployment?.kind === 'customer-prem') return;
   } catch {
     // Runtime auth config may not be initialized in some test contexts.
     return;
@@ -114,8 +127,11 @@ export async function startProductMetricsAggregation(): Promise<void> {
       getContextAttributes: () =>
         CliTelemetryClient.getInstance().getProductMetricContextAttributes(),
       createExporter: (config) =>
-        createSpoolableMetricExporter(config, ExitDestination.ProductMetrics),
-      wrapExporter: (exporter) => new ConsentGatedMetricExporter(exporter),
+        createSpoolableMetricExporter(config, {
+          kind: ExitEnvelopeKind.Http,
+          destination: ExitDestination.ProductMetrics,
+        }),
+      getConsent: getFactoryTelemetryConsent,
       onWarning: (message) => logWarn(message),
     });
     Metrics.setAggregatedSink(client);

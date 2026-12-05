@@ -1,8 +1,20 @@
-import { AutomationRunConfig } from '@factory/common/api/v0/automations';
+import {
+  AutomationRunConfig,
+  AutomationStatus,
+  AutomationTriggerType,
+} from '@factory/common/api/v0/automations';
+import {
+  MISSION_AGENT_COMPUTER_NAME_PATTERN,
+  MISSION_AGENT_COMPUTER_NAME_PREFIX,
+  MISSION_ORCHESTRATOR_COMPUTER_NAME_PATTERN,
+} from '@factory/common/session';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
+
+import { assertNever } from '../errors';
 
 import type {
   AutomationRunTarget,
+  ComputerAutomationTarget,
   AutomationRunTargetLabelFormatter,
 } from './types';
 
@@ -20,14 +32,15 @@ import type {
  *
  * Records that predate `machineId` (or carry an empty one) fall back to the
  * legacy `computerId`-presence heuristic so their behavior is unchanged. An
- * automation on the organization default has neither target field but is
- * backend-dispatched, so it is never local.
+ * automation on the organization default, or one with a GitHub trigger, has
+ * neither target field but is backend-dispatched, so it is never local.
  */
 export function isLocalAutomation(automation: {
   machineId?: string;
   computerId?: string;
   executionTemplateId?: string;
   runConfig?: AutomationRunConfig;
+  triggerType?: AutomationTriggerType;
 }): boolean {
   if (automation.machineId) {
     return automation.machineId === LOCAL_MACHINE_ID;
@@ -35,7 +48,30 @@ export function isLocalAutomation(automation: {
   return (
     !automation.computerId &&
     !automation.executionTemplateId &&
-    automation.runConfig !== AutomationRunConfig.OrgDefault
+    automation.runConfig !== AutomationRunConfig.OrgDefault &&
+    automation.triggerType !== AutomationTriggerType.Github
+  );
+}
+
+/**
+ * Deleting a computer pauses its live, Active, computer-hosted automations;
+ * daemon-local schedules survive deregistration.
+ */
+export function isPausedByComputerDeletion(
+  automation: ComputerAutomationTarget,
+  computerId: string
+): boolean {
+  return (
+    !automation.deletedAt &&
+    automation.status === AutomationStatus.Active &&
+    automation.computerId === computerId &&
+    !isLocalAutomation({
+      computerId,
+      machineId:
+        typeof automation.machineId === 'string'
+          ? automation.machineId
+          : undefined,
+    })
   );
 }
 
@@ -93,6 +129,142 @@ export function isHostOwnedAutomation(
 }
 
 /**
+ * Whether an automation's runs start on a fresh execution-template Computer
+ * and deliver into no existing session: the rule the run dispatch marks
+ * `hostedOnExecutionTemplate` by (`startRemoteAutomationRun`). Such an
+ * automation keeps its memory in the cloud copy, since no disk outlives a
+ * run; the CLI and the backend both classify by this one rule.
+ */
+export function isExecutionTemplateBacked(automation: {
+  executionTemplateId?: string;
+  targetSessionId?: string;
+}): boolean {
+  // A stored record can carry a legacy `null`, which the response schema
+  // normalizes to absent and the Firestore normalizer passes through.
+  return (
+    typeof automation.executionTemplateId === 'string' &&
+    automation.executionTemplateId.length > 0 &&
+    !automation.targetSessionId
+  );
+}
+
+/**
+ * What each trigger type whose runs keep nothing under `memory/` is called
+ * when a caller is told so. Runs of these automations start from the prompt
+ * on the backend, on a fresh process each time, so there is no memory
+ * directory to read or edit; the backend's memory routes and the CLI's
+ * memory tools both refuse such an automation by this one list.
+ */
+const MEMORYLESS_TRIGGER_LABELS: Partial<
+  Record<AutomationTriggerType, string>
+> = {
+  [AutomationTriggerType.Webhook]: 'webhook',
+  [AutomationTriggerType.Slack]: 'Slack',
+  [AutomationTriggerType.Automation]: 'chained',
+  [AutomationTriggerType.CI]: 'CI',
+  [AutomationTriggerType.Github]: 'GitHub',
+};
+
+/** The caller-facing name of a memoryless trigger type; `undefined` for a trigger whose runs keep memory. */
+export function describeMemorylessAutomationTrigger(
+  triggerType: AutomationTriggerType
+): string | undefined {
+  return MEMORYLESS_TRIGGER_LABELS[triggerType];
+}
+
+/** Whether runs of this trigger type keep nothing under `memory/` (see {@link describeMemorylessAutomationTrigger}). */
+export function isMemorylessAutomationTrigger(
+  triggerType: AutomationTriggerType
+): boolean {
+  return describeMemorylessAutomationTrigger(triggerType) !== undefined;
+}
+
+/**
+ * Whether the automation runs from its backend record alone: Slack, webhook,
+ * chained, and GitHub automations keep no files on any computer, so the
+ * backend starts their runs and an edit session changes the record itself.
+ */
+export function isDocSourcedAutomation(automation: {
+  triggerType?: AutomationTriggerType;
+}): boolean {
+  const { triggerType } = automation;
+  return (
+    triggerType !== undefined &&
+    triggerType !== AutomationTriggerType.CI &&
+    isMemorylessAutomationTrigger(triggerType)
+  );
+}
+
+/**
+ * Whether placing an automation of `triggerType` on the creator's own machine
+ * (their daemon, `LOCAL_MACHINE_ID`, or a self-hosted computer) makes it a
+ * local automation whose files the daemon keeps. Doc-sourced automations are
+ * backend automations wherever they run. Create and fork, backend and
+ * frontend, classify a new automation by this rule.
+ */
+export function placesLocalAutomation({
+  triggerType,
+  onOwnMachine,
+}: {
+  triggerType: AutomationTriggerType;
+  onOwnMachine: boolean;
+}): boolean {
+  return onOwnMachine && !isDocSourcedAutomation({ triggerType });
+}
+
+/**
+ * Whether a "Run on" computer can host an automation of `triggerType`.
+ * `isLocal` marks the viewer's own machine and `isByom` a self-hosted
+ * registration, so the viewer's machine registered over the relay has both.
+ *
+ * - Scheduled: any computer; on the viewer's own machine it is local.
+ * - Doc-sourced (Slack, webhook, chained): any computer the backend can
+ *   reach, which is every registered one. The viewer's own machine
+ *   qualifies only when registered; unregistered, it has no computer record
+ *   to dispatch to.
+ * - CI: runs in its repository's workflow, so never the viewer's machine.
+ * - GitHub: none; Factory provisions the computer.
+ */
+export function canAutomationTargetComputer(
+  triggerType: AutomationTriggerType,
+  computer: { isLocal?: boolean; isByom?: boolean }
+): boolean {
+  switch (triggerType) {
+    case AutomationTriggerType.Schedule:
+      return true;
+    case AutomationTriggerType.Github:
+      return false;
+    case AutomationTriggerType.CI:
+      return !computer.isLocal;
+    case AutomationTriggerType.Slack:
+    case AutomationTriggerType.Webhook:
+    case AutomationTriggerType.Automation:
+      return !computer.isLocal || computer.isByom === true;
+    default:
+      return assertNever(triggerType);
+  }
+}
+
+/**
+ * Whether `automation` keeps no `memory/` at all: its runs start from the
+ * prompt on the backend (a memoryless trigger type) or are delivered into
+ * an existing session, which keeps nothing under `memory/` either. The one
+ * rule the backend's memory routes and host resolution and the CLI's memory
+ * tools classify by: such an automation's run records live on the backend
+ * alone, whatever computer the record also names, and its memory cannot be
+ * read or edited anywhere.
+ */
+export function isMemorylessAutomation(automation: {
+  triggerType: AutomationTriggerType;
+  targetSessionId?: string | null;
+}): boolean {
+  return (
+    isMemorylessAutomationTrigger(automation.triggerType) ||
+    Boolean(automation.targetSessionId)
+  );
+}
+
+/**
  * Whether this automation is reached over a live connection the user opens
  * (the "Connect to computer" flow): a remote (managed) computer automation, or
  * a local BYOM automation viewed off its owning machine. A pure-local
@@ -133,6 +305,9 @@ export function isConnectableComputerAutomation(automation: {
  * "this machine" rather than as its own registration. The `local-machine`
  * arm checks `machineId` strictly (not {@link isLocalAutomation}'s legacy
  * fallback) so Slack/legacy rows without any target stay `unset`.
+ *
+ * A computer named after a workstream session resolves to that session, with
+ * the agent's title from `agentTitlesBySessionId` when the caller has it.
  */
 export function resolveAutomationRunTarget(
   automation: {
@@ -144,7 +319,8 @@ export function resolveAutomationRunTarget(
     runConfig?: AutomationRunConfig;
     isLocallyPresent?: boolean;
   },
-  computerNamesById?: Record<string, string>
+  computerNamesById?: Record<string, string>,
+  agentTitlesBySessionId?: Record<string, string>
 ): AutomationRunTarget {
   const { computerId, executionTemplateId } = automation;
   const name =
@@ -166,9 +342,22 @@ export function resolveAutomationRunTarget(
       : { kind: 'unknown-execution-template', executionTemplateId };
   }
   if (computerId) {
-    return name
-      ? { kind: 'computer', computerId, name }
-      : { kind: 'unknown-computer', computerId };
+    if (!name) return { kind: 'unknown-computer', computerId };
+    if (MISSION_AGENT_COMPUTER_NAME_PATTERN.test(name)) {
+      const agentSessionId = name.slice(
+        MISSION_AGENT_COMPUTER_NAME_PREFIX.length
+      );
+      const title = agentTitlesBySessionId?.[agentSessionId];
+      return {
+        kind: 'workstream-agent',
+        computerId,
+        ...(title ? { title } : {}),
+      };
+    }
+    if (MISSION_ORCHESTRATOR_COMPUTER_NAME_PATTERN.test(name)) {
+      return { kind: 'workstream-orchestrator', computerId };
+    }
+    return { kind: 'computer', computerId, name };
   }
   if (automation.machineId === LOCAL_MACHINE_ID) {
     return { kind: 'local-machine' };
@@ -205,6 +394,19 @@ export function getAutomationRunTargetLabel(
       return {
         text: formatLabel?.('unknownComputer') ?? 'Unknown computer',
         muted: true,
+      };
+    case 'workstream-agent':
+      return {
+        text: target.title
+          ? (formatLabel?.('workstreamAgent', target.title) ??
+            `Agent: ${target.title}`)
+          : (formatLabel?.('workstreamAgentUntitled') ?? 'Workstream agent'),
+        muted: false,
+      };
+    case 'workstream-orchestrator':
+      return {
+        text: formatLabel?.('workstreamOrchestrator') ?? 'Orchestrator',
+        muted: false,
       };
     case 'execution-template':
       return {

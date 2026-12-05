@@ -1,22 +1,34 @@
+/** Why a launch that asked for fullscreen runs in scrollback. */
+export enum TuiDisplayFallback {
+  /** The fullscreen gate is off. */
+  Unavailable = 'unavailable',
+  /** The terminal can't report the mouse, which fullscreen relies on. */
+  NoMouse = 'no_mouse',
+}
+
+/** The kinds of notice a display that stays in scrollback shows. */
+export enum TuiDisplayNotice {
+  /** A launch that asked for fullscreen runs in scrollback. */
+  Fallback = 'tui-display-fallback',
+  /** A switch to fullscreen mid-session stays in scrollback. */
+  NoMouse = 'tui-display-no-mouse',
+}
+
+/** What asking the chat for a display did. */
+export enum TuiDisplaySwitch {
+  Switched = 'switched',
+  /** It was already shown; the choice is saved over `--tui`. */
+  Unchanged = 'unchanged',
+  /** The terminal can't report the mouse; nothing changed or saved. */
+  NoMouse = 'no_mouse',
+  /** Mission Control holds the screen; nothing changed or saved. */
+  Busy = 'busy',
+}
+
 export enum ConnectionStatus {
   Connected = 'connected',
   NotConnected = 'not_connected',
   Error = 'error',
-}
-
-export enum OutputFormat {
-  Text = 'text',
-  Json = 'json',
-  StreamJson = 'stream-json',
-  StreamJsonrpc = 'stream-jsonrpc',
-  Acp = 'acp',
-  AcpDaemon = 'acp-daemon',
-  Debug = 'debug',
-}
-
-export enum InputFormat {
-  StreamJson = 'stream-json',
-  StreamJsonrpc = 'stream-jsonrpc',
 }
 
 export enum LoopIntervalParseFailureReason {
@@ -29,12 +41,6 @@ export enum ApiKeyValidationFailureReason {
   ApiKeyRejected = 'api_key_rejected',
   FactoryApiUnavailable = 'factory_api_unavailable',
   FactoryApiValidationFailed = 'factory_api_validation_failed',
-}
-
-/** Video diff classification for incremental wiki refresh. */
-export enum DiffClassification {
-  Minor = 'minor',
-  Major = 'major',
 }
 
 export enum SlashCommandMenuGroup {
@@ -67,6 +73,8 @@ export enum SlashBusyDispatch {
    *  interrupting the turn ("stop the current run and run /new?"), then run the
    *  command on the now-idle agent, or restore the input on decline. */
   ConfirmInterrupt = 'confirm-interrupt',
+  /** A compression asked for while one runs (from any client): report only. */
+  AlreadyCompressing = 'already-compressing',
   /** Regular message semantics (Enter steers, Ctrl+Enter queues). */
   SteerOrQueue = 'steer-or-queue',
   /** Interrupt the run now (`/quit`). */
@@ -77,4 +85,22 @@ export enum SlashBusyDispatch {
   /** No command owns this input mid-run — surface an explicit error receipt,
    *  never a silent drop. */
   ErrorUnknown = 'error-unknown',
+}
+
+/**
+ * Which session a slash command acts on. A host that shows a session other
+ * than the main chat's (a Workstream Control tab) decides from it where the
+ * command runs.
+ */
+export enum SlashCommandSessionScope {
+  /** The session whose composer took it; a tab runs it against its own session. */
+  Session = 'session',
+  /** This app or account, whichever session shows; runs in the host. */
+  App = 'app',
+  /** Starts or replaces the main chat's conversation; runs there. */
+  Conversation = 'conversation',
+  /** Runs only in the main chat, on its own session. */
+  MainChat = 'main-chat',
+  /** Resolves to a prompt the session expands itself. */
+  Prompt = 'prompt',
 }

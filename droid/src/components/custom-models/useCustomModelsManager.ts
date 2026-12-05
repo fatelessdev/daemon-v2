@@ -1,6 +1,7 @@
 import { useMemo, useRef } from 'react';
 
 import { logWarn } from '@factory/logging';
+import { isAzureFoundryByokEnabled } from '@factory/runtime/settings';
 
 import { CustomModelsManager } from '@/components/custom-models/CustomModelsManager';
 import { areSettingsWritesProhibited } from '@/environment';
@@ -35,6 +36,7 @@ function createCustomModelsManager(options: {
     validationMessage: (code) =>
       getI18n().t(`common:customModels.validation.${code}`),
     message: (key) => getI18n().t(`common:customModels.${key}`),
+    azureFoundry: isAzureFoundryByokEnabled,
   });
 }
 

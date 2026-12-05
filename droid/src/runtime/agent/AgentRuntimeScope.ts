@@ -3,17 +3,21 @@ import path from 'path';
 
 import { MetaError } from '@factory/logging/errors';
 
+import { AgentEnvironmentRejection } from '@/runtime/agent/enums';
 import { AgentRuntimeScopeDisposedError } from '@/runtime/agent/errors';
 import { InProcessHost } from '@/runtime/agent/InProcessHost';
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
 import type {
   AgentProcessHost,
+  AgentRuntimeIdentityOptions,
   AgentRuntimeScopeOptions,
   AgentRuntimeTelemetryContext,
   AgentServiceDescriptor,
   AgentServiceKey,
   ScopedServiceEntry,
 } from '@/runtime/agent/types';
+
+import type { DroidAgentDaemonConnection } from '@factory/daemon-core/same-process';
 
 function resolveRuntimeSettingsPathForScope(
   cwd: string,
@@ -29,15 +33,73 @@ function resolveRuntimeSettingsPathForScope(
   return path.resolve(cwd, runtimeSettingsPath);
 }
 
+/**
+ * Stable key for the runtime a scope resolves its settings over. Two scopes
+ * with equal identities build identical settings managers, MCP configuration
+ * and sandbox admission, so one can stand in for the other.
+ */
+export function agentRuntimeIdentity(
+  options: AgentRuntimeIdentityOptions
+): string {
+  const cwd = path.resolve(options.cwd);
+  return JSON.stringify([
+    cwd,
+    resolveRuntimeSettingsPathForScope(cwd, options.runtimeSettingsPath) ??
+      null,
+    options.runtimeSettingsAuthority?.source ?? null,
+    options.runtimeSettingsAuthority?.sha256 ?? null,
+    options.useSharedIdeContext ?? false,
+  ]);
+}
+
+// Windows env names are case-insensitive and spawn keeps one spelling per
+// variable, so every spelling of a name is the same variable there.
+const envIdentity = (name: string): string =>
+  process.platform === 'win32' ? name.toUpperCase() : name;
+
+/** One layer's override of a variable: its newest spelling and value. */
+type EnvOverride = readonly [name: string, value: string | undefined];
+
+/**
+ * Assigns `name` in `env` (unset for undefined) as the platform does: the
+ * assignment replaces every spelling of the variable and goes last.
+ */
+export function assignEnvironmentVariable(
+  env: Map<string, string | undefined>,
+  name: string,
+  value: string | undefined
+): void {
+  for (const key of env.keys()) {
+    if (envIdentity(key) === envIdentity(name)) env.delete(key);
+  }
+  if (value !== undefined) env.set(name, value);
+}
+
+/** `env` with `changes` assigned (unset for undefined) as the platform does. */
+export function withEnvironmentVariables(
+  env: NodeJS.ProcessEnv,
+  changes: Iterable<EnvOverride>
+): NodeJS.ProcessEnv {
+  const merged = new Map(Object.entries(env));
+  for (const [name, value] of changes) {
+    assignEnvironmentVariable(merged, name, value);
+  }
+  return Object.fromEntries(merged);
+}
+
 export class AgentRuntimeScope {
   private static readonly storage = new AsyncLocalStorage<AgentRuntimeScope>();
 
   private readonly services = new Map<AgentServiceKey, ScopedServiceEntry>();
 
-  // An `undefined` value unsets a variable the host process defines.
-  private readonly environmentOverrides = new Map<string, string | undefined>();
+  // By envIdentity; an `undefined` value unsets a variable the host defines.
+  private readonly environmentOverrides = new Map<string, EnvOverride>();
 
-  private readonly orgEnvironmentOverrides = new Map<string, string>();
+  private readonly orgEnvironmentOverrides = new Map<string, EnvOverride>();
+
+  // What the session exports, a layer over both: replacing it shows what
+  // they hold now. An assignment since takes its name out of the layer.
+  private sessionExports = new Map<string, EnvOverride>();
 
   private workingDirectoryGeneration = 0;
 
@@ -49,7 +111,11 @@ export class AgentRuntimeScope {
 
   readonly useSharedIdeContext: boolean;
 
-  readonly daemonConnection: AgentRuntimeScopeOptions['daemonConnection'];
+  private boundDaemonConnection: DroidAgentDaemonConnection | undefined;
+
+  private daemonConnectionPending: boolean;
+
+  private daemonConnectionListeners: Array<() => void> = [];
 
   readonly telemetryContext: AgentRuntimeTelemetryContext = {};
 
@@ -85,14 +151,18 @@ export class AgentRuntimeScope {
       options.runtimeSettingsPath
     );
     this.useSharedIdeContext = options.useSharedIdeContext ?? false;
-    this.daemonConnection = options.daemonConnection;
+    this.daemonConnectionPending = options.daemonConnection === 'pending';
+    this.boundDaemonConnection =
+      options.daemonConnection === 'pending'
+        ? undefined
+        : options.daemonConnection;
     // The daemon mints the hosted session id before the agent boots, and
     // per-session startup (MCP servers, catalogs) runs in this scope before
     // the session service creates or loads that session. Carrying the identity
     // from birth keeps that early work attributed to its session.
-    this.currentSessionId = options.daemonConnection?.sourceSessionId;
+    this.currentSessionId = this.boundDaemonConnection?.sourceSessionId;
     for (const [name, value] of Object.entries(options.environment ?? {})) {
-      this.environmentOverrides.set(name, value);
+      this.setEnvironmentVariable(name, value);
     }
   }
 
@@ -104,6 +174,52 @@ export class AgentRuntimeScope {
     return this.currentSessionId;
   }
 
+  get daemonConnection(): DroidAgentDaemonConnection | undefined {
+    return this.boundDaemonConnection;
+  }
+
+  /** Built ahead of its session: the daemon link has not been bound yet. */
+  get awaitsDaemonConnection(): boolean {
+    return this.daemonConnectionPending;
+  }
+
+  /**
+   * Attribute a runtime built ahead of its session to the session that
+   * claimed it. Runs every callback deferred by `whenDaemonConnectionBound`
+   * inside this scope, synchronously, so session-attributed startup is under
+   * way before the claimer observes the bound scope.
+   */
+  bindDaemonConnection(connection: DroidAgentDaemonConnection): void {
+    if (!this.daemonConnectionPending) {
+      throw new MetaError(
+        'Agent runtime scope does not accept a late daemon connection'
+      );
+    }
+    this.assertActive();
+    this.daemonConnectionPending = false;
+    this.boundDaemonConnection = connection;
+    this.currentSessionId = connection.sourceSessionId;
+    const listeners = this.daemonConnectionListeners;
+    this.daemonConnectionListeners = [];
+    for (const listener of listeners) {
+      AgentRuntimeScope.run(this, listener);
+    }
+  }
+
+  /**
+   * Run work that reads the daemon link or the session it identifies. Runs
+   * immediately unless the scope still awaits its connection, in which case
+   * it runs at bind time. A scope disposed while pending drops it.
+   */
+  whenDaemonConnectionBound(callback: () => void): void {
+    if (this.daemonConnectionPending) {
+      this.daemonConnectionListeners.push(callback);
+      return;
+    }
+    AgentRuntimeScope.run(this, callback);
+  }
+
+  /** Accepting new work: false from the moment disposal starts. */
   get isActive(): boolean {
     return !this.disposed && !this.disposing;
   }
@@ -116,8 +232,9 @@ export class AgentRuntimeScope {
 
   setOrgEnvironmentVariable(name: string, value: string | undefined): void {
     this.assertActive();
-    if (value === undefined) this.orgEnvironmentOverrides.delete(name);
-    else this.orgEnvironmentOverrides.set(name, value);
+    const key = envIdentity(name);
+    if (value === undefined) this.orgEnvironmentOverrides.delete(key);
+    else this.orgEnvironmentOverrides.set(key, [name, value]);
   }
 
   setSessionId(sessionId: string | null): void {
@@ -126,33 +243,45 @@ export class AgentRuntimeScope {
 
   setEnvironmentVariable(name: string, value: string | undefined): void {
     this.assertActive();
-    this.environmentOverrides.set(name, value);
+    const key = envIdentity(name);
+    this.environmentOverrides.set(key, [name, value]);
+    this.sessionExports.delete(key);
   }
 
-  applyEnvironmentOverrides(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-    if (
-      this.environmentOverrides.size === 0 &&
-      this.orgEnvironmentOverrides.size === 0
-    ) {
-      return env;
-    }
-    const merged: NodeJS.ProcessEnv = {
-      ...env,
-      ...Object.fromEntries(this.orgEnvironmentOverrides),
-    };
-    for (const [name, value] of this.environmentOverrides) {
-      if (value === undefined) delete merged[name];
-      else merged[name] = value;
-    }
-    return merged;
+  setSessionExports(exports: ReadonlyMap<string, string>): void {
+    this.assertActive();
+    this.sessionExports = new Map(
+      [...exports].map(([name, value]) => [envIdentity(name), [name, value]])
+    );
+  }
+
+  applyEnvironmentOverrides(
+    env: NodeJS.ProcessEnv,
+    { sessionExports = true } = {}
+  ): NodeJS.ProcessEnv {
+    const overrides = [
+      ...this.orgEnvironmentOverrides.values(),
+      ...this.environmentOverrides.values(),
+      ...(sessionExports ? this.sessionExports.values() : []),
+    ];
+    return overrides.length === 0
+      ? env
+      : withEnvironmentVariables(env, overrides);
   }
 
   getEnvironmentVariable(name: string): string | undefined {
-    return this.environmentOverrides.has(name)
-      ? this.environmentOverrides.get(name)
-      : this.orgEnvironmentOverrides.has(name)
-        ? this.orgEnvironmentOverrides.get(name)
-        : process.env[name];
+    const key = envIdentity(name);
+    const override =
+      this.sessionExports.get(key) ??
+      this.environmentOverrides.get(key) ??
+      this.orgEnvironmentOverrides.get(key);
+    return override ? override[1] : process.env[name];
+  }
+
+  /** The service if this scope already created it; never creates one. */
+  findService<T>(descriptor: AgentServiceDescriptor<T>): T | undefined {
+    const existing = this.services.get(descriptor);
+    return existing && descriptor.getValue(existing);
   }
 
   getService<T>(descriptor: AgentServiceDescriptor<T>): T {
@@ -167,16 +296,16 @@ export class AgentRuntimeScope {
     return descriptor.getValue(entry);
   }
 
-  async setWorkingDirectory(cwd: string): Promise<void> {
+  setWorkingDirectory(cwd: string): Promise<void> {
     this.assertActive();
     const resolved = path.resolve(cwd);
     if (resolved === this.currentWorkingDirectory) {
-      return;
+      return Promise.resolve();
     }
 
     this.currentWorkingDirectory = resolved;
     this.workingDirectoryGeneration += 1;
-    await this.disposeServices('cwd');
+    return this.disposeServices('cwd');
   }
 
   async dispose(): Promise<void> {
@@ -188,6 +317,7 @@ export class AgentRuntimeScope {
       // before `disposalPromise` is assigned, so they must already see the
       // scope as inactive.
       this.disposing = true;
+      this.daemonConnectionListeners = [];
       this.disposalPromise = (async () => {
         try {
           const hookFailure = this.processHost.hasShutdownHooks
@@ -201,6 +331,7 @@ export class AgentRuntimeScope {
           await this.disposeServices();
           if (hookFailure) throw hookFailure;
         } finally {
+          this.processHost.releaseWorkingDirectory();
           this.disposed = true;
         }
       })();
@@ -208,21 +339,35 @@ export class AgentRuntimeScope {
     await this.disposalPromise;
   }
 
+  /**
+   * Agent-lifecycle services settle their last work (queued session writes,
+   * their cloud syncs) through the cwd-lifecycle authorities (settings), so
+   * a full disposal retires the agent level first and keeps the cwd level
+   * resolvable until it has.
+   */
   private async disposeServices(
     lifecycle?: ScopedServiceEntry['lifecycle']
   ): Promise<void> {
-    const disposals: Promise<void>[] = [];
-    for (const [key, service] of this.services) {
-      if (lifecycle && service.lifecycle !== lifecycle) {
-        continue;
+    const phases: ScopedServiceEntry['lifecycle'][] = lifecycle
+      ? [lifecycle]
+      : ['agent', 'cwd'];
+    const failures: unknown[] = [];
+    for (const phase of phases) {
+      const disposals: Promise<void>[] = [];
+      for (const [key, service] of this.services) {
+        if (service.lifecycle !== phase) {
+          continue;
+        }
+        this.services.delete(key);
+        disposals.push(AgentRuntimeScope.run(this, () => service.dispose()));
       }
-      this.services.delete(key);
-      disposals.push(AgentRuntimeScope.run(this, () => service.dispose()));
+      const results = await Promise.allSettled(disposals);
+      failures.push(
+        ...results.flatMap((result) =>
+          result.status === 'rejected' ? [result.reason] : []
+        )
+      );
     }
-    const results = await Promise.allSettled(disposals);
-    const failures = results.flatMap((result) =>
-      result.status === 'rejected' ? [result.reason] : []
-    );
     if (failures.length > 0) {
       throw new MetaError('Failed to dispose agent runtime services', {
         cause: new AggregateError(failures),
@@ -257,6 +402,16 @@ export function runOutsideAgentRuntimeScope<T>(callback: () => T): T {
 
 export function getAgentRuntimeScope(): AgentRuntimeScope | undefined {
   return AgentRuntimeScope.getCurrent();
+}
+
+/**
+ * Pins the agent running in the current async context. The returned check
+ * turns false once that agent's scope starts disposing; work outside any agent
+ * scope belongs to the process owner and stays live until the process exits.
+ */
+export function captureAgentLiveness(): () => boolean {
+  const scope = getAgentRuntimeScope();
+  return () => scope?.isActive ?? true;
 }
 
 /**
@@ -314,8 +469,106 @@ export function setAgentEnvironmentVariable(
   getAgentProcessHost().setEnv(name, value);
 }
 
-export async function setAgentWorkingDirectory(cwd: string): Promise<void> {
-  await getAgentProcessHost().chdir(cwd);
+/** What exec charges: each `KEY=VALUE\0` string plus its envp pointer. */
+function environmentBytes(env: NodeJS.ProcessEnv): number {
+  let bytes = 0;
+  for (const [name, value] of Object.entries(env)) {
+    if (value !== undefined) bytes += Buffer.byteLength(`${name}=${value}`) + 9;
+  }
+  return bytes;
+}
+
+/** The entries of `changes` the host admits, and why it refuses the rest. */
+function admitEnvironmentVariables(
+  host: AgentProcessHost,
+  changes: ReadonlyMap<string, string>
+): {
+  admitted: ReadonlyMap<string, string>;
+  rejected: ReadonlyMap<string, AgentEnvironmentRejection>;
+} {
+  const limits = host.execLimits();
+  const rejected = new Map<string, AgentEnvironmentRejection>();
+  const admitted = new Map<string, string>();
+  for (const [name, value] of changes) {
+    const entry = `${name}=${value}`;
+    if (entry.includes('\0')) {
+      rejected.set(name, AgentEnvironmentRejection.Nul);
+    } else if (limits.entryTooLong(entry)) {
+      rejected.set(name, AgentEnvironmentRejection.EntrySize);
+    } else {
+      admitted.set(name, value);
+    }
+  }
+  const current = host.env();
+  const prospectiveBytes = environmentBytes(
+    withEnvironmentVariables(current, admitted)
+  );
+  // Half the allowance is argv's; a batch that does not grow the environment
+  // passes, so an inherited oversize environment never blocks replacements.
+  if (
+    prospectiveBytes > limits.argumentBytes() / 2 &&
+    prospectiveBytes > environmentBytes(current)
+  ) {
+    for (const name of admitted.keys()) {
+      rejected.set(name, AgentEnvironmentRejection.EnvironmentSize);
+    }
+    admitted.clear();
+  }
+  return { admitted, rejected };
+}
+
+/**
+ * Admits a batch of assignments from outside the process (a hook's exports)
+ * against the host's exec limits before installing them, where the singular
+ * `setAgentEnvironmentVariable` installs the process owner's own values
+ * unconditionally. Application is partial: an entry a child could never be
+ * spawned with (a NUL, or one past the host's per-entry limit) is refused
+ * alone and its valid siblings are installed; a batch that would grow the
+ * environment past its share of the exec argument allowance is refused whole,
+ * and nothing from it is installed. The returned map holds only the refused
+ * names with their reasons (an empty map means every entry was installed),
+ * not the resulting environment. Unsets are not admissions: use the singular
+ * setter with `undefined`.
+ */
+export function setAgentEnvironmentVariables(
+  changes: ReadonlyMap<string, string>
+): ReadonlyMap<string, AgentEnvironmentRejection> {
+  const host = getAgentProcessHost();
+  const { admitted, rejected } = admitEnvironmentVariables(host, changes);
+  for (const [name, value] of admitted) host.setEnv(name, value);
+  return rejected;
+}
+
+/**
+ * Replaces what the agent's session exports into its environment, admitted
+ * as {@link setAgentEnvironmentVariables} admits a batch. The exports it
+ * replaces are taken back first, so a name the session no longer exports
+ * holds what the agent's other variables give it now, and a
+ * self-referencing export never builds on its own last value. A name
+ * something else has assigned since is no longer the session's and is left
+ * as it is.
+ */
+export function setAgentSessionExports(
+  exports: ReadonlyMap<string, string>
+): ReadonlyMap<string, AgentEnvironmentRejection> {
+  const host = getAgentProcessHost();
+  host.setSessionExports(new Map());
+  const { admitted, rejected } = admitEnvironmentVariables(host, exports);
+  host.setSessionExports(admitted);
+  return rejected;
+}
+
+/**
+ * The agent's environment over `env`, the process's, as it stood before any
+ * session's exports: the process owner's, which `env` holds for every agent
+ * in the process, are taken back and the agent's own are left out. A shell
+ * that sources the session's parts starts from it, so each part applies
+ * there once, and only while its side's hooks run.
+ */
+export function withoutAgentSessionExports(
+  env: NodeJS.ProcessEnv
+): NodeJS.ProcessEnv {
+  return getAgentProcessHost().withoutSessionExports(env);
 }
 
 export function getAgentScopedService<T>(

@@ -1,24 +1,48 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 import { Text, Box } from 'ink';
 import React from 'react';
 
 import { MetaError } from '@factory/logging/errors';
+import { isVideoFile } from '@factory/utils/files';
+import { parseDocumentUri } from '@factory/utils/text';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { wrapTextToPhysicalRows } from '@/components/chat/wrapText';
 import {
+  InlineImageRows,
+  LocalMentionedImages,
+  planSvgPlacement,
+  RemoteMentionedImages,
+} from '@/components/InlineImages';
+import {
   MermaidCodeBlock,
   measureMermaidCodeBlockRows,
 } from '@/components/MermaidCodeBlock';
+import { MouseCopyRegionKind } from '@/components/mouse/enums';
+import type {
+  MouseCopyLayout,
+  MouseCopyLine,
+  MouseCopyTableRow,
+} from '@/components/mouse/types';
+import { shiftMouseCopyLayout } from '@/components/mouse/utils';
 import { highlightCode } from '@/components/SyntaxHighlighter';
-import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
+import { getI18n } from '@/i18n';
+import {
+  displayWidth as getDisplayWidth,
+  expandTabStops,
+  splitGraphemes,
+} from '@/utils/displayWidth';
 import {
   sanitizeHyperlinkUrl,
   supportsTerminalHyperlinks,
 } from '@/utils/hyperlinks';
-import { walkMarkdown } from '@/utils/markdown/parser';
-import { renderTexToPlainText } from '@/utils/markdown/tex';
+import { collectDefinitions } from '@/utils/markdown/parser';
+import { renderTexToPlainText, renderTexToSvg } from '@/utils/markdown/tex';
 import { getThemedMarkdownConfig } from '@/utils/markdown/themedConfig';
-import type { MarkdownConfig } from '@/utils/markdown/types';
+import type { MarkdownConfig, ParsedMarkdown } from '@/utils/markdown/types';
+import { mentionedImagePaths } from '@/utils/mentionedImages';
 import {
   linkSegment,
   renderWrappedTerminalRows,
@@ -31,13 +55,16 @@ import type {
   TerminalSegment,
   TerminalStyle,
 } from '@/utils/terminalSegments/types';
+import type { GraphicsCapability, InlineImagePlacement } from '@/utils/types';
 
 import type {
   AlignType,
   Code,
   Definition,
+  Heading,
   List,
   ListItem,
+  Paragraph,
   PhrasingContent,
   RootContent,
   Table,
@@ -56,13 +83,21 @@ const LIST_INDENT = 2;
 const MIN_INDENTED_LIST_WIDTH = 20;
 /** Left padding between a code or math block's edge and its text. */
 const CODE_TEXT_INSET = 2;
+const LIST_BULLET = '• ';
+/** A quote's left border and the padding after it. */
+const BLOCKQUOTE_LEAD = '│ ';
+/** A thematic break's width when the caller sets none. */
+const DEFAULT_RULE_WIDTH = 42;
 
 interface RenderContext {
   config: MarkdownConfig;
   definitions: ReadonlyMap<string, Definition>;
   insideListItem: boolean;
+  /** Image files this document owns and has not drawn yet; absent when it owns none. */
+  undrawnImages: Set<string> | undefined;
   parentColor: string | undefined;
   terminalLinksSupported: boolean;
+  unfinishedFenceLine: number | undefined;
 }
 
 function withConfig(
@@ -84,6 +119,54 @@ function narrowed(
         maxWidth === undefined ? undefined : Math.max(1, maxWidth - columns),
     }),
     parentColor,
+  };
+}
+
+/** Where a quote's blocks draw, past its bar. */
+function quoteContext(context: RenderContext): RenderContext {
+  return narrowed(
+    context,
+    BLOCKQUOTE_LEAD.length,
+    context.config.colors.blockquote
+  );
+}
+
+function thematicBreakText(context: RenderContext): string {
+  return '─'.repeat(Math.max(1, context.config.maxWidth ?? DEFAULT_RULE_WIDTH));
+}
+
+/** A list's inset: none inside an item, whose tail indents it, nor where too narrow for it. */
+function listIndent(context: RenderContext): number {
+  const { maxWidth } = context.config;
+  return context.insideListItem ||
+    (maxWidth !== undefined && maxWidth < MIN_INDENTED_LIST_WIDTH)
+    ? 0
+    : LIST_INDENT;
+}
+
+/**
+ * An item's first paragraph, drawn beside its marker in the columns the
+ * marker leaves, and the blocks drawn under it.
+ */
+function splitListItem(
+  marker: string,
+  item: { children: RootContent[] },
+  context: RenderContext
+) {
+  const [first, ...rest] = item.children;
+  const head = first?.type === 'paragraph' ? first.children : undefined;
+  const markerWidth = Math.max(LIST_MARKER_WIDTH, getDisplayWidth(marker));
+  const { maxWidth } = context.config;
+  return {
+    first,
+    head,
+    tail: head ? rest : item.children,
+    markerWidth,
+    headWidth: maxWidth === undefined ? undefined : maxWidth - markerWidth,
+    tailContext: {
+      ...narrowed(context, LIST_TAIL_INDENT),
+      insideListItem: true,
+    },
   };
 }
 
@@ -157,13 +240,26 @@ function isLiteralLink(url: string, labelText: string): boolean {
   );
 }
 
+/**
+ * A terminal can't open `document://`, so a shared-folder doc links to its
+ * file in the docs folder. A file URL can't jump to a heading, so the heading
+ * is dropped.
+ */
+function terminalLinkUrl(url: string, docsRoot: string | undefined): string {
+  const doc = docsRoot === undefined ? undefined : parseDocumentUri(url);
+  return doc && docsRoot !== undefined
+    ? pathToFileURL(path.join(docsRoot, doc.path)).href
+    : url;
+}
+
 function appendLink(
   builder: RowBuilder,
-  url: string,
+  markdownUrl: string,
   label: TerminalSegment[],
   style: InlineStyle,
   context: RenderContext
 ) {
+  const url = terminalLinkUrl(markdownUrl, context.config.docsRoot);
   const sanitizedUrl = sanitizeHyperlinkUrl(url);
   const link =
     context.terminalLinksSupported && sanitizedUrl
@@ -177,6 +273,14 @@ function appendLink(
   if (url && !isLiteralLink(url, segmentsText(label))) {
     builder.text(` (${url})`, terminalStyle(style.color, style));
   }
+}
+
+/** An image's label; a video, which the terminal cannot play, says so. */
+function mediaLabel(url: string, alt: string | null | undefined): string {
+  const label = alt || url;
+  return isVideoFile(url)
+    ? getI18n().t('common:toolDisplay.markdownVideoLabel', { label })
+    : label;
 }
 
 function appendPhrasing(
@@ -234,7 +338,9 @@ function appendPhrasing(
       case 'inlineCode':
         builder.segment(
           textSegment(
-            node.value,
+            // CommonMark shows a code span's line endings as spaces; the
+            // parser keeps them in the value, and sanitizing drops them.
+            node.value.replace(/\r\n?|\n/g, ' '),
             terminalStyle(inlineColor(context, style, 'code'), {
               ...style,
               bold: true,
@@ -245,7 +351,7 @@ function appendPhrasing(
       case 'inlineMath':
         builder.segment(
           textSegment(
-            renderTexToPlainText(node.value),
+            renderTexToPlainText(node.value) ?? node.value,
             terminalStyle(inlineColor(context, style, 'code'), {
               ...style,
               italic: true,
@@ -266,7 +372,7 @@ function appendPhrasing(
         appendLink(
           builder,
           node.url,
-          linkLabel(node.alt || node.url),
+          linkLabel(mediaLabel(node.url, node.alt)),
           linkStyle,
           context
         );
@@ -287,7 +393,7 @@ function appendPhrasing(
         appendLink(
           builder,
           url,
-          linkLabel(node.alt || url),
+          linkLabel(mediaLabel(url, node.alt)),
           linkStyle,
           context
         );
@@ -312,6 +418,41 @@ function wrapRows(
   return rows.flatMap((row) => renderWrappedTerminalRows(row, width));
 }
 
+/** A row a terminal draws, without its styling and links. */
+function plainRow(row: string): string {
+  return sanitizeTerminalText(row).normalize('NFC');
+}
+
+/**
+ * What joins each of `rows`, wrapped from `source`, to the next: the
+ * whitespace the row ends with and any the wrap left out. None for the last
+ * row, nor from a row on that isn't the source's next text, as where a
+ * character too wide for the row was cut to an ellipsis. The rows hold the
+ * source's tabs expanded, so they are matched against it expanded.
+ */
+function getWrapJoins(
+  source: string,
+  rows: readonly string[]
+): (string | undefined)[] {
+  const text = expandTabStops(source).normalize('NFC');
+  const joins: (string | undefined)[] = rows.map(() => undefined);
+  let at = 0;
+  for (let index = 0; index < rows.length - 1; index++) {
+    const row = rows[index]!;
+    const next = rows[index + 1]!;
+    if (!text.startsWith(row, at)) break;
+    at += row.length;
+    let resume = at;
+    if (!text.startsWith(next, at)) {
+      while (/\s/.test(text[resume] ?? '')) resume++;
+      if (!text.startsWith(next, resume)) break;
+    }
+    joins[index] = row.slice(row.trimEnd().length) + text.slice(at, resume);
+    at = resume;
+  }
+  return joins;
+}
+
 function renderRows(
   rows: readonly TerminalSegment[][],
   context: RenderContext,
@@ -319,7 +460,7 @@ function renderRows(
 ): React.ReactNode {
   const lines = wrapRows(rows, context);
   return (
-    <Text key={key} italic={context.config.italic}>
+    <Text key={key} bold={context.config.bold} italic={context.config.italic}>
       {lines.join('\n') || ' '}
     </Text>
   );
@@ -352,6 +493,17 @@ function renderCodeLines(
   return highlightCode(content, language, config.syntaxConfig, config.italic);
 }
 
+/** The cells a Mermaid block draws its image in: none while its fence is open. */
+function mermaidImageCells(
+  node: Code,
+  context: RenderContext
+): MarkdownConfig['imageCells'] {
+  const unfinished =
+    context.unfinishedFenceLine !== undefined &&
+    node.position?.start.line === context.unfinishedFenceLine;
+  return unfinished ? undefined : context.config.imageCells;
+}
+
 function renderCodeBlock(
   node: Code,
   context: RenderContext,
@@ -371,6 +523,7 @@ function renderCodeBlock(
         maxWidth={config.maxWidth}
         showCodeLanguage={config.showCodeLanguage}
         italic={config.italic}
+        imageCells={mermaidImageCells(node, context)}
       />
     );
   }
@@ -396,10 +549,38 @@ function renderCodeBlock(
   );
 }
 
-function mathBlockRows(value: string): string[] {
-  return renderTexToPlainText(value, true)
-    .split('\n')
-    .filter((row) => row.length > 0);
+/** Formulas draw in the color around them, else the code color. */
+function mathColor(context: RenderContext): string {
+  return context.parentColor || context.config.colors.code;
+}
+
+type MathBlock =
+  | { kind: 'text'; rows: string[] }
+  | {
+      kind: 'image';
+      placement: InlineImagePlacement;
+      cellPixels: GraphicsCapability['cellPixels'];
+    };
+
+/**
+ * How a display formula draws, for measuring and drawing alike: its text
+ * form, else an image where this text draws images, else its source.
+ */
+function planMathBlock(value: string, context: RenderContext): MathBlock {
+  const { imageCells, maxWidth } = context.config;
+  const text = renderTexToPlainText(value, true);
+  if (text === undefined && imageCells && maxWidth !== undefined) {
+    const svg = renderTexToSvg(value, mathColor(context));
+    const placement =
+      svg === undefined
+        ? undefined
+        : planSvgPlacement(svg, imageCells, maxWidth - CODE_TEXT_INSET);
+    if (placement) return { kind: 'image', placement, cellPixels: imageCells };
+  }
+  return {
+    kind: 'text',
+    rows: (text ?? value).split('\n').filter((row) => row.length > 0),
+  };
 }
 
 function renderMathBlock(
@@ -407,7 +588,7 @@ function renderMathBlock(
   context: RenderContext,
   key: string
 ): React.ReactNode {
-  const rows = mathBlockRows(value);
+  const block = planMathBlock(value, context);
   return (
     <Box
       key={key}
@@ -415,9 +596,16 @@ function renderMathBlock(
       paddingLeft={CODE_TEXT_INSET}
       width={context.config.maxWidth}
     >
-      <Text color={context.parentColor || context.config.colors.code} italic>
-        {rows.join('\n') || ' '}
-      </Text>
+      {block.kind === 'image' ? (
+        <InlineImageRows
+          placement={block.placement}
+          cellPixels={block.cellPixels}
+        />
+      ) : (
+        <Text color={mathColor(context)} italic>
+          {block.rows.join('\n') || ' '}
+        </Text>
+      )}
     </Box>
   );
 }
@@ -459,6 +647,37 @@ function sourceKey(prefix: string, node: Positioned): string {
   return `${prefix}-${node.position?.start.offset}`;
 }
 
+/** The images a block names that the document owns and has not drawn yet. */
+function renderMentionedImages(
+  block: Paragraph | Heading | Table,
+  context: RenderContext,
+  key: string
+): React.ReactNode {
+  const claims = context.config.mentionClaims;
+  const undrawn = context.undrawnImages;
+  if (!claims || !undrawn?.size) return null;
+  const keys = mentionedImagePaths(
+    block,
+    context.definitions,
+    claims.scope
+  ).filter((filePath) => undrawn.delete(filePath));
+  if (keys.length === 0) return null;
+  return claims.scope.kind === 'remote' ? (
+    <RemoteMentionedImages
+      key={`${key}-images`}
+      scope={claims.scope}
+      keys={keys}
+      maxCols={context.config.maxWidth}
+    />
+  ) : (
+    <LocalMentionedImages
+      key={`${key}-images`}
+      paths={keys}
+      maxCols={context.config.maxWidth}
+    />
+  );
+}
+
 function renderBlocks(
   nodes: readonly RootContent[],
   context: RenderContext,
@@ -476,6 +695,14 @@ function renderBlocks(
     // eslint-disable-next-line no-use-before-define -- containers recurse into the block dispatcher that renders them
     const element = renderBlock(node, context, key);
     if (element !== null) elements.push(element);
+    if (
+      node.type === 'paragraph' ||
+      node.type === 'heading' ||
+      node.type === 'table'
+    ) {
+      const images = renderMentionedImages(node, context, key);
+      if (images !== null) elements.push(images);
+    }
     previous = node;
   }
   return elements;
@@ -486,7 +713,7 @@ function listMarker(list: List, item: ListItem, index: number): string {
     return item.checked ? '[x] ' : '[ ] ';
   }
   if (list.ordered) return `${(list.start ?? 1) + index}. `;
-  return '• ';
+  return LIST_BULLET;
 }
 
 function renderListItem(
@@ -495,16 +722,21 @@ function renderListItem(
   context: RenderContext,
   key: string
 ): React.ReactNode {
-  const [first, ...rest] = item.children;
-  const head = first?.type === 'paragraph' ? first.children : undefined;
-  const tail = head ? rest : item.children;
-  const markerWidth = Math.max(LIST_MARKER_WIDTH, getDisplayWidth(marker));
-  const { maxWidth } = context.config;
-  const headWidth = maxWidth === undefined ? undefined : maxWidth - markerWidth;
-  const tailContext = {
-    ...narrowed(context, LIST_TAIL_INDENT),
-    insideListItem: true,
-  };
+  const { first, head, tail, headWidth, tailContext } = splitListItem(
+    marker,
+    item,
+    context
+  );
+  // A head beside its marker wraps to the columns the marker leaves.
+  const headContext =
+    headWidth !== undefined && headWidth > 0
+      ? withConfig(context, { maxWidth: headWidth })
+      : context;
+  // Claim head mentions before the tail can claim the same files.
+  const headImages =
+    first?.type === 'paragraph'
+      ? renderMentionedImages(first, headContext, `${key}-head`)
+      : null;
   const tailBlocks =
     tail.length > 0 ? (
       <Box paddingLeft={LIST_TAIL_INDENT} flexDirection="column">
@@ -529,6 +761,7 @@ function renderListItem(
           `${key}-marker`
         )}
         {head ? renderInline(head, context, `${key}-head`) : null}
+        {headImages}
         {tailBlocks}
       </Box>
     );
@@ -540,19 +773,9 @@ function renderListItem(
         <Box minWidth={LIST_MARKER_WIDTH} flexShrink={0}>
           {markerText}
         </Box>
-        <Box flexGrow={1} flexShrink={1}>
-          {head
-            ? renderInline(
-                head,
-                withConfig(context, {
-                  maxWidth:
-                    headWidth === undefined
-                      ? undefined
-                      : Math.max(1, headWidth),
-                }),
-                `${key}-head`
-              )
-            : null}
+        <Box flexGrow={1} flexShrink={1} flexDirection="column">
+          {head ? renderInline(head, headContext, `${key}-head`) : null}
+          {headImages}
         </Box>
       </Box>
       {tailBlocks}
@@ -561,12 +784,7 @@ function renderListItem(
 }
 
 function renderList(list: List, context: RenderContext, key: string) {
-  const { maxWidth } = context.config;
-  const indent =
-    context.insideListItem ||
-    (maxWidth !== undefined && maxWidth < MIN_INDENTED_LIST_WIDTH)
-      ? 0
-      : LIST_INDENT;
+  const indent = listIndent(context);
   const itemContext = narrowed(context, indent);
   const items: React.ReactNode[] = [];
   list.children.forEach((item, index) => {
@@ -583,15 +801,6 @@ function renderList(list: List, context: RenderContext, key: string) {
       {items}
     </Box>
   );
-}
-
-/** Narrowest column that still fits every character of the cell. */
-function getMinimumRenderableWidth(segments: TerminalSegment[]): number {
-  let minimumWidth = 1;
-  for (const char of segmentsText(segments)) {
-    minimumWidth = Math.max(minimumWidth, getDisplayWidth(char));
-  }
-  return minimumWidth;
 }
 
 /** Widest whitespace-free run; the cell wrapper breaks only inside wider runs. */
@@ -634,26 +843,234 @@ function fairColumnWidths(
   return widths;
 }
 
-interface TableLayout {
-  header: string[];
-  separator: string;
-  body: string[][];
+const sumWidths = (widths: readonly number[]): number =>
+  widths.reduce((sum, width) => sum + width, 0);
+
+const TABLE_COLUMN_SEPARATOR = ' │ ';
+/**
+ * Narrowest grid column that still reads as words. A table whose columns
+ * cannot all get min(longest word, this) is drawn as records instead.
+ */
+const MIN_READABLE_COLUMN_WIDTH = 8;
+const RECORD_VALUE_INDENT = 2;
+
+interface TableLine {
+  text: string;
+  role: 'header' | 'rule' | 'cell';
+  /** A grid's table row the line draws part of, with each of its cells. */
+  table?: MouseCopyTableRow;
+  /** Where a record's value wraps on: what joins the line to the next. */
+  join?: string;
+  /** Columns before a record's text, as its wrapped value is indented. */
+  indent?: number;
 }
 
-function layoutTable(table: Table, context: RenderContext): TableLayout | null {
-  const { config } = context;
-  const [headerRow, ...bodyRows] = table.children;
-  if (!headerRow) return null;
-  const columnCount = headerRow.children.length;
-  if (columnCount === 0) return null;
-  const alignments: AlignType[] = table.align ?? [];
+/**
+ * Each column starts at its readable floor, then grows toward its longest word
+ * by a fair share so unspaced text (URLs, CJK) cannot starve the rest.
+ * Leftover width then follows the remaining text so row heights balance.
+ */
+function gridColumnWidths(
+  idealWidths: number[],
+  wordWidths: number[],
+  floorWidths: number[],
+  availableWidth: number
+): number[] {
+  if (sumWidths(idealWidths) <= availableWidth) return idealWidths;
+  const wholeWordWidths = fairColumnWidths(
+    wordWidths.map((width, column) => width - floorWidths[column]!),
+    availableWidth - sumWidths(floorWidths)
+  ).map((width, column) => width + floorWidths[column]!);
+  const remainingWidth = availableWidth - sumWidths(wholeWordWidths);
+  const extraIdealWidths = idealWidths.map(
+    (width, column) => width - wholeWordWidths[column]!
+  );
+  const totalExtraIdealWidth = sumWidths(extraIdealWidths);
+  const widths = wholeWordWidths.map(
+    (width, column) =>
+      width +
+      Math.floor(
+        (extraIdealWidths[column]! / totalExtraIdealWidth) * remainingWidth
+      )
+  );
+  for (
+    let assignedWidth = sumWidths(widths);
+    assignedWidth < availableWidth;
+    assignedWidth++
+  ) {
+    let targetColumn = 0;
+    for (let column = 1; column < widths.length; column++) {
+      if (
+        idealWidths[column]! - widths[column]! >
+        idealWidths[targetColumn]! - widths[targetColumn]!
+      ) {
+        targetColumn = column;
+      }
+    }
+    widths[targetColumn]!++;
+  }
+  return widths;
+}
 
-  const terminalWidth = Math.max(1, Math.floor(config.maxWidth ?? 100));
-  const separatorText =
-    terminalWidth >= columnCount + (columnCount - 1) * 3 ? ' │ ' : ' ';
-  const separatorWidth =
-    Math.max(0, columnCount - 1) * getDisplayWidth(separatorText);
-  const availableWidth = Math.max(1, terminalWidth - separatorWidth);
+function padCell(text: string, width: number, alignment: AlignType): string {
+  const padding = width - getDisplayWidth(text);
+  if (padding <= 0) return text;
+  if (alignment === 'right') return ' '.repeat(padding) + text;
+  if (alignment === 'center') {
+    const leftPad = Math.floor(padding / 2);
+    return ' '.repeat(leftPad) + text + ' '.repeat(padding - leftPad);
+  }
+  return text + ' '.repeat(padding);
+}
+
+function layoutGrid(
+  headerCells: TerminalSegment[][],
+  bodyCells: TerminalSegment[][][],
+  colWidths: number[],
+  alignments: AlignType[],
+  copy: boolean
+): TableLine[] {
+  const separatorWidth = getDisplayWidth(TABLE_COLUMN_SEPARATOR);
+  const cellStarts = colWidths.map(
+    (_, column) =>
+      sumWidths(colWidths.slice(0, column)) + column * separatorWidth
+  );
+  const rowLines = (
+    cells: TerminalSegment[][],
+    role: TableLine['role'],
+    row: number
+  ): TableLine[] => {
+    const wrapped = cells.map((cell, column) =>
+      renderWrappedTerminalRows(cell, colWidths[column]!)
+    );
+    const texts = copy ? cells.map(segmentsText) : [];
+    const joins = texts.map((text, column) =>
+      getWrapJoins(text, wrapped[column]!.map(plainRow))
+    );
+    const rowHeight = Math.max(...wrapped.map((lines) => lines.length));
+    return Array.from({ length: rowHeight }, (_, lineIndex) => ({
+      role,
+      text: wrapped
+        .map((lines, column) =>
+          padCell(
+            lines[lineIndex] ?? '',
+            colWidths[column]!,
+            alignments[column] ?? null
+          )
+        )
+        .join(TABLE_COLUMN_SEPARATOR),
+      ...(copy
+        ? {
+            table: {
+              row,
+              cells: texts.map((text, column) => {
+                const join = joins[column]![lineIndex];
+                return {
+                  start: cellStarts[column]!,
+                  end: cellStarts[column]! + colWidths[column]! - 1,
+                  text,
+                  ...(join === undefined ? {} : { join }),
+                };
+              }),
+            },
+          }
+        : {}),
+    }));
+  };
+  const separator = colWidths
+    .map((width, column) => {
+      const align = alignments[column];
+      if (align === 'center' && width > 2) return `:${'-'.repeat(width - 2)}:`;
+      if (align === 'right' && width > 1) return `${'-'.repeat(width - 1)}:`;
+      if (align === 'left' && width > 1) return `:${'-'.repeat(width - 1)}`;
+      return '-'.repeat(width);
+    })
+    .join(TABLE_COLUMN_SEPARATOR.replaceAll(' ', '-'));
+  return [
+    ...rowLines(headerCells, 'header', 0),
+    { text: separator, role: 'rule' },
+    ...bodyCells.flatMap((cells, row) => rowLines(cells, 'cell', row + 1)),
+  ];
+}
+
+/** Cell segments keep their own styling; `style` fills what they leave unset. */
+function withBaseStyle(
+  segments: TerminalSegment[],
+  style: TerminalStyle | undefined
+): TerminalSegment[] {
+  return segments.map((segment) =>
+    segment.kind === 'text'
+      ? { ...segment, style: { ...style, ...segment.style } }
+      : { ...segment, label: withBaseStyle(segment.label, style) }
+  );
+}
+
+/**
+ * One `Header: value` line per column for each body row, with wrapped value
+ * lines indented under it and a blank line between rows.
+ */
+function layoutRecords(
+  headerCells: TerminalSegment[][],
+  bodyCells: TerminalSegment[][][],
+  width: number,
+  copy: boolean
+): TableLine[] {
+  // The inset gives way before any grapheme would have to become an ellipsis.
+  const widestGrapheme = Math.max(
+    1,
+    ...[...headerCells, ...bodyCells.flat()].flatMap((cell) =>
+      splitGraphemes(segmentsText(cell)).map(getDisplayWidth)
+    )
+  );
+  const indent = Math.max(
+    0,
+    Math.min(RECORD_VALUE_INDENT, width - widestGrapheme)
+  );
+  const labelStyle = terminalStyle(COLORS.text.info, { bold: true });
+  const labels = headerCells.map((cell) => [
+    ...withBaseStyle(cell, labelStyle),
+    textSegment(':', labelStyle),
+  ]);
+  const records =
+    bodyCells.length > 0 ? bodyCells : [headerCells.map(() => [])];
+  return records.flatMap((cells, record) => [
+    ...(record > 0 ? [{ text: ' ', role: 'cell' as const }] : []),
+    ...cells.flatMap((cell, column) => {
+      const segments =
+        cell.length > 0
+          ? [...labels[column]!, textSegment(' '), ...cell]
+          : labels[column]!;
+      const lines = renderWrappedTerminalRows(segments, width - indent);
+      const joins = copy
+        ? getWrapJoins(segmentsText(segments), lines.map(plainRow))
+        : [];
+      return lines.map((text, lineIndex) => {
+        const join = joins[lineIndex];
+        return {
+          text: lineIndex > 0 ? ' '.repeat(indent) + text : text,
+          role: 'cell' as const,
+          ...(lineIndex > 0 ? { indent } : {}),
+          ...(join === undefined ? {} : { join }),
+        };
+      });
+    }),
+  ]);
+}
+
+/**
+ * The terminal lines a table draws. Rendering and row measurement both read
+ * this, so a table always measures exactly the rows it draws. Only a copy
+ * asks for how its cells and wrapped values lay out.
+ */
+function layoutTable(
+  table: Table,
+  context: RenderContext,
+  copy = false
+): TableLine[] {
+  const [headerRow, ...bodyRows] = table.children;
+  const columnCount = headerRow?.children.length ?? 0;
+  if (!headerRow || columnCount === 0) return [];
+  const terminalWidth = Math.max(1, Math.floor(context.config.maxWidth ?? 100));
 
   // Each cell becomes terminal segments exactly once; column widths and the
   // rendered rows read the same segments, so links and math measure as drawn.
@@ -673,196 +1090,55 @@ function layoutTable(table: Table, context: RenderContext): TableLayout | null {
   const columnMax = (measure: (cell: TerminalSegment[]) => number) =>
     Array.from({ length: columnCount }, (_, column) =>
       Math.max(
+        1,
         measure(headerCells[column]!),
         ...bodyCells.map((cells) => measure(cells[column]!))
       )
     );
 
-  const idealWidths = columnMax(segmentsWidth);
-  const minimumRenderableWidths = columnMax(getMinimumRenderableWidth);
-
-  const totalIdealWidth = idealWidths.reduce((sum, width) => sum + width, 0);
-  let colWidths: number[];
-  if (totalIdealWidth <= availableWidth) {
-    colWidths = idealWidths;
-  } else if (availableWidth < columnCount) {
-    colWidths = idealWidths.map((_ideal, index) =>
-      index === 0 ? availableWidth : 0
-    );
-  } else {
-    // Each column starts at its longest word, capped at its fair share so the
-    // floors always fit and unspaced text (URLs, CJK) cannot starve the rest.
-    // Leftover width then follows the remaining text so row heights balance.
-    // The fair share reserves each column's widest character first; otherwise
-    // the renderable-width clamp below can push the table over and hide a
-    // column that would have fit.
-    const minimumTotalWidth = minimumRenderableWidths.reduce(
-      (sum, width) => sum + width,
-      0
-    );
-    const fairWidths =
-      minimumTotalWidth <= availableWidth
-        ? fairColumnWidths(
-            idealWidths.map(
-              (width, column) => width - minimumRenderableWidths[column]!
-            ),
-            availableWidth - minimumTotalWidth
-          ).map((width, column) => width + minimumRenderableWidths[column]!)
-        : fairColumnWidths(idealWidths, availableWidth);
-    const floorWidths = columnMax(getLongestWordWidth).map((width, column) =>
-      Math.min(width, fairWidths[column]!)
-    );
-    const remainingWidth =
-      availableWidth - floorWidths.reduce((sum, width) => sum + width, 0);
-    const extraIdealWidths = idealWidths.map(
-      (width, index) => width - floorWidths[index]!
-    );
-    const totalExtraIdealWidth = extraIdealWidths.reduce(
-      (sum, width) => sum + width,
-      0
-    );
-
-    colWidths = floorWidths.map(
-      (floorWidth, index) =>
-        floorWidth +
-        Math.floor(
-          (extraIdealWidths[index]! / totalExtraIdealWidth) * remainingWidth
-        )
-    );
-
-    let assignedWidth = colWidths.reduce((sum, width) => sum + width, 0);
-    while (assignedWidth < availableWidth) {
-      let targetIndex = -1;
-      let largestDeficit = Number.NEGATIVE_INFINITY;
-      for (let column = 0; column < idealWidths.length; column++) {
-        const deficit = idealWidths[column]! - colWidths[column]!;
-        if (deficit > largestDeficit) {
-          targetIndex = column;
-          largestDeficit = deficit;
-        }
-      }
-      if (targetIndex < 0) break;
-      colWidths[targetIndex]!++;
-      assignedWidth++;
-    }
-  }
-
-  const getVisibleTableWidth = (widths: number[]): number => {
-    const visibleCount = widths.filter((width) => width > 0).length;
-    const visibleWidth = widths.reduce((sum, width) => sum + width, 0);
-    return (
-      visibleWidth +
-      Math.max(0, visibleCount - 1) * getDisplayWidth(separatorText)
-    );
-  };
-
-  colWidths = colWidths.map((width, index) =>
-    width > 0 ? Math.max(width, minimumRenderableWidths[index]!) : 0
+  const wordWidths = columnMax(getLongestWordWidth);
+  const floorWidths = wordWidths.map((width) =>
+    Math.min(width, MIN_READABLE_COLUMN_WIDTH)
   );
-
-  while (getVisibleTableWidth(colWidths) > terminalWidth) {
-    let columnToHide = -1;
-    for (let column = colWidths.length - 1; column >= 0; column--) {
-      if (colWidths[column]! > 0) {
-        columnToHide = column;
-        break;
-      }
-    }
-    if (columnToHide === -1) break;
-    colWidths[columnToHide] = 0;
+  const gridWidth =
+    terminalWidth - (columnCount - 1) * getDisplayWidth(TABLE_COLUMN_SEPARATOR);
+  if (sumWidths(floorWidths) > gridWidth) {
+    return layoutRecords(headerCells, bodyCells, terminalWidth, copy);
   }
-
-  const joinVisibleParts = (parts: string[]): string =>
-    parts.filter((_part, index) => colWidths[index]! > 0).join(separatorText);
-
-  const padText = (
-    text: string,
-    width: number,
-    alignment: AlignType
-  ): string => {
-    const padding = width - getDisplayWidth(text);
-    if (padding <= 0) return text;
-    if (alignment === 'right') return ' '.repeat(padding) + text;
-    if (alignment === 'center') {
-      const leftPad = Math.floor(padding / 2);
-      return ' '.repeat(leftPad) + text + ' '.repeat(padding - leftPad);
-    }
-    return text + ' '.repeat(padding);
-  };
-
-  const renderWrappedCell = (
-    cell: TerminalSegment[],
-    column: number
-  ): string[] => {
-    const width = colWidths[column]!;
-    if (width <= 0) return [];
-    return renderWrappedTerminalRows(cell, width).map((line) =>
-      padText(line, width, alignments[column] ?? null)
-    );
-  };
-
-  const rowLines = (cells: TerminalSegment[][]): string[] => {
-    const cellLines = cells.map(renderWrappedCell);
-    const rowHeight = Math.max(1, ...cellLines.map((lines) => lines.length));
-    const lines: string[] = [];
-    for (let lineIndex = 0; lineIndex < rowHeight; lineIndex++) {
-      const lineParts = cellLines.map((cell, column) =>
-        colWidths[column]! > 0
-          ? cell[lineIndex] || ' '.repeat(colWidths[column]!)
-          : ''
-      );
-      lines.push(joinVisibleParts(lineParts));
-    }
-    return lines;
-  };
-
-  const separatorParts = colWidths.map((width, index) => {
-    if (width <= 0) return '';
-    const align = alignments[index];
-    if (align === 'center' && width > 2) return `:${'-'.repeat(width - 2)}:`;
-    if (align === 'right' && width > 1) return `${'-'.repeat(width - 1)}:`;
-    if (align === 'left' && width > 1) return `:${'-'.repeat(width - 1)}`;
-    return '-'.repeat(width);
-  });
-
-  return {
-    header: rowLines(headerCells),
-    separator: separatorParts
-      .filter((_part, index) => colWidths[index]! > 0)
-      .join(separatorText.replaceAll(' ', '-')),
-    body: bodyCells.map(rowLines),
-  };
+  return layoutGrid(
+    headerCells,
+    bodyCells,
+    gridColumnWidths(
+      columnMax(segmentsWidth),
+      wordWidths,
+      floorWidths,
+      gridWidth
+    ),
+    table.align ?? [],
+    copy
+  );
 }
 
 function renderTable(table: Table, context: RenderContext, key: string) {
-  const layout = layoutTable(table, context);
-  if (!layout) return null;
-  const { config } = context;
+  const lines = layoutTable(table, context);
+  if (lines.length === 0) return null;
+  const roleColor = {
+    header: COLORS.text.info,
+    rule: COLORS.text.muted,
+    cell: undefined,
+  };
   return (
     <Box key={key} flexDirection="column">
-      {layout.header.map((line, lineIndex) => (
+      {lines.map((line, lineIndex) => (
         <Text
-          key={`${key}-header-${lineIndex}`}
-          bold
-          italic={config.italic}
-          color={COLORS.text.info}
+          key={`${key}-${lineIndex}`}
+          bold={line.role === 'header'}
+          italic={context.config.italic}
+          color={roleColor[line.role]}
         >
-          {line}
+          {line.text}
         </Text>
       ))}
-      <Text color={COLORS.text.muted} italic={config.italic}>
-        {layout.separator}
-      </Text>
-      {layout.body.flatMap((lines, rowIndex) =>
-        lines.map((line, lineIndex) => (
-          <Text
-            key={`${key}-row-${rowIndex}-${lineIndex}`}
-            italic={config.italic}
-          >
-            {line}
-          </Text>
-        ))
-      )}
     </Box>
   );
 }
@@ -898,11 +1174,7 @@ function renderBlock(
           borderBottom={false}
           borderColor={context.config.colors.blockquote}
         >
-          {renderBlocks(
-            node.children,
-            narrowed(context, 2, context.config.colors.blockquote),
-            key
-          )}
+          {renderBlocks(node.children, quoteContext(context), key)}
         </Box>
       );
     case 'list':
@@ -916,7 +1188,7 @@ function renderBlock(
           color={COLORS.text.muted}
           italic={context.config.italic}
         >
-          {'─'.repeat(Math.max(1, context.config.maxWidth ?? 42))}
+          {thematicBreakText(context)}
         </Text>
       );
     case 'html': {
@@ -959,32 +1231,22 @@ function renderBlock(
   }
 }
 
-function collectDefinitions(
-  nodes: readonly RootContent[]
-): ReadonlyMap<string, Definition> {
-  const definitions = new Map<string, Definition>();
-  for (const node of nodes) {
-    walkMarkdown(node, (child) => {
-      if (child.type === 'definition' && !definitions.has(child.identifier)) {
-        definitions.set(child.identifier, child);
-      }
-    });
-  }
-  return definitions;
-}
-
 function createRenderContext(
-  nodes: readonly RootContent[],
+  { root, unfinishedFenceLine }: ParsedMarkdown,
   config: MarkdownConfig,
   parentColor: string | undefined
 ): RenderContext {
   return {
     config,
-    definitions: collectDefinitions(nodes),
+    definitions: collectDefinitions(root.children),
     insideListItem: false,
+    undrawnImages: config.mentionClaims
+      ? new Set(config.mentionClaims.keys)
+      : undefined,
     parentColor,
     terminalLinksSupported:
       config.allowTerminalLinks && supportsTerminalHyperlinks(),
+    unfinishedFenceLine,
   };
 }
 
@@ -994,14 +1256,14 @@ function createRenderContext(
  * and math compose through the standard tree instead of a flat token list.
  */
 export function renderMarkdown(
-  nodes: readonly RootContent[],
+  parsed: ParsedMarkdown,
   config?: MarkdownConfig,
   parentColor?: string
 ): React.ReactNode[] {
   return renderBlocks(
-    nodes,
+    parsed.root.children,
     createRenderContext(
-      nodes,
+      parsed,
       config || getThemedMarkdownConfig(),
       parentColor
     ),
@@ -1033,6 +1295,7 @@ function measureCodeBlockRows(node: Code, context: RenderContext): number {
       source: lines.join('\n'),
       maxWidth: config.maxWidth,
       showCodeLanguage: config.showCodeLanguage,
+      imageCells: mermaidImageCells(node, context),
     });
   }
   const labelRows =
@@ -1076,19 +1339,15 @@ function measureListItemRows(
   context: RenderContext,
   measureBlocks: MeasureBlocks
 ): number {
-  const [first, ...rest] = item.children;
-  const head = first?.type === 'paragraph' ? first.children : undefined;
-  const tail = head ? rest : item.children;
-  const markerWidth = Math.max(LIST_MARKER_WIDTH, getDisplayWidth(marker));
-  const { maxWidth } = context.config;
-  const headWidth = maxWidth === undefined ? undefined : maxWidth - markerWidth;
+  const { first, head, tail, headWidth, tailContext } = splitListItem(
+    marker,
+    item,
+    context
+  );
   const tailRows =
     tail.length > 0
       ? (first && head && needsSpacer(first, tail[0]!) ? 1 : 0) +
-        measureBlocks(tail, {
-          ...narrowed(context, LIST_TAIL_INDENT),
-          insideListItem: true,
-        })
+        measureBlocks(tail, tailContext)
       : 0;
   if (headWidth !== undefined && headWidth <= 0) {
     const markerRows = Math.max(
@@ -1116,13 +1375,7 @@ function measureListRows(
   context: RenderContext,
   measureBlocks: MeasureBlocks
 ): number {
-  const { maxWidth } = context.config;
-  const indent =
-    context.insideListItem ||
-    (maxWidth !== undefined && maxWidth < MIN_INDENTED_LIST_WIDTH)
-      ? 0
-      : LIST_INDENT;
-  const itemContext = narrowed(context, indent);
+  const itemContext = narrowed(context, listIndent(context));
   return list.children.reduce(
     (sum, item, index) =>
       sum +
@@ -1151,24 +1404,20 @@ function measureBlockRows(
     case 'code':
       return measureCodeBlockRows(node, context);
     case 'math': {
-      const rows = mathBlockRows(node.value);
+      const block = planMathBlock(node.value, context);
+      if (block.kind === 'image') return block.placement.rows;
       const { maxWidth } = context.config;
       return wrappedLineRowCount(
-        rows.length > 0 ? rows : [' '],
+        block.rows.length > 0 ? block.rows : [' '],
         maxWidth === undefined ? undefined : maxWidth - CODE_TEXT_INSET
       );
     }
     case 'blockquote':
-      return measureBlocks(
-        node.children,
-        narrowed(context, 2, context.config.colors.blockquote)
-      );
+      return measureBlocks(node.children, quoteContext(context));
     case 'list':
       return measureListRows(node, context, measureBlocks);
-    case 'table': {
-      const layout = layoutTable(node, context);
-      return layout ? layout.header.length + 1 + layout.body.flat().length : 0;
-    }
+    case 'table':
+      return layoutTable(node, context).length;
     case 'thematicBreak':
       return 1;
     case 'html': {
@@ -1230,15 +1479,375 @@ function measureBlocksRows(
  * The terminal rows `renderMarkdown` output fills, without laying it out:
  * callers that show a fixed number of rows need the total during render.
  * Exact for every block whose rows the renderer wraps itself; Ink wraps code
- * and math lines, which this counts with the chat wrapper, and a Mermaid
- * block counts as MermaidCodeBlock draws it.
+ * and math lines, which this counts with the chat wrapper, a Mermaid block
+ * counts as MermaidCodeBlock draws it, and a formula drawn as an image counts
+ * its image rows.
  */
 export function measureMarkdownRows(
-  nodes: readonly RootContent[],
+  parsed: ParsedMarkdown,
   config: MarkdownConfig = getThemedMarkdownConfig()
 ): number {
   return measureBlocksRows(
-    nodes,
-    createRenderContext(nodes, config, undefined)
+    parsed.root.children,
+    createRenderContext(parsed, config, undefined)
+  );
+}
+
+/** Rows only their renderer knows the text of, such as an image's. */
+function unknownCopyLines(count: number): MouseCopyLine[] {
+  return Array.from({ length: count }, () => ({ text: undefined }));
+}
+
+function copyLine(
+  text: string,
+  region: string,
+  kind: MouseCopyRegionKind,
+  extra: Partial<MouseCopyLayout> = {}
+): MouseCopyLine {
+  return { text, layout: { region, kind, content: 0, ...extra } };
+}
+
+/** `lines` drawn after `lead`, the first after `firstLead`. */
+function indentCopyLines(
+  lines: readonly MouseCopyLine[],
+  lead: string,
+  firstLead = lead
+): MouseCopyLine[] {
+  return lines.map((line, index) => {
+    const before = index === 0 ? firstLead : lead;
+    return {
+      text: line.text === undefined ? undefined : before + line.text,
+      ...(line.layout
+        ? {
+            layout: shiftMouseCopyLayout(line.layout, getDisplayWidth(before)),
+          }
+        : {}),
+    };
+  });
+}
+
+function wrapCopyLines(
+  rows: readonly TerminalSegment[][],
+  context: RenderContext,
+  region: string
+): MouseCopyLine[] {
+  const width = context.config.maxWidth ?? UNBOUNDED_WIDTH;
+  return rows.flatMap((row) => {
+    const lines = renderWrappedTerminalRows(row, width).map(plainRow);
+    const joins = getWrapJoins(segmentsText(row), lines);
+    return lines.map((text, index) => {
+      const join = joins[index];
+      return copyLine(
+        text,
+        region,
+        MouseCopyRegionKind.Prose,
+        join === undefined ? {} : { join }
+      );
+    });
+  });
+}
+
+function layoutInlineCopyLines(
+  nodes: readonly PhrasingContent[],
+  context: RenderContext,
+  region: string,
+  style: InlineStyle = {}
+): MouseCopyLine[] {
+  const builder = new RowBuilder(true);
+  appendPhrasing(builder, nodes, context, style);
+  return wrapCopyLines(builder.rows, context, region);
+}
+
+/** Lines Ink wraps at `width`, as a code block's are, drawn its inset in. */
+function wrapCodeCopyLines(
+  lines: readonly string[],
+  width: number | undefined,
+  region: string
+): MouseCopyLine[] {
+  const lead = ' '.repeat(CODE_TEXT_INSET);
+  return lines.flatMap((line) => {
+    const rows =
+      width === undefined
+        ? [line]
+        : wrapTextToPhysicalRows(line, Math.max(1, width));
+    const joins = getWrapJoins(line, rows);
+    return rows.map((row, index) => {
+      const join = joins[index];
+      return copyLine(lead + row, region, MouseCopyRegionKind.Code, {
+        content: CODE_TEXT_INSET,
+        ...(join === undefined ? {} : { join }),
+      });
+    });
+  });
+}
+
+function layoutCodeBlockCopyLines(
+  node: Code,
+  context: RenderContext,
+  region: string
+): MouseCopyLine[] {
+  const { config } = context;
+  const language = node.lang ? sanitizeTerminalText(node.lang) : undefined;
+  if (language?.toLowerCase() === 'mermaid' && config.allowMermaid) {
+    return unknownCopyLines(measureCodeBlockRows(node, context));
+  }
+  const lines = node.value
+    .split('\n')
+    .map((line) => sanitizeTerminalText(line));
+  const label =
+    config.showCodeLanguage && language
+      ? (config.maxWidth === undefined
+          ? [language]
+          : wrapTextToPhysicalRows(language, Math.max(1, config.maxWidth))
+        ).map((row) => copyLine(row, region, MouseCopyRegionKind.Decoration))
+      : [];
+  if (config.syntaxHighlighting && !lines.join('\n').trim()) {
+    return [...label, copyLine('', region, MouseCopyRegionKind.Blank)];
+  }
+  if (config.syntaxHighlighting && config.syntaxConfig.showLineNumbers) {
+    return [...label, ...unknownCopyLines(lines.length)];
+  }
+  return [
+    ...label,
+    ...wrapCodeCopyLines(
+      lines,
+      config.maxWidth === undefined
+        ? undefined
+        : config.maxWidth - CODE_TEXT_INSET,
+      region
+    ),
+  ];
+}
+
+/**
+ * Lays out nested blocks. Containers take it as a parameter because they and
+ * the block layout recurse into each other.
+ */
+type LayoutBlocks = (
+  nodes: readonly RootContent[],
+  context: RenderContext,
+  keyPrefix: string
+) => MouseCopyLine[];
+
+function layoutListItemCopyLines(
+  marker: string,
+  item: { children: RootContent[] },
+  context: RenderContext,
+  key: string,
+  layoutBlocks: LayoutBlocks
+): MouseCopyLine[] {
+  const { first, head, tail, markerWidth, headWidth, tailContext } =
+    splitListItem(marker, item, context);
+  if (headWidth !== undefined && headWidth <= 0) {
+    return unknownCopyLines(
+      measureListItemRows(marker, item, context, measureBlocksRows)
+    );
+  }
+  const headRegion = `${key}-head`;
+  const headLines = head
+    ? layoutInlineCopyLines(
+        head,
+        headWidth === undefined
+          ? context
+          : withConfig(context, { maxWidth: headWidth }),
+        headRegion
+      )
+    : [copyLine('', headRegion, MouseCopyRegionKind.Prose)];
+  const markerCell = marker + ' '.repeat(markerWidth - getDisplayWidth(marker));
+  const lines = indentCopyLines(headLines, ' '.repeat(markerWidth), markerCell);
+  // A bullet is left out of a copy; a number or a task's box is kept.
+  const firstLine = lines[0];
+  if (marker !== LIST_BULLET && firstLine?.layout) {
+    lines[0] = { ...firstLine, layout: { ...firstLine.layout, content: 0 } };
+  }
+  if (tail.length > 0) {
+    if (first && head && needsSpacer(first, tail[0]!)) {
+      lines.push(copyLine('', `${key}-spacer`, MouseCopyRegionKind.Blank));
+    }
+    lines.push(
+      ...indentCopyLines(
+        layoutBlocks(tail, tailContext, `${key}-tail`),
+        ' '.repeat(LIST_TAIL_INDENT)
+      )
+    );
+  }
+  return lines;
+}
+
+function layoutListCopyLines(
+  list: List,
+  context: RenderContext,
+  key: string,
+  layoutBlocks: LayoutBlocks
+): MouseCopyLine[] {
+  const indent = listIndent(context);
+  const itemContext = narrowed(context, indent);
+  const lines: MouseCopyLine[] = [];
+  list.children.forEach((item, index) => {
+    const itemKey = sourceKey(key, item);
+    if (index > 0 && hasBlankLineBetween(list.children[index - 1]!, item)) {
+      lines.push(copyLine('', `${itemKey}-gap`, MouseCopyRegionKind.Blank));
+    }
+    lines.push(
+      ...layoutListItemCopyLines(
+        listMarker(list, item, index),
+        item,
+        itemContext,
+        itemKey,
+        layoutBlocks
+      )
+    );
+  });
+  return indentCopyLines(lines, ' '.repeat(indent));
+}
+
+function layoutTableCopyLines(
+  table: Table,
+  context: RenderContext,
+  region: string
+): MouseCopyLine[] {
+  return layoutTable(table, context, true).map((line) => {
+    const text = plainRow(line.text);
+    if (line.role === 'rule') {
+      return copyLine(text, region, MouseCopyRegionKind.Decoration);
+    }
+    if (line.table) {
+      return copyLine(text, region, MouseCopyRegionKind.Table, {
+        table: line.table,
+      });
+    }
+    // A table too narrow for its grid draws a record per row.
+    if (text.trim() === '') {
+      return copyLine('', region, MouseCopyRegionKind.Blank);
+    }
+    return copyLine(text, region, MouseCopyRegionKind.Prose, {
+      content: line.indent ?? 0,
+      ...(line.join === undefined ? {} : { join: line.join }),
+    });
+  });
+}
+
+function layoutBlockCopyLines(
+  node: RootContent,
+  context: RenderContext,
+  key: string,
+  layoutBlocks: LayoutBlocks
+): MouseCopyLine[] {
+  switch (node.type) {
+    case 'paragraph':
+      return layoutInlineCopyLines(node.children, context, key);
+    case 'heading':
+      return layoutInlineCopyLines(node.children, context, key, {
+        bold: true,
+        color: context.parentColor || context.config.colors.heading,
+      });
+    case 'code':
+      return layoutCodeBlockCopyLines(node, context, key);
+    case 'math': {
+      const block = planMathBlock(node.value, context);
+      if (block.kind === 'image') {
+        return unknownCopyLines(block.placement.rows);
+      }
+      const { maxWidth } = context.config;
+      return wrapCodeCopyLines(
+        block.rows.length > 0 ? block.rows : [' '],
+        maxWidth === undefined ? undefined : maxWidth - CODE_TEXT_INSET,
+        key
+      );
+    }
+    case 'blockquote':
+      return indentCopyLines(
+        layoutBlocks(node.children, quoteContext(context), key),
+        BLOCKQUOTE_LEAD
+      );
+    case 'list':
+      return layoutListCopyLines(node, context, key, layoutBlocks);
+    case 'table':
+      return layoutTableCopyLines(node, context, key);
+    case 'thematicBreak':
+      return [
+        copyLine(
+          thematicBreakText(context),
+          key,
+          MouseCopyRegionKind.Decoration
+        ),
+      ];
+    case 'html': {
+      const builder = new RowBuilder(true);
+      builder.text(node.value, terminalStyle(context.parentColor));
+      return wrapCopyLines(builder.rows, context, key);
+    }
+    case 'footnoteDefinition':
+      return layoutListItemCopyLines(
+        `[^${node.label ?? node.identifier}] `,
+        node,
+        context,
+        key,
+        layoutBlocks
+      );
+    case 'definition':
+    case 'yaml':
+      return [];
+    case 'break':
+    case 'delete':
+    case 'emphasis':
+    case 'footnoteReference':
+    case 'image':
+    case 'imageReference':
+    case 'inlineCode':
+    case 'inlineMath':
+    case 'link':
+    case 'linkReference':
+    case 'listItem':
+    case 'strong':
+    case 'tableCell':
+    case 'tableRow':
+    case 'text':
+      throw new MetaError('Unexpected Markdown block', {
+        reason: `unexpected_markdown_block_${node.type}`,
+      });
+    default: {
+      const exhaustive: never = node;
+      return exhaustive;
+    }
+  }
+}
+
+function layoutBlocksCopyLines(
+  nodes: readonly RootContent[],
+  context: RenderContext,
+  keyPrefix: string
+): MouseCopyLine[] {
+  const lines: MouseCopyLine[] = [];
+  let previous: RootContent | undefined;
+  for (const node of nodes) {
+    if (node.type === 'definition' || node.type === 'yaml') continue;
+    const key = sourceKey(keyPrefix, node);
+    if (previous && needsSpacer(previous, node)) {
+      lines.push(copyLine('', `${key}-spacer`, MouseCopyRegionKind.Blank));
+    }
+    lines.push(
+      ...layoutBlockCopyLines(node, context, key, layoutBlocksCopyLines)
+    );
+    previous = node;
+  }
+  return lines;
+}
+
+/**
+ * The rows `renderMarkdown` draws, one per row `measureMarkdownRows`
+ * counts, with the text each draws and how a copy reads it: where its text
+ * starts past a list's marker, a quote's bar or a code block's inset, what
+ * joins it to the next where it wraps, and a table row's cells. A row only
+ * its renderer knows, as an image's or a Mermaid diagram's, has no text.
+ */
+export function layoutMarkdownCopyLines(
+  parsed: ParsedMarkdown,
+  config: MarkdownConfig = getThemedMarkdownConfig()
+): MouseCopyLine[] {
+  return layoutBlocksCopyLines(
+    parsed.root.children,
+    createRenderContext(parsed, config, undefined),
+    'md'
   );
 }

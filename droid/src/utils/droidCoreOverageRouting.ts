@@ -1,3 +1,4 @@
+import { MissionV2SessionKind } from '@factory/common/session';
 import {
   ModelTransitionDetail,
   ModelTransitionSlot,
@@ -7,12 +8,17 @@ import { logModelTransition } from '@factory/droid-core/llms/client/factory-rout
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logInfo, logWarn } from '@factory/logging';
 import { isDroidCoreModel } from '@factory/utils/llm';
+import {
+  getMissionV2SessionTagMetadata,
+  missionV2AgentModelSettingsPatch,
+} from '@factory/utils/session';
 
 import { getI18n } from '@/i18n';
 import {
   getModelDefaultReasoningEffort,
   getModelDisplayName,
 } from '@/models/config';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
 import {
   isMissionOrchestratorSession,
@@ -31,6 +37,7 @@ import { restoreStandardModels } from '@/utils/restoreStandardModels';
 import type {
   DroidCoreOverageSnapshot,
   OveragePreference,
+  SystemNoticeVisibility,
 } from '@/utils/types';
 
 import type { StandardModelsToRestore } from '@factory/common/session/settings';
@@ -41,7 +48,7 @@ interface DroidCoreSwapArgs {
   overagePreference: OveragePreference;
   recommendedCoreModel: string | null;
   hasAttemptedSwap: boolean;
-  persistSystem: (text: string, visibility?: MessageVisibility) => void;
+  persistSystem: (text: string, visibility?: SystemNoticeVisibility) => void;
 }
 
 /**
@@ -72,6 +79,31 @@ export async function resolveDroidCoreOverageSnapshot(
   }
 
   return UNKNOWN_DROID_CORE_OVERAGE_SNAPSHOT;
+}
+
+/** Whether a model draws on Standard usage, so the Droid Core swap moves it. */
+export function isStandardPoolModel(modelId: string | undefined): boolean {
+  if (!modelId || modelId.startsWith('custom:')) return false;
+  // Unknown built-ins name no pool, so they count as not Core and swap.
+  return !isDroidCoreModel(modelId);
+}
+
+/**
+ * Adds slots to the session's Droid Core restore record. A slot an earlier
+ * swap already recorded is kept, so the session returns to the Standard model
+ * it held before Core.
+ */
+export function recordStandardModelsToRestore(
+  sessionService: Pick<
+    ReturnType<typeof getSessionService>,
+    'getStandardModelsToRestore' | 'setStandardModelsToRestore'
+  >,
+  restore: StandardModelsToRestore['restore']
+): void {
+  const existing = sessionService.getStandardModelsToRestore();
+  sessionService.setStandardModelsToRestore({
+    restore: { ...restore, ...existing?.restore },
+  });
 }
 
 /**
@@ -110,13 +142,8 @@ export async function swapEligibleModelsToDroidCore(
 
   // A slot is swap-eligible when its model is non-custom, non-Core,
   // and different from the recommended core model.
-  const isEligibleSlotModel = (modelId: string | undefined): boolean => {
-    if (!modelId) return false;
-    if (modelId === coreModelId) return false;
-    if (modelId.startsWith('custom:')) return false;
-    // Unknown built-ins name no pool, so they count as not Core and swap.
-    return !isDroidCoreModel(modelId);
-  };
+  const isEligibleSlotModel = (modelId: string | undefined): boolean =>
+    modelId !== coreModelId && isStandardPoolModel(modelId);
 
   let didSwap = false;
   const sessionRestore: StandardModelsToRestore['restore'] = {};
@@ -165,23 +192,60 @@ export async function swapEligibleModelsToDroidCore(
     }
   }
 
+  // ── Workstreams agent model ──
+  // Agents spawn on the orchestrator tag's agent model, or the orchestrator's
+  // model when it is unset, and running agents adopt the tag's model at their
+  // next turn, so pinning the tag to Core moves every agent. Agents left on
+  // the default are recorded as null, as a mission's inherited worker slot
+  // is: the restore clears the pin, and each agent returns to the Standard
+  // model it remembered when it took the pin up.
+  const tags = sessionService.getCurrentSessionTags?.();
+  const missionV2Identity = getMissionV2SessionTagMetadata(tags);
+  const shouldSwapAgents =
+    missionV2Identity?.kind === MissionV2SessionKind.Orchestrator &&
+    isEligibleSlotModel(missionV2Identity.agentModel ?? previousMainModelId) &&
+    !isSideChatSession();
+  if (shouldSwapAgents) {
+    sessionRestore.agentModel = missionV2Identity.agentModel ?? null;
+    sessionRestore.agentReasoningEffort =
+      missionV2Identity.agentReasoningEffort;
+  }
+
+  // Saved before the agent tag write: that write persists at once, and a
+  // failed save can still leave the Core agent model in memory.
   if (
     sessionRestore.model !== undefined ||
-    sessionRestore.specModeModel !== undefined
+    sessionRestore.specModeModel !== undefined ||
+    sessionRestore.agentModel !== undefined
   ) {
-    // A later swap keeps the slots an earlier one already recorded, so the
-    // session returns to the Standard model it held before Core.
-    const existing = sessionService.getStandardModelsToRestore();
-    sessionService.setStandardModelsToRestore({
-      restore: { ...sessionRestore, ...existing?.restore },
-    });
+    recordStandardModelsToRestore(sessionService, sessionRestore);
+  }
+
+  if (shouldSwapAgents) {
+    try {
+      const patch = missionV2AgentModelSettingsPatch(tags, {
+        agentModel: coreModelId,
+        agentReasoningEffort: coreEffort,
+      });
+      if (patch) sessionService.patchTags(patch);
+      logInfo('[Agent] Moved Workstreams agents to Droid Core', {
+        reason: trigger,
+        modelId: coreModelId,
+      });
+      didSwap = true;
+    } catch (error) {
+      logWarn('[Agent] Failed to move Workstreams agents to Droid Core', {
+        cause: error,
+        reason: trigger,
+      });
+    }
   }
 
   // ── Mission worker / validator models ──
-  const tags = sessionService.getCurrentSessionTags?.();
   const isMissionOrchestrator = isMissionOrchestratorSession(tags);
   const isMissionWorker = isMissionWorkerSession(tags);
-  if (isMissionOrchestrator || isMissionWorker) {
+  // A side chat inherits main's mission tags; main owns the mission settings.
+  if ((isMissionOrchestrator || isMissionWorker) && !isSideChatSession()) {
     const missionId = sessionService.getDecompMissionId() ?? sessionId;
     try {
       const missionFileService = getMissionFileService(missionId);
@@ -304,7 +368,11 @@ export async function hasPendingStandardRestore(args: {
 }): Promise<boolean> {
   const { sessionId, sessionService } = args;
   if (sessionService.getStandardModelsToRestore() !== undefined) return true;
-  if (!isMissionOrchestratorSession(sessionService.getCurrentSessionTags?.())) {
+  // A side chat inherits main's mission tags; main owns the mission settings.
+  if (
+    !isMissionOrchestratorSession(sessionService.getCurrentSessionTags?.()) ||
+    isSideChatSession()
+  ) {
     return false;
   }
   try {

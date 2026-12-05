@@ -5,7 +5,13 @@ import { MetaError } from '@factory/logging/errors';
 import { KATEX_SAFETY_OPTIONS } from '@factory/utils/text';
 
 import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
+import {
+  createStaticRenderFingerprint,
+  getOrComputeStaticRenderCache,
+} from '@/utils/staticRenderCache';
+import { MAX_STATIC_RENDER_ENTRY_CHARACTERS } from '@/utils/staticRenderCache/constants';
 
+import type { LiteElement } from '@mathjax/src/js/adaptors/lite/Element.js';
 import type { Element, ElementContent, Root } from 'hast';
 
 const SUBSCRIPT_CHARS: Record<string, string> = {
@@ -204,9 +210,37 @@ interface Piece {
 
 const EMPTY: Piece = { kind: 'space', text: '' };
 
-/** Aborts formatting so the whole formula falls back to its TeX source. */
-function unsupported(reason: string): MetaError {
-  return new MetaError('Unsupported MathML', { reason });
+const KATEX_MATHML_OPTIONS = {
+  ...KATEX_SAFETY_OPTIONS,
+  output: 'mathml',
+  throwOnError: true,
+} as const;
+
+/**
+ * CSS px per em of typeset math. The vector grid draws 16px text at the
+ * terminal's text size; TeX's x-height (0.442 em) is shorter than a terminal
+ * font's (about 0.53 em), so a 20px em gives formulas the terminal's
+ * lowercase height, the ex matching MathJax does against a page's text.
+ */
+const MATH_EM_PX = 20;
+/** MathJax lays out SVG in thousandths of an em. */
+const MATHJAX_UNITS_PER_EM = 1000;
+/**
+ * Negative kerns up to TeX's named ones (`\!`, `\negthickspace`) stay
+ * within a glyph's side bearing; wider ones paint past the SVG's edge.
+ */
+const MAX_NEGATIVE_KERN_EM = 0.5;
+
+class UnsupportedMathError extends MetaError {
+  constructor(reason: string) {
+    super('Unsupported MathML', { reason });
+    Object.setPrototypeOf(this, UnsupportedMathError.prototype);
+  }
+}
+
+/** Aborts formatting: the whole formula has no faithful text form. */
+function unsupported(reason: string): UnsupportedMathError {
+  return new UnsupportedMathError(reason);
 }
 
 function elementChildren(node: Element, tagName?: string): Element[] {
@@ -664,19 +698,23 @@ function findMath(node: Root | Element): Element | undefined {
   return undefined;
 }
 
+function katexMathml(tex: string, displayMode: boolean): string {
+  return katex.renderToString(tex, { ...KATEX_MATHML_OPTIONS, displayMode });
+}
+
 /**
  * Formats TeX as terminal text by walking KaTeX's MathML output. Fractions,
  * roots, scripts, accents, and matrix rows keep their structure. Formulas
- * KaTeX rejects, that exceed its expansion and nesting bounds, or that use
- * notation without a faithful terminal form come back as their source.
+ * KaTeX rejects or that exceed its expansion and nesting bounds come back as
+ * their source; notation without a faithful terminal form comes back
+ * `undefined`.
  */
-export function renderTexToPlainText(tex: string, displayMode = false): string {
+export function renderTexToPlainText(
+  tex: string,
+  displayMode = false
+): string | undefined {
   try {
-    const html = katex.renderToString(tex, {
-      ...KATEX_SAFETY_OPTIONS,
-      output: 'mathml',
-      throwOnError: true,
-    });
+    const html = katexMathml(tex, displayMode);
     const math = findMath(fromHtml(html, { fragment: true }));
     if (!math) return tex;
     const rendered = renderChildren(elementChildren(math), false, displayMode)
@@ -687,7 +725,117 @@ export function renderTexToPlainText(tex: string, displayMode = false): string {
       .join('\n')
       .trim();
     return rendered || tex;
-  } catch {
-    return tex;
+  } catch (error) {
+    return error instanceof UnsupportedMathError ? undefined : tex;
   }
+}
+
+/**
+ * Runs `load` with `window` hidden. MathJax decides once, as it loads,
+ * whether it runs in a browser, and Ink's development build aliases
+ * `window` to globalThis for React DevTools; read as a browser, Bun's
+ * navigator, which has no appVersion, throws.
+ */
+function withoutWindow<T>(load: () => T): T {
+  const window = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  if (!window?.configurable) return load();
+  Reflect.deleteProperty(globalThis, 'window');
+  try {
+    return load();
+  } finally {
+    Object.defineProperty(globalThis, 'window', window);
+  }
+}
+
+/**
+ * Typesets MathML as SVG whose glyphs are all paths, sized in CSS px and
+ * painted `color`. MathJax loads on the first call.
+ */
+function loadMathTypesetter(): (mathml: string, color: string) => string {
+  const {
+    mathjax,
+    MathML,
+    SVG,
+    liteAdaptor,
+    RegisterHTMLHandler,
+    MathJaxTexFont,
+  } = withoutWindow(() => ({
+    ...(require('@mathjax/src/js/mathjax.js') as typeof import('@mathjax/src/js/mathjax.js')),
+    ...(require('@mathjax/src/js/input/mathml.js') as typeof import('@mathjax/src/js/input/mathml.js')),
+    ...(require('@mathjax/src/js/output/svg.js') as typeof import('@mathjax/src/js/output/svg.js')),
+    ...(require('@mathjax/src/js/adaptors/liteAdaptor.js') as typeof import('@mathjax/src/js/adaptors/liteAdaptor.js')),
+    ...(require('@mathjax/src/js/handlers/html.js') as typeof import('@mathjax/src/js/handlers/html.js')),
+    ...(require('@mathjax/mathjax-tex-font/js/svg.js') as typeof import('@mathjax/mathjax-tex-font/js/svg.js')),
+  }));
+  const adaptor = liteAdaptor();
+  RegisterHTMLHandler(adaptor);
+  const document = mathjax.document('', {
+    InputJax: new MathML(),
+    // The TeX font's glyph tables are static; the default font loads glyphs
+    // asynchronously, which a synchronous convert cannot wait for.
+    OutputJax: new SVG({ fontCache: 'none', fontData: new MathJaxTexFont() }),
+  });
+  return (mathml, color) => {
+    const svg = adaptor.firstChild(
+      document.convert(mathml, { em: MATH_EM_PX })
+    ) as LiteElement;
+    const [, , width, height] = adaptor
+      .getAttribute(svg, 'viewBox')
+      .split(' ')
+      .map(
+        (value: string) => (Number(value) * MATH_EM_PX) / MATHJAX_UNITS_PER_EM
+      );
+    adaptor.setAttribute(svg, 'width', String(width));
+    adaptor.setAttribute(svg, 'height', String(height));
+    adaptor.setAttribute(svg, 'color', color);
+    return adaptor.outerHTML(svg);
+  };
+}
+
+let typesetMathml: ReturnType<typeof loadMathTypesetter> | undefined;
+
+/**
+ * Whether MathJax draws `mathml` as written: KaTeX names a decoration it
+ * lacks `undefined`, and boxes it shrinks (`\smash`, `\rlap`) or wide
+ * negative kerns paint outside the bounds MathJax sizes the SVG to.
+ */
+function typesetsFaithfully(mathml: string): boolean {
+  if (/<mo\b[^>]*>undefined<\/mo>|<mpadded\b/.test(mathml)) return false;
+  for (const [, em] of mathml.matchAll(
+    /<mspace\b[^>]*\swidth="-([\d.]+)em"/g
+  )) {
+    if (Number(em) >= MAX_NEGATIVE_KERN_EM) return false;
+  }
+  return true;
+}
+
+/**
+ * Display TeX as SVG painted `color`, typeset once per formula and color
+ * because layout measures every frame; `undefined`, remembered too, when
+ * KaTeX rejects it, MathJax cannot typeset it faithfully, or it is too large
+ * for the cache to remember.
+ */
+export function renderTexToSvg(tex: string, color: string): string | undefined {
+  return getOrComputeStaticRenderCache(
+    `math-svg|${color}|${createStaticRenderFingerprint(tex)}`,
+    (svg: string | undefined) => svg?.length ?? 0,
+    () => {
+      try {
+        const html = katexMathml(tex, true);
+        const close = '</math>';
+        const mathml = html.slice(
+          html.indexOf('<math'),
+          html.lastIndexOf(close) + close.length
+        );
+        if (!typesetsFaithfully(mathml)) return undefined;
+        typesetMathml ??= loadMathTypesetter();
+        const svg = typesetMathml(mathml, color);
+        return svg.length <= MAX_STATIC_RENDER_ENTRY_CHARACTERS
+          ? svg
+          : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+  );
 }

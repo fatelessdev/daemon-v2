@@ -4,7 +4,6 @@ import {
   getDefaultReplRunsRoot,
   hasPersistedReplRunForSession,
 } from '@/repl/persistence';
-import { isReplWorkerAvailable } from '@/repl/worker/processClient';
 import { getSessionService } from '@/services/SessionService';
 import type { ToolExecutionSurfacePolicy } from '@/utils/toolAvailability/types';
 
@@ -16,13 +15,14 @@ import type { ToolExecutionSurfacePolicy } from '@/utils/toolAvailability/types'
 export function getEffectiveToolExecutionMode(
   sessionMode?: ToolExecutionMode
 ): ToolExecutionMode {
-  if (!isReplWorkerAvailable()) return ToolExecutionMode.DirectOnly;
+  if (!getSessionService().isScriptWorkerAvailable()) {
+    return ToolExecutionMode.DirectOnly;
+  }
   return sessionMode ?? getSessionService().getToolExecutionMode();
 }
 
 /** Whether Task is part of new Script evaluation binding snapshots. */
 export function areSubagentsAllowedInScripts(): boolean {
-  if (!isReplWorkerAvailable()) return false;
   return (
     getEffectiveToolExecutionMode() !== ToolExecutionMode.DirectOnly &&
     getSessionService().getAllowSubagentsInScripts()

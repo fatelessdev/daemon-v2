@@ -81,6 +81,8 @@ export const CLASSIFIER_TOOL_PAYLOADS: ToolPayloadOptions = {
     TodoWrite: ToolPayloadPolicy.Ids,
     // The URL is the artifact; the fetched page body is noise.
     FetchUrl: ToolPayloadPolicy.Input,
+    automations_create: ToolPayloadPolicy.Input,
+    // Backfills still read this name from persisted sessions.
     CreateAutomation: ToolPayloadPolicy.Input,
     // Tracker and VCS connector tools (`<slug>__…` and `<slug>___…` both start
     // with `<slug>__`): the request and the created or updated entity.

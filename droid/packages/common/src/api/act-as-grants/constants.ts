@@ -19,3 +19,11 @@ export const ACT_AS_GRANT_TTL_MS = 5 * 60 * 1000;
  * policy refusals a join cannot fix.
  */
 export const SHARED_SESSION_NOT_MEMBER_ERROR_CODE = 'shared_session_not_member';
+
+/**
+ * Public `code` on the shared-session grant 409 for a session whose daemon has
+ * not created it yet. Clients retry an open only for this conflict; other
+ * 409s, such as an unfinished Computer move, need the user.
+ */
+export const SHARED_SESSION_STILL_STARTING_ERROR_CODE =
+  'shared_session_still_starting';

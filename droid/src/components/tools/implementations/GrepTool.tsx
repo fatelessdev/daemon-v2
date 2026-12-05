@@ -3,6 +3,7 @@ import { Text, Box } from 'ink';
 import {
   NO_MATCHES_FOUND,
   NO_MATCHING_FILES_FOUND,
+  TOOL_LLM_ID_GREP,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
@@ -14,17 +15,21 @@ import {
 } from '@/components/tools/registry/types';
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import type { TranscriptViewLevel } from '@/utils/enums';
+import { describeStoredSearchBody } from '@/utils/explorationResults';
 import { generateStableKey } from '@/utils/generateStableKey';
+import { getOverflowHintKey } from '@/utils/transcriptView';
 import { truncateFilePath } from '@/utils/truncate';
 
 const MAX_PREVIEW_LINES = 8;
 
-// eslint-disable-next-line factory/constants-file-organization
 export const GrepTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const pattern = input.pattern as string;
     const folder = (input.path ?? input.folder) as string;
-    const globPattern = input.glob_pattern as string;
+    const globPattern = Array.isArray(input.glob_pattern)
+      ? input.glob_pattern.join(', ')
+      : (input.glob_pattern as string);
     const type = input.type as string;
     const outputMode = input.output_mode as string;
     const caseInsensitive = input.case_insensitive as boolean;
@@ -60,11 +65,34 @@ export const GrepTool: ToolComponent = {
     return label;
   },
 
-  renderDetailedView({ result, isError }: ToolComponentProps) {
-    return renderInputOnlyDetailedToolOutput({ result, isError });
+  renderDetailedView({
+    input,
+    result,
+    isError,
+    showInputOnlyResult,
+    isScriptOwned,
+    listAllResults,
+    contentWidth,
+  }: ToolComponentProps) {
+    return renderInputOnlyDetailedToolOutput({
+      result,
+      isError,
+      showResult: showInputOnlyResult,
+      describeResult: isScriptOwned
+        ? (text) =>
+            describeStoredSearchBody(TOOL_LLM_ID_GREP, input, text, {
+              all: listAllResults,
+            })
+        : undefined,
+      contentWidth,
+    });
   },
 
-  getHeaderSuffix(result: ToolResultContent, isError: boolean) {
+  getHeaderSuffix(
+    result: ToolResultContent,
+    isError: boolean,
+    viewLevel?: TranscriptViewLevel
+  ) {
     if (isError || !result) return undefined;
     const resultText = toolResultDisplayText(result);
     if (
@@ -75,7 +103,9 @@ export const GrepTool: ToolComponent = {
       return undefined;
     const lines = resultText.split('\n').filter((l: string) => l.trim());
     if (lines.length <= MAX_PREVIEW_LINES) return undefined;
-    return getI18n().t('common:toolDisplay.ctrlOToViewAll');
+    return getI18n().t(
+      getOverflowHintKey('common:toolDisplay.ctrlOToViewAll', viewLevel)
+    );
   },
 
   renderResult({ input: _input, result, isError }: ToolComponentProps) {

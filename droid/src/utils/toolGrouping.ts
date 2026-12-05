@@ -2,11 +2,14 @@ import {
   TOOL_LLM_ID_EXECUTE,
   TOOL_LLM_ID_SPAWN_AGENT,
 } from '@factory/droid-sdk-core/protocol/tools';
-import { resolveShellSearchDisplayOverride } from '@factory/utils/shell';
+import {
+  resolveShellSearchDisplayOverride,
+  type ShellSearchDialect,
+} from '@factory/utils/shell';
+import { isConnectableSignInWall } from '@factory/utils/toolCallGrouping';
 
 import { ToolCallStatus } from '@/hooks/enums';
 import type { HistoryMessage } from '@/hooks/types';
-import { getExecuteShellSearchDialect } from '@/services/ExecRuntimeConfigService';
 import type {
   CollapsedToolGroup,
   GroupedItem,
@@ -30,7 +33,8 @@ function isToolExecution(
 }
 
 function normalizeExecuteSearch(
-  item: HistoryMessage | ToolExecution
+  item: HistoryMessage | ToolExecution,
+  dialect: ShellSearchDialect
 ): HistoryMessage | ToolExecution {
   if (
     !isToolExecution(item) ||
@@ -47,7 +51,7 @@ function normalizeExecuteSearch(
     command: item.toolInput.command,
     resultText: item.result,
     isError: item.isError === true,
-    dialect: getExecuteShellSearchDialect(),
+    dialect,
   });
   if (!override) return item;
 
@@ -57,17 +61,25 @@ function normalizeExecuteSearch(
     toolInput: override.input,
     result: override.result,
     isError: override.isError,
-    executionPhase: undefined,
     status: override.isError ? ToolCallStatus.Error : ToolCallStatus.Completed,
   };
 }
 
+/** Whether scrollback folds a run of this tool's calls into one group. */
+export function isGroupedToolName(toolName: string): boolean {
+  return GROUPABLE_TOOLS.has(toolName);
+}
+
 function isGroupableTool(item: HistoryMessage | ToolExecution): boolean {
-  return (
-    'toolName' in item &&
-    typeof (item as ToolExecution).toolName === 'string' &&
-    GROUPABLE_TOOLS.has((item as ToolExecution).toolName)
-  );
+  if (!isToolExecution(item) || !isGroupedToolName(item.toolName)) {
+    return false;
+  }
+  // Its Connect link must stay in view, never behind a group's preview cap.
+  return !isConnectableSignInWall({
+    name: item.toolName,
+    isError: item.isError,
+    result: item.result,
+  });
 }
 
 function isSameToolType(
@@ -89,21 +101,27 @@ export function isCollapsedGroup(
 
 /**
  * Collapses each run of adjacent same-type tool executions into one group.
- * Applies to: Read, Grep, Glob, LS, WebSearch, FetchUrl, SpawnAgent.
+ * Applies to: Read, Grep, Glob, LS, WebSearch, FetchUrl, SpawnAgent. A
+ * FetchUrl that hit a connectable sign-in wall ends the run and stays a row
+ * of its own.
  *
  * Any other row ends the run and is kept, so callers pass only rows that
  * render: grouping never removes content.
  */
 export function groupConsecutiveReadTools(
   messages: Array<HistoryMessage | ToolExecution>,
-  _compact?: boolean,
-  options?: {
+  _compact: boolean,
+  options: {
     collapseSingletonGroups?: boolean;
     normalizeExecuteSearches?: boolean;
+    /** The shell the Execute calls ran in, which can be another machine's. */
+    shellSearchDialect: ShellSearchDialect;
   }
 ): GroupedItem[] {
-  const normalizedMessages = options?.normalizeExecuteSearches
-    ? messages.map(normalizeExecuteSearch)
+  const normalizedMessages = options.normalizeExecuteSearches
+    ? messages.map((message) =>
+        normalizeExecuteSearch(message, options.shellSearchDialect)
+      )
     : messages;
   const result: GroupedItem[] = [];
   let i = 0;

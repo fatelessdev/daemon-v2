@@ -9,12 +9,22 @@ import {
   TextBlock,
   ToolResultBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { logInfo, logWarn } from '@factory/logging';
+import { logInfo, logWarn, logWarnOnce } from '@factory/logging';
+import {
+  getLLMConfig,
+  resolveModelCapabilities,
+  resolveModelId,
+} from '@factory/utils/llm';
 
+import {
+  MAX_IMAGES_IN_CONVERSATION,
+  MAX_PDFS_IN_CONVERSATION,
+  MEDIA_LIMIT_REMINDER,
+} from './constants';
 import { convertDocumentBlockToText } from './converters';
 
-const MAX_IMAGES_IN_CONVERSATION = 10;
-const MAX_PDFS_IN_CONVERSATION = 5;
+import type { ModelID } from '@factory/droid-sdk-core/protocol/llm';
+import type { ResolvedModelCapabilitiesInput } from '@factory/utils/llm/types';
 
 /**
  * Number of media items evicted together once a cap is exceeded.
@@ -148,8 +158,6 @@ function collectPdfLocations(messages: FactoryDroidMessage[]): PdfLocation[] {
   return locations;
 }
 
-const MEDIA_LIMIT_REMINDER = `<system-reminder>Media limit: only the ${MAX_IMAGES_IN_CONVERSATION} most recent images and ${MAX_PDFS_IN_CONVERSATION} most recent PDFs stay in context. Write down what you need from each one as you view it; do not re-open any you have already viewed.</system-reminder>`;
-
 /**
  * Returns the media-limit notice when the request already carries a full
  * image or PDF window, so the next item evicts a batch. Between batches the
@@ -219,9 +227,50 @@ function hasExtractedPdfText(document: DocumentBlock): boolean {
   );
 }
 
-// Eviction is recomputed on every request, so the overage is rounded up to
-// whole steps to reduce prefix churn.
-const MEDIA_EVICTION_STEP_BYTES = 1_000_000;
+// Eviction is recomputed from the full history on every request, so the
+// overage is rounded up to whole steps: the evicted set only changes when the
+// overage crosses the next step, and each eviction frees about a step of
+// headroom for new media. A screenshot alone is often 1-3 MB, so the step
+// scales with the ceiling (40%, as in a 25 -> 15 MiB high/low watermark)
+// rather than evicting again on every new screenshot.
+const MIN_MEDIA_EVICTION_STEP_BYTES = 1_000_000;
+const MEDIA_EVICTION_STEP_RATIO = 0.4;
+
+function getMediaEvictionStepBytes(maxMediaBytes: number): number {
+  return Math.max(
+    MIN_MEDIA_EVICTION_STEP_BYTES,
+    Math.floor(maxMediaBytes * MEDIA_EVICTION_STEP_RATIO)
+  );
+}
+
+// Every tool-loop call re-applies the same evictions to the same history, so
+// the warning fires only when a history's evicted count changes. Keyed by the
+// history's first message so concurrent sessions in one process do not mask
+// each other; bounded so long-lived daemons do not accumulate keys. A history
+// back under the cap (a rewind or fork) forgets its count, so growing back to
+// the same count warns again.
+const MAX_TRACKED_EVICTION_WARNINGS = 100;
+const lastWarnedEvictionCounts = new Map<string, number>();
+
+function recordEvictionCount(
+  kind: 'images' | 'pdfs',
+  messages: FactoryDroidMessage[],
+  limits: { max: number; maxMediaBytes: number },
+  evictedCount: number
+): boolean {
+  const key = [kind, messages[0]?.id, limits.max, limits.maxMediaBytes].join(
+    ':'
+  );
+  const previous = lastWarnedEvictionCounts.get(key);
+  lastWarnedEvictionCounts.delete(key);
+  if (evictedCount === 0) return false;
+  lastWarnedEvictionCounts.set(key, evictedCount);
+  if (lastWarnedEvictionCounts.size > MAX_TRACKED_EVICTION_WARNINGS) {
+    const oldest = lastWarnedEvictionCounts.keys().next().value;
+    if (oldest !== undefined) lastWarnedEvictionCounts.delete(oldest);
+  }
+  return previous !== evictedCount;
+}
 
 function getByteEvictions<T extends ImageLocation>(
   messages: FactoryDroidMessage[],
@@ -244,9 +293,8 @@ function getByteEvictions<T extends ImageLocation>(
     .flatMap((message) => message.content.flatMap(parts))
     .reduce((sum, part) => sum + bytes(part), 0);
   if (total <= maxMediaBytes) return [];
-  let excess =
-    Math.ceil((total - maxMediaBytes) / MEDIA_EVICTION_STEP_BYTES) *
-    MEDIA_EVICTION_STEP_BYTES;
+  const step = getMediaEvictionStepBytes(maxMediaBytes);
+  let excess = Math.ceil((total - maxMediaBytes) / step) * step;
   const latestUserIndex = messages.findLastIndex(
     (message) =>
       message.role === MessageRole.User &&
@@ -312,7 +360,9 @@ export function limitConversationImages(
     }
 
     const countEvictions = getMediaEvictionCount(totalImages, maxImages);
+    const limits = { max: maxImages, maxMediaBytes };
     if (countEvictions === 0 && !Number.isFinite(maxMediaBytes)) {
+      recordEvictionCount('images', messages, limits, 0);
       return messages;
     }
 
@@ -326,14 +376,18 @@ export function limitConversationImages(
         ...getByteEvictions(messages, imageLocations, maxMediaBytes),
       ].map((loc) => JSON.stringify(loc))
     );
+    if (
+      recordEvictionCount('images', messages, limits, locationsToRemove.size)
+    ) {
+      logWarn('[LLM] Removing old images to stay within limit', {
+        count: totalImages,
+        limit: maxImages,
+        deletedCount: locationsToRemove.size,
+      });
+    }
     if (locationsToRemove.size === 0) {
       return messages;
     }
-    logWarn('[LLM] Removing old images to stay within limit', {
-      count: totalImages,
-      limit: maxImages,
-      deletedCount: locationsToRemove.size,
-    });
 
     // Create a deep copy and replace removed images with placeholders
     const result: FactoryDroidMessage[] = messages.map(
@@ -417,7 +471,9 @@ export function limitConversationPDFs(
   try {
     const pdfLocations = collectPdfLocations(messages);
     const countEvictions = getMediaEvictionCount(pdfLocations.length, maxPdfs);
+    const limits = { max: maxPdfs, maxMediaBytes };
     if (countEvictions === 0 && !Number.isFinite(maxMediaBytes)) {
+      recordEvictionCount('pdfs', messages, limits, 0);
       return messages;
     }
 
@@ -436,14 +492,16 @@ export function limitConversationPDFs(
         loc.name,
       ])
     );
+    if (recordEvictionCount('pdfs', messages, limits, locationsToRemove.size)) {
+      logWarn('[LLM] Removing old PDFs to stay within limit', {
+        totalCount: pdfLocations.length,
+        limit: maxPdfs,
+        count: locationsToRemove.size,
+      });
+    }
     if (locationsToRemove.size === 0) {
       return messages;
     }
-    logWarn('[LLM] Removing old PDFs to stay within limit', {
-      totalCount: pdfLocations.length,
-      limit: maxPdfs,
-      count: locationsToRemove.size,
-    });
 
     const result: FactoryDroidMessage[] = messages.map(
       (message, messageIndex) => {
@@ -579,35 +637,84 @@ export function downgradePdfDocumentsToText(
   return result;
 }
 
+// `resolveModelId` also accepts enum ids with no registry entry (shield,
+// image and retired models, enum key names), for which `getLLMConfig`
+// throws. The send path treats those as configless, so preparation does too.
+function getRegistryConfig(
+  modelId: ModelID
+): ReturnType<typeof getLLMConfig> | undefined {
+  try {
+    return getLLMConfig({ modelId });
+  } catch (error) {
+    logWarnOnce(
+      `image-cap-registry-config:${modelId}`,
+      '[LLM] No registry config for model, keeping the image cap',
+      { modelId, cause: error }
+    );
+    return undefined;
+  }
+}
+
+/**
+ * Whether a request to `modelId` can carry images, resolved the way the send
+ * path decides whether to strip them. An id outside the registry (a dangling
+ * custom id the send path falls back from) counts as image-capable, so its
+ * history keeps the eviction cap rather than losing every image.
+ */
+export function modelAcceptsImages(
+  modelId: string,
+  customModel: ResolvedModelCapabilitiesInput['customModel']
+): boolean {
+  const registryModelId = customModel ? undefined : resolveModelId(modelId);
+  return resolveModelCapabilities({
+    customModel,
+    config: registryModelId ? getRegistryConfig(registryModelId) : undefined,
+  }).supportsImages;
+}
+
 const IMAGE_NOT_SUPPORTED_PLACEHOLDER =
   '[Image not shown: this model does not support image inputs]';
 
-function createImageNotSupportedPlaceholder(): TextBlock {
-  return {
+/**
+ * Replaces every image in one message, whether a top-level block or inside a
+ * tool result, with a text block carrying `placeholderText`. A message
+ * without images is returned as is.
+ */
+export function replaceImagesInMessage<Message extends FactoryDroidMessage>(
+  message: Message,
+  placeholderText: string
+): { message: Message; count: number } {
+  const placeholder: TextBlock = {
     type: MessageContentBlockType.Text,
-    text: IMAGE_NOT_SUPPORTED_PLACEHOLDER,
+    text: placeholderText,
   };
-}
-
-function replaceImagesInToolResult(block: ToolResultBlock): {
-  newBlock: ToolResultBlock;
-  count: number;
-} {
   let count = 0;
-  const newToolResultContent: Array<TextBlock | ImageBlock> = (
-    block.content as Array<TextBlock | ImageBlock>
-  ).map((c) => {
-    if (c.type === MessageContentBlockType.Image) {
+  const content = message.content.map((block): ContentBlock => {
+    if (block.type === MessageContentBlockType.Image) {
       count++;
-      return createImageNotSupportedPlaceholder();
+      return placeholder;
     }
-    return c;
+    if (
+      block.type !== MessageContentBlockType.ToolResult ||
+      !Array.isArray(block.content) ||
+      !block.content.some(
+        (inner) => inner.type === MessageContentBlockType.Image
+      )
+    ) {
+      return block;
+    }
+    return {
+      ...block,
+      content: block.content.map((inner) => {
+        if (inner.type !== MessageContentBlockType.Image) return inner;
+        count++;
+        return placeholder;
+      }),
+    };
   });
-
-  return {
-    newBlock: { ...block, content: newToolResultContent },
-    count,
-  };
+  return count === 0
+    ? { message, count }
+    : { message: { ...message, content }, count };
 }
 
 /**
@@ -626,39 +733,12 @@ export function stripImagesFromConversation(
   let strippedCount = 0;
 
   const result = messages.map((message) => {
-    const newContent: ContentBlock[] = [];
-    let messageModified = false;
-
-    for (const block of message.content) {
-      if (block.type === MessageContentBlockType.Image) {
-        strippedCount++;
-        messageModified = true;
-        newContent.push(createImageNotSupportedPlaceholder());
-      } else if (
-        block.type === MessageContentBlockType.ToolResult &&
-        Array.isArray(block.content)
-      ) {
-        const hasImages = block.content.some(
-          (c) => c.type === MessageContentBlockType.Image
-        );
-
-        if (hasImages) {
-          messageModified = true;
-          const { newBlock, count } = replaceImagesInToolResult(block);
-          strippedCount += count;
-          newContent.push(newBlock);
-        } else {
-          newContent.push(block);
-        }
-      } else {
-        newContent.push(block);
-      }
-    }
-
-    if (messageModified) {
-      return { ...message, content: newContent };
-    }
-    return message;
+    const replaced = replaceImagesInMessage(
+      message,
+      IMAGE_NOT_SUPPORTED_PLACEHOLDER
+    );
+    strippedCount += replaced.count;
+    return replaced.message;
   });
 
   if (strippedCount > 0) {

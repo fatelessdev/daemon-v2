@@ -2,8 +2,10 @@ import {
   TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
   TOOL_RESULT_PENDING_MARKER,
 } from '@factory/common/sessionV2';
-import { StreamingContentBlockType } from '@factory/droid-core/llms/client/enums';
-import { hasOpenAIReasoningReplayItem } from '@factory/droid-core/llms/client/openai-reasoning';
+import {
+  StreamingContentBlockType,
+  ToolInputParseFailureKind,
+} from '@factory/droid-core/llms/client/enums';
 import {
   ToolExecutionLifecyclePhase,
   mergeToolExecutionLifecyclePhase,
@@ -11,36 +13,44 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 import { ChatCompletionReasoningField } from '@factory/droid-sdk-core/protocol/llm';
 import {
-  ContentBlock,
   FactoryDroidMessage,
   MessageContentBlockType,
   MessageVisibility,
   RedactedThinkingBlock,
-  StreamingTextBlock,
+  RuntimeContentBlock,
   StreamingThinkingBlock,
   ToolResultBlock,
   ToolUseBlock,
+  findToolAnswers,
+  findUnrunToolCalls,
+  systemNoticeMarker,
   type MessageAuthor,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
-import { RESUMABLE_TOOL_LLM_IDS } from '@factory/droid-sdk-core/protocol/tools';
-import { logException, logInfo, logWarn } from '@factory/logging';
+import {
+  EXIT_SPEC_MODE_PLAN_DRAFT_INPUT_KEY,
+  EXIT_SPEC_MODE_PLAN_DRAFT_TRUNCATED_INPUT_KEY,
+  RESUMABLE_TOOL_LLM_IDS,
+  TOOL_LLM_ID_EXIT_SPEC_MODE,
+} from '@factory/droid-sdk-core/protocol/tools';
+import { logInfo, logWarn } from '@factory/logging';
 import { canonicalizeJsonRenderTags } from '@factory/utils/jsonRender';
 import {
-  hasUsableTextContent,
   shouldBeVisibleToLLM,
   shouldBeVisibleToUI,
+  toolResultErrorMessage,
   toolResultText,
 } from '@factory/utils/messages';
 
-import { rewriteRemindersForToolExecutionMode } from '@/agent/deferredTools';
 import { ERROR_PREFIX, TOOL_CANCELLED_PREFIX } from '@/constants/constants';
 import type {
   FinalizeAssistantMessageParams,
   PendingToolExecutionSource,
   ResumablePendingToolItem,
+  SettledToolCall,
+  ToolErrorOptions,
 } from '@/core/types';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import type { LastSummaryMeta } from '@/hooks/compaction/types';
 import {
   HookEventName,
   MessageRole,
@@ -49,24 +59,31 @@ import {
 } from '@/hooks/enums';
 import { StateAction, ToolExecution, ToolResultContent } from '@/hooks/types';
 import { getEffectiveToolExecutionMode } from '@/repl/settings';
-import { projectScriptRunsAsDirectToolCalls } from '@/repl/toolExecutionMode';
+import { ScriptRunIndex } from '@/repl/toolExecutionMode';
 import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { SUBAGENT_RESUMABLE_TOOL_LLM_IDS } from '@/services/constants';
 import { toPersistedHookStatus } from '@/services/hook-utils';
-import { convertStreamingBlocksToContentBlocks } from '@/services/message-converters';
+import {
+  convertStreamingBlocksToContentBlocks,
+  isReplayableReasoning,
+} from '@/services/message-converters';
+import {
+  anchorSummaryInRequestHistory,
+  projectRequestHistory,
+} from '@/services/requestHistory';
 import { getSessionService } from '@/services/SessionService';
 import {
   SUPERSEDABLE_REMINDER_FAMILIES,
   isSupersedableReminder,
 } from '@/utils/systemInfo';
-import { isReminderScopedMessage } from '@/utils/systemReminderUtils';
-import { sanitizeToolCallId } from '@/utils/toolCallIdSanitization';
+import { isTrustedReminderMessage } from '@/utils/systemReminderUtils';
 import { truncateToolResultStringPreview } from '@/utils/truncateToolResultPreview';
+import type { RequestSource } from '@/utils/types';
 import { generateUUID } from '@/utils/uuid';
 
 import type { StreamingContentBlock } from '@factory/droid-core/llms/client/types';
-import type { TodoWriteToolParams } from '@factory/droid-core/tools/definitions/todo';
+import type { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 
 const MAX_TOOL_PROGRESS_UPDATES = 20;
 
@@ -139,7 +156,9 @@ export function getResumablePendingToolItems(
         // resumable tool requires arguments, so an empty input can only come
         // from a failed parse and must be rejected rather than re-run.
         ...(Object.keys(execution.input).length === 0
-          ? { inputParseFailed: true }
+          ? {
+              inputParseFailure: { kind: ToolInputParseFailureKind.Restored },
+            }
           : {}),
         turnId: execution.turnId,
         batchId: execution.batchId,
@@ -150,6 +169,16 @@ export function getResumablePendingToolItems(
   }
 
   return { items, nonResumable };
+}
+
+/** The whole answer of one tool call, as it lands in its block. */
+interface ToolSettlement {
+  content: ToolResultContent;
+  modelContent: string | undefined;
+  respondedBy: MessageAuthor | undefined;
+  isError: boolean;
+  /** See `ToolResultSchema.modelOnly`. */
+  modelOnly: boolean;
 }
 
 /** Address of one content block within a message list. */
@@ -163,9 +192,6 @@ export class ConversationStateManager {
   private conversationHistory: FactoryDroidMessage[] = [];
 
   private toolExecutions: Map<string, ToolExecution> = new Map();
-
-  // TodoWrite tool_use ID that created/updated the current plan
-  private currentTodoWriteId: string | null = null;
 
   // Streaming state tracking
   private currentAssistantMessage: {
@@ -181,9 +207,14 @@ export class ConversationStateManager {
     isComplete: boolean;
   } | null = null;
 
+  // A complete entry is a settlement held for a call whose result block does
+  // not exist yet; the execution entry may be pruned before it does.
   private pendingToolResults: Map<
     string,
-    { id: string; content: ToolResultContent; isComplete: boolean }
+    { id: string; content: ToolResultContent } & (
+      | { isComplete: false }
+      | ({ isComplete: true } & ToolSettlement)
+    )
   > = new Map();
 
   // Script owns execution and recovery for its inner tool calls. Keep their
@@ -193,6 +224,8 @@ export class ConversationStateManager {
 
   private scriptTranscriptMessageIds = new Set<string>();
 
+  private scriptRunIndex = new ScriptRunIndex();
+
   // Track the most recently created tool message id to align with persistence
   private lastToolMessageId: string | null = null;
 
@@ -200,11 +233,13 @@ export class ConversationStateManager {
   private streamingContentBlocks: Map<number, StreamingContentBlock> =
     new Map();
 
-  // UI render cutoff - messages before this ID are hidden from Static rendering
-  // Set during compaction to limit rendered messages to ~500
   private uiRenderCutoffMessageId: string | null = null;
 
-  private static isVisibleUserTurnMessage(msg: FactoryDroidMessage): boolean {
+  /**
+   * Whether `msg` names a user turn: a user-role row the user and the model
+   * both read.
+   */
+  static isVisibleUserTurnMessage(msg: FactoryDroidMessage): boolean {
     return (
       msg.role === MessageRole.User &&
       shouldBeVisibleToUI(msg) &&
@@ -250,10 +285,11 @@ export class ConversationStateManager {
    * Every stand-alone reminder block matching `matchesReminder` in
    * `messages`, in transcript order, from the messages `includeMessage`
    * accepts. The guards here stand between the transcript and an
-   * irreversible delete: only user/system context messages qualify
-   * (assistant/tool text byte-shaped like a block is model output) and only
-   * stand-alone shapes (a compaction summary embeds a block without being
-   * one, so a looser test would delete the summary).
+   * irreversible delete: only CLI-authored reminder rows qualify
+   * ({@link isTrustedReminderMessage}; model output or a visible user
+   * message can be byte-shaped like a block) and only stand-alone shapes (a
+   * compaction summary embeds a block without being one, so a looser test
+   * would delete the summary).
    */
   private static findReminderBlockPositions(
     messages: readonly FactoryDroidMessage[],
@@ -262,7 +298,7 @@ export class ConversationStateManager {
   ): BlockPosition[] {
     const positions: BlockPosition[] = [];
     messages.forEach((message, messageIndex) => {
-      if (!isReminderScopedMessage(message)) return;
+      if (!isTrustedReminderMessage(message)) return;
       if (!Array.isArray(message.content)) return;
       if (!includeMessage(message)) return;
       message.content.forEach((block, blockIndex) => {
@@ -356,6 +392,45 @@ export class ConversationStateManager {
     this.protectedMessageIds = new Set(ids);
   }
 
+  /**
+   * Install the compaction summaries requests attach: their anchors survive
+   * every collapse, and the environment snapshot `latest` embeds supersedes
+   * the blocks persisted before it.
+   */
+  installSummaries(
+    latest?: LastSummaryMeta,
+    latestLlm?: LastSummaryMeta
+  ): void {
+    this.setProtectedMessageIds(
+      [...new Set([latest?.anchorId, latestLlm?.anchorId])].filter(
+        (id): id is string => id !== undefined
+      )
+    );
+    if (latest?.systemInfo && latest.createdAt) {
+      this.collapseSystemInfoBlocksSupersededBySummary(
+        Date.parse(latest.createdAt)
+      );
+    }
+  }
+
+  /**
+   * The request source a session resumed from `messages` holds under
+   * `toolExecutionMode` once `summary` is installed as its latest compaction.
+   */
+  static resumedRequestSource(
+    messages: readonly FactoryDroidMessage[],
+    summary: LastSummaryMeta | undefined,
+    toolExecutionMode: ToolExecutionMode
+  ): RequestSource {
+    const manager = new ConversationStateManager();
+    // In resume order: the anchors before the load-time collapse, then the
+    // summary's own collapse, which the agent loop repeats each turn start.
+    manager.installSummaries(summary);
+    manager.loadConversationHistory([...messages]);
+    manager.installSummaries(summary);
+    return manager.requestSource(summary, toolExecutionMode);
+  }
+
   // Update actions for batch updates
   updateAction(actions: StateAction | StateAction[]): void {
     const actionsArray = Array.isArray(actions) ? actions : [actions];
@@ -374,29 +449,18 @@ export class ConversationStateManager {
           visibility: action.visibility ?? MessageVisibility.Both,
           ...(action.sender ? { sender: action.sender } : {}),
           ...(action.author ? { author: action.author } : {}),
+          ...(action.mentions ? { mentions: action.mentions } : {}),
+          ...(action.docCommentThread
+            ? { docCommentThread: action.docCommentThread }
+            : {}),
+          ...(action.userMessageSource
+            ? { userMessageSource: action.userMessageSource }
+            : {}),
+          ...(action.literalText ? { literalText: action.literalText } : {}),
+          ...(action.replyTo ? { replyTo: action.replyTo } : {}),
           createdAt: Date.now(),
           updatedAt: Date.now(),
         });
-        break;
-      }
-
-      case 'ADD_SYSTEM_NOTIFICATION': {
-        const now = Date.now();
-        const id = action.id || generateUUID();
-        const msg: FactoryDroidMessage = {
-          id,
-          role: MessageRole.User,
-          content: [
-            {
-              type: MessageContentBlockType.Text,
-              text: action.content,
-            },
-          ],
-          visibility: MessageVisibility.LLMOnly,
-          createdAt: now,
-          updatedAt: now,
-        };
-        this.conversationHistory.push(msg);
         break;
       }
 
@@ -425,6 +489,20 @@ export class ConversationStateManager {
               this.conversationHistory,
               this.protectedMessageIds
             );
+        }
+        break;
+      }
+
+      case 'SET_MESSAGE_MENTIONS': {
+        const index = this.conversationHistory.findLastIndex(
+          ({ id }) => id === action.id
+        );
+        const message = this.conversationHistory[index];
+        if (message) {
+          this.conversationHistory[index] = {
+            ...message,
+            mentions: action.mentions,
+          };
         }
         break;
       }
@@ -516,19 +594,7 @@ export class ConversationStateManager {
         // Find and update the hook execution message
         const hookMessage = this.conversationHistory.find(
           (msg) => msg.id === action.id
-        ) as
-          | (FactoryDroidMessage & {
-              hookStatus?: FactoryDroidMessage['hookStatus'];
-              hookResults?: Array<{
-                exitCode: number;
-                stdout: string;
-                stderr: string;
-                suppressOutput?: boolean;
-              }>;
-              hookEndTime?: number;
-              hookPreventedAction?: boolean;
-            })
-          | undefined;
+        );
 
         if (hookMessage) {
           const now = Date.now();
@@ -548,6 +614,7 @@ export class ConversationStateManager {
         this.pendingToolResults.clear();
         this.scriptOwnedToolIds.clear();
         this.scriptTranscriptMessageIds.clear();
+        this.scriptRunIndex = new ScriptRunIndex();
         this.uiRenderCutoffMessageId = null;
         break;
       }
@@ -576,6 +643,7 @@ export class ConversationStateManager {
           } = {
             id,
             role: MessageRole.User,
+            ...systemNoticeMarker(visibility),
             content: [
               {
                 type: MessageContentBlockType.Text,
@@ -583,12 +651,15 @@ export class ConversationStateManager {
               },
             ],
             visibility,
+            ...(action.options?.hookRowId !== undefined && {
+              hookRowId: action.options.hookRowId,
+            }),
             createdAt: now,
             updatedAt: now,
             transient,
             messageType: action.options?.messageType,
           };
-          this.conversationHistory.push(sysMsg);
+          this.insertBeforeStreamingAssistant(sysMsg);
         }
         // Assistant and tool messages are now handled by streaming methods
         break;
@@ -665,7 +736,7 @@ export class ConversationStateManager {
       (b) => b.type === MessageContentBlockType.ToolUse
     );
 
-    const newContent: ContentBlock[] = [];
+    const newContent: RuntimeContentBlock[] = [];
 
     for (const block of sortedBlocks) {
       if (block.type === StreamingContentBlockType.Thinking) {
@@ -676,19 +747,19 @@ export class ConversationStateManager {
           thinking: block.content,
           signature: block.signature || '',
           signatureProvider: block.signatureProvider,
-          isStreaming: block.isStreaming,
+          isStreaming: !block.isComplete,
           ...(block.durationMs !== undefined && {
             durationMs: block.durationMs,
           }),
+          ...(block.progressUpdate && { progressUpdate: true }),
         };
         newContent.push(thinkingBlock);
       } else if (block.type === StreamingContentBlockType.Text) {
-        const textBlock: StreamingTextBlock = {
+        newContent.push({
           type: MessageContentBlockType.Text,
           text: block.content,
-          isStreaming: block.isStreaming,
-        };
-        newContent.push(textBlock);
+          isStreaming: !block.isComplete,
+        });
       } else if (
         block.type === StreamingContentBlockType.RedactedThinking &&
         block.data
@@ -774,56 +845,70 @@ export class ConversationStateManager {
     return id;
   }
 
-  // Getters for external use
-  getConversationHistory(): FactoryDroidMessage[] {
-    const toolExecutionMode = getEffectiveToolExecutionMode();
-    const history = rewriteRemindersForToolExecutionMode(
-      toolExecutionMode === ToolExecutionMode.DirectOnly
-        ? projectScriptRunsAsDirectToolCalls(this.conversationHistory)
-        : this.conversationHistory,
-      toolExecutionMode
+  /**
+   * Pair a draft discard with the retraction its client needs, over this
+   * manager's draft. The two are one operation: a caller that dropped the
+   * draft without announcing it would leave the client rendering text no
+   * persisted turn will replace.
+   */
+  createDiscardInFlightAssistantMessage(
+    sessionId: string | null | undefined
+  ): () => string | undefined {
+    return ConversationStateManager.createDiscardInFlightAssistantMessage(
+      () => this.discardInFlightAssistantMessage(),
+      sessionId
     );
-    // Include all messages for LLM (including system reminder) - only filter from UI
-    const filteredMessages = history.filter((msg) => {
-      // Filter out messages that should not be visible to the LLM
-      if (!shouldBeVisibleToLLM(msg)) {
-        return false;
+  }
+
+  /** The pairing itself, for hosts that keep their own draft. */
+  static createDiscardInFlightAssistantMessage(
+    discard: () => string | undefined,
+    sessionId: string | null | undefined
+  ): () => string | undefined {
+    return () => {
+      const messageId = discard();
+      if (messageId && sessionId) {
+        agentEventBus.emit(AgentEvent.AssistantMessageRetracted, {
+          messageId,
+          sessionId,
+        });
       }
+      return messageId;
+    };
+  }
 
-      // Filter out empty assistant messages to prevent API validation errors
-      if (msg.role === 'assistant') {
-        // Check if array has any meaningful content
-        const hasTextContent = hasUsableTextContent(msg.content);
-        const hasToolUse = msg.content.some(
-          (block) => block.type === 'tool_use'
-        );
+  // Getters for external use
+  getConversationHistory(
+    toolExecutionMode = getEffectiveToolExecutionMode()
+  ): FactoryDroidMessage[] {
+    return projectRequestHistory(
+      this.conversationHistory,
+      toolExecutionMode,
+      this.scriptRunIndex
+    );
+  }
 
-        // Filter out if no meaningful content
-        if (msg.content.length === 0 || (!hasTextContent && !hasToolUse)) {
-          return false;
-        }
-      }
-
-      // Filter out user messages that only contain pending tool_results (never executed)
-      if (msg.role === 'user' && Array.isArray(msg.content)) {
-        const hasOnlyPendingToolResults =
-          msg.content.length > 0 &&
-          msg.content.every(
-            (block) =>
-              block.type === 'tool_result' &&
-              (block as ToolResultBlock).content === TOOL_RESULT_PENDING_MARKER
-          );
-
-        if (hasOnlyPendingToolResults) {
-          return false;
-        }
-      }
-
-      return true;
-    });
-
-    // Validate tool_use / tool_result pairing
-    return ConversationStateManager.validateToolUsePairing(filteredMessages);
+  /**
+   * What the next request is assembled from under `toolExecutionMode`: the
+   * projected history and `summary` anchored on a row of it, as the agent
+   * loop reads its summary refs.
+   */
+  requestSource(
+    summary: LastSummaryMeta | undefined,
+    toolExecutionMode = getEffectiveToolExecutionMode()
+  ): RequestSource {
+    const history = this.getConversationHistory(toolExecutionMode);
+    return {
+      history,
+      summary:
+        summary &&
+        anchorSummaryInRequestHistory(
+          summary,
+          this.conversationHistory,
+          toolExecutionMode,
+          history
+        ),
+    };
   }
 
   isConversationEmpty(): boolean {
@@ -833,102 +918,11 @@ export class ConversationStateManager {
     );
   }
 
-  /**
-   * Validates tool_use / tool_result pairing and inserts synthetic results
-   * for any tool_use blocks that lack completed tool_results.
-   *
-   * IMPORTANT: This method never mutates the input messages. When a tool
-   * message has incomplete results, a new message object is created instead
-   * of overwriting the original (which would corrupt in-flight tool execution).
-   */
-  private static validateToolUsePairing(
-    messages: FactoryDroidMessage[]
-  ): FactoryDroidMessage[] {
-    const result: FactoryDroidMessage[] = [];
-
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-
-      if (msg.role === 'assistant' && Array.isArray(msg.content)) {
-        result.push(msg);
-
-        const toolUseIds = msg.content
-          .filter((block) => block.type === 'tool_use')
-          .map((block) => (block as ToolUseBlock).id);
-
-        if (toolUseIds.length > 0) {
-          const nextMessage = i + 1 < messages.length ? messages[i + 1] : null;
-
-          // Build a map of tool_use id → existing real tool_result so we can
-          // preserve siblings that have already resolved (e.g. an AskUser
-          // that replayed successfully) when other siblings in the same
-          // assistant message are still pending.
-          const realResultByToolUseId = new Map<string, ToolResultBlock>();
-          if (
-            nextMessage &&
-            nextMessage.role === 'tool' &&
-            Array.isArray(nextMessage.content)
-          ) {
-            for (const block of nextMessage.content) {
-              if (block.type !== 'tool_result') continue;
-              const tr = block as ToolResultBlock;
-              const isReal =
-                typeof tr.content !== 'undefined' &&
-                tr.content !== null &&
-                tr.content !== TOOL_RESULT_PENDING_MARKER;
-              if (isReal) {
-                realResultByToolUseId.set(tr.toolUseId, tr);
-              }
-            }
-          }
-
-          const hasCorrespondingToolResults = toolUseIds.every((id) =>
-            realResultByToolUseId.has(id)
-          );
-
-          if (!hasCorrespondingToolResults) {
-            // Only synthesize cancellation placeholders for the tool_uses
-            // that don't already have a real result. Real results from
-            // siblings (e.g. resolved AskUser) are preserved verbatim so the
-            // LLM still sees them.
-            const mergedToolResults: ToolResultBlock[] = toolUseIds.map(
-              (id) =>
-                realResultByToolUseId.get(id) ?? {
-                  type: MessageContentBlockType.ToolResult,
-                  toolUseId: id,
-                  content: 'Error: Tool execution was cancelled',
-                }
-            );
-
-            if (nextMessage && nextMessage.role === 'tool') {
-              // Create a replacement message instead of mutating the original.
-              // The original message in conversationHistory retains its pending
-              // markers so updateToolResult() can still fill them in.
-              result.push({
-                ...nextMessage,
-                content: mergedToolResults,
-              });
-              // Skip the original nextMessage so it isn't pushed again
-              i++;
-            } else {
-              const syntheticToolMsg: FactoryDroidMessage = {
-                id: `synthetic-tool-result:${msg.id}`,
-                role: MessageRole.Tool,
-                content: mergedToolResults,
-                visibility: MessageVisibility.LLMOnly,
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              };
-              result.push(syntheticToolMsg);
-            }
-          }
-        }
-      } else {
-        result.push(msg);
-      }
-    }
-
-    return result;
+  /** The user messages the UI shows so far; a todo list written now is valid after that many. */
+  getVisibleUserMessageCount(): number {
+    return this.conversationHistory.filter(
+      (msg) => msg.role === 'user' && shouldBeVisibleToUI(msg)
+    ).length;
   }
 
   // Get all messages including internal ones
@@ -1015,31 +1009,74 @@ export class ConversationStateManager {
     }
   }
 
+  private findStreamingAssistantIndex(): number {
+    return this.currentAssistantMessage
+      ? this.conversationHistory.findLastIndex(
+          (candidate) => candidate.id === this.currentAssistantMessage?.id
+        )
+      : -1;
+  }
+
   /**
-   * Insert a durably committed Script row after its durable JSONL parent.
-   * In-memory streaming assistant and pending-result placeholders can already
-   * follow that parent even though they have not been appended to JSONL yet.
+   * Streaming updates write to the last history entry, so a message added
+   * mid-stream goes before the streaming assistant message instead of taking
+   * its place: appended after it, the rest of the reply, tool calls included,
+   * would be dropped from model history. The transcript persists the
+   * assistant message when it completes, after the added one, so this is
+   * also the order a reload rebuilds.
    */
-  private insertScriptTranscriptMessage(message: FactoryDroidMessage): void {
+  private insertBeforeStreamingAssistant(message: FactoryDroidMessage): void {
+    const streamingAssistantIndex = this.findStreamingAssistantIndex();
+    if (streamingAssistantIndex === -1) {
+      this.conversationHistory.push(message);
+      return;
+    }
+    this.conversationHistory.splice(streamingAssistantIndex, 0, message);
+  }
+
+  /**
+   * Insert a durably committed transcript row after its durable JSONL parent
+   * and feed it to `scriptRunIndex`. In-memory streaming assistant and
+   * pending-result placeholders can already follow that parent even though
+   * they have not been appended to JSONL yet. `add` must read user-only rows
+   * in history order, so a row that lands before one the index has already
+   * read, as a recovered row placed after an earlier parent can, rebuilds
+   * the index instead.
+   */
+  private insertTranscriptRow(message: FactoryDroidMessage): void {
+    const insertAt = this.transcriptRowInsertIndex(message);
+    this.conversationHistory.splice(insertAt, 0, message);
+    const readRowFollows = this.conversationHistory
+      .slice(insertAt + 1)
+      .some((row) => row.visibility === MessageVisibility.UserOnly);
+    if (readRowFollows) {
+      this.scriptRunIndex = ScriptRunIndex.from(this.conversationHistory);
+    } else {
+      this.scriptRunIndex.add(message);
+    }
+  }
+
+  private transcriptRowInsertIndex(message: FactoryDroidMessage): number {
     const parentIndex = message.parentId
       ? this.conversationHistory.findLastIndex(
           (candidate) => candidate.id === message.parentId
         )
       : -1;
     if (parentIndex !== -1) {
-      this.conversationHistory.splice(parentIndex + 1, 0, message);
-      return;
+      // A hook row does not become the parent of the row written after it,
+      // so rows can share a parent; their seq is their transcript order.
+      let insertAt = parentIndex + 1;
+      while (
+        message.seq !== undefined &&
+        (this.conversationHistory[insertAt]?.seq ?? Infinity) < message.seq
+      ) {
+        insertAt += 1;
+      }
+      return insertAt;
     }
 
-    const streamingAssistantIndex = this.currentAssistantMessage
-      ? this.conversationHistory.findLastIndex(
-          (candidate) => candidate.id === this.currentAssistantMessage?.id
-        )
-      : -1;
-    if (streamingAssistantIndex !== -1) {
-      this.conversationHistory.splice(streamingAssistantIndex, 0, message);
-      return;
-    }
+    const streamingAssistantIndex = this.findStreamingAssistantIndex();
+    if (streamingAssistantIndex !== -1) return streamingAssistantIndex;
 
     const pendingToolResultIndex =
       this.pendingToolResults.size > 0 && this.lastToolMessageId
@@ -1047,19 +1084,16 @@ export class ConversationStateManager {
             (candidate) => candidate.id === this.lastToolMessageId
           )
         : -1;
-    if (pendingToolResultIndex !== -1) {
-      this.conversationHistory.splice(pendingToolResultIndex, 0, message);
-      return;
-    }
+    if (pendingToolResultIndex !== -1) return pendingToolResultIndex;
 
-    this.conversationHistory.push(message);
+    return this.conversationHistory.length;
   }
 
   /** Append one newly committed Script row from the live persistence path. */
   appendScriptTranscriptMessage(message: FactoryDroidMessage): void {
     if (this.scriptTranscriptMessageIds.has(message.id)) return;
     this.scriptTranscriptMessageIds.add(message.id);
-    this.insertScriptTranscriptMessage(message);
+    this.insertTranscriptRow(message);
     this.projectScriptTranscriptMessage(
       message,
       this.getLatestVisibleUserTurnId() ?? message.id
@@ -1083,12 +1117,27 @@ export class ConversationStateManager {
     for (const message of messages) {
       if (this.scriptTranscriptMessageIds.has(message.id)) continue;
       this.scriptTranscriptMessageIds.add(message.id);
-      this.insertScriptTranscriptMessage(message);
+      this.insertTranscriptRow(message);
       if (ConversationStateManager.isVisibleUserTurnMessage(message)) {
         currentTurnId = message.id;
       }
 
       this.projectScriptTranscriptMessage(message, currentTurnId ?? message.id);
+    }
+  }
+
+  /**
+   * Adds the transcript rows the conversation lacks, each once. For rows
+   * outside a Script run: a Script row goes through
+   * `mergeScriptTranscriptMessages`, which projects its execution and
+   * records its id.
+   */
+  mergeTranscriptRows(rows: readonly FactoryDroidMessage[]): void {
+    for (const row of rows) {
+      if (this.conversationHistory.some((message) => message.id === row.id)) {
+        continue;
+      }
+      this.insertTranscriptRow(row);
     }
   }
 
@@ -1134,10 +1183,7 @@ export class ConversationStateManager {
   // Rebuild toolExecutions map from loaded conversation history
   private rebuildToolExecutionsFromHistory(): void {
     this.scriptTranscriptMessageIds.clear();
-    const pendingToolUses = new Map<
-      string,
-      { id: string; name: string; input: unknown }
-    >();
+    this.scriptRunIndex = ScriptRunIndex.from(this.conversationHistory);
     let currentTurnId: string | undefined;
 
     for (const msg of this.conversationHistory) {
@@ -1151,13 +1197,6 @@ export class ConversationStateManager {
             const toolUse = block as ToolUseBlock;
             const isScriptOwned = toolUse.scriptExecution !== undefined;
             if (isScriptOwned) this.scriptTranscriptMessageIds.add(msg.id);
-            if (!isScriptOwned) {
-              pendingToolUses.set(toolUse.id, {
-                id: toolUse.id,
-                name: toolUse.name,
-                input: toolUse.input,
-              });
-            }
             this.projectHistoricalToolUse({
               toolUse,
               turnId: currentTurnId ?? msg.id,
@@ -1175,70 +1214,84 @@ export class ConversationStateManager {
             const toolResult = block as ToolResultBlock;
             const projection = this.projectHistoricalToolResult(toolResult);
             if (projection === 'missing') continue;
-            if (this.scriptOwnedToolIds.has(toolResult.toolUseId)) {
-              this.scriptTranscriptMessageIds.add(msg.id);
-            }
-            if (projection === 'pending') {
-              // Keep interrupted model-owned tools pending so resume can retry
-              // them. Script-owned calls are rendered as pending too, but
-              // their run manager remains solely responsible for recovery.
-              if (
-                msg.role === 'tool' &&
-                !this.scriptOwnedToolIds.has(toolResult.toolUseId)
-              ) {
-                this.lastToolMessageId = msg.id;
-              }
-            } else {
-              pendingToolUses.delete(toolResult.toolUseId);
+            const isScriptOwned = this.scriptOwnedToolIds.has(
+              toolResult.toolUseId
+            );
+            if (isScriptOwned) this.scriptTranscriptMessageIds.add(msg.id);
+            // Script-owned calls are rendered as pending too, but their run
+            // manager remains solely responsible for recovery.
+            if (
+              projection === 'pending' &&
+              msg.role === 'tool' &&
+              !isScriptOwned
+            ) {
+              this.lastToolMessageId = msg.id;
             }
           }
         }
       }
     }
 
-    // Seed pending results so re-executed tools can fill them in.
-    for (const [toolId] of pendingToolUses) {
-      this.pendingToolResults.set(toolId, {
-        id: toolId,
+    // Every model-owned call without an answer stays pending so resume can
+    // retry it, and holds a result block for the settlement to fill, except
+    // an ended-early reply's call, which reads as interrupted and never runs.
+    const answers = findToolAnswers(this.conversationHistory);
+    const unrunIds = findUnrunToolCalls(this.conversationHistory, answers);
+    const pendingIds = new Set<string>();
+    const reservedIds = new Set<string>();
+    for (const msg of this.conversationHistory) {
+      for (const block of msg.content) {
+        if (
+          block.type === MessageContentBlockType.ToolUse &&
+          block.scriptExecution === undefined &&
+          !answers.has(block.id) &&
+          !unrunIds.has(block.id)
+        ) {
+          pendingIds.add(block.id);
+        } else if (
+          block.type === MessageContentBlockType.ToolResult &&
+          block.content === TOOL_RESULT_PENDING_MARKER
+        ) {
+          reservedIds.add(block.toolUseId);
+        }
+      }
+    }
+    for (const id of unrunIds) {
+      this.projectHistoricalToolResult({
+        type: MessageContentBlockType.ToolResult,
+        toolUseId: id,
+        content: toolResultErrorMessage(TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT),
+        isError: true,
+      });
+    }
+    for (const id of pendingIds) {
+      this.pendingToolResults.set(id, {
+        id,
         content: TOOL_RESULT_PENDING_MARKER,
         isComplete: false,
       });
+      const execution = this.toolExecutions.get(id);
+      if (execution) {
+        execution.status = ToolCallStatus.Pending;
+        execution.executionPhase = undefined;
+      }
     }
-
-    // Add missing pending tool_result blocks for orphan tool_use messages.
-    if (pendingToolUses.size > 0) {
-      const lastMsg =
-        this.conversationHistory[this.conversationHistory.length - 1];
-      const lastMsgHasTailingToolMsg =
-        lastMsg && lastMsg.role === MessageRole.Tool;
-      if (!lastMsgHasTailingToolMsg) {
-        const syntheticToolBlocks: ToolResultBlock[] = Array.from(
-          pendingToolUses.keys()
-        ).map((id) => ({
+    const unreserved = [...pendingIds].filter((id) => !reservedIds.has(id));
+    if (unreserved.length > 0) {
+      const toolMsgId = generateUUID();
+      this.conversationHistory.push({
+        id: toolMsgId,
+        role: MessageRole.Tool,
+        content: unreserved.map((id) => ({
           type: MessageContentBlockType.ToolResult,
           toolUseId: id,
           content: TOOL_RESULT_PENDING_MARKER,
-        }));
-        const toolMsgId = generateUUID();
-        this.conversationHistory.push({
-          id: toolMsgId,
-          role: MessageRole.Tool,
-          content: syntheticToolBlocks,
-          visibility: MessageVisibility.Both,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        });
-        this.lastToolMessageId = toolMsgId;
-      }
-
-      // Keep orphan executions pending after adding the marker results.
-      for (const id of pendingToolUses.keys()) {
-        const execution = this.toolExecutions.get(id);
-        if (execution) {
-          execution.status = ToolCallStatus.Pending;
-          execution.executionPhase = undefined;
-        }
-      }
+        })),
+        visibility: MessageVisibility.Both,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      this.lastToolMessageId = toolMsgId;
     }
 
     // Prune to keep only the most recent tool executions
@@ -1247,50 +1300,27 @@ export class ConversationStateManager {
 
   // Streaming methods for immediate in-memory updates
   startAssistantMessage(id?: string): void {
-    // Force-complete any stuck pending/executing tools from previous turn
-    // This prevents tools from getting permanently stuck in Pending state
-    // when streaming errors or BYOK model issues cause executeTools() to be skipped
+    // Every model-owned tool_use should be settled before the next assistant
+    // message starts; a Pending or Executing one here means a producer skipped
+    // settlement, so it is settled now and reported.
     for (const [toolId, execution] of this.toolExecutions) {
       if (
-        !this.scriptOwnedToolIds.has(toolId) &&
-        (execution.status === ToolCallStatus.Pending ||
-          execution.status === ToolCallStatus.Executing)
+        this.scriptOwnedToolIds.has(toolId) ||
+        (execution.status !== ToolCallStatus.Pending &&
+          execution.status !== ToolCallStatus.Executing)
       ) {
-        this.toolExecutions.set(toolId, {
-          ...execution,
-          status: ToolCallStatus.Completed,
-          result: TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
-          executionPhase: settleToolExecutionLifecyclePhase(
-            execution.executionPhase
-          ),
-          endTime: Date.now(),
-        });
-
-        // Also update the tool result in conversation history
-        // so LLM context stays consistent
-        for (const msg of this.conversationHistory) {
-          if (msg.role === 'tool' && Array.isArray(msg.content)) {
-            const toolBlock = msg.content.find(
-              (block) =>
-                block.type === 'tool_result' &&
-                (block as ToolResultBlock).toolUseId === toolId
-            ) as ToolResultBlock | undefined;
-            if (
-              toolBlock &&
-              (!toolBlock.content ||
-                toolBlock.content === TOOL_RESULT_PENDING_MARKER)
-            ) {
-              toolBlock.content = TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT;
-            }
-          }
-        }
-
-        logWarn('[ConversationStateManager] Force-completed stuck tool', {
-          toolId,
-          toolName: execution.name,
-          state: execution.status,
-        });
+        continue;
       }
+      this.setToolError(
+        toolId,
+        TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
+        toolResultErrorMessage(TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT)
+      );
+      logWarn('[ConversationStateManager] Force-completed stuck tool', {
+        toolId,
+        toolName: execution.name,
+        state: execution.status,
+      });
     }
 
     const messageId = id || generateUUID();
@@ -1335,7 +1365,6 @@ export class ConversationStateManager {
         index: blockIndex,
         content: '',
         isComplete: false,
-        isStreaming: true,
       };
       this.streamingContentBlocks.set(blockIndex, block);
     }
@@ -1435,14 +1464,32 @@ export class ConversationStateManager {
       (t) => t.id === id
     );
     if (!toolUse) return;
-    this.setToolCallInput(toolUse, { ...toolUse.input, ...partialInput });
+    // Clients receive the plan draft through tool-call progress, not history.
+    // Keeping it out of history means no abort, failure, or retry path can
+    // persist it or send it back to the model.
+    const historyInput =
+      toolUse.name === TOOL_LLM_ID_EXIT_SPEC_MODE
+        ? Object.fromEntries(
+            Object.entries(partialInput).filter(
+              ([key]) =>
+                key !== EXIT_SPEC_MODE_PLAN_DRAFT_INPUT_KEY &&
+                key !== EXIT_SPEC_MODE_PLAN_DRAFT_TRUNCATED_INPUT_KEY
+            )
+          )
+        : partialInput;
+    if (Object.keys(historyInput).length === 0) return;
+    this.setToolCallInput(toolUse, { ...toolUse.input, ...historyInput });
   }
 
   /**
    * Append a thinking content delta during streaming.
    * Uses indexed content blocks to preserve order and enable immediate UI updates.
    */
-  appendThinkingDelta(blockIndex: number, delta: string): void {
+  appendThinkingDelta(
+    blockIndex: number,
+    delta: string,
+    progressUpdate?: boolean
+  ): void {
     if (!this.currentAssistantMessage) {
       this.startAssistantMessage();
     }
@@ -1456,7 +1503,6 @@ export class ConversationStateManager {
         content: '',
         signature: '',
         isComplete: false,
-        isStreaming: true, // Don't render until streaming completes
         startedAtMs: Date.now(),
       };
       this.streamingContentBlocks.set(blockIndex, block);
@@ -1464,6 +1510,7 @@ export class ConversationStateManager {
       block.startedAtMs = Date.now();
     }
     block.content += delta;
+    if (progressUpdate) block.progressUpdate = true;
 
     // Sync to message content array
     this.syncContentBlocksToMessage();
@@ -1481,7 +1528,6 @@ export class ConversationStateManager {
     const block = this.streamingContentBlocks.get(blockIndex);
     if (block && block.type === StreamingContentBlockType.Thinking) {
       const completedAtMs = Date.now();
-      block.isStreaming = false;
       block.isComplete = true;
       block.durationMs =
         durationMs ??
@@ -1516,55 +1562,12 @@ export class ConversationStateManager {
   markTextComplete(blockIndex: number): void {
     const block = this.streamingContentBlocks.get(blockIndex);
     if (block && block.type === StreamingContentBlockType.Text) {
-      block.isStreaming = false;
       block.isComplete = true;
       block.content = this.canonicalizeCompletedAssistantText(block.content);
 
       // Sync to message content array so isStreaming: false propagates
       this.syncContentBlocksToMessage();
     }
-  }
-
-  updateThinkingBlock(
-    thinkingContent: string,
-    thinkingSignature?: string
-  ): void {
-    // Update the streaming content blocks (single source of truth)
-    // Find existing thinking block or use index 0 for legacy single-block support
-    let thinkingBlockIndex = -1;
-    for (const [index, block] of this.streamingContentBlocks.entries()) {
-      if (block.type === StreamingContentBlockType.Thinking) {
-        thinkingBlockIndex = index;
-        break;
-      }
-    }
-
-    // If no thinking block exists in streaming blocks, create one at index 0
-    // This maintains compatibility with legacy code that calls updateThinkingBlock directly
-    if (thinkingBlockIndex === -1) {
-      thinkingBlockIndex = 0;
-      this.streamingContentBlocks.set(thinkingBlockIndex, {
-        type: StreamingContentBlockType.Thinking,
-        index: thinkingBlockIndex,
-        content: thinkingContent,
-        signature: thinkingSignature || '',
-        isComplete: false,
-        startedAtMs: Date.now(),
-      });
-    } else {
-      // Update existing thinking block
-      const block = this.streamingContentBlocks.get(thinkingBlockIndex)!;
-      if (block.startedAtMs === undefined) {
-        block.startedAtMs = Date.now();
-      }
-      block.content = thinkingContent;
-      if (thinkingSignature) {
-        block.signature = thinkingSignature;
-      }
-    }
-
-    // Sync to message content array
-    this.syncContentBlocksToMessage();
   }
 
   /**
@@ -1603,15 +1606,13 @@ export class ConversationStateManager {
               completedAtMs - (existingBlock.startedAtMs ?? completedAtMs)
             );
           }
-          // Mark as no longer streaming - this will allow it to render
-          existingBlock.isStreaming = false;
-        } else if (!existingBlock && hasOpenAIReasoningReplayItem(block)) {
-          // A reasoning item without summary text streams no thinking delta,
-          // so it first appears here. Track it so syncContentBlocksToMessage
-          // keeps it for replay when the message is finalized.
+          existingBlock.isComplete = true;
+        } else if (!existingBlock && isReplayableReasoning(block)) {
+          // Replayable reasoning without text streams no thinking delta, so
+          // it first appears here. Track it so syncContentBlocksToMessage keeps
+          // it for replay when the message is finalized.
           this.streamingContentBlocks.set(block.index, {
             ...block,
-            isStreaming: false,
             isComplete: true,
           });
         }
@@ -1705,7 +1706,9 @@ export class ConversationStateManager {
       if (sessionId) {
         agentEventBus.emit(AgentEvent.ToolCallComplete, {
           id,
-          result: `${ERROR_PREFIX} Not run: the model that requested it declined the turn.`,
+          result: toolResultErrorMessage(
+            'Not run: the model that requested it declined the turn.'
+          ),
           isError: true,
           sessionId,
         });
@@ -1718,18 +1721,19 @@ export class ConversationStateManager {
     openaiPhase,
     wasAborted,
     usedApiProvider,
-    geminiReplayMetadata,
+    geminiNativeContent,
+    modelId,
+    reasoningEffort,
     toolUses = [],
   }: FinalizeAssistantMessageParams = {}): void {
     if (!this.currentAssistantMessage) return;
 
     // Streamed partials are display state. The strict parse in sendMessage is
     // the only source of a tool call's executed input, so it replaces them,
-    // dropped keys included. Finalized ids are already provider-sanitized
-    // while the streamed ids are raw, so match on the sanitized form.
+    // dropped keys included.
     for (const finalized of toolUses) {
       const toolUse = this.currentAssistantMessage.toolUses.find(
-        (t) => sanitizeToolCallId(t.id) === finalized.id
+        (t) => t.id === finalized.id
       );
       if (toolUse) {
         this.setToolCallInput(toolUse, { ...finalized.input });
@@ -1742,8 +1746,7 @@ export class ConversationStateManager {
     // This ensures any blocks that didn't get an explicit content_block_stop
     // (e.g., in tests or edge cases) are still rendered
     for (const block of this.streamingContentBlocks.values()) {
-      if (block.isStreaming) {
-        block.isStreaming = false;
+      if (!block.isComplete) {
         block.isComplete = true;
         if (block.type === StreamingContentBlockType.Text) {
           block.content = this.canonicalizeCompletedAssistantText(
@@ -1764,31 +1767,24 @@ export class ConversationStateManager {
     }
     this.syncContentBlocksToMessage();
 
+    // The next request in this process is planned from this row, so it
+    // carries the attribution and replay metadata its transcript copy does.
+    // Found by id, so a row added behind it mid-stream does not take them.
     const assistantMessage =
-      this.conversationHistory[this.conversationHistory.length - 1];
-    if (
-      assistantMessage?.role === MessageRole.Assistant &&
-      geminiReplayMetadata
-    ) {
-      Object.assign(assistantMessage, geminiReplayMetadata);
-    }
-    // Store OpenAI message metadata and the route that issued its reasoning.
-    if (
-      openaiMessageId ||
-      openaiPhase !== undefined ||
-      usedApiProvider !== undefined
-    ) {
-      const lastMessage =
-        this.conversationHistory[this.conversationHistory.length - 1];
-      if (lastMessage && lastMessage.role === 'assistant') {
-        if (openaiMessageId) {
-          lastMessage.openaiMessageId = openaiMessageId;
-        }
+      this.conversationHistory[this.findStreamingAssistantIndex()];
+    if (assistantMessage) {
+      if (modelId) assistantMessage.modelId = modelId;
+      if (reasoningEffort) assistantMessage.reasoningEffort = reasoningEffort;
+      if (usedApiProvider !== undefined) {
+        assistantMessage.apiProvider = usedApiProvider;
+      }
+      if (geminiNativeContent) {
+        assistantMessage.geminiNativeContent = geminiNativeContent;
+      }
+      if (openaiMessageId || openaiPhase !== undefined) {
+        if (openaiMessageId) assistantMessage.openaiMessageId = openaiMessageId;
         if (openaiPhase !== undefined) {
-          lastMessage.openaiPhase = openaiPhase;
-        }
-        if (usedApiProvider !== undefined) {
-          lastMessage.apiProvider = usedApiProvider;
+          assistantMessage.openaiPhase = openaiPhase;
         }
         logInfo(
           '[ConversationStateManager] Stored OpenAI message metadata in assistant message'
@@ -1797,13 +1793,31 @@ export class ConversationStateManager {
     }
 
     // Create a single message with all tool results at once
+    const settledWhileStreaming: Array<[string, ToolSettlement]> = [];
     if (this.currentAssistantMessage.toolUses.length > 0) {
       const toolResults: ToolResultBlock[] =
-        this.currentAssistantMessage.toolUses.map((toolUse) => ({
-          type: MessageContentBlockType.ToolResult,
-          toolUseId: toolUse.id,
-          content: TOOL_RESULT_PENDING_MARKER,
-        }));
+        this.currentAssistantMessage.toolUses.map((toolUse) => {
+          const held = this.pendingToolResults.get(toolUse.id);
+          if (held?.isComplete) {
+            settledWhileStreaming.push([toolUse.id, held]);
+          } else if (wasAborted) {
+            // An aborted response's tools never run, so its calls are not
+            // pending; seeding them would let the next cancellation sweep
+            // re-cancel phantoms.
+            this.pendingToolResults.delete(toolUse.id);
+          } else {
+            this.pendingToolResults.set(toolUse.id, {
+              id: toolUse.id,
+              content: TOOL_RESULT_PENDING_MARKER,
+              isComplete: false,
+            });
+          }
+          return {
+            type: MessageContentBlockType.ToolResult,
+            toolUseId: toolUse.id,
+            content: TOOL_RESULT_PENDING_MARKER,
+          };
+        });
 
       // Add single message with all tool results
       const toolMsgId = generateUUID();
@@ -1816,21 +1830,15 @@ export class ConversationStateManager {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       });
-
-      // Aborted streams never execute their tools; seeding them would let
-      // the next cancellation sweep re-cancel phantoms.
-      if (!wasAborted) {
-        this.currentAssistantMessage.toolUses.forEach((toolUse) => {
-          this.pendingToolResults.set(toolUse.id, {
-            id: toolUse.id,
-            content: TOOL_RESULT_PENDING_MARKER,
-            isComplete: false,
-          });
-        });
-      }
     }
 
     this.currentAssistantMessage = null;
+
+    // A call Stop settled while the stream was still open had no result block
+    // yet; now that it has one, the held result lands as a live result would.
+    for (const [toolId, settlement] of settledWhileStreaming) {
+      this.settleToolResult(toolId, settlement);
+    }
   }
 
   getLastToolMessageId(): string | null {
@@ -1885,29 +1893,57 @@ export class ConversationStateManager {
     }
   }
 
+  /** Returns the message now holding the result, if a block holds it. */
   updateToolResult(
     toolId: string,
     content: ToolResultContent,
     modelContent: string | undefined,
     respondedBy?: MessageAuthor
-  ): void {
+  ): string | undefined {
+    return this.settleToolResult(toolId, {
+      content,
+      modelContent,
+      respondedBy,
+      isError: this.toolExecutions.get(toolId)?.status === ToolCallStatus.Error,
+      modelOnly: false,
+    })?.carrierId;
+  }
+
+  /**
+   * Undefined when nothing was left to settle; otherwise the message whose
+   * block now holds the settlement, if one does yet.
+   */
+  private settleToolResult(
+    toolId: string,
+    settlement: ToolSettlement
+  ): SettledToolCall | undefined {
+    const { content, modelContent, respondedBy, isError, modelOnly } =
+      settlement;
     const pending = this.pendingToolResults.get(toolId);
-    if (!pending) {
-      return;
+    // A call of the stream still open has no result block yet; until
+    // finalization creates it, a Stop's settlement waits in pendingToolResults.
+    const awaitsBlock =
+      this.currentAssistantMessage?.toolUses.some((t) => t.id === toolId) ===
+      true;
+    // Full untruncated result is stored in conversationHistory, in the call's
+    // placeholder, whichever message holds it.
+    const slot = awaitsBlock ? undefined : this.findPlaceholder(toolId);
+    const toolBlock = slot?.block;
+    // An aborted stream writes the placeholder block without seeding a pending
+    // entry; settling it still has to reach the history the next request reads.
+    // Only the reserved marker is unsettled; '' and anything else is terminal.
+    if (
+      !pending &&
+      !awaitsBlock &&
+      toolBlock?.content !== TOOL_RESULT_PENDING_MARKER
+    ) {
+      return undefined;
     }
-
-    // Determine if this result represents an error
-    const executionBeforeUpdate = this.toolExecutions.get(toolId);
-    const isErrorResult =
-      executionBeforeUpdate?.status === ToolCallStatus.Error;
-
-    pending.content = content;
-    pending.isComplete = true;
 
     // Update tool execution status
     const execution = this.toolExecutions.get(toolId);
     if (execution) {
-      const newStatus = isErrorResult
+      const newStatus = isError
         ? ToolCallStatus.Error
         : ToolCallStatus.Completed;
 
@@ -1922,61 +1958,41 @@ export class ConversationStateManager {
       });
     }
 
-    // Find the message containing this specific tool result
-    // Note: Full untruncated result is stored in conversationHistory
-    for (const msg of this.conversationHistory) {
-      if (msg.role === 'tool' && Array.isArray(msg.content)) {
-        const toolBlock = msg.content.find(
-          (block) =>
-            block.type === 'tool_result' &&
-            (block as ToolResultBlock).toolUseId === toolId
-        ) as ToolResultBlock | undefined;
-
-        if (toolBlock) {
-          toolBlock.content = content;
-          if (respondedBy) toolBlock.respondedBy = respondedBy;
-          // The next request is assembled from this history, so the model's
-          // text settles here as well as on the persisted message.
-          if (modelContent !== undefined) {
-            toolBlock.modelContent = modelContent;
-          }
-          // Set isError flag so web app can display errors correctly
-          if (isErrorResult) {
-            toolBlock.isError = true;
-          }
-          break; // Found and updated, stop searching
-        }
-      }
+    if (toolBlock) {
+      // The next request is assembled from here.
+      toolBlock.content = content;
+      if (respondedBy) toolBlock.respondedBy = respondedBy;
+      else delete toolBlock.respondedBy;
+      if (modelContent !== undefined) toolBlock.modelContent = modelContent;
+      else delete toolBlock.modelContent;
+      if (isError) toolBlock.isError = true;
+      else delete toolBlock.isError;
+      if (modelOnly) toolBlock.modelOnly = true;
+      else delete toolBlock.modelOnly;
     }
 
-    this.pendingToolResults.delete(toolId);
-
-    // Persist TODO state if this was a successful TodoWrite execution
-    const updatedExecution = this.toolExecutions.get(toolId);
-    if (
-      !isErrorResult &&
-      updatedExecution?.name === 'TodoWrite' &&
-      this.currentTodoWriteId !== toolId
-    ) {
-      try {
-        const input = updatedExecution.input as TodoWriteToolParams;
-        // Pass the tool_use ID so we can track which TodoWrite created the plan
-        this.updateTodoState(input, toolId);
-      } catch {
-        // Ignore invalid TODO payloads – do not block normal flow
-      }
+    if (awaitsBlock) {
+      this.pendingToolResults.set(toolId, {
+        id: toolId,
+        isComplete: true,
+        ...settlement,
+      });
+    } else {
+      this.pendingToolResults.delete(toolId);
     }
 
     // Prune old completed tool executions to prevent memory bloat
     this.pruneOldToolExecutions();
+    return { carrierId: slot?.messageId };
   }
 
+  /** Returns the settled call, or undefined when the call was already answered. */
   setToolError(
     toolId: string,
     error: string,
-    llmError?: string,
-    respondedBy?: MessageAuthor
-  ): void {
+    modelContent: ToolResultContent,
+    { respondedBy, modelOnly = false }: ToolErrorOptions = {}
+  ): SettledToolCall | undefined {
     const execution = this.toolExecutions.get(toolId);
     if (execution) {
       this.toolExecutions.set(toolId, {
@@ -1990,13 +2006,15 @@ export class ConversationStateManager {
       });
     }
 
-    // Update tool result with error
-    this.updateToolResult(
-      toolId,
-      `${ERROR_PREFIX} ${llmError ?? error}`,
-      undefined,
-      respondedBy
-    );
+    // The caller shaped what the model reads, so it settles as given: a message
+    // under the `Error:` envelope, or the content a failed call produced.
+    return this.settleToolResult(toolId, {
+      content: modelContent,
+      modelContent: undefined,
+      respondedBy,
+      isError: true,
+      modelOnly,
+    });
   }
 
   updateToolStatus(toolId: string, status: ToolCallStatus): void {
@@ -2120,33 +2138,34 @@ export class ConversationStateManager {
   }
 
   /**
-   * Central handler for persisting TODO list updates.
-   * @param todos The todo list parameters
-   * @param toolUseId The tool_use ID of the TodoWrite call (used to identify the plan)
+   * The pending marker block of a call still without an answer, and the
+   * message holding it, wherever that message sits.
    */
-  public updateTodoState(todos: TodoWriteToolParams, toolUseId?: string): void {
-    if (toolUseId) {
-      this.currentTodoWriteId = toolUseId;
+  private findPlaceholder(
+    toolId: string
+  ): { block: ToolResultBlock; messageId: string } | undefined {
+    let placeholder: { block: ToolResultBlock; messageId: string } | undefined;
+    for (const msg of this.conversationHistory) {
+      for (const block of msg.content) {
+        if (
+          block.type !== MessageContentBlockType.ToolResult ||
+          block.toolUseId !== toolId ||
+          block.content === undefined ||
+          block.content === null
+        ) {
+          continue;
+        }
+        if (block.content !== TOOL_RESULT_PENDING_MARKER) return undefined;
+        placeholder ??= { block, messageId: msg.id };
+      }
     }
-    const messageIndex = this.conversationHistory.filter(
-      (msg) => msg.role === 'user' && shouldBeVisibleToUI(msg)
-    ).length;
-
-    try {
-      const sessionService = getSessionService();
-      sessionService.appendTodoState(todos, messageIndex);
-    } catch (error) {
-      logException(
-        error,
-        '[ConversationStateManager] Failed to persist TODO state'
-      );
-    }
+    return placeholder;
   }
 
   /**
    * Sets the UI render cutoff message ID.
-   * Messages before this ID will be hidden from Static rendering.
-   * @param messageId The source message ID of the first retained row
+   * This message and every message before it stay hidden.
+   * @param messageId The previous LLM compaction's anchor
    */
   setUiRenderCutoff(messageId: string | null): void {
     this.uiRenderCutoffMessageId = messageId;

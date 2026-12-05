@@ -168,7 +168,7 @@ const probeServer = Effect.fnUntraced(function* (
       return {
         ...serverBase(server),
         status: DiagnosticStatus.Pass,
-        detail: `connected in ${connectMs}ms, tools/list returned ${toolCount} tools in ${toolsListMs}ms${describeServer(server).transport === 'stdio' ? '; cleanup covers observed processes only' : ''}`,
+        detail: `connected in ${connectMs}ms, tools/list returned ${toolCount} tools in ${toolsListMs}ms`,
       } satisfies DiagnosticResult;
     })
   );
@@ -204,7 +204,7 @@ const probeServer = Effect.fnUntraced(function* (
             ...serverBase(server),
             status: DiagnosticStatus.Fail,
             detail:
-              'the server listed its tools, but process-family cleanup could not be confirmed',
+              'the server listed its tools, but server cleanup could not be confirmed',
             remediation:
               'Check for surviving server processes and share this report with Factory support.',
           });
@@ -216,7 +216,7 @@ const probeServer = Effect.fnUntraced(function* (
               ? {
                   ...failure,
                   status: DiagnosticStatus.Fail,
-                  detail: `${failure.detail}. Cleanup could not be confirmed for observed processes.`,
+                  detail: `${failure.detail}. Cleanup could not be confirmed.`,
                   remediation: `${failure.remediation ?? ''} Check for surviving server processes.`,
                   data: { ...failure.data, cleanupUnconfirmed: true },
                 }
@@ -269,9 +269,10 @@ function skipResult(detail: string): DiagnosticResult {
  * Connects to each configured MCP server, including the ones disabled in
  * settings, and lists its tools once. No tool is called and no sign-in
  * starts. A stored OAuth credential is used and, when expired, refreshed as
- * a session would. Each server is disconnected, and a stdio server's process
- * family reaped before the check ends. Inconclusive cleanup fails a successful
- * tools/list probe; descendants that escape observation remain a limitation.
+ * a session would. Each server is disconnected before the check ends, and a
+ * disconnect that outruns its bound fails an otherwise successful probe. A
+ * stdio server's family is ended by its transport and guard, as in a
+ * session; the check does not observe or verify the descendants.
  */
 export const runMcpChecks = Effect.fn('runMcpChecks')(function* (
   ctx: DiagnosticContext

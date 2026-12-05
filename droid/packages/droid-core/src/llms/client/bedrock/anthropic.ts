@@ -14,19 +14,19 @@ import Anthropic from '@anthropic-ai/sdk';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { isBedrockMantleUrl } from '@factory/utils/models';
 
 import { mapAnthropicReaderError } from '../../provider/anthropic/stream-error-handler';
 import { AmbientBedrockAuthReason } from '../enums';
 import { ExplicitHeadersAnthropicBedrockMantle } from './mantle';
 import {
   createBedrockSdkFetch,
-  isBedrockMantleUrl,
   logAmbientBedrockAuth,
   mapBedrockStreamError,
 } from './shared';
 
 import type { BedrockClientConfig } from './types';
-import type { FetchLike } from '../types';
+import type { FetchLike } from '@factory/utils/api/types';
 
 /**
  * Maps an error thrown by `AnthropicBedrock.messages.create({stream:true})`

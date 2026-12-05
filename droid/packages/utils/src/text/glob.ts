@@ -69,3 +69,18 @@ export function matchesWildcard(value: string, pattern: string): boolean {
   }
   return offset <= end;
 }
+
+/** Whether one insertion, deletion, substitution, or adjacent swap turns `a` into `b`. */
+export function isOneEditApart(a: string, b: string): boolean {
+  if (a === b || Math.abs(a.length - b.length) > 1) return false;
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  const restMatches = (skipA: number, skipB: number) =>
+    a.slice(i + skipA) === b.slice(i + skipB);
+  if (a.length > b.length) return restMatches(1, 0);
+  if (a.length < b.length) return restMatches(0, 1);
+  return (
+    restMatches(1, 1) ||
+    (a[i] === b[i + 1] && a[i + 1] === b[i] && restMatches(2, 2))
+  );
+}

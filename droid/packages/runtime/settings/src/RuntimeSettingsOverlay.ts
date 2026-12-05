@@ -1,10 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 
-import {
-  HookSettingsSchema,
-  OutputStyleSettingsSchema,
-} from '@factory/common/settings';
+import { OutputStyleSettingsSchema } from '@factory/common/settings';
 import {
   EnvironmentVariable,
   resolveTrustedRuntimeSettingsSource,
@@ -13,13 +10,16 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
 import {
+  getProcessEnvironmentVariable,
+  getRuntimeSettingsPathFromEnv,
+} from '../../environment/src';
+import {
   isObjectRecord,
   parseGeneralSettingsSection,
+  parseHookSettings,
   parseJsoncObjectFile,
   parseMcpSettingsSection,
-  warnOnUnknownHookEventKeys,
 } from './SettingsParsing';
-import { getProcessEnvironmentVariable } from '../../environment/src';
 
 import type { RuntimeSettingsOverlayOptions } from './types';
 import type { Settings } from '@factory/common/settings';
@@ -40,15 +40,11 @@ function parseSectionSettings(
   const settings: Settings = {};
 
   if (raw.hooks !== undefined) {
-    warnOnUnknownHookEventKeys(raw.hooks, { path: settingsPath });
-    const result = HookSettingsSchema.safeParse(raw.hooks);
-    if (!result.success) {
-      throw new MetaError(
-        'Invalid runtime settings: "hooks" failed validation',
-        { path: settingsPath }
-      );
-    }
-    settings.hooks = result.data;
+    const { hooks, issues } = parseHookSettings(raw.hooks, settingsPath, [
+      'hooks',
+    ]);
+    settings.hooks = hooks;
+    if (issues.length > 0) settings.hookIssues = issues;
   }
 
   if (raw.mcp !== undefined) {
@@ -138,13 +134,6 @@ function parseRuntimeSettings(raw: unknown, settingsPath: string): Settings {
   }
 
   return settings;
-}
-
-export function getRuntimeSettingsPathFromEnv(): string | null {
-  const value = getProcessEnvironmentVariable(
-    EnvironmentVariable.FACTORY_RUNTIME_SETTINGS_PATH
-  )?.trim();
-  return value || null;
 }
 
 export function hasTrustedRuntimeSettingsSource(

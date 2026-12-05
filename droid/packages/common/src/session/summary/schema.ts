@@ -51,7 +51,12 @@ export const SessionSummaryEventSchema = z.preprocess(
       id: z.string(),
       title: z.string(),
       isSessionTitleManuallySet: z.boolean().optional(),
+      /** When a person last set `title` (epoch ms), to order renames across surfaces. */
+      sessionTitleUpdatedAt: z.number().optional(),
       sessionTitleAutoStage: z.nativeEnum(SessionTitleAutoStage).optional(),
+      // Loading the session must not retry its first-message title: the one
+      // load retry already started, or a non-interactive run created it.
+      isSessionTitleLoadRetryDisabled: z.boolean().optional(),
       owner: z.string(),
       organizationId: z.string().min(1).optional(),
       parent: z.string().nullable().optional(),

@@ -1,7 +1,9 @@
 import { Box, Text } from 'ink';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { MouseTargetBox } from '@/components/common/MouseTargetBox';
 import type { SelectableListProps } from '@/components/types';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 
@@ -19,6 +21,10 @@ export function SelectableList({
   minVisibleCount,
   visibleCount,
   noBorder = false,
+  truncateItems = false,
+  anchorRow = 3,
+  onItemPress,
+  onItemHover,
 }: SelectableListProps) {
   const { t } = useTranslation();
   const { width: terminalWidth } = useTerminalDimensions();
@@ -30,13 +36,36 @@ export function SelectableList({
   const resolvedMinWidth = Math.min(minWidth, resolvedWidth ?? terminalWidth);
   const effectiveVisibleCount = visibleCount ?? DEFAULT_VISIBLE_COUNT;
 
+  // A row a hovering pointer picked, and the window it was picked in. It
+  // lasts while that row stays selected: once a key or a filter moves the
+  // selection off it, coming back re-anchors as any key move does.
+  const [hoverPick, setHoverPick] = useState<{
+    index: number;
+    value: string | number;
+    windowStart: number;
+  }>();
+  const held =
+    hoverPick?.index === selectedIndex &&
+    hoverPick.value === items[selectedIndex]?.value
+      ? hoverPick
+      : undefined;
+  if (hoverPick && !held) setHoverPick(undefined);
+
   // Compute windowStart synchronously during render (no useEffect)
   // to avoid a flash where the selection appears on the wrong row.
-  const anchorRow = 3;
   const computeWindowStart = () => {
     if (selectedIndex < 0 || selectedIndex >= items.length) return 0;
-    const idealStart = selectedIndex - anchorRow;
     const maxStart = Math.max(0, items.length - effectiveVisibleCount);
+    // Re-anchoring on a hovered row would slide another row under the
+    // pointer, which it would then pick, scrolling the list on its own.
+    if (
+      held &&
+      held.windowStart <= Math.min(selectedIndex, maxStart) &&
+      selectedIndex < held.windowStart + effectiveVisibleCount
+    ) {
+      return held.windowStart;
+    }
+    const idealStart = selectedIndex - anchorRow;
     return Math.max(0, Math.min(idealStart, maxStart));
   };
   const windowStart = computeWindowStart();
@@ -75,8 +104,12 @@ export function SelectableList({
               }
               return overrideDefault ?? item.defaultColor;
             };
-            return (
-              <Text key={`item-${item.value}`} bold={isSelected}>
+            const row = (
+              <Text
+                key={`item-${item.value}`}
+                bold={isSelected}
+                wrap={truncateItems ? 'truncate-end' : 'wrap'}
+              >
                 <Text color={getColor()}>
                   {isSelected ? (item.selectedPrefix ?? '> ') : '  '}
                 </Text>
@@ -119,6 +152,29 @@ export function SelectableList({
                   {item.suffix || ''}
                 </Text>
               </Text>
+            );
+            return onItemPress ? (
+              <MouseTargetBox
+                key={`item-${item.value}`}
+                onPress={() => {
+                  onItemPress(globalIndex);
+                }}
+                onHover={
+                  onItemHover &&
+                  (() => {
+                    setHoverPick({
+                      index: globalIndex,
+                      value: item.value,
+                      windowStart,
+                    });
+                    onItemHover(globalIndex);
+                  })
+                }
+              >
+                {row}
+              </MouseTargetBox>
+            ) : (
+              row
             );
           })}
           {minVisibleCount &&

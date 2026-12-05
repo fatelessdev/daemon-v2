@@ -224,39 +224,6 @@ export type StartMissionRunResult = z.infer<typeof startMissionRunResultSchema>;
 // ============ Worker Tool Schemas ============
 
 /**
- * Schema for select_feature tool
- */
-const _selectFeatureSchema = z.object({
-  featureId: z.string().describe('The ID of the feature to select'),
-});
-
-export type SelectFeatureParams = z.infer<typeof _selectFeatureSchema>;
-
-/**
- * Result schema for select_feature
- */
-const _selectFeatureResultSchema = z.object({
-  selected: z.boolean().describe('Whether the feature was selected'),
-  feature: z
-    .object({
-      id: z.string(),
-      description: z.string(),
-      skillName: z.string(),
-      preconditions: z.array(z.string()),
-      expectedBehavior: z.array(z.string()),
-    })
-    .optional()
-    .describe('The selected feature details'),
-  nextStep: z
-    .string()
-    .optional()
-    .describe('REQUIRED next action - must invoke the skill specified'),
-  error: z.string().optional().describe('Error message if selection failed'),
-});
-
-export type SelectFeatureResult = z.infer<typeof _selectFeatureResultSchema>;
-
-/**
  * Schema for verification commands run during feature implementation
  */
 const verificationCommandSchema = z.object({
@@ -410,8 +377,6 @@ const handoffLlmSchema = z.object({
   }),
 });
 
-export type Handoff = z.infer<typeof handoffSchema>;
-
 /**
  * Worker handoff summary for orchestrator review
  */
@@ -532,8 +497,6 @@ const dismissalItemSchema = z.object({
       'Justification for dismissal (min 20 characters). For tech debt (discovered_issue, incomplete_work): cite existing feature ID that tracks this, OR explain why it will NEVER need fixing (e.g., dead code being removed). "Low priority" or "non-blocking" is NOT valid. For critical_context: explain why not useful or cite existing documentation.'
     ),
 });
-
-export type DismissalItem = z.infer<typeof dismissalItemSchema>;
 
 /**
  * Schema for dismiss_handoff_items tool

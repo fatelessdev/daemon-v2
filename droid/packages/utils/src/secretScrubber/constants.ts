@@ -8,12 +8,19 @@
  * Named groups are contracts with the matcher (see matchSecrets.ts):
  * `value` is the credential material and is gated on its shape, `name` is
  * the identifier it is assigned to and is gated on whether it denotes a
- * credential, and `user`/`pass`/`host` are URL credential parts.
+ * credential, `user`/`pass`/`host` are URL credential parts,
+ * `material` is a provider token's body, judged only for placeholder shape
+ * (gating it as `value` would drop real tokens that lack digits), and `lead`
+ * is the start of a match, read backwards by a lookbehind placed after the
+ * literal that follows it. The literal comes first so the scan skips from
+ * one occurrence to the next: V8 runs a pattern's leading lookbehind at
+ * every position, which turns a long letter or digit run quadratic.
  *
  * Provider formats, private keys and JWTs always block git operations; context
  * rules (assignments, URLs, headers, env files) are `entropyGated`.
  */
 
+import { AUTOMATION_WEBHOOK_SECRET_PREFIX } from '@factory/common/automations';
 import { GITHUB_TOKEN_PATTERN } from '@factory/common/integrations';
 
 import type { CompiledSecretPattern, SecretPatternDef } from './types';
@@ -53,18 +60,28 @@ const TEMPLATE_VALUE =
 const SECRET_PATTERNS: SecretPatternDef[] = [
   // Factory API keys - split to prevent self-matching
   { id: 'factory-api-key', pattern: ['fk-', '(?<value>[A-Za-z0-9_-]{20,})'] },
+  // Factory automation webhook secrets. The base64url material carries no
+  // guaranteed digit, so it is judged as provider material, not a value.
+  {
+    id: 'factory-webhook-secret',
+    pattern: [
+      AUTOMATION_WEBHOOK_SECRET_PREFIX,
+      '(?<material>[A-Za-z0-9_-]{20,})',
+    ],
+  },
 
   // URL with embedded credentials. Excludes query param chars (?=#) to avoid
   // false positives on URLs like fonts.googleapis.com/css2?family=Inter:ital@0
   // Password bound is generous (up to 200) so long tokens (e.g. the git proxy
-  // HMAC "<exp>.<sig>" credential) are still redacted. The scheme starts at a
-  // letter run's first letter, the leftmost start a match could take anyway;
-  // without that anchor every letter of a long run restarts a scan to its end.
+  // HMAC "<exp>.<sig>" credential) are still redacted. The scheme is the
+  // whole letter run before "://", read backwards from it, so the scan skips
+  // from one "://" to the next instead of starting at every letter.
   {
     id: 'url-credentials',
     entropyGated: true,
+    requires: ['://'],
     pattern:
-      '(?<![A-Za-z])[A-Za-z]+:\\/\\/(?<user>[^\\s:/@?#]{3,50}):(?<pass>\\$\\{[^\\r\\n}]*\\}|[^\\s:/@?#]{3,200})@(?<host>[^\\s/?#"\'`]+)',
+      ':\\/\\/(?<=(?<lead>(?<![A-Za-z])[A-Za-z]+):\\/\\/)(?<user>[^\\s:/@?#]{3,50}):(?<pass>\\$\\{[^\\r\\n}]*\\}|[^\\s:/@?#]{3,200})@(?<host>[^\\s/?#"\'`]+)',
   },
 
   // JWT/JWE tokens - split to prevent self-matching
@@ -79,7 +96,10 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
   },
 
   // GitLab tokens
-  { id: 'gitlab-token', pattern: ['glpat-', '[\\dA-Za-z_=-]{20,22}'] },
+  {
+    id: 'gitlab-token',
+    pattern: ['glpat-', '(?<material>[\\dA-Za-z_=-]{20,22})'],
+  },
 
   // Stripe API keys
   { id: 'stripe-key', pattern: ['[rs]k_', 'live_[\\dA-Za-z]{24,247}'] },
@@ -109,6 +129,7 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
     // Bounded, and started once per slash run, so the slashes of a long line
     // do not each scan to its end.
     pattern: ['(?<!\\/)\\/\\/.{1,256}\\/:_auth', 'Token=[\\dA-Za-z_-]+'],
+    requires: [['_auth', 'Token='].join('')],
   },
 
   // Slack tokens and webhooks
@@ -130,8 +151,13 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
   // Twilio API keys; AC-prefixed account SIDs are public identifiers.
   { id: 'twilio-key', pattern: ['\\bSK', '[\\da-z]{32}\\b'] },
 
-  // Mailchimp API keys
-  { id: 'mailchimp-key', pattern: ['[\\da-f]{32}-', 'us\\d{1,2}'] },
+  // Mailchimp API keys. The hex body is read backwards from "-us", so the
+  // scan does not start at every hex digit.
+  {
+    id: 'mailchimp-key',
+    pattern: ['-(?<=(?<lead>[\\da-f]{32})-)', 'us\\d{1,2}'],
+    requires: ['-us'],
+  },
 
   // Intra42 API keys
   { id: 'intra42-key', pattern: ['s-s4t2', '(?:af|ud)-[\\da-f]{64}'] },
@@ -173,7 +199,7 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
     id: 'docker-env',
     entropyGated: true,
     pattern: [
-      '(?<![^\\n])[ \\t]*ENV\\s+[\\w$-]*?',
+      'ENV(?<=(?<lead>(?<![^\\n])[ \\t]*)ENV)\\s+[\\w$-]*?',
       ...SECRET_IDENTIFIER,
       `\\s+(?<value>${TEMPLATE_VALUE}|[\\S]+)`,
     ],
@@ -237,6 +263,7 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
   {
     id: 'basic-auth-header',
     entropyGated: true,
+    requires: ['Basic', 'BASIC'],
     pattern:
       '(?:Basic|BASIC)\\s+(?<value>(?:[A-Za-z0-9+/]{4}){3,}(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==))',
     alwaysScrubCapture: true,
@@ -248,6 +275,7 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
   {
     id: 'db-password-env',
     entropyGated: true,
+    requires: ['PASSWORD=', 'DB_PASS='],
     pattern: [
       '(?<![\\w.$])(?:DB_PASS',
       'WORD|MYSQL_PASS',
@@ -260,10 +288,19 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
     alwaysScrubCapture: true,
   },
 
-  // Telegram Bot tokens (format: digits:base62 string)
+  // Telegram Bot tokens (<bot id>:<35-char secret>). The secret always starts
+  // with A (as in Gitleaks v8.30.1 `telegram-bot-api-token`, MIT) and is the
+  // whole run: `\b` would accept the first 35 chars of a longer slug or digest
+  // at a hyphen. The id may follow `bot` in API URLs.
   {
     id: 'telegram-bot-token',
-    pattern: ['\\b\\d{8,10}:', '[A-Za-z0-9_-]{35}\\b'],
+    // The bot id is read backwards from ":A", so the scan does not start at
+    // every digit.
+    pattern: [
+      ':(?<=(?<lead>(?:\\b|(?<=bot))\\d{8,10}):)',
+      'A[A-Za-z0-9_-]{34}(?![A-Za-z0-9_-])',
+    ],
+    requires: [':A'],
   },
 
   // Neon API keys (napi_...)
@@ -312,6 +349,7 @@ const SECRET_PATTERNS: SecretPatternDef[] = [
   {
     id: 'curl-body-credential',
     entropyGated: true,
+    requires: ['-d', '--form'],
     pattern: [
       '(?:--form|--data|-d)\\s+[\'"]?',
       '(?:client_secret|password|secret|api_key|apikey|access_token)',
@@ -335,7 +373,14 @@ let compiledPatterns: CompiledSecretPattern[] | null = null;
 // eslint-disable-next-line factory/constants-file-organization -- PLT-76: migrated from file-level disable
 export function SECRET_DETECTION_PATTERNS(): CompiledSecretPattern[] {
   compiledPatterns ??= SECRET_PATTERNS.map(
-    ({ id, pattern, caseInsensitive, alwaysScrubCapture, entropyGated }) => ({
+    ({
+      id,
+      pattern,
+      caseInsensitive,
+      alwaysScrubCapture,
+      entropyGated,
+      requires,
+    }) => ({
       id,
       regex: new RegExp(
         Array.isArray(pattern) ? pattern.join('') : pattern,
@@ -343,7 +388,15 @@ export function SECRET_DETECTION_PATTERNS(): CompiledSecretPattern[] {
       ),
       alwaysScrubCapture: alwaysScrubCapture ?? false,
       entropyGated: entropyGated ?? false,
+      requires,
     })
   );
   return compiledPatterns;
 }
+
+/** The stack-frame fields that hold source lines read from disk. */
+export const SOURCE_CONTEXT_FIELDS = [
+  'pre_context',
+  'context_line',
+  'post_context',
+] as const;

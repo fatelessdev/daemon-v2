@@ -11,6 +11,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 
 import { WHOAMI_TIMEOUT_MS } from './constants';
+import { WhoamiBodyError } from './errors';
 import { parseJsonResponse } from './parse-response';
 
 import type { IdentityRequestParams, WhoamiResult } from './types';
@@ -56,13 +57,21 @@ export async function fetchWhoami({
   });
 
   if (!response.ok) {
-    await response.body?.cancel();
+    // The status is the answer; an unread body that cannot be discarded
+    // must not replace it.
+    void response.body?.cancel().catch(() => undefined);
     return { ok: false, status: response.status };
   }
 
-  const text = await response.text();
-  return {
-    ok: true,
-    data: parseJsonResponse(text, WhoamiResponseSchema, 'whoami response'),
-  };
+  try {
+    const text = await response.text();
+    return {
+      ok: true,
+      data: parseJsonResponse(text, WhoamiResponseSchema, 'whoami response'),
+    };
+  } catch (cause) {
+    const message =
+      cause instanceof Error ? cause.message : 'Invalid whoami response';
+    throw new WhoamiBodyError(message, { cause });
+  }
 }

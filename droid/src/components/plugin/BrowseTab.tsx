@@ -1,4 +1,4 @@
-import { Box, Text } from 'ink';
+import { Box } from 'ink';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -14,17 +14,17 @@ import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { usePluginBackend } from '@/components/plugin/pluginBackend';
 import {
   buildMarketplaceDisplayNames,
+  getPluginSearchTabChromeRows,
   sanitizePluginText,
 } from '@/components/plugin/pluginDisplay';
-import { PluginListRow } from '@/components/plugin/PluginListRow';
+import {
+  PluginListRow,
+  PluginTabMessage,
+} from '@/components/plugin/PluginListRow';
 import type { BrowsePluginInfo } from '@/hooks/types';
 
 // Fallback visible-row count when rendered outside a pane (no height budget).
 const VISIBLE_COUNT = STANDARD_MENU_VISIBLE_ROW_COUNT;
-// Rows the frame + this tab's search header consume around the list (outer
-// container/tab-bar chrome + search input + margins), subtracted from the pane
-// budget to size the visible-row count.
-const BROWSE_TAB_CHROME_ROWS = 12;
 const MIN_BROWSE_TAB_ROWS = 3;
 
 interface BrowseTabProps {
@@ -160,61 +160,55 @@ export function BrowseTab({
     enableCharKeys: false,
   });
 
-  if (loading) {
-    return (
-      <Text color={COLORS.text.muted}>
-        {t('common:plugins.loadingPlugins')}
-      </Text>
-    );
-  }
-
-  if (error) {
-    return (
-      <Text color={COLORS.error}>
-        {t('common:plugins.errorPrefix', { error })}
-      </Text>
-    );
-  }
-
-  if (!hasMarketplaces) {
-    return (
-      <Box flexDirection="column">
-        <Text color={COLORS.text.muted}>
-          {t('common:plugins.addMarketplaceHint')}
-        </Text>
-        <Box marginTop={1}>
-          <Text color={COLORS.text.muted}>
-            {t('common:plugins.useMarketplacesTab')}
-          </Text>
-        </Box>
-      </Box>
-    );
-  }
-
-  if (plugins.length === 0) {
-    return (
-      <Box flexDirection="column">
-        <Text color={COLORS.text.muted}>
-          {t('common:plugins.allInstalled')}
-        </Text>
-        <Box marginTop={1}>
-          <Text color={COLORS.text.muted}>
-            {t('common:plugins.checkInstalledTab')}
-          </Text>
-        </Box>
-      </Box>
-    );
-  }
-
   // Cap the visible rows to the pane's height budget so the list scrolls
   // internally instead of overflowing the terminal (falls back to the fixed
   // count when rendered outside a pane).
   const visibleCount = getBudgetedVisibleRowCount({
     paneHeight,
-    chromeRows: BROWSE_TAB_CHROME_ROWS,
+    chromeRows: getPluginSearchTabChromeRows(paneHeight),
     fallbackRows: VISIBLE_COUNT,
     minRows: MIN_BROWSE_TAB_ROWS,
   });
+  const bodyRows = paneHeight === undefined ? undefined : visibleCount;
+
+  if (loading) {
+    return (
+      <PluginTabMessage
+        message={t('common:plugins.loadingPlugins')}
+        rows={bodyRows}
+      />
+    );
+  }
+
+  if (error) {
+    return (
+      <PluginTabMessage
+        message={t('common:plugins.errorPrefix', { error })}
+        color={COLORS.error}
+        rows={bodyRows}
+      />
+    );
+  }
+
+  if (!hasMarketplaces) {
+    return (
+      <PluginTabMessage
+        message={t('common:plugins.addMarketplaceHint')}
+        hint={t('common:plugins.useMarketplacesTab')}
+        rows={bodyRows}
+      />
+    );
+  }
+
+  if (plugins.length === 0) {
+    return (
+      <PluginTabMessage
+        message={t('common:plugins.allInstalled')}
+        hint={t('common:plugins.checkInstalledTab')}
+        rows={bodyRows}
+      />
+    );
+  }
 
   const { windowStart, visibleItems: visibleSlice } = getWindowedListSlice({
     items: menuOptions,
@@ -228,9 +222,10 @@ export function BrowseTab({
 
   if (searchQuery.trim().length > 0 && filteredPlugins.length === 0) {
     return (
-      <Text color={COLORS.text.muted}>
-        {t('common:plugins.noPluginsMatch', { query: searchQuery })}
-      </Text>
+      <PluginTabMessage
+        message={t('common:plugins.noPluginsMatch', { query: searchQuery })}
+        rows={bodyRows}
+      />
     );
   }
 

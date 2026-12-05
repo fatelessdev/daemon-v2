@@ -1,6 +1,7 @@
 import {
   RELAY_PROTOCOL_VERSION,
   RELAY_PROTOCOL_VERSION_INITIATE_PING,
+  RELAY_PROTOCOL_VERSION_TUNNEL_ABORT,
   RELAY_SUBPROTOCOL_PREFIX,
 } from '@factory/common/relay';
 
@@ -76,5 +77,17 @@ export function relaySupportsInitiatePing(
 ): boolean {
   return (
     relayNegotiatedVersion(selected) >= RELAY_PROTOCOL_VERSION_INITIATE_PING
+  );
+}
+
+/**
+ * Whether the daemon at the negotiated version accepts `TunnelStreamAborted`
+ * from the relay itself when the relay ends a tunnel.
+ */
+export function relaySupportsTunnelAbort(
+  selected: string | null | undefined
+): boolean {
+  return (
+    relayNegotiatedVersion(selected) >= RELAY_PROTOCOL_VERSION_TUNNEL_ABORT
   );
 }

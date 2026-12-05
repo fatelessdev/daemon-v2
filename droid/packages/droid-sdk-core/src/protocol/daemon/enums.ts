@@ -67,6 +67,12 @@ export enum RelayAuthMethod {
   AUTHENTICATE = 'relay.authenticate',
 }
 
+/** A cloud import cannot take ownership of an occupied local destination. */
+export enum DaemonConfigImportBlockedReason {
+  DestinationOccupied = 'destination_occupied',
+  DestinationOwnedByAnotherItem = 'destination_owned_by_another_item',
+}
+
 /** Content-free config-items error.data.reason values. Unknown future reasons use generic recovery. */
 export enum DaemonConfigSyncFailureReason {
   InvalidInput = 'invalid_input',

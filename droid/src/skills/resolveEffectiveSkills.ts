@@ -35,6 +35,34 @@ interface BucketGroup {
   byName: Map<string, BucketEntry>;
 }
 
+/**
+ * How the Skill tool resolves `name` among `skills` (its `getAllSkills()`
+ * read): the skill whose sanitized name matches, which activates only with
+ * `SkillStatus.Enabled`; `undefined` when no skill bears the name.
+ */
+export function resolveSkillByName(
+  skills: readonly Skill[],
+  name: string
+):
+  | {
+      skill: Skill;
+      status: SkillStatus.Enabled | SkillStatus.Disabled | SkillStatus.Invalid;
+    }
+  | undefined {
+  const sanitized = sanitizeSkillName(name);
+  const skill = skills.find(
+    (candidate) => sanitizeSkillName(candidate.metadata.name) === sanitized
+  );
+  if (!skill) return undefined;
+  if (!skill.validationResult.valid) {
+    return { skill, status: SkillStatus.Invalid };
+  }
+  if (skill.metadata.enabled === false) {
+    return { skill, status: SkillStatus.Disabled };
+  }
+  return { skill, status: SkillStatus.Enabled };
+}
+
 function withEffectiveEnabled(skill: Skill, enabled: boolean): Skill {
   if ((skill.metadata.enabled ?? true) === enabled) return skill;
   return { ...skill, metadata: { ...skill.metadata, enabled } };

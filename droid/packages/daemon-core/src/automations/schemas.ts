@@ -4,9 +4,12 @@ import {
   AutomationSyncTargetSessionSchema,
   AutomationSyncOrganizationPauseEpochSchema,
 } from '@factory/common/api/backend';
+import { AutomationRunOutcomeOverrideFieldsSchema } from '@factory/common/automations';
 import { AutomationModelFallbackSchema } from '@factory/droid-sdk-core/protocol/daemon';
+import { AutomationRunOutcomeStatusSchema } from '@factory/droid-sdk-core/protocol/droid';
 
 import type { InFlightRunSessionMarkerRecord } from './types';
+import type { AutomationRunOutcomeStatus } from '@factory/droid-sdk-core/protocol/droid';
 
 /**
  * Schema for automation persistent state.
@@ -88,10 +91,29 @@ export const AutomationStateSchema = z
      * read with PendingRunReportSchema.
      */
     pendingRunReports: z.array(z.unknown()).optional(),
+    /**
+     * True when this copy of the automation was written onto a Computer
+     * provisioned from an execution template for one run: nothing on this
+     * disk outlives the run, so the cloud copy of `memory/` is the source
+     * of truth and the memory tools of the run change it through the
+     * backend, then refresh the local files from what it holds. Written by
+     * the RUN_AUTOMATION handler from the backend's dispatch request.
+     */
+    hostedOnExecutionTemplate: z.boolean().optional(),
   })
   .passthrough();
 
 export type AutomationState = z.infer<typeof AutomationStateSchema>;
+
+/**
+ * The template-hosting mark alone, for the readers that route by it
+ * (`isAutomationHostedOnExecutionTemplate`): a bookkeeping field another
+ * writer malformed fails `AutomationStateSchema` as a whole, and must not
+ * read a template copy as a local one.
+ */
+export const AutomationStateTemplateMarkSchema = AutomationStateSchema.pick({
+  hostedOnExecutionTemplate: true,
+});
 
 /**
  * One queued run report as persisted: only the fields the queue itself orders
@@ -108,6 +130,33 @@ export const PendingRunReportSchema = z
   .passthrough();
 
 export type PendingRunReport = z.infer<typeof PendingRunReportSchema>;
+
+/** Whether a recorded or overriding verdict is one this build knows. */
+export function isAutomationRunOutcomeStatus(
+  value: string
+): value is AutomationRunOutcomeStatus {
+  return AutomationRunOutcomeStatusSchema.options.some(
+    (status) => status === value
+  );
+}
+
+/**
+ * A user's correction of one run's outcome (see `override` on the record):
+ * the shared field contract (`@factory/common/automations`, which the
+ * backend's mirror of this file derives from too) persisted with
+ * passthrough, so a field a newer daemon added survives this daemon's
+ * rewrites of the file. Readers narrow `status` with
+ * `isAutomationRunOutcomeStatus` and ignore what they do not know. Types
+ * composed from the override start from `AutomationRunOutcomeOverrideFields`:
+ * under the passthrough index signature, `Omit` and `keyof` lose the
+ * declared fields.
+ */
+const AutomationRunOutcomeOverrideSchema =
+  AutomationRunOutcomeOverrideFieldsSchema.passthrough();
+
+export type AutomationRunOutcomeOverride = z.infer<
+  typeof AutomationRunOutcomeOverrideSchema
+>;
 
 /**
  * One terminal run outcome, keyed by the run's droid session id. Persisted at
@@ -134,7 +183,7 @@ const AutomationRunOutcomeRecordSchema = z
      * spawn time, before any outcome exists. Readers already treat a missing
      * status as the legacy settled-implies-success default.
      */
-    status: z.enum(['success', 'failure']).optional(),
+    status: AutomationRunOutcomeStatusSchema.optional(),
     /** ISO timestamp the terminal outcome was recorded. */
     completedAt: z.string().optional(),
     /** Machine-readable classification (AutomationRunFailureReason). */
@@ -155,6 +204,25 @@ const AutomationRunOutcomeRecordSchema = z
      * the run ends.
      */
     modelFallback: AutomationModelFallbackSchema.optional(),
+    /**
+     * A user's correction of the run's outcome, kept NEXT TO the recorded
+     * one: `status`, `failureReason`, and `errorMessage` above are never
+     * rewritten, because alerts, the consecutive-failure pause, and
+     * reliability metrics read the real outcome. Run history and the memory
+     * tools read the effective outcome through `getEffectiveRunOutcome`.
+     * Set only on a run that has a terminal `status`; written by
+     * `setRunOutcomeOverride`, never by a run.
+     */
+    override: AutomationRunOutcomeOverrideSchema.optional(),
+    /**
+     * The backend's revision of the override this record projects, when the
+     * change went through the backend first (an automation with a cloud
+     * record): every set or clear there bumps it, and a projection older
+     * than the one kept here is skipped, so two corrections that cross in
+     * flight settle on the backend's later one. Kept through a clear, so a
+     * stale set cannot bring a cleared override back.
+     */
+    overrideRevision: z.number().int().positive().optional(),
   })
   .passthrough();
 
@@ -197,7 +265,20 @@ export const InFlightRunSessionMarkerSchema: z.ZodType<InFlightRunSessionMarkerR
         .object({ sourceAutomationId: z.string(), sourceRunId: z.string() })
         .passthrough()
         .optional(),
+      reservationId: z.string().optional(),
       startedAt: z.string(),
       interruptedAt: z.string().optional(),
     })
     .passthrough();
+
+/**
+ * A `runs.json` entry read only as far as its key (see
+ * `automationRunRecordKey`), for a reader that selects records by run and
+ * sends them on as written: the rest of the record passes through
+ * unexamined, so a field a newer daemon writes travels with it.
+ */
+export const AutomationRunRecordKeySchema =
+  AutomationRunOutcomeRecordSchema.pick({
+    sessionId: true,
+    runId: true,
+  }).passthrough();

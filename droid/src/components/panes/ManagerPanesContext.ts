@@ -93,19 +93,26 @@ interface ListedMissionsV2Picker extends MissionsV2Picker {
 
 /**
  * The open picker's Missions 2.0 rows as `missionsV2` lists them again,
- * keeping the titles renamed since the last listing and leaving out the rows
- * taken out since. A session that listing didn't have is added.
+ * keeping the titles renamed and the archive state changed since the last
+ * listing, and leaving out the rows taken out since. A session that listing
+ * didn't have is added.
  */
 export function relistMissionsV2(
   picker: ListedMissionsV2Picker,
   missionsV2: readonly MissionV2SessionMetadata[]
 ): MissionV2SessionMetadata[] {
-  const titles = new Map(
-    picker.missionsV2.map(({ sessionId, title }) => [sessionId, title])
+  const shown = new Map(
+    picker.missionsV2.map((mission) => [mission.sessionId, mission])
   );
   return missionsV2.flatMap((mission) => {
-    const title = titles.get(mission.sessionId);
-    if (title !== undefined) return [{ ...mission, title }];
+    const current = shown.get(mission.sessionId);
+    // An archive or restore moves the row between views; this listing
+    // predates it, so its own state would move the row back.
+    if (current) {
+      return [
+        { ...mission, title: current.title, archivedAt: current.archivedAt },
+      ];
+    }
     return picker.listedMissionV2Ids.has(mission.sessionId) ? [] : [mission];
   });
 }
@@ -131,15 +138,15 @@ export function placeMissionV2Pick(
 }
 
 /**
- * The /missions picker `requestId` opened, with a mission's row shown
- * (newest first) or taken out. A picker opened since is left as it is, as it
- * has its own listing.
+ * The /missions picker `requestId` opened, with a mission's row shown as
+ * given (newest first), replacing the row it had for that mission: an
+ * archive or restore moves the row between the Active and Archived views. A
+ * picker opened since is left as it is, as it has its own listing.
  */
 export function withMissionV2Listed<Picker extends MissionsV2Picker>(
   picker: Picker | null,
   requestId: symbol | undefined,
-  mission: MissionV2SessionMetadata,
-  listed: boolean
+  mission: MissionV2SessionMetadata
 ): Picker | null {
   if (!picker || picker.requestId !== requestId) return picker;
   const others = picker.missionsV2.filter(
@@ -147,10 +154,8 @@ export function withMissionV2Listed<Picker extends MissionsV2Picker>(
   );
   return {
     ...picker,
-    missionsV2: listed
-      ? [...others, mission].sort(
-          (left, right) => right.updatedAt.getTime() - left.updatedAt.getTime()
-        )
-      : others,
+    missionsV2: [...others, mission].sort(
+      (left, right) => right.updatedAt.getTime() - left.updatedAt.getTime()
+    ),
   };
 }

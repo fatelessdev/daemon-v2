@@ -18,11 +18,13 @@ import { getFactoryDirName } from '@factory/utils/environment/factory-dir-name';
 import { getErrorCode, getErrorKind } from '@factory/utils/errors/errorCode';
 
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { SKIPPED_GUIDELINE_NOTE_PREFIX } from '@/utils/constants';
 import {
   AgentContextDirName,
   GuidelineReadStatus,
   GuidelineSkipReason,
   GuidelineSurface,
+  GuidelineTag,
 } from '@/utils/enums';
 import { deferStartupWarning } from '@/utils/startupTrace';
 import type {
@@ -563,7 +565,54 @@ export function formatSkippedGuidelineNote(
   reason: GuidelineSkipReason,
   fileName: string
 ): string {
-  return `[Not loaded: ${describeGuidelineSkipReason(reason, fileName)}]`;
+  return `${SKIPPED_GUIDELINE_NOTE_PREFIX}${describeGuidelineSkipReason(reason, fileName)}]`;
+}
+
+const GUIDELINE_TAG_PATTERN = new RegExp(
+  `</?(?:${Object.values(GuidelineTag).join('|')})>`,
+  'g'
+);
+
+/**
+ * A guideline file's content with every guideline tag it spells escaped, as
+ * {@link wrapGuidelineContent} emits it.
+ */
+export function escapeGuidelineTags(content: string): string {
+  return content.replace(
+    GUIDELINE_TAG_PATTERN,
+    (match) => `&lt;${match.slice(1, -1)}&gt;`
+  );
+}
+
+/**
+ * A guideline file's content as the model sees it: inside its `tag`, with
+ * every guideline tag the content itself spells escaped. The wrapper is then
+ * the only such tag pair in the span, so file text can neither end the file
+ * early nor open a forged one, for the model or for the context map.
+ *
+ * `truncate` cuts the escaped content, never the raw file, so a budget
+ * measured on this output holds for what is emitted.
+ */
+export function wrapGuidelineContent(
+  tag: GuidelineTag,
+  content: string,
+  truncate?: { maxContentChars: number; note: string }
+): string {
+  const escaped = escapeGuidelineTags(content);
+  const body = truncate
+    ? `${escaped.slice(0, truncate.maxContentChars).trimEnd()}\n${truncate.note}`
+    : escaped;
+  return `<${tag}>\n${body}\n</${tag}>`;
+}
+
+/** Home as given and at its real location, which differ when home is a symlink. */
+export function getHomeDirSpellings(homeDir: string): string[] {
+  try {
+    return [...new Set([homeDir, fs.realpathSync(homeDir)])];
+  } catch (error) {
+    handleGuidelinePathError(error, 'inspect guideline directory');
+    return [homeDir];
+  }
 }
 
 /**
@@ -592,15 +641,22 @@ export function getGuidelineSearchDirs({
   startPath,
   homeDir: homeDirInput,
   gitRoot: gitRootInput,
+  surface,
 }: GuidelineSearchOptions): GuidelineSearchDir[] {
-  const startDir = path.resolve(startPath ?? getAgentWorkingDirectory());
   const homeDir = path.resolve(homeDirInput ?? getFactoryHome());
-  const projectContextDirNames = getProjectAgentContextDirNames();
   const personalContextDirs = getPersonalAgentContextDirNames().map((name) =>
     path.join(homeDir, name)
   );
+  if (surface === GuidelineSurface.Personal) {
+    return personalContextDirs.map((dir) => ({ dir, isPersonal: true }));
+  }
+  const startDir = path.resolve(startPath ?? getAgentWorkingDirectory());
+  const homeDirs = new Set(getHomeDirSpellings(homeDir));
+  const projectContextDirNames = getProjectAgentContextDirNames();
   const homeContextDirs = new Set(
-    AGENT_CONTEXT_DIR_NAMES.map((name) => path.join(homeDir, name))
+    [...homeDirs].flatMap((dir) =>
+      AGENT_CONTEXT_DIR_NAMES.map((name) => path.join(dir, name))
+    )
   );
   const directories: GuidelineSearchDir[] = [];
   const visited = new Set<string>();
@@ -617,7 +673,7 @@ export function getGuidelineSearchDirs({
   let currentDir = startDir;
   for (;;) {
     const projectRoot = projectBoundary ?? currentDir;
-    if (currentDir !== homeDir && !visited.has(currentDir)) {
+    if (!homeDirs.has(currentDir) && !visited.has(currentDir)) {
       visited.add(currentDir);
       directories.push(
         personalContextDirs.includes(currentDir)
@@ -648,6 +704,9 @@ export function getGuidelineSearchDirs({
     currentDir = parent;
   }
 
+  if (surface === GuidelineSurface.Project) {
+    return directories.filter((directory) => !directory.isPersonal);
+  }
   for (const personalContextDir of personalContextDirs) {
     if (!visited.has(personalContextDir)) {
       directories.push({ dir: personalContextDir, isPersonal: true });

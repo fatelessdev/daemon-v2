@@ -1,3 +1,4 @@
+import { McpAuthOutcome } from '@factory/droid-sdk-core/protocol/droid';
 import { MetaError } from '@factory/logging/errors';
 
 // Base class for MCP OAuth failures that carry user-actionable guidance.
@@ -21,6 +22,20 @@ export class McpOAuthGuidanceError extends MetaError {
     this.name = 'McpOAuthGuidanceError';
     Object.setPrototypeOf(this, McpOAuthGuidanceError.prototype);
   }
+
+  // Granular reason code for telemetry: prefer the driver's specific OAuth
+  // reason (registration_unsupported, configured_issuer_mismatch,
+  // authorization_timeout, ...), falling back to the coarse cancelled/failed
+  // outcome.
+  static failureReason(error: unknown, outcome: McpAuthOutcome): string {
+    if (
+      error instanceof McpOAuthGuidanceError &&
+      typeof error.metadata?.reason === 'string'
+    ) {
+      return error.metadata.reason;
+    }
+    return outcome === McpAuthOutcome.Cancelled ? 'cancelled' : 'failed';
+  }
 }
 
 // Rejection carried by a pending authorization wait when the user (or a
@@ -31,6 +46,27 @@ export class McpOAuthFlowCancelledError extends MetaError {
     super('OAuth flow cancelled', metadata);
     this.name = 'McpOAuthFlowCancelledError';
     Object.setPrototypeOf(this, McpOAuthFlowCancelledError.prototype);
+  }
+}
+
+// Rejection carried by a pending authorization wait when the authorization
+// server returns an OAuth error instead of a code, by redirect or relayed from
+// the machine that received it. Typed so a relay can hand the provider's error
+// to the flow waiting on another machine.
+export class McpOAuthCallbackError extends MetaError {
+  readonly oauthError: string;
+
+  readonly errorDescription?: string;
+
+  constructor(oauthError: string, errorDescription?: string) {
+    super('OAuth authorization failed', {
+      errorMessage: oauthError,
+      ...(errorDescription && { reason: errorDescription }),
+    });
+    this.name = 'McpOAuthCallbackError';
+    this.oauthError = oauthError;
+    this.errorDescription = errorDescription;
+    Object.setPrototypeOf(this, McpOAuthCallbackError.prototype);
   }
 }
 
@@ -94,11 +130,15 @@ export class McpClientRegistrationUnavailableError extends McpOAuthGuidanceError
     );
   }
 
+  // The blank line keeps the summary a paragraph of its own: desktop and web
+  // alerts show an error's first paragraph and drop text that holds a config
+  // snippet, so without it the whole guidance is replaced by a generic hint.
   private static preRegisteredClientGuidance(
     authorizationServerIssuer: string
   ): string {
     return (
-      `Add a pre-registered OAuth client to its MCP config:\n` +
+      `Add a pre-registered OAuth client to its MCP config.\n\n` +
+      `For example:\n` +
       `  "oauth": {\n` +
       `    "authorizationServerIssuer": "${authorizationServerIssuer}",\n` +
       `    "clientId": "<your-client-id>",\n` +

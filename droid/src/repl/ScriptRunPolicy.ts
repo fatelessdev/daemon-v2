@@ -1,36 +1,55 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 
+import { SCRIPT_DELIVERY_ID_PREFIX } from '@factory/common/session';
+import { readCliResultSchema } from '@factory/droid-core/tools/definitions/cli/schema';
 import {
+  formatBytes,
+  REPL_RESULT_MAX_BYTES,
   SCRIPT_OBSERVATION_WINDOW_MS,
   stillRunningScriptGuidance,
 } from '@factory/droid-core/tools/definitions/cli/script';
+import { MODEL_TEXT_BUDGET_BYTES } from '@factory/droid-core/tools/utils/constants';
 import {
+  InterruptReason,
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
+  type DocumentBlock,
+  DocumentSourceType,
   type FactoryDroidMessage,
+  type ImageBlock,
+  type MessageAuthor,
   MessageContentBlockType,
+  MessageRole,
+  MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   TOOL_LLM_ID_EXECUTE,
   TOOL_LLM_ID_GREP,
+  TOOL_LLM_ID_TASK,
 } from '@factory/droid-sdk-core/protocol/tools';
+import { assertNever } from '@factory/utils/errors';
 import { parsePersistedScriptRunResultContent } from '@factory/utils/messages';
+import { truncateString } from '@factory/utils/text';
 
 import {
   REPL_ECHOED_RESULT_MIN_BYTES,
   RUNNING_SCRIPTS_REMINDER_HEADER,
-  SCRIPT_DELIVERY_ID_PREFIX,
+  SCRIPT_COLLECT_RUNNING_GUIDANCE,
+  SCRIPT_REMINDER_MAX_CALL_NAMES,
 } from '@/repl/constants';
 import { REPL_INLINE_RESULT_MAX_BYTES } from '@/repl/protocol/constants';
-import { ScriptRunStatus } from '@/repl/protocol/enums';
+import { QueuedOutputHoldPhase, ScriptRunStatus } from '@/repl/protocol/enums';
 import type {
   ActiveScriptRunState,
+  FramePayload,
   ReplOutputContent,
   ReplOutputEntry,
+  ReplRunIdentity,
   ReplRunState,
+  ReplWorkerTextContent,
   ScriptRunActivity,
   ScriptRunObservation,
   ScriptRunWaitResult,
@@ -38,6 +57,8 @@ import type {
 } from '@/repl/protocol/types';
 import type {
   ObservationWindow,
+  OutputPublication,
+  QueuedOutputHold,
   RetainedCall,
   RunningScriptRun,
   ScriptLogReference,
@@ -46,10 +67,97 @@ import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags
 
 // The worker's bootstrap.js keeps its own copy; fixtures.json pins both.
 const SCRIPT_IMAGE_DATA_PLACEHOLDER =
-  '[image data omitted; pass this image block to image() to show it]';
+  '[image data omitted; pass this image block to image() to view it]';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+/**
+ * A JSON value as text: a string as is, anything else as its JSON. The value
+ * crossed the frame as JSON, so this cannot throw where a template literal
+ * would (a program can set `toString` on a result's field before text()).
+ */
+function plainText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value) ?? String(value);
+}
+
+/**
+ * A text() value as the program's JSON.stringify would have rendered it; the
+ * worker already reduced errors and image data, so the structure encodes as
+ * it is. An Execute result the worker tagged renders as console.log would
+ * print it: `exit <code>`, each other field but `output` as `· key value`,
+ * then string output on its own line.
+ */
+export function outputText(
+  value: unknown,
+  render?: ReplWorkerTextContent['render']
+): string {
+  if (render === 'execute' && isRecord(value)) {
+    let line = `exit ${plainText(value.exitCode)}`;
+    for (const [key, field] of Object.entries(value)) {
+      if (key !== 'exitCode' && key !== 'output') {
+        line += ` · ${key} ${plainText(field)}`;
+      }
+    }
+    return typeof value.output === 'string' ? `${line}\n${value.output}` : line;
+  }
+  return plainText(value);
+}
+
+/**
+ * Non-overlapping occurrences in `shown` of any of `forms`, left to right,
+ * the longest form at a tie: an escaped form holds its raw form where the
+ * raw one has backslashes, and a rendered copy is counted once.
+ */
+function renderedOccurrences(shown: string, forms: readonly string[]): number {
+  let count = 0;
+  let at = 0;
+  for (;;) {
+    let start = -1;
+    let length = 0;
+    for (const form of forms) {
+      const found = shown.indexOf(form, at);
+      if (
+        found >= 0 &&
+        (start < 0 ||
+          found < start ||
+          (found === start && form.length > length))
+      ) {
+        start = found;
+        length = form.length;
+      }
+    }
+    if (start < 0) return count;
+    count += 1;
+    at = start + length;
+  }
+}
+
+/**
+ * Bytes of the echoed results still whole in `shown` once the budget cut is
+ * made, each as the text rendered it: raw, or JSON-escaped inside a
+ * structure. An echo the cut removed was not passed through, and a result
+ * echoed many times passed through as many times as the cut kept copies of
+ * it: rendered copies are counted, not presence tested.
+ */
+export function passedThroughBytes(
+  echoed: readonly string[],
+  shown: string
+): number {
+  const copies = new Map<string, number>();
+  for (const text of echoed) copies.set(text, (copies.get(text) ?? 0) + 1);
+  let bytes = 0;
+  for (const [text, echoes] of copies) {
+    const escaped = JSON.stringify(text).slice(1, -1);
+    const kept = renderedOccurrences(
+      shown,
+      escaped === text ? [text] : [text, escaped]
+    );
+    bytes += Math.min(echoes, kept) * Buffer.byteLength(text);
+  }
+  return bytes;
 }
 
 /**
@@ -125,10 +233,15 @@ export function scriptRunStateBase(state: ReplRunState) {
   };
 }
 
-/** Persist the monotonic cancellation policy before any cleanup side effect. */
+/**
+ * Persist the monotonic cancellation policy before any cleanup side effect.
+ * The fence that takes a run out of `running` records the cause it is given,
+ * once. A later fence only strengthens the status, and keeps that cause.
+ */
 export function fenceScriptRunState(
   state: ActiveScriptRunState,
-  cancellation: 'interrupt' | 'kill'
+  cancellation: 'interrupt' | 'kill',
+  interruptReason?: InterruptReason
 ): ReplRunState {
   const status =
     cancellation === 'kill'
@@ -140,7 +253,53 @@ export function fenceScriptRunState(
   ) {
     return state;
   }
-  return { ...scriptRunStateBase(state), status };
+  const recorded =
+    state.status === ScriptRunStatus.Running
+      ? interruptReason
+      : state.interruptReason;
+  return {
+    ...scriptRunStateBase(state),
+    status,
+    ...(recorded === undefined ? {} : { interruptReason: recorded }),
+  };
+}
+
+/**
+ * The cause a run's fence recorded, which its nested results and its notice
+ * name. None where the fence recorded none, or a cause this release does not
+ * know.
+ */
+export function scriptInterruptReason(
+  state: Pick<ReplRunState, 'interruptReason'>
+): InterruptReason | undefined {
+  return Object.values(InterruptReason).find(
+    (known) => known === state.interruptReason
+  );
+}
+
+/** The result of a nested call cut off before it returned, as row `id`. */
+export function createInterruptedResultMessage(
+  id: string,
+  toolUseId: string,
+  content: string,
+  respondedBy: MessageAuthor | undefined
+): FactoryDroidMessage {
+  return {
+    id,
+    role: MessageRole.Tool,
+    content: [
+      {
+        type: MessageContentBlockType.ToolResult,
+        toolUseId,
+        content,
+        isError: true,
+        ...(respondedBy ? { respondedBy } : {}),
+      },
+    ],
+    createdAt: 0,
+    updatedAt: 0,
+    visibility: MessageVisibility.UserOnly,
+  };
 }
 
 /**
@@ -223,6 +382,8 @@ export function observationResult({
   return [...output, { type: 'text' as const, text: JSON.stringify(snapshot) }];
 }
 
+const RETAINED_LABEL_MAX_CHARS = 80;
+
 /** What a retained result was fetched from, shown next to its handle. */
 export function retainedResultLabel(
   toolName: string,
@@ -235,13 +396,17 @@ export function retainedResultLabel(
     return normalized === '' ? undefined : normalized;
   };
   const filePath = field('file_path');
-  return toolName === TOOL_LLM_ID_EXECUTE
-    ? (field('summary') ?? field('command')?.slice(0, 40) ?? '')
-    : toolName === TOOL_LLM_ID_GREP
-      ? (field('pattern') ?? '')
-      : filePath === undefined
-        ? ''
-        : path.basename(filePath);
+  const raw =
+    toolName === TOOL_LLM_ID_EXECUTE
+      ? (field('summary') ?? field('command')?.slice(0, 40) ?? '')
+      : toolName === TOOL_LLM_ID_GREP
+        ? (field('pattern') ?? '')
+        : toolName === TOOL_LLM_ID_TASK
+          ? (field('description')?.slice(0, 40) ?? '')
+          : filePath === undefined
+            ? ''
+            : path.basename(filePath);
+  return truncateString(raw, RETAINED_LABEL_MAX_CHARS);
 }
 
 /** `<tool> <label>`, or the tool alone: how a call is named in the closing line and the log. */
@@ -251,12 +416,44 @@ export function retainedResultName(
   return call.label === '' ? call.toolName : `${call.toolName} ${call.label}`;
 }
 
-export function formatBytes(bytes: number): string {
-  return bytes < 1024
-    ? `${bytes} B`
-    : bytes < 1024 * 1024
-      ? `${(bytes / 1024).toFixed(1)} KiB`
-      : `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+/**
+ * The error a nested call rejects with when its result, or the error it
+ * failed with, is over what a program receives per call: in the text it
+ * carries, or in the JSON around that text when it is many small records.
+ */
+export function nestedResultOverCapMessage(
+  bytes: number,
+  measure: 'text' | 'json'
+): string {
+  const limit = `a program receives at most ${REPL_RESULT_MAX_BYTES / (1024 * 1024)} MiB per call`;
+  return measure === 'text'
+    ? `Script tool result is ${formatBytes(bytes)} of text; ${limit}. Read in slices (offset/limit), narrow the command, or write the output to a file and read what you need.`
+    : `Script tool result is ${formatBytes(bytes)} as JSON; ${limit}. Ask for fewer records (head_limit, a narrower pattern or path), or write the output to a file and read what you need.`;
+}
+
+/**
+ * The refusal a payload earns when it is over what a program receives per
+ * call, or nothing: in the text it carries, lifted or inline, which is the
+ * quantity a tool's own size check measures, so the two agree; else in the
+ * JSON the worker parses into its heap, the skeleton around the strings
+ * with the inline ones escaped in it and the slot entries naming where each
+ * lifted one lands, which holds the parsed form of a frame at the cap and
+ * not of one of many small records far over it, nor of a wide key repeated
+ * in the entry of every string under it.
+ */
+export function nestedPayloadOverCap(
+  payload: FramePayload
+): string | undefined {
+  if (payload.textBytes > REPL_RESULT_MAX_BYTES) {
+    return nestedResultOverCapMessage(payload.textBytes, 'text');
+  }
+  const jsonBytes =
+    payload.bytes -
+    payload.slots.reduce((total, slot) => total + slot.data.length, 0) +
+    payload.headerBytes;
+  return jsonBytes > REPL_RESULT_MAX_BYTES
+    ? nestedResultOverCapMessage(jsonBytes, 'json')
+    : undefined;
 }
 
 /** `1 call`, `2 calls`. */
@@ -297,8 +494,10 @@ function observationOverrunNotice(
 /**
  * The progress line a running observation adds after its output: how long
  * the run has run, how long ago its last event was, how many nested calls it
- * is blocked on, and whether the observation itself came back long after its
- * window. The reader decides what that means; the host passes no verdict.
+ * is blocked on, the progress text a pending call's server sent last,
+ * whether the observation itself came back long after its window, and a stop
+ * that was requested but not carried out yet. The reader
+ * decides what that means; the host passes no verdict.
  * The last event and pending calls are known only to the process that holds
  * the run live, so they are omitted rather than invented, and a line with
  * nothing known is not written.
@@ -311,10 +510,17 @@ export function scriptRunProgressLine(params: {
   const { state, activity, window } = params;
   const now = Date.now();
   const overrun = window && observationOverrunNotice(window, now);
+  const requestedStop =
+    state.status === ScriptRunStatus.Killing
+      ? 'kill'
+      : state.status === ScriptRunStatus.Interrupting
+        ? 'interrupt'
+        : undefined;
   if (
     state.evaluationStartedAt === undefined &&
     activity === undefined &&
-    overrun === undefined
+    overrun === undefined &&
+    requestedStop === undefined
   ) {
     return undefined;
   }
@@ -327,8 +533,15 @@ export function scriptRunProgressLine(params: {
       `last event ${formatSeconds(now - activity.lastActivityAt)} ago`,
       counted(activity.pendingCalls, 'pending call')
     );
+    if (activity.status !== undefined) {
+      // Server-authored text: quoted so it cannot pose as the host's own.
+      parts.push(`status ${JSON.stringify(activity.status)}`);
+    }
   }
   if (overrun) parts.push(overrun);
+  if (requestedStop) {
+    parts.push(`${requestedStop} requested, not yet carried out`);
+  }
   return `[${parts.join(' · ')}]`;
 }
 
@@ -341,6 +554,97 @@ export function isScriptStatusLineEntry(
   entry: ReplOutputEntry
 ): entry is ScriptStatusLineEntry {
   return entry.type === 'text' && entry.statusLine !== undefined;
+}
+
+/** Only a notify() entry carries a delivery: its own parent message. */
+export function outputDelivery(entry: ReplOutputEntry | undefined) {
+  return entry?.type === 'text' ? entry.delivery : undefined;
+}
+
+/** What every parent message of one run's notifications starts with. */
+function notificationMessageIdPrefix(identity: ReplRunIdentity): string {
+  return `script:notify:${identity.parentSessionId}:${identity.runId}:`;
+}
+
+/** The parent message a notification entry is queued under; undefined for plain output. */
+export function outputEntryMessageId(
+  identity: ReplRunIdentity,
+  entry: ReplOutputEntry
+): string | undefined {
+  const delivery = outputDelivery(entry);
+  return delivery
+    ? `${notificationMessageIdPrefix(identity)}${delivery.eventId}`
+    : undefined;
+}
+
+/** Whether a parent message is one of the run's notifications. */
+export function isScriptNotificationOf(
+  identity: ReplRunIdentity,
+  messageId: string
+): boolean {
+  return messageId.startsWith(notificationMessageIdPrefix(identity));
+}
+
+/**
+ * What one publication may reserve from a run's output right now. A queued
+ * turn claims the first undelivered notification that no live owner has in
+ * flight, under its own stable id: a live owner's admitted entries are
+ * passed over, its retrying entry ends the scan until that owner retries,
+ * and plain output ends it too. An entry only ended owners hold is eligible
+ * again under the same id, which delivery dedupes. A terminal turn or outer
+ * tool result claims everything after the last held entry, whoever holds it
+ * and in whichever phase: a failed completion does not prove its turn was
+ * withdrawn, so any held turn may still land under its own id.
+ */
+export function selectOutputReservation({
+  state,
+  publication,
+  holds,
+}: {
+  state: ReplRunState;
+  publication: OutputPublication;
+  /** Every queued turn this process admitted and has not seen settle. */
+  holds: Iterable<Readonly<QueuedOutputHold>>;
+}): { outerToolUseId: string; from: number; through: number } | undefined {
+  const output = state.output ?? [];
+  const cursor = state.outputDeliveredThrough ?? 0;
+  const held = [...holds];
+  if (publication.kind === 'queued-turn') {
+    for (let index = cursor; index < output.length; index += 1) {
+      const messageId = outputEntryMessageId(state, output[index]!);
+      if (messageId === undefined) return undefined;
+      const live = held.find(
+        (hold) => hold.messageId === messageId && hold.ownerAlive()
+      );
+      if (live) {
+        switch (live.phase) {
+          case QueuedOutputHoldPhase.Admitted:
+            continue;
+          case QueuedOutputHoldPhase.Retrying:
+            return undefined;
+          default: {
+            const unknownPhase: never = live.phase;
+            return unknownPhase;
+          }
+        }
+      }
+      return { outerToolUseId: messageId, from: index, through: index + 1 };
+    }
+    return undefined;
+  }
+  const heldIds = new Set(held.map((hold) => hold.messageId));
+  let from = cursor;
+  for (let index = cursor; index < output.length; index += 1) {
+    const messageId = outputEntryMessageId(state, output[index]!);
+    if (messageId !== undefined && heldIds.has(messageId)) from = index + 1;
+  }
+  const statusLine = publication.beforeStatusLine
+    ? output.slice(from).findIndex(isScriptStatusLineEntry)
+    : -1;
+  const through = statusLine === -1 ? output.length : from + statusLine;
+  return through > from
+    ? { outerToolUseId: publication.outerToolUseId, from, through }
+    : undefined;
 }
 
 function scriptStatusLineEntry(
@@ -400,58 +704,146 @@ export function withScriptRunStatusLine(state: ReplRunState): ReplRunState {
   };
 }
 
-const FILE_READ_RECORD_PATTERN =
-  /^Read .+: (?:lines \d+-\d+ \((\d+) lines?, |last (\d+) lines? \()[^()]+\); the file holds the bytes$/;
-
-/**
- * The one line the host keeps for a text file a program's Read received: the
- * range it covered and what it weighed. The file holds the bytes, so the
- * transcript, the Script log and the echo policy record the Read by
- * reference instead of keeping a second copy of the text.
- */
-export function fileReadRecord(
-  input: Readonly<Record<string, unknown>>,
-  content: string
-): string {
+/** The lines of a text a Read returned: the range they cover and what they weigh. */
+function readTextExtent(offset: unknown, content: string): string {
   const lineCount = content === '' ? 0 : content.split('\n').length;
-  const offset = typeof input.offset === 'number' ? input.offset : 1;
   const lines = counted(lineCount, 'line');
   const size = formatBytes(Buffer.byteLength(content));
   // A negative offset counts from the end of a file whose length the content
   // alone does not tell, so the record names the tail rather than a range.
-  const first = Math.max(offset, 1);
-  const range =
-    offset < 0
-      ? `last ${lines} (${size})`
-      : `lines ${first}-${first + lineCount - 1} (${lines}, ${size})`;
-  return `Read ${String(input.file_path)}: ${range}; the file holds the bytes`;
+  const start = typeof offset === 'number' ? offset : 1;
+  if (start < 0) return `last ${lines} (${size})`;
+  const first = Math.max(start, 1);
+  return `lines ${first}-${first + lineCount - 1} (${lines}, ${size})`;
 }
 
-/** The line count a `fileReadRecord` line names; undefined for any other text. */
-export function fileReadRecordLineCount(text: string): number | undefined {
-  const match = FILE_READ_RECORD_PATTERN.exec(text);
-  if (!match) return undefined;
-  return Number(match[1] ?? match[2]);
+/** The media an image or a PDF Read returned: its type and its decoded size. */
+function readMediaExtent(
+  source: ImageBlock['source'] | DocumentBlock['source']
+): string {
+  const bytes = Buffer.byteLength(
+    source.data,
+    source.type === DocumentSourceType.Text ? 'utf8' : 'base64'
+  );
+  return `${source.mediaType} (${formatBytes(bytes)})`;
+}
+
+/**
+ * The one line the host keeps for what a program's Read received: a text's
+ * range and what it weighed, or the media type and size of an image or a PDF.
+ * The file holds the bytes, so the transcript, the Script log and the echo
+ * policy record the Read by reference instead of keeping a second copy.
+ * A value the Read contract does not describe has no record.
+ */
+export function fileReadRecord(
+  input: Readonly<Record<string, unknown>>,
+  value: unknown
+): string | undefined {
+  const read = readCliResultSchema.safeParse(value);
+  if (!read.success) return undefined;
+  // A PDF is its document block; the text block beside it only names the file.
+  const body = Array.isArray(read.data)
+    ? read.data.find(
+        (block): block is DocumentBlock =>
+          block.type === MessageContentBlockType.Document
+      )
+    : read.data;
+  if (body === undefined) return undefined;
+  const extent =
+    typeof body === 'string'
+      ? readTextExtent(input.offset, body)
+      : readMediaExtent(body.source);
+  return `Read ${String(input.file_path)}: ${extent}; the file holds the bytes`;
+}
+
+/** A `fileReadRecord` line as the last line of a row: a hook's warning is stored before it. */
+const FILE_READ_RECORD =
+  /(?:^|\n)Read .+: (?:lines (\d+)-\d+ \((\d+) lines?, [^()]+\)|last (\d+) lines? \([^()]+\)|([a-z]+\/[\w.+-]+) \([^()]+\)); the file holds the bytes$/u;
+
+/**
+ * What a Read's row amounts to, for the label it is shown under. A Script's
+ * Read is stored as its record, which names the lines or the media type, and
+ * the first line of a range. Any other Read's row is the text it returned:
+ * that text may itself end in a record line, as a Script log does, and is
+ * still only its own lines.
+ */
+export function readResultExtent(
+  row: string,
+  isScriptOwned: boolean
+): { lines: number; first?: number } | { mediaType: string } {
+  const [, first, ranged, tail, mediaType] =
+    (isScriptOwned ? FILE_READ_RECORD.exec(row) : null) ?? [];
+  if (mediaType !== undefined) return { mediaType };
+  if (ranged !== undefined) {
+    return { lines: Number(ranged), first: Number(first) };
+  }
+  return {
+    lines: tail === undefined ? row.split('\n').length : Number(tail),
+  };
 }
 
 const NESTED_REMINDERS_LEAD =
   'Nested results this Script received carried guidance for you, not the program:';
 
+// Reserve outer reminder framing, worst-case omission notice, overflow suffix
+// (` (+N more)` / `N more calls`), and a handle-width floor up front so every
+// rendered `remindersEntry()` stays strictly within `MODEL_TEXT_BUDGET_BYTES`
+// and admits the same reminders regardless of sibling `rN` handle width.
+const REMINDER_ENVELOPE_BYTES = Buffer.byteLength(
+  `${SYSTEM_REMINDER_START}\n${NESTED_REMINDERS_LEAD}\n${SYSTEM_REMINDER_END}`,
+  'utf8'
+);
+const REMINDER_OMISSION_LINE_RESERVE_BYTES = Buffer.byteLength(
+  `\n[${Number.MAX_SAFE_INTEGER} additional nested reminders omitted after reaching the run limit]`,
+  'utf8'
+);
+const REMINDER_OVERFLOW_LABEL_RESERVE_BYTES = Buffer.byteLength(
+  `${Number.MAX_SAFE_INTEGER} more calls`,
+  'utf8'
+);
+const REMINDER_HANDLE_RESERVE_BYTES = 12;
+const REMINDER_CONTENT_BUDGET_BYTES =
+  MODEL_TEXT_BUDGET_BYTES -
+  REMINDER_ENVELOPE_BYTES -
+  REMINDER_OMISSION_LINE_RESERVE_BYTES;
+
 /**
  * What the host says when a Script closes: the closing line's counts (how
- * many nested calls settled, the last of them, how much of their results the
+ * many nested calls settled, the last of them, how many were dispatched but
+ * never settled when the program failed, how much of their results the
  * program passed through unfiltered) and the reminders its nested results
  * carried for the model.
  */
 export class ScriptRunTally {
   private calls = 0;
 
+  private dispatchedCalls = 0;
+
   private echoedBytes = 0;
 
   private lastCall: Pick<RetainedCall, 'toolName' | 'label'> | undefined;
 
-  /** Each distinct reminder body, with the calls that carried it, in order of first arrival. */
-  private readonly reminders = new Map<string, string[]>();
+  /** Each distinct escaped reminder body, with capped call names and total call count, in arrival order. */
+  private readonly reminders = new Map<
+    string,
+    { names: string[]; totalCalls: number }
+  >();
+
+  /**
+   * Reserved UTF-8 bytes charged to `MODEL_TEXT_BUDGET_BYTES` for admitted
+   * reminder lines (escaped call names, separators, overflow-label room, and
+   * escaped bodies). Framing and the omission notice are reserved up front so
+   * every rendered reminder entry stays within `MODEL_TEXT_BUDGET_BYTES`.
+   */
+  private reminderBytes = 0;
+
+  /** Nested reminder occurrences dropped after reaching `MODEL_TEXT_BUDGET_BYTES`. */
+  private omittedReminders = 0;
+
+  /** Count one nested call the program dispatched, whether or not it settles. */
+  dispatched(): void {
+    this.dispatchedCalls += 1;
+  }
 
   /** Count one nested call whose result settled, an error or a detached Task included. */
   settled(call: {
@@ -472,60 +864,130 @@ export class ScriptRunTally {
 
   /**
    * Keep a settled call's model-only reminders for `remindersEntry`, named
-   * by its retained handle, or by the call alone when nothing was retained
-   * (a detached Task).
+   * by its retained handle (or tool name alone when the call has no retained
+   * handle, such as a detached Task). Every escaped label, separator, and
+   * body is charged to `MODEL_TEXT_BUDGET_BYTES` with a fixed handle-width
+   * floor so sibling handle numbering cannot change which reminders fit.
    */
   reminded(
-    call:
-      | Pick<RetainedCall, 'handle' | 'toolName' | 'label'>
-      | { toolName: string; input: Readonly<Record<string, unknown>> },
+    call: Pick<RetainedCall, 'handle' | 'toolName' | 'label'>,
     reminders: readonly string[]
   ): void {
+    const escapedHandle = escapeUserMessageSystemTags(call.handle);
+    const escapedCallName = escapeUserMessageSystemTags(
+      retainedResultName({
+        toolName: call.toolName,
+        label: truncateString(call.label, RETAINED_LABEL_MAX_CHARS),
+      })
+    );
     const name =
-      'handle' in call
-        ? `${call.handle} ${retainedResultName(call)}`
-        : retainedResultName({
-            toolName: call.toolName,
-            label: retainedResultLabel(call.toolName, call.input),
-          });
-    for (const body of reminders) {
-      const calls = this.reminders.get(body);
-      if (calls) calls.push(name);
-      else this.reminders.set(body, [name]);
+      escapedHandle === ''
+        ? escapedCallName
+        : `${escapedHandle} ${escapedCallName}`;
+    // Charge at least REMINDER_HANDLE_RESERVE_BYTES for the handle prefix so
+    // `r1` and `r1000` spend the same budget and stay deterministic across
+    // sibling call timing while never undercharging a wider handle.
+    const chargedNameBytes =
+      Math.max(
+        REMINDER_HANDLE_RESERVE_BYTES,
+        Buffer.byteLength(escapedHandle, 'utf8')
+      ) +
+      1 +
+      Buffer.byteLength(escapedCallName, 'utf8');
+    for (const rawBody of reminders) {
+      const body = escapeUserMessageSystemTags(rawBody);
+      const existing = this.reminders.get(body);
+      if (existing) {
+        existing.totalCalls += 1;
+        if (existing.names.length < SCRIPT_REMINDER_MAX_CALL_NAMES) {
+          const nameCost = 2 + chargedNameBytes; // `, ` + name
+          if (this.reminderBytes + nameCost <= REMINDER_CONTENT_BUDGET_BYTES) {
+            this.reminderBytes += nameCost;
+            existing.names.push(name);
+          }
+        }
+        continue;
+      }
+      const lineCost =
+        1 + // `\n`
+        chargedNameBytes +
+        REMINDER_OVERFLOW_LABEL_RESERVE_BYTES +
+        2 + // `: `
+        Buffer.byteLength(body, 'utf8');
+      if (this.reminderBytes + lineCost > REMINDER_CONTENT_BUDGET_BYTES) {
+        this.omittedReminders += 1;
+        continue;
+      }
+      this.reminderBytes += lineCost;
+      this.reminders.set(body, { names: [name], totalCalls: 1 });
     }
   }
 
   /**
    * The reminders nested tools attached to results this Script received, as
    * the one host entry the closing line follows: each distinct body once,
-   * named by the calls that carried it, escaped so no body closes the block.
-   * The program read each result as data, so this is where the model reads
-   * what a direct call would have read beside it. Pure: an admission that
-   * fails to persist the entry can ask for it again.
+   * named by up to `SCRIPT_REMINDER_MAX_CALL_NAMES` calls that carried it,
+   * escaped so neither call labels nor bodies close the block. The program
+   * read each result as data, so this is where the model reads what a direct
+   * call would have read beside it. Pure: an admission that fails to persist
+   * the entry can ask for it again. `admitted` forgets exactly the reminders
+   * and omissions the entry names once it is in the run's output, so a later
+   * admission repeats none of them and still carries any that arrived while
+   * this one was being written.
    */
-  remindersEntry(): Extract<ReplOutputContent, { type: 'text' }> | undefined {
-    if (this.reminders.size === 0) return undefined;
-    const lines = [...this.reminders].map(
-      ([body, calls]) =>
-        `${calls.join(', ')}: ${escapeUserMessageSystemTags(body)}`
+  remindersEntry():
+    | {
+        entry: Extract<ReplOutputContent, { type: 'text' }>;
+        admitted(): void;
+      }
+    | undefined {
+    if (this.reminders.size === 0 && this.omittedReminders === 0) {
+      return undefined;
+    }
+    const named = [...this.reminders].map(
+      ([body, state]) =>
+        [
+          body,
+          { names: [...state.names], totalCalls: state.totalCalls },
+        ] as const
     );
+    const omitted = this.omittedReminders;
+    const lines = named.map(([body, { names, totalCalls }]) => {
+      const extra = totalCalls - names.length;
+      const label =
+        names.length === 0
+          ? `${totalCalls} more call${totalCalls === 1 ? '' : 's'}`
+          : extra > 0
+            ? `${names.join(', ')} (+${extra} more)`
+            : names.join(', ');
+      return `${label}: ${body}`;
+    });
+    if (omitted > 0) {
+      lines.push(
+        `[${omitted} ${named.length > 0 ? 'additional ' : ''}nested reminder${omitted === 1 ? '' : 's'} omitted after reaching the run limit]`
+      );
+    }
     return {
-      type: 'text',
-      text: [
-        SYSTEM_REMINDER_START,
-        NESTED_REMINDERS_LEAD,
-        ...lines,
-        SYSTEM_REMINDER_END,
-      ].join('\n'),
+      entry: {
+        type: 'text',
+        text: [
+          SYSTEM_REMINDER_START,
+          NESTED_REMINDERS_LEAD,
+          ...lines,
+          SYSTEM_REMINDER_END,
+        ].join('\n'),
+      },
+      admitted: () => {
+        for (const [body, snapshot] of named) {
+          const carried = this.reminders.get(body);
+          if (!carried) continue;
+          carried.names.splice(0, snapshot.names.length);
+          carried.totalCalls -= snapshot.totalCalls;
+          if (carried.totalCalls <= 0) this.reminders.delete(body);
+        }
+        this.omittedReminders -= omitted;
+      },
     };
-  }
-
-  /**
-   * Forget the reminders once their entry is in the run's output: a
-   * cancellation that follows the closing line then admits nothing twice.
-   */
-  remindersAdmitted(): void {
-    this.reminders.clear();
   }
 
   /**
@@ -538,7 +1000,7 @@ export class ScriptRunTally {
     textAfterCap: number;
     /** The Script's log once a result is in it; absent when nothing was written or a write failed. */
     log: ScriptLogReference | undefined;
-    /** The program threw: the line names the last call that settled (the error itself travels in the snapshot). */
+    /** The program threw: the line names the last call that settled and the calls still in flight (the error itself travels in the snapshot). */
     failed: boolean;
     /**
      * Background Executes still running whose completion the parent session
@@ -553,21 +1015,29 @@ export class ScriptRunTally {
     const logged =
       log === undefined
         ? ''
-        : `${log.truncated ? ' · log truncated' : ''} · log: ${log.path}`;
+        : `${log.incomplete ? ' · log incomplete' : ''} · log: ${log.path}`;
     const background = !params.backgroundExecutesRunning
       ? ''
       : ` · ${params.backgroundExecutesRunning} background execute${params.backgroundExecutesRunning === 1 ? '' : 's'} running`;
     const afterCap =
       params.textAfterCap === 0
         ? ''
-        : ` · ${params.textAfterCap} text() after the cap${log && !log.truncated ? ' in the log' : ''}`;
+        : ` · ${params.textAfterCap} text() after the cap${log && !log.incomplete ? ' in the log' : ''}`;
     if (params.failed) {
+      // A call counts as settled once the program has its result; one whose
+      // row persisted but whose frame never reached the worker (it died
+      // first) is in flight, which is what the program saw.
+      const inFlight = this.dispatchedCalls - this.calls;
       const at = this.lastCall
         ? `after call ${this.calls} (${retainedResultName(this.lastCall)})`
-        : 'before any call';
+        : inFlight > 0
+          ? 'before any call settled'
+          : 'before any call';
+      const unsettled =
+        inFlight > 0 ? ` · ${counted(inFlight, 'call')} in flight` : '';
       return scriptStatusLineEntry(
         ['Script failed'],
-        `${at}${background}${afterCap}${logged}`
+        `${at}${unsettled}${background}${afterCap}${logged}`
       );
     }
     const passthrough =
@@ -638,7 +1108,10 @@ export function getScriptTerminalBatchDeliveryId(
   return `${SCRIPT_DELIVERY_ID_PREFIX}-batch:${parentSessionId}:${digest.digest('hex').slice(0, 16)}`;
 }
 
-/** The Task sentence of a stop notice, only where Script can launch Tasks. */
+/**
+ * The Task sentence of the notice for runs a model switch stopped, only
+ * where Script can launch Tasks.
+ */
 function detachedTasksSentence(
   allowSubagentsInScripts: boolean,
   plural: boolean
@@ -648,15 +1121,52 @@ function detachedTasksSentence(
     : '';
 }
 
-/** Build the LLM-only notice naming the Script runs a user interrupt terminated. */
+/** A run an interrupt terminated, with the background Tasks it left running. */
+type InterruptedRun = Pick<ReplRunState, 'runId'> & {
+  backgroundTasks?: readonly { taskId: string }[];
+};
+
+/**
+ * The sentence of a user's stop notice naming the background Tasks the
+ * stopped runs left running, each once, by id. Nothing where they left none.
+ */
+function leftRunningSentence(states: readonly InterruptedRun[]): string {
+  const taskIds = [
+    ...new Set(
+      states
+        .flatMap(({ backgroundTasks }) => backgroundTasks ?? [])
+        .map(({ taskId }) => `\`${taskId}\``)
+    ),
+  ].sort();
+  if (taskIds.length === 0) return '';
+  const one = taskIds.length === 1;
+  return ` Background ${one ? 'Task' : 'Tasks'} ${taskIds.join(', ')} ${one ? 'was left running and reports' : 'were left running and report'} on completion.`;
+}
+
+/**
+ * Build the LLM-only notice naming the Script runs an interrupt terminated.
+ * A user's notice names the Tasks those runs left running. A shutdown notice
+ * names none: a daemon shutdown stops the Task sessions it hosts too.
+ */
 export function getScriptInterruptNoticeText(
-  states: readonly Pick<ReplRunState, 'runId'>[],
-  allowSubagentsInScripts: boolean
+  states: readonly InterruptedRun[],
+  reason: InterruptReason,
+  carried = false
 ): string {
   const runIds = [...new Set(states.map((state) => state.runId))].sort();
   const plural = runIds.length !== 1;
   const list = runIds.map((runId) => `\`${runId}\``).join(', ');
-  return `The user interrupted the agent on purpose. Script ${plural ? 'runs' : 'run'} ${list} ${plural ? 'were' : 'was'} terminated: ${plural ? 'their' : 'its'} nested tool calls were cancelled and may have partially executed, and any deferred output stays readable through WaitForScript.${detachedTasksSentence(allowSubagentsInScripts, plural)} Do not repeat the interrupted work unless the user asks.`;
+  const terminated = carried
+    ? ''
+    : `Script ${plural ? 'runs' : 'run'} ${list} ${plural ? 'were' : 'was'} terminated: ${plural ? 'their' : 'its'} nested tool calls were cancelled and may have partially executed, and any deferred output stays readable through WaitForScript. `;
+  switch (reason) {
+    case InterruptReason.User:
+      return `${terminated}The user stopped ${plural ? 'them' : 'it'} on purpose.${leftRunningSentence(states)} Do not repeat the interrupted work unless the user asks.`;
+    case InterruptReason.Shutdown:
+      return `The agent was interrupted because the process hosting this session shut down. ${terminated}Check what the interrupted work completed before redoing any of it.`;
+    default:
+      return assertNever(reason);
+  }
 }
 
 /**
@@ -665,15 +1175,19 @@ export function getScriptInterruptNoticeText(
  */
 export function getScriptStoppedForDirectToolsNoticeText(
   states: readonly Pick<ReplRunState, 'runId'>[],
-  allowSubagentsInScripts: boolean
+  allowSubagentsInScripts: boolean,
+  carried = false
 ): string {
   const runIds = [...new Set(states.map((state) => state.runId))].sort();
   const plural = runIds.length !== 1;
   const list = runIds.map((runId) => `\`${runId}\``).join(', ');
-  return `The active model does not use Script, so Script ${plural ? 'runs' : 'run'} ${list} that ${plural ? 'were' : 'was'} still running ${plural ? 'were' : 'was'} stopped: ${plural ? 'their' : 'its'} nested tool calls were cancelled and may have partially executed.${detachedTasksSentence(allowSubagentsInScripts, plural)} If the stopped work is still needed, redo it with direct tool calls.`;
+  const tasks = detachedTasksSentence(allowSubagentsInScripts, plural);
+  // Only a model that uses Script again reads a result of the run.
+  if (carried) {
+    return `${plural ? 'They were' : 'It was'} stopped when the session switched to a model that does not use Script.${tasks} Redo the stopped work if it is still needed.`;
+  }
+  return `The active model does not use Script, so Script ${plural ? 'runs' : 'run'} ${list} that ${plural ? 'were' : 'was'} still running ${plural ? 'were' : 'was'} stopped: ${plural ? 'their' : 'its'} nested tool calls were cancelled and may have partially executed.${tasks} If the stopped work is still needed, redo it with direct tool calls.`;
 }
-
-const COLLECT_RUNNING_SCRIPT_GUIDANCE = `call WaitForScript with its toolCallId until it reports a terminal status, or stop it with \`WaitForScript({ toolCallId, action: "kill" })\` if it is no longer needed.`;
 
 const SCRIPT_NOT_AWAITED_AT_TURN_END =
   'This session does not wait for a running Script to finish';
@@ -683,7 +1197,7 @@ const SCRIPT_NOT_AWAITED_AT_TURN_END =
  * turn-end reminder is that one reminder, so it words its own consequence.
  */
 export function scriptClosingSessionGuidance(): string {
-  return `${SCRIPT_NOT_AWAITED_AT_TURN_END}: if you end your turn while one runs, you get one reminder, and ending your turn again stops it and discards its result. Before you finish, ${COLLECT_RUNNING_SCRIPT_GUIDANCE}`;
+  return `${SCRIPT_NOT_AWAITED_AT_TURN_END}: if you end your turn while one runs, you get one reminder, and ending your turn again stops it and discards its result. Before you finish, ${SCRIPT_COLLECT_RUNNING_GUIDANCE}`;
 }
 
 /**
@@ -692,15 +1206,19 @@ export function scriptClosingSessionGuidance(): string {
  * --input-format stream-json`), which nothing waits on.
  */
 export function scriptInputClosingSessionGuidance(): string {
-  return `This session stays open across input messages, so a running Script's completion arrives in a later turn, but the session exits when its input stream closes, which stops any Script still running and discards its result. If your answer depends on a running Script, ${COLLECT_RUNNING_SCRIPT_GUIDANCE}`;
+  return `This session stays open across input messages, so a running Script's completion arrives in a later turn, but the session exits when its input stream closes, which stops any Script still running and discards its result. If your answer depends on a running Script, ${SCRIPT_COLLECT_RUNNING_GUIDANCE}`;
 }
 
 /** Build the LLM-only notice naming the Script runs stopped because their session closed. */
 export function getScriptRunsStoppedAtSessionCloseNoticeText(
-  states: readonly Pick<ReplRunState, 'toolUseId'>[]
+  states: readonly Pick<ReplRunState, 'toolUseId'>[],
+  carried = false
 ): string {
   const ids = [...new Set(states.map((state) => state.toolUseId))].sort();
   const plural = ids.length !== 1;
+  if (carried) {
+    return `${plural ? 'They were' : 'It was'} stopped because this session closed while ${plural ? 'they were' : 'it was'} still running.`;
+  }
   const list = ids.map((id) => `\`${id}\``).join(', ');
   return `Script ${plural ? 'runs' : 'run'} ${list} ${plural ? 'were' : 'was'} still running when this session closed, so ${plural ? 'they were' : 'it was'} stopped: ${plural ? 'their' : 'its'} nested tool calls were cancelled and may have partially executed, and ${plural ? 'their results were' : 'its result was'} discarded.`;
 }
@@ -716,7 +1234,7 @@ export function getScriptRunsOutliveTurnReminderText(
   const ids = [...new Set(toolUseIds)].sort();
   const plural = ids.length !== 1;
   const list = ids.map((id) => `\`${id}\``).join(', ');
-  return `Script ${plural ? 'runs' : 'run'} ${list} ${plural ? 'are' : 'is'} still running. ${SCRIPT_NOT_AWAITED_AT_TURN_END}. Before you finish, ${COLLECT_RUNNING_SCRIPT_GUIDANCE} This is the only reminder: ending your turn again while ${plural ? 'they run' : 'it runs'} stops ${plural ? 'them and discards their results' : 'it and discards its result'}.`;
+  return `Script ${plural ? 'runs' : 'run'} ${list} ${plural ? 'are' : 'is'} still running. ${SCRIPT_NOT_AWAITED_AT_TURN_END}. Before you finish, ${SCRIPT_COLLECT_RUNNING_GUIDANCE} This is the only reminder: ending your turn again while ${plural ? 'they run' : 'it runs'} stops ${plural ? 'them and discards their results' : 'it and discards its result'}.`;
 }
 
 const RUNNING_SCRIPT_LABEL_MAX_CHARS = 100;
@@ -775,7 +1293,9 @@ function formatElapsed(ms: number): string {
  */
 export function formatRunningScriptsReminder(
   runs: readonly RunningScriptRun[],
-  now: number
+  now: number,
+  /** Whether Fusion behavior applies to the session. */
+  fusionContext: boolean
 ): string | undefined {
   if (runs.length === 0) return undefined;
   const entries = [...runs]
@@ -792,7 +1312,7 @@ ${RUNNING_SCRIPTS_REMINDER_HEADER}
 
 ${entries.join('\n')}
 
-This is not live status. ${stillRunningScriptGuidance('A Script on this list')} When the answer depends on its result now, wait with WaitForScript. Kill it (\`WaitForScript { action: "kill" }\`) only when it should already have finished or the turn must end. One that finishes on its own reports its result as a new message.
+This is not live status. ${stillRunningScriptGuidance('A Script on this list')} When the answer depends on its result now, wait with WaitForScript. Kill it (\`WaitForScript { action: "kill" }\`) only when it should already have finished${fusionContext ? ', is no longer needed,' : ''} or the turn must end. One that finishes on its own reports its result as a new message.
 ${SYSTEM_REMINDER_END}`;
 }
 

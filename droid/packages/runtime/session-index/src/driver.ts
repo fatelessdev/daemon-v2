@@ -5,7 +5,7 @@ import { pathToFileURL } from 'url';
 
 import { logInfo, logWarn, logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { getErrorKind } from '@factory/utils/errors';
+import { getErrorKind, isDiskFullErrno } from '@factory/utils/errors';
 
 import {
   AUTO_VACUUM_INCREMENTAL,
@@ -386,7 +386,6 @@ export function isBusyDatabaseError(error: unknown): boolean {
 /** The `fs`/libuv codes that mean the path itself refused the operation. */
 const PERMISSION_CODES = new Set(['EACCES', 'EPERM', 'EROFS']);
 const PATH_CODES = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'ELOOP']);
-const DISK_FULL_CODES = new Set(['ENOSPC', 'EDQUOT']);
 /**
  * `SQLITE_IOERR_SHMSIZE` is an I/O code, but an open fails with it when there is
  * no room to grow the `-shm` file.
@@ -519,7 +518,7 @@ export function classifyDatabaseFailure(error: unknown): DatabaseFailure {
   if (systemCode !== undefined) {
     if (PERMISSION_CODES.has(systemCode)) return DatabaseFailure.Permission;
     if (PATH_CODES.has(systemCode)) return DatabaseFailure.Path;
-    if (DISK_FULL_CODES.has(systemCode)) return DatabaseFailure.DiskFull;
+    if (isDiskFullErrno(error)) return DatabaseFailure.DiskFull;
     if (systemCode === 'EIO') return DatabaseFailure.Io;
   }
 

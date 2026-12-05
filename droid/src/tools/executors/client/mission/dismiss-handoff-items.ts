@@ -78,6 +78,7 @@ export class DismissHandoffItemsExecutor implements ClientToolExecutor<
         toolName: 'DismissHandoffItems',
         toolInput: { count: dismissals.length },
         requestPermissionFn: dependencies.requestPermissionFn,
+        abortSignal: dependencies.abortSignal,
       }
     );
     if (readDenial) {
@@ -124,6 +125,7 @@ export class DismissHandoffItemsExecutor implements ClientToolExecutor<
         toolName: 'DismissHandoffItems',
         toolInput: { count: dismissals.length },
         requestPermissionFn: dependencies.requestPermissionFn,
+        abortSignal: dependencies.abortSignal,
       }
     );
     if (sandboxDenial) {

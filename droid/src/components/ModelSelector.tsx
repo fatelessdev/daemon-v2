@@ -14,6 +14,7 @@ import {
   getAvailableSuccessorModelId,
   getPromoLabel,
   getTokenMultiplier,
+  FUSION_PRESET,
   isRouterModel,
   isStandardPoolModel,
   MISSION_ORCHESTRATOR_MODEL_WARNING,
@@ -21,7 +22,11 @@ import {
   parseUserModelSelection,
   resolveLegacyModelSelection,
 } from '@factory/utils/llm';
-import { applyModelPolicy } from '@factory/utils/models';
+import {
+  applyModelPolicy,
+  findCustomModel,
+  getCustomModelCatalogId,
+} from '@factory/utils/models';
 
 import { COLORS } from '@/components/chat/themedColors';
 import {
@@ -35,6 +40,7 @@ import { getMenuContentWidth } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { getMultiplierDisplay } from '@/components/getMultiplierDisplay';
 import { LegacyModelWarning } from '@/components/LegacyModelWarning';
+import type { ModelSelectorFusionOption } from '@/components/types';
 import { KeypressLayer } from '@/contexts/enums';
 import { useFeatureFlagValue } from '@/feature-flags/hooks';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
@@ -47,12 +53,17 @@ import {
   getReasoningEffortDisplayName,
 } from '@/models/config';
 import { hasAnyAllowedFactoryRouterCandidate } from '@/models/factoryRouterAvailability';
+import { getFusionDisplayName } from '@/models/fusion';
 import { MODEL_SELECTOR_CHROME_ROWS } from '@/panes/constants';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToEffectiveSettings,
+} from '@/services/SettingsService';
 import {
   displayWidth,
   getWrappedRowCount,
+  getWrappedTextRowCount,
   padEndByDisplayWidth,
 } from '@/utils/displayWidth';
 import { validateModelAccess } from '@/utils/modelValidation';
@@ -110,6 +121,27 @@ type ModelProviderGroup =
   | 'xai'
   | 'custom'
   | 'other';
+
+function isFusionLeadRow(row: { type: string; id?: string }): boolean {
+  return row.type === 'model' && row.id === FUSION_PRESET.lead.modelId;
+}
+
+/**
+ * Fusion reads as a variant of its lead model, so it sits right after that
+ * model's first row, in the list and in search results alike.
+ */
+function insertFusionAfterLead<T extends { type: string; id?: string }>(
+  rows: readonly T[],
+  fusionRow: T
+): T[] {
+  const leadIndex = rows.findIndex(isFusionLeadRow);
+  if (leadIndex === -1) return [...rows];
+  return [
+    ...rows.slice(0, leadIndex + 1),
+    fusionRow,
+    ...rows.slice(leadIndex + 1),
+  ];
+}
 
 function getCollapsedModelCount(group: ModelProviderGroup): number {
   return group === 'custom'
@@ -260,6 +292,14 @@ interface ModelSelectorProps {
    * pre-pane window.
    */
   paneHeight?: number;
+  /**
+   * The Fusion entry for the Main tab; omitted when the session cannot offer
+   * Fusion.
+   */
+  fusion?: ModelSelectorFusionOption;
+  onFusionSelect?: () => void;
+  /** Receives the session's effort while Fusion is current. */
+  onSetFusionAsDefault?: (effort?: ReasoningEffort) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +349,9 @@ function ModelSelectorContent({
   canEditModelList = true,
   paneHeight,
   standardModelAvailability,
+  fusion,
+  onFusionSelect,
+  onSetFusionAsDefault,
 }: ModelSelectorProps) {
   const { t, i18n } = useTranslation();
   const { width: terminalWidth } = useTerminalDimensions();
@@ -317,11 +360,7 @@ function ModelSelectorContent({
     FactoryFeatureFlags.HideOrgDisabledModels
   );
   const orgHideDisabledModels = useSyncExternalStore(
-    useCallback(
-      (listener: () => void) =>
-        settingsService.subscribeToEffectiveSettings(listener),
-      [settingsService]
-    ),
+    subscribeToEffectiveSettings,
     useCallback(
       () => settingsService.getHideDisabledModels(),
       [settingsService]
@@ -370,10 +409,23 @@ function ModelSelectorContent({
     ? allBuiltInModels.filter((m) => compatibleModelsOnly.includes(m))
     : allBuiltInModels;
 
-  const localCustomModels = useMemo(() => {
+  const localCustomModelRows = useMemo(() => {
     const models = settingsService.getCustomModels();
-    return Array.isArray(models) ? dedupeCustomModelsById(models) : [];
+    return Array.isArray(models) ? models : [];
   }, [settingsService]);
+
+  // Listed by the id that runs each row, as the daemon catalog lists it: a
+  // legacy row's stored id is not a `custom:` id and would be checked as a
+  // managed model.
+  const localCustomModels = useMemo(
+    () =>
+      dedupeCustomModelsById(
+        localCustomModelRows.map((model) => ({
+          id: getCustomModelCatalogId(model, localCustomModelRows),
+        }))
+      ),
+    [localCustomModelRows]
+  );
 
   const sessionCustomModelsById = useMemo(
     () =>
@@ -513,6 +565,16 @@ function ModelSelectorContent({
 
   const newModelIdSet = useMemo(() => new Set(newModelIds), [newModelIds]);
 
+  const showFusionRow =
+    !missionMode &&
+    selectedTab === 'main' &&
+    fusion !== undefined &&
+    onFusionSelect !== undefined;
+  // While Fusion is active it, not its lead model, is the Main tab's current
+  // selection.
+  const isFusionCurrent = showFusionRow && fusion?.active === true;
+  const fusionLabel = showFusionRow ? getFusionDisplayName() : '';
+
   const currentModelForTab = useMemo(() => {
     if (selectedTab === 'spec') {
       return hasSpecModel && specModeModel ? specModeModel : currentModel;
@@ -571,8 +633,9 @@ function ModelSelectorContent({
         expanded: boolean;
       }
     | { type: 'legacy-toggle'; hiddenCount: number; expanded: boolean }
+    | { type: 'fusion' }
     | { type: 'header'; label: string };
-  type ModelSearchRow = Extract<Row, { type: 'model' | 'option' }>;
+  type ModelSearchRow = Extract<Row, { type: 'model' | 'option' | 'fusion' }>;
 
   const standardUsageNote = useMemo(() => {
     if (
@@ -642,7 +705,7 @@ function ModelSelectorContent({
           section,
         };
       }
-      const customModel = localCustomModels.find((model) => model.id === id);
+      const customModel = findCustomModel(id, localCustomModelRows);
       const validation = validateModelAccess(
         id,
         modelPolicy,
@@ -659,7 +722,7 @@ function ModelSelectorContent({
     [
       isFactoryRouterExcludedMissionTab,
       sessionCustomModelsById,
-      localCustomModels,
+      localCustomModelRows,
       modelPolicy,
       processEnvironment,
     ]
@@ -952,7 +1015,9 @@ function ModelSelectorContent({
       pushClearSpecModel();
     }
 
-    return items;
+    return showFusionRow && fusion
+      ? insertFusionAfterLead(items, { type: 'fusion' as const })
+      : items;
   }, [
     additionalOptions,
     createModelRow,
@@ -968,6 +1033,8 @@ function ModelSelectorContent({
     currentModelForTab,
     hasSpecModel,
     selectedTab,
+    showFusionRow,
+    fusion,
     t,
   ]);
 
@@ -997,6 +1064,11 @@ function ModelSelectorContent({
     missionValidatorReasoningEffort,
   ]);
 
+  // Like a current model row, the current Fusion row names its lead's effort.
+  const fusionRowLabel = isFusionCurrent
+    ? `${fusionLabel} (${getReasoningEffortDisplayName(currentReasoningEffortForTab)})`
+    : fusionLabel;
+
   const maxModelNameWidth = useMemo(() => {
     let max = 0;
     const allModelIds = [
@@ -1020,8 +1092,13 @@ function ModelSelectorContent({
     for (const option of additionalOptions) {
       if (option.label.length > max) max = option.label.length;
     }
+    if (showFusionRow && fusionRowLabel.length > max) {
+      max = fusionRowLabel.length;
+    }
     return max;
   }, [
+    showFusionRow,
+    fusionRowLabel,
     additionalOptions,
     orderedBuiltInModels,
     customModels,
@@ -1081,17 +1158,30 @@ function ModelSelectorContent({
         const row = createModelRow(id, getModelSection(id));
         return row && !shouldHideDisabledModelRow(row) ? [row] : [];
       }),
+      ...(showFusionRow && fusion ? [{ type: 'fusion' as const }] : []),
     ];
 
     const fzf = new Fzf(allModelRows, {
       selector: (row: ModelSearchRow) => {
         if (row.type === 'option') return `${row.id} ${row.label}`;
+        if (row.type === 'fusion') return `fusion ${fusionLabel}`;
         const config = getRowModelConfig(row.id);
         return `${row.id} ${config.displayName} ${config.shortDisplayName}`;
       },
     });
 
-    return fzf.find(query).map((result) => result.item);
+    const matches = fzf.find(query).map((result) => result.item);
+    const otherMatches = matches.filter((row) => row.type !== 'fusion');
+    // A Fusion match without its lead keeps its rank.
+    if (
+      otherMatches.length === matches.length ||
+      !otherMatches.some(isFusionLeadRow)
+    ) {
+      return matches;
+    }
+    return insertFusionAfterLead<ModelSearchRow>(otherMatches, {
+      type: 'fusion',
+    });
   }, [
     allRows,
     additionalOptions,
@@ -1102,6 +1192,9 @@ function ModelSelectorContent({
     createModelRow,
     shouldHideDisabledModelRow,
     getRowModelConfig,
+    showFusionRow,
+    fusion,
+    fusionLabel,
   ]);
 
   const isSelectable = (row: Row): boolean => {
@@ -1111,6 +1204,7 @@ function ModelSelectorContent({
     if (row.type === 'clear-spec-model') return true;
     if (row.type === 'provider-toggle') return true;
     if (row.type === 'legacy-toggle') return true;
+    if (row.type === 'fusion') return true;
     if (row.type === 'model') {
       return (
         !row.disabled || row.section === 'favorites' || row.section === 'new'
@@ -1129,6 +1223,8 @@ function ModelSelectorContent({
         return `provider-toggle:${row.group}`;
       case 'legacy-toggle':
         return 'legacy-toggle';
+      case 'fusion':
+        return 'fusion';
       case 'clear-spec-model':
         return 'clear-spec-model';
       case 'clear-spec-model-detail':
@@ -1159,9 +1255,15 @@ function ModelSelectorContent({
       anchorKey:
         selectedTab === 'spec' && hasSpecModel && onClearSpecModel
           ? 'clear-spec-model'
-          : currentModelForTab
-            ? `model:${currentModelForTab}`
-            : null,
+          : isFusionCurrent
+            ? 'fusion'
+            : !currentModelForTab
+              ? null
+              : additionalOptions.some(
+                    (option) => option.id === currentModelForTab
+                  )
+                ? `option:${currentModelForTab}`
+                : `model:${currentModelForTab}`,
     });
 
   const handleSearchChange = (value: string) => {
@@ -1176,8 +1278,9 @@ function ModelSelectorContent({
   // The chrome budget must be exact: the list box height is
   // (paneHeight - chromeRows), so any row the chrome renders beyond the
   // budget overflows the pane. The frame clamps the help line to one row; the
-  // note and the orchestrator warning banner wrap with terminal width, so
-  // their heights are measured rather than assumed.
+  // title, the note and the orchestrator warning banner wrap with terminal
+  // width, so their heights are measured rather than assumed.
+  const resolvedTitle = title ?? t('common:modelSelector.title');
   const noteText =
     t('common:modelSelector.multiplierNote') +
     (allBuiltInModels.some(
@@ -1186,11 +1289,13 @@ function ModelSelectorContent({
       ? ` · ${t('common:modelSelector.usBasedInference')}`
       : '');
   const contentWidth = getMenuContentWidth(terminalWidth);
+  const titleRows = getWrappedTextRowCount(resolvedTitle, contentWidth);
   const noteRows = getWrappedRowCount(noteText, contentWidth);
   const bannerRows = isOrchestratorModelSelector
     ? getWrappedRowCount(MISSION_ORCHESTRATOR_MODEL_WARNING, contentWidth) + 1
     : 0;
-  const chromeRows = MODEL_SELECTOR_CHROME_ROWS - 1 + noteRows + bannerRows;
+  const chromeRows =
+    MODEL_SELECTOR_CHROME_ROWS - 2 + titleRows + noteRows + bannerRows;
   const listRows =
     paneHeight === undefined
       ? STANDARD_MENU_VISIBLE_ROW_COUNT
@@ -1352,6 +1457,8 @@ function ModelSelectorContent({
 
         if (row.type === 'option') {
           onOptionSelect?.(row.id);
+        } else if (row.type === 'fusion') {
+          onFusionSelect?.();
         } else if (row.type === 'model' && !row.disabled) {
           requestLegacyAwareCommit(row.id, 'select');
         } else if (row.type === 'clear-spec-model' && onClearSpecModel) {
@@ -1430,6 +1537,10 @@ function ModelSelectorContent({
         const row = rows[selectedIndex];
         if (row?.type === 'model' && !row.disabled) {
           requestLegacyAwareCommit(row.id, 'set-default');
+        } else if (row?.type === 'fusion') {
+          onSetFusionAsDefault?.(
+            isFusionCurrent ? currentReasoningEffortForTab : undefined
+          );
         }
         return true;
       }
@@ -1594,7 +1705,7 @@ function ModelSelectorContent({
 
   return (
     <FilterableMenuContainer
-      title={title ?? t('common:modelSelector.title')}
+      title={resolvedTitle}
       titleBold={false}
       width={hideTabs ? undefined : terminalWidth}
       searchValue={searchQuery}
@@ -1742,7 +1853,7 @@ function ModelSelectorContent({
                 height={1}
                 overflow="hidden"
               >
-                <Text dimColor wrap="truncate-end">
+                <Text color={COLORS.text.muted} wrap="truncate-end">
                   {t('common:modelSelector.mainModelLabel')}
                   <Text color={COLORS.primary}>{mainModelDisplay}</Text>
                 </Text>
@@ -1802,6 +1913,54 @@ function ModelSelectorContent({
             );
           }
 
+          if (row.type === 'fusion') {
+            // Fusion shows its lead model's rate; its workers bill at their own.
+            const fusionLeadMultiplier = getTokenMultiplier(
+              FUSION_PRESET.lead.modelId
+            );
+            const isSelected =
+              focusedRegion === MenuListRegion.List && index === selectedIndex;
+            const color = isSelected ? COLORS.text.primary : COLORS.text.muted;
+            return (
+              <Box key="fusion" height={1} overflow="hidden">
+                <Box width={2}>
+                  <Text color={isFusionCurrent ? COLORS.primary : undefined}>
+                    {isFusionCurrent ? '●' : ' '}
+                  </Text>
+                </Box>
+                <Text bold={isSelected} color={color}>
+                  {padEndByDisplayWidth(
+                    fusionRowLabel,
+                    Math.max(maxModelNameWidth, 0)
+                  )}
+                </Text>
+                <Text color={COLORS.warning}>
+                  {fusion?.isDefault ? ' ★' : '  '}
+                </Text>
+                {/* Badge columns, so the multiplier lines up with the models'. */}
+                <Text>{' '.repeat(maxBadgeWidth + 2)}</Text>
+                {fusionLeadMultiplier !== undefined && (
+                  <Text color={COLORS.text.modelMultiplier}>
+                    {getMultiplierDisplay(
+                      fusionLeadMultiplier,
+                      getPromoLabel(FUSION_PRESET.lead.modelId)
+                    )}{' '}
+                  </Text>
+                )}
+                <Text color={COLORS.text.muted} wrap="truncate-end">
+                  {t('common:modelSelector.fusionDescription', {
+                    heavy: getTuiModelConfig(
+                      FUSION_PRESET.helpers.heavy.modelId
+                    ).shortDisplayName,
+                    helper: getTuiModelConfig(
+                      FUSION_PRESET.helpers.medium.modelId
+                    ).shortDisplayName,
+                  })}
+                </Text>
+              </Box>
+            );
+          }
+
           if (row.type === 'option') {
             const isSelected =
               focusedRegion === MenuListRegion.List && index === selectedIndex;
@@ -1825,8 +1984,12 @@ function ModelSelectorContent({
           const model = row.id;
           const isSelected =
             focusedRegion === MenuListRegion.List && index === selectedIndex;
-          const isCurrent = model === currentModelForTab;
-          const isDefault = model === selectedDefaultModelId;
+          const isCurrent = model === currentModelForTab && !isFusionCurrent;
+          // A Fusion default is saved with its lead as the default model,
+          // and the star belongs to the Fusion row then.
+          const isDefault =
+            model === selectedDefaultModelId &&
+            !(showFusionRow && fusion?.isDefault === true);
           const isDisabled = row.disabled;
           const color: string | undefined = isSelected
             ? COLORS.text.primary

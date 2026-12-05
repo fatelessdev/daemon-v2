@@ -12,7 +12,7 @@ import {
 import { getRuntimeAuthConfig } from '@/environment';
 import {
   getAvailableModelIds,
-  getAvailableModelsForResponse,
+  getDeployableModels,
 } from '@/models/availability';
 import { UpgradeFailureReason } from '@/models/enums';
 import { getFactoryRouterCandidates } from '@/models/factoryRouterAvailability';
@@ -208,11 +208,13 @@ export async function resolveUpgradeTarget(
   );
 
   // Terminal failures (no pick, no upgrade path) must not wait on the catalog.
+  // A target the organization blocks is still deployable, so it is reported
+  // as not allowed rather than unavailable.
   const availableModelIds =
     concrete !== undefined && getSessionModelUpgradeTarget(concrete)
       ? getRuntimeAuthConfig().airgapEnabled && isRouterModel(sessionModelId)
         ? getRouterCandidateIds(sessionModelId)
-        : new Set((await getAvailableModelsForResponse()).map((m) => m.id))
+        : new Set((await getDeployableModels()).map((m) => m.id))
       : new Set<string>();
   return resolveUpgradeTargetWithModels({
     sessionModelId,

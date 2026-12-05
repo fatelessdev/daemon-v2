@@ -1,32 +1,52 @@
-import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
+import { isDeepStrictEqual } from 'node:util';
+
 import { z } from 'zod';
 
 import {
   ENV_VAR_REFERENCE_REGEX_SOURCE,
   GeneralSettingsSchema,
+  HOOK_EVENT_MATCHING,
+  HookCommandSchema,
+  HookSettingsIssueOutcome,
   HookSettingsSchema,
   InternalCustomModelFieldsSchema,
+  LoadableHookCommandSchema,
   ManagedCustomModelSchema,
   McpConfigSchema,
+  PluginHookCommandSchema,
   type CustomModel,
   type CustomModelBedrockConfig,
   type CustomModelSettings,
   type GeneralSettings,
+  type HookCommand,
+  type HookConfig,
+  type HookSettings,
+  type HookSettingsIssue,
   type ManagedCustomModel,
   type McpSettings,
+  CustomModelConfigurationSchema,
+  type CustomModelConfiguration,
 } from '@factory/common/settings';
+import {
+  DroidHookEventSchema,
+  type DroidHookEvent,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 import {
   CustomModelAuthModeSchema,
+  CustomModelBedrockAuthMethod,
   CustomModelBedrockAuthMethodSchema,
   CustomModelBedrockRequestMetadataSchema,
-  CustomModelConfigurationSchema,
   CustomModelCredentialSourceSchema,
   CustomModelProviderSchema,
   isPlaceholderCustomModelApiKey,
-  type CustomModelConfiguration,
 } from '@factory/droid-sdk-core/protocol/settings';
 import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  CLAUDE_CODE_MCP_TOOL_NAME_PREFIX,
+  CLAUDE_CODE_MCP_TOOL_NAME_SEPARATOR,
+  MCP_TOOL_NAME_SEPARATOR,
+} from '@factory/droid-sdk-core/protocol/tools';
 import { logWarn, logWarnOnce } from '@factory/logging';
 import { MetaError, ResponseError400BadRequest } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
@@ -37,17 +57,29 @@ import {
 } from '@factory/utils/llm';
 import {
   buildCustomModelId,
+  CUSTOM_MODEL_SESSION_ID_PLACEHOLDER,
   getStableCustomModelEntries,
+  resolveAzureCustomModel,
 } from '@factory/utils/models';
+import { getHookMatcherExactNames } from '@factory/utils/settings';
+import { sanitizeTerminalText } from '@factory/utils/text';
 
+import { getProcessEnvironmentVariable } from '../../environment/src';
 import {
+  HOOK_PREFERENCE_KEYS,
   LEGACY_SESSION_FIELDS,
   LEGACY_SHOW_ROUTED_MODEL_FIELD,
 } from './constants';
 import { SettingsOrigin } from './enums';
-import { getProcessEnvironmentVariable } from '../../environment/src';
+import { parseJsoncText } from './jsonc';
 
-import type { UnresolvedCustomModelCredential } from './types';
+import type {
+  AuthoredGeneralSettings,
+  HookSettingsParseResult,
+  InvalidGeneralValue,
+  SettingsUpdate,
+  UnresolvedCustomModelCredential,
+} from './types';
 
 export function isPluginOrigin(origin: SettingsOrigin): boolean {
   return (
@@ -59,6 +91,10 @@ export function isPluginOrigin(origin: SettingsOrigin): boolean {
 
 /**
  * Origins allowed to select credential helpers and provider destinations.
+ * `allowCommands` authorizes credential helpers; `allowEnvRefs` authorizes
+ * credential environment references and provider destinations, including Runtime
+ * without command execution. Missing provenance grants no capability.
+ *
  * A `credentialSource` spends a Factory-managed credential on the user's
  * behalf, so only the user's own settings (and rows generated from them) may
  * claim it.
@@ -80,16 +116,26 @@ export function getCustomModelCredentialTrust(
   };
 }
 
+interface EnvVarRefOptions {
+  /** References, such as `${sessionId}`, that something other than the environment fills in later. */
+  preserve?: readonly string[];
+}
+
 /**
  * Expand `${VAR}` references in a settings value. Unresolved references are
  * left as the literal `${VAR}` so callers can detect and report them rather
  * than silently substituting an empty string.
  */
-export function expandSettingsEnvVarRefs(value: string): string {
+export function expandSettingsEnvVarRefs(
+  value: string,
+  { preserve = [] }: EnvVarRefOptions = {}
+): string {
   return value.replace(
     new RegExp(ENV_VAR_REFERENCE_REGEX_SOURCE, 'g'),
     (match: string, envVarName: string) =>
-      getProcessEnvironmentVariable(envVarName) ?? match
+      preserve.includes(match)
+        ? match
+        : (getProcessEnvironmentVariable(envVarName) ?? match)
   );
 }
 
@@ -106,7 +152,8 @@ export function expandSettingsEnvVarRefs(value: string): string {
  * Keyed by field so the caller can tell the operator *which* setting is broken.
  */
 export function findUnresolvedEnvVarRefs(
-  fields: Record<string, string | undefined>
+  fields: Record<string, string | undefined>,
+  { preserve = [] }: EnvVarRefOptions = {}
 ): { field: string; envVar: string }[] {
   const unresolved: { field: string; envVar: string }[] = [];
   for (const [field, value] of Object.entries(fields)) {
@@ -115,7 +162,9 @@ export function findUnresolvedEnvVarRefs(
       new RegExp(ENV_VAR_REFERENCE_REGEX_SOURCE, 'g')
     )) {
       const envVar = match[1];
-      if (envVar !== undefined) unresolved.push({ field, envVar });
+      if (envVar !== undefined && !preserve.includes(match[0])) {
+        unresolved.push({ field, envVar });
+      }
     }
   }
   return unresolved;
@@ -127,29 +176,337 @@ export function isObjectRecord(
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-const KNOWN_HOOK_KEYS = new Set(Object.keys(HookSettingsSchema.shape));
+type JsonPath = ReadonlyArray<string | number>;
+
+type HookSettingsParseOptions = { fromPlugin?: boolean };
+
+// A plugin's hook sources can be files it names itself, so telemetry gets only
+// the kind of source; returned issues keep the exact path.
+const hookSourceForTelemetry = (source: string, fromPlugin = false) =>
+  fromPlugin ? 'plugin hooks' : source;
+
+export function formatJsonPath(path: JsonPath): string {
+  return path
+    .map((segment, index) =>
+      typeof segment === 'number'
+        ? `[${segment}]`
+        : index === 0
+          ? segment
+          : `.${segment}`
+    )
+    .join('');
+}
 
 /**
- * `HookSettingsSchema` is non-strict, so unrecognized event keys (usually a
- * misspelled event name) are dropped on parse. Warn so the author learns their
- * hook was ignored, once per process for the same source and keys.
+ * One terminal line per issue. Paths quote settings keys verbatim, so a
+ * repository's hooks file can carry escape sequences (OSC 52 clipboard writes)
+ * or line breaks that would forge output.
  */
-export function warnOnUnknownHookEventKeys(
+export function formatHookSettingsIssue(
+  issue: Readonly<HookSettingsIssue>
+): string {
+  const line = issue.jsonPath
+    ? `${issue.source}: ${issue.jsonPath}: ${issue.message}`
+    : `${issue.source}: ${issue.message}`;
+  return sanitizeTerminalText(line, { stripSgr: true }).replaceAll('\n', ' ');
+}
+
+// Boundary shapes read before an entry is admitted. Each only routes a value to
+// the admission that reports it, so a mismatch never drops a sibling.
+export const HookObjectSchema = z.record(z.string(), z.unknown());
+const MatcherGroupListSchema = z.array(z.unknown());
+const HookPreferenceKeySchema =
+  HookSettingsSchema.keyof().extract(HOOK_PREFERENCE_KEYS);
+const DeclaredHookTypeSchema = z.object({ type: z.string() });
+
+// Options of the stored shape only. `args` is not one: without it `command`
+// runs alone with the hook's JSON on stdin, so an args issue drops the command.
+const HOOK_COMMAND_OPTION_KEYS = new Set<unknown>(
+  Object.entries(HookCommandSchema.shape).flatMap(([key, field]) =>
+    field.isOptional() ? [key] : []
+  )
+);
+
+const UNSUPPORTED_HOOK_EVENT_MESSAGE = `Hook event is not supported by Droid; supported events: ${DroidHookEventSchema.options.join(', ')}`;
+
+/**
+ * The MCP server an exact tool name names without a tool: `<server>___`,
+ * `mcp__<server>`, or `mcp__<server>__`. A name with a separator that has a
+ * character on each side can be a tool's llmId or Claude Code name. A trailing
+ * `___` names a server even after `mcp__`, since as a regex it selected that
+ * server's tools: `mcp___` is server `mcp`.
+ */
+function getMcpServerWithoutTool(name: string): string | undefined {
+  const separates = (value: string, separator: string) =>
+    value.slice(1, -1).includes(separator);
+  const rest = name.startsWith(CLAUDE_CODE_MCP_TOOL_NAME_PREFIX)
+    ? name.slice(CLAUDE_CODE_MCP_TOOL_NAME_PREFIX.length)
+    : undefined;
+  if (separates(name, MCP_TOOL_NAME_SEPARATOR)) return undefined;
+  if (rest && separates(rest, CLAUDE_CODE_MCP_TOOL_NAME_SEPARATOR)) {
+    return undefined;
+  }
+  if (name.endsWith(MCP_TOOL_NAME_SEPARATOR)) {
+    return name.slice(0, -MCP_TOOL_NAME_SEPARATOR.length);
+  }
+  return rest?.endsWith(CLAUDE_CODE_MCP_TOOL_NAME_SEPARATOR)
+    ? rest.slice(0, -CLAUDE_CODE_MCP_TOOL_NAME_SEPARATOR.length)
+    : rest;
+}
+
+/**
+ * Reports an exact-name list that names nothing, or its first name that can
+ * never match on `event`. Regexes are not diagnosed, and the group is kept.
+ */
+function getNeverMatchingMatcherWarning(
+  event: DroidHookEvent,
+  matcher: string
+): string | undefined {
+  const { matcherField, matcherValues } = HOOK_EVENT_MATCHING[event];
+  if (!matcherField) return undefined;
+  const names = getHookMatcherExactNames(matcher);
+  if (!names) return undefined;
+  if (names.length === 0) {
+    return `${JSON.stringify(matcher)} names nothing to match; use "*" to match everything`;
+  }
+  if (matcherField === 'tool_name') {
+    for (const name of names) {
+      const server = getMcpServerWithoutTool(name);
+      // A regex tests the llmId alone, never the Claude Code name, so the fix
+      // is the server's llmId prefix whichever spelling was written.
+      if (server) {
+        return `${JSON.stringify(name)} matches no tool because exact names are compared whole; use ${JSON.stringify(`${server}${MCP_TOOL_NAME_SEPARATOR}.*`)} to match every tool from that server`;
+      }
+    }
+  }
+  if (!matcherValues) return undefined;
+  const name = names.find((candidate) => !matcherValues.includes(candidate));
+  return (
+    name &&
+    `${JSON.stringify(name)} never matches: ${event} ${matcherField} is one of ${matcherValues.map((value) => JSON.stringify(value)).join(', ')}`
+  );
+}
+
+/**
+ * Admits hook settings entry by entry: an invalid command drops only itself,
+ * an invalid matcher group drops only its own commands, an invalid optional
+ * command field falls back to its default, and every invalid entry is
+ * returned as an issue naming `source`, its JSON path, and that outcome. An
+ * admitted group whose exact-name matcher names nothing, or names something
+ * that can never match on its event, is also reported, as `NeverMatches`.
+ * `pathPrefix` locates the hooks object inside `source`. Plugin hooks
+ * (`fromPlugin`) contribute only events: `hooksDisabled` and `showHookOutput`
+ * there are reported, because they would apply to every source's hooks. Only
+ * plugin hooks may use exec form (`args`); every other source reports it.
+ */
+export function parseHookSettings(
   raw: unknown,
-  context: Record<string, unknown>
-): void {
-  if (!isObjectRecord(raw)) return;
-  const unknownKeys = Object.keys(raw).filter(
-    (key) => !KNOWN_HOOK_KEYS.has(key)
-  );
-  if (unknownKeys.length === 0) return;
-  // Settings files are re-parsed on every settings load, which a busy daemon
-  // does every few seconds; an unchanged file would repeat the same warning.
-  logWarnOnce(
-    `unknown-hook-keys:${JSON.stringify([context, unknownKeys])}`,
-    'Ignoring unknown hook event keys',
-    { ...context, keys: unknownKeys }
-  );
+  source: string,
+  pathPrefix: JsonPath,
+  { fromPlugin = false }: HookSettingsParseOptions = {}
+): HookSettingsParseResult {
+  const issues: HookSettingsIssue[] = [];
+  const telemetryPaths: string[] = [];
+  const report = (
+    path: JsonPath,
+    message: string,
+    {
+      outcome = HookSettingsIssueOutcome.Ignored,
+      telemetryPath = path,
+    }: { outcome?: HookSettingsIssueOutcome; telemetryPath?: JsonPath } = {}
+  ) => {
+    issues.push({
+      source,
+      jsonPath: formatJsonPath([...pathPrefix, ...path]),
+      message,
+      outcome,
+    });
+    telemetryPaths.push(formatJsonPath([...pathPrefix, ...telemetryPath]));
+  };
+  const reportZod = (
+    path: JsonPath,
+    error: z.ZodError,
+    outcome?: HookSettingsIssueOutcome
+  ) => {
+    for (const issue of error.issues)
+      report([...path, ...issue.path], issue.message, { outcome });
+  };
+  const admitCommand = (command: unknown, path: JsonPath): HookCommand[] => {
+    const declared = DeclaredHookTypeSchema.safeParse(command);
+    if (
+      declared.success &&
+      declared.data.type !== HookCommandSchema.shape.type.value
+    ) {
+      report(
+        [...path, 'type'],
+        `Hook type ${JSON.stringify(declared.data.type)} is not supported; only "command" hooks run`
+      );
+      return [];
+    }
+    const schema = fromPlugin
+      ? PluginHookCommandSchema
+      : LoadableHookCommandSchema;
+    const parsed = schema.safeParse(command);
+    if (parsed.success) return [parsed.data];
+    // An invalid option reads as unset, so the command keeps that option's default.
+    // Releases before these limits ran `timeout: 0` as the default, and
+    // dropping the command would silently remove a PreToolUse guard.
+    const invalidKeys = new Set(
+      parsed.error.issues.map((issue) => issue.path[0])
+    );
+    const withDefaults =
+      isObjectRecord(command) &&
+      [...invalidKeys].every((key) => HOOK_COMMAND_OPTION_KEYS.has(key))
+        ? schema.safeParse(
+            Object.fromEntries(
+              Object.entries(command).filter(([key]) => !invalidKeys.has(key))
+            )
+          )
+        : undefined;
+    if (!withDefaults?.success) {
+      reportZod(path, parsed.error);
+      return [];
+    }
+    reportZod(path, parsed.error, HookSettingsIssueOutcome.Defaulted);
+    return [withDefaults.data];
+  };
+
+  let hooks: HookSettings | undefined;
+  const hookObject = HookObjectSchema.safeParse(raw);
+  if (!hookObject.success) {
+    report([], 'Expected an object mapping hook events to matcher groups');
+  } else {
+    hooks = {};
+    for (const [key, value] of Object.entries(hookObject.data)) {
+      const preference = HookPreferenceKeySchema.safeParse(key);
+      if (preference.success) {
+        const flag = HookSettingsSchema.shape[preference.data]
+          .unwrap()
+          .safeParse(value);
+        if (fromPlugin) {
+          report(
+            [key],
+            `${JSON.stringify(key)} is a user setting that plugin hooks cannot change`
+          );
+        } else if (flag.success) {
+          hooks[preference.data] = flag.data;
+        } else {
+          report([key], 'Expected true or false');
+        }
+        continue;
+      }
+      const event = DroidHookEventSchema.safeParse(key);
+      if (!event.success) {
+        // The key is arbitrary user text, so telemetry gets a placeholder.
+        report([key], UNSUPPORTED_HOOK_EVENT_MESSAGE, {
+          telemetryPath: ['<unsupported event>'],
+        });
+        continue;
+      }
+      const groupList = MatcherGroupListSchema.safeParse(value);
+      if (!groupList.success) {
+        report([key], 'Expected an array of matcher groups');
+        continue;
+      }
+      const groupSchema = HOOK_EVENT_MATCHING[event.data].configSchema;
+      const eventIssueCount = issues.length;
+      // Collected for admitted groups only and reported after the drop
+      // decisions below, which count only dropped entries.
+      const matcherWarnings: Array<[JsonPath, string]> = [];
+      const groups = groupList.data.flatMap((group, groupIndex) => {
+        const parsedGroup = groupSchema.safeParse(group);
+        if (!parsedGroup.success) {
+          reportZod([key, groupIndex], parsedGroup.error);
+          return [];
+        }
+        const groupIssueCount = issues.length;
+        const commands = parsedGroup.data.hooks.flatMap(
+          (command, commandIndex) =>
+            admitCommand(command, [key, groupIndex, 'hooks', commandIndex])
+        );
+        if (commands.length === 0 && issues.length > groupIssueCount) return [];
+        const { matcher } = parsedGroup.data;
+        const matcherWarning =
+          matcher && getNeverMatchingMatcherWarning(event.data, matcher);
+        if (matcherWarning)
+          matcherWarnings.push([[key, groupIndex, 'matcher'], matcherWarning]);
+        return [{ ...parsedGroup.data, hooks: commands } satisfies HookConfig];
+      });
+      // An event emptied by invalid entries is dropped rather than kept empty:
+      // an empty event in hooks.json overrides the same event in settings.json,
+      // so a typo would silently disable a valid hook there. An event written
+      // as `[]` keeps that override.
+      const dropEvent =
+        issues.length > eventIssueCount &&
+        groups.every((group) => group.hooks.length === 0);
+      if (dropEvent) continue;
+      for (const [path, message] of matcherWarnings) {
+        issues.push({
+          source,
+          jsonPath: formatJsonPath([...pathPrefix, ...path]),
+          message,
+          outcome: HookSettingsIssueOutcome.NeverMatches,
+        });
+      }
+      hooks[event.data] = groups;
+    }
+  }
+
+  if (telemetryPaths.length > 0) {
+    // Settings files are re-parsed on every settings load, which a busy daemon
+    // does every few seconds; an unchanged file would repeat the same warning.
+    logWarnOnce(
+      `invalid-hook-settings:${JSON.stringify([source, issues])}`,
+      'Invalid hook settings entries',
+      {
+        path: hookSourceForTelemetry(source, fromPlugin),
+        paths: telemetryPaths,
+      }
+    );
+  }
+  return { hooks, issues };
+}
+
+/**
+ * Reads a hooks document: strips a byte order mark, parses JSONC, and admits
+ * the result entry by entry. `select` maps the parsed document to its hooks
+ * object and that object's JSON path (plugins unwrap and normalize foreign
+ * formats there). A document that does not parse yields no hooks and one issue
+ * with the parse position.
+ */
+export function parseHookSettingsFile(
+  content: string,
+  filePath: string,
+  select: (document: unknown) => { raw: unknown; pathPrefix: JsonPath } = (
+    document
+  ) => ({ raw: document, pathPrefix: [] }),
+  options: HookSettingsParseOptions = {}
+): HookSettingsParseResult {
+  const { value: document, error } = parseJsoncText(content);
+  if (error) {
+    const message = `Invalid JSON/JSONC at ${error}`;
+    logWarnOnce(
+      `invalid-hook-file:${filePath}:${message}`,
+      'Ignoring malformed hooks file',
+      {
+        path: hookSourceForTelemetry(filePath, options.fromPlugin),
+        reason: message,
+      }
+    );
+    return {
+      hooks: undefined,
+      issues: [
+        {
+          source: filePath,
+          jsonPath: '',
+          message,
+          outcome: HookSettingsIssueOutcome.Ignored,
+        },
+      ],
+    };
+  }
+  const { raw, pathPrefix } = select(document);
+  return parseHookSettings(raw, filePath, pathPrefix, options);
 }
 
 /**
@@ -291,18 +648,18 @@ export function parseJsoncObjectFile(
   settingsPath: string,
   source: string
 ): Record<string, unknown> {
-  const parseErrors: ParseError[] = [];
-  const parsed = parseJsonc(content, parseErrors);
+  const { value: parsed, error } = parseJsoncText(content);
 
-  if (parseErrors.length > 0) {
+  if (error) {
     logWarn('[SettingsParsing] Malformed settings file', {
       path: settingsPath,
       source,
-      cause: parseErrors,
+      reason: error,
     });
-    throw new MetaError(`${source} file contains invalid JSON/JSONC`, {
-      path: settingsPath,
-    });
+    throw new MetaError(
+      `${source} file contains invalid JSON/JSONC at ${error}`,
+      { path: settingsPath }
+    );
   }
 
   if (!isObjectRecord(parsed)) {
@@ -438,23 +795,40 @@ function materializeCustomModel({
  */
 const UNEXPANDED_CUSTOM_MODEL = Symbol('unexpandedCustomModel');
 
+/**
+ * Requests fill in a header's `${sessionId}`, so it is never expanded from
+ * the environment or reported as unset. Only headers get it filled in.
+ */
+const HEADER_ENV_VAR_REF_OPTIONS: EnvVarRefOptions = {
+  preserve: [CUSTOM_MODEL_SESSION_ID_PLACEHOLDER],
+};
+
 /** Names the credential fields of `model` that still hold `${VAR}` references. */
 export function findCustomModelEnvRefFields(model: CustomModel): string[] {
   const bedrock = model.bedrock;
   const fields: Record<string, string | undefined> = {
-    apiKey: model.apiKey,
-    extraHeaders: Object.values(model.extraHeaders ?? {})
-      .filter((value) => typeof value === 'string')
-      .join('\n'),
     'bedrock.awsProfile': bedrock?.awsProfile,
     'bedrock.awsRegion': bedrock?.awsRegion,
     'bedrock.bedrockBaseUrl': bedrock?.bedrockBaseUrl,
     'bedrock.requestMetadata': Object.entries(bedrock?.requestMetadata ?? {})
       .flat()
       .join('\n'),
+    'azure.endpoint': model.azure?.endpoint,
   };
+  const extraHeaders = Object.values(model.extraHeaders ?? {})
+    .filter((value) => typeof value === 'string')
+    .join('\n');
   return [
-    ...new Set(findUnresolvedEnvVarRefs(fields).map(({ field }) => field)),
+    ...new Set(
+      [
+        ...findUnresolvedEnvVarRefs({ apiKey: model.apiKey }),
+        ...findUnresolvedEnvVarRefs(
+          { extraHeaders },
+          HEADER_ENV_VAR_REF_OPTIONS
+        ),
+        ...findUnresolvedEnvVarRefs(fields),
+      ].map(({ field }) => field)
+    ),
   ];
 }
 
@@ -496,21 +870,31 @@ export function withholdCustomModelEnvRefs(
 /**
  * The first credential reference on `model` that no expansion replaced, with
  * the withheld origin when its source is never expanded. Covers only what a
- * non-Bedrock request sends: `apiKey` and `extraHeaders`.
+ * non-Bedrock request sends: `apiKey` and `extraHeaders`. A header's
+ * `${sessionId}` counts only without `sessionIdFilledLater`: a send fills it
+ * in, but a connection prepared from the settings model would send it as is.
  */
 export function findUnresolvedCustomModelCredential(
   model: ExpandedCustomModel,
-  { ignoreApiKey = false }: { ignoreApiKey?: boolean } = {}
+  {
+    ignoreApiKey = false,
+    sessionIdFilledLater = false,
+  }: { ignoreApiKey?: boolean; sessionIdFilledLater?: boolean } = {}
 ): UnresolvedCustomModelCredential | undefined {
-  const [unresolved] = findUnresolvedEnvVarRefs({
-    apiKey: ignoreApiKey ? undefined : model.apiKey,
-    ...Object.fromEntries(
-      Object.entries(model.extraHeaders ?? {}).map(([name, value]) => [
-        `extraHeaders.${name}`,
-        typeof value === 'string' ? value : undefined,
-      ])
+  const [unresolved] = [
+    ...findUnresolvedEnvVarRefs({
+      apiKey: ignoreApiKey ? undefined : model.apiKey,
+    }),
+    ...findUnresolvedEnvVarRefs(
+      Object.fromEntries(
+        Object.entries(model.extraHeaders ?? {}).map(([name, value]) => [
+          `extraHeaders.${name}`,
+          typeof value === 'string' ? value : undefined,
+        ])
+      ),
+      sessionIdFilledLater ? HEADER_ENV_VAR_REF_OPTIONS : {}
     ),
-  });
+  ];
   if (!unresolved) return undefined;
   const withheld = model[WITHHELD_FROM_ORIGIN];
   if (!withheld) return unresolved;
@@ -520,6 +904,65 @@ export function findUnresolvedCustomModelCredential(
       (withheld.origin && WITHHELD_ORIGIN_SOURCES[withheld.origin]) ??
       'this settings source',
   };
+}
+
+/**
+ * The `${VAR}` references no expansion replaced in the Bedrock fields a
+ * request reads, which Bedrock initialization refuses. Bearer authentication
+ * never uses AWS credentials, but a profile is still needed if it is the only
+ * source of the request region. Request metadata keys and values count only
+ * where a send carries them, which OpenAI Responses never does.
+ */
+export function findUnresolvedBedrockEnvVarRefs({
+  bedrock,
+  environment,
+  sendsRequestMetadata,
+}: {
+  bedrock: CustomModelBedrockConfig;
+  environment: Record<string, string | undefined>;
+  sendsRequestMetadata: boolean;
+}): { field: string; envVar: string }[] {
+  const canSkipProfileReferenceCheck =
+    bedrock.authMethod === CustomModelBedrockAuthMethod.EnvironmentApiKey &&
+    !!(
+      bedrock.awsRegion ||
+      environment.AWS_REGION ||
+      environment.AWS_DEFAULT_REGION
+    );
+  return findUnresolvedEnvVarRefs({
+    'bedrock.awsRegion': bedrock.awsRegion,
+    'bedrock.awsProfile': canSkipProfileReferenceCheck
+      ? undefined
+      : bedrock.awsProfile,
+    'bedrock.bedrockBaseUrl': bedrock.bedrockBaseUrl,
+    ...(sendsRequestMetadata &&
+      Object.fromEntries(
+        Object.entries(bedrock.requestMetadata ?? {}).flatMap(
+          ([key, value]) => [
+            [`bedrock.requestMetadata key "${key}"`, key],
+            [`bedrock.requestMetadata."${key}"`, value],
+          ]
+        )
+      )),
+  });
+}
+
+/**
+ * Whether a custom model's requests authenticate with something other than
+ * its `apiKey`: AWS signing for a Bedrock row, the host's leased credential
+ * for a connected account, or an `apiKeyHelper`'s token. Model
+ * initialization leaves such a key unchecked, so pass this as
+ * {@link findUnresolvedCustomModelCredential}'s `ignoreApiKey`.
+ */
+export function replacesCustomModelApiKey(
+  model: Pick<CustomModel, 'bedrock' | 'credentialSource' | 'apiKeyHelper'>
+): boolean {
+  return (
+    !!model.bedrock ||
+    CustomModelCredentialSourceSchema.safeParse(model.credentialSource)
+      .success ||
+    !!model.apiKeyHelper
+  );
 }
 
 /**
@@ -545,7 +988,9 @@ export function expandCustomModelEnvRefs(model: CustomModel): CustomModel {
       Object.fromEntries(
         Object.entries(model.extraHeaders).map(([name, value]) => [
           name,
-          typeof value === 'string' ? expandSettingsEnvVarRefs(value) : value,
+          typeof value === 'string'
+            ? expandSettingsEnvVarRefs(value, HEADER_ENV_VAR_REF_OPTIONS)
+            : value,
         ])
       ),
     bedrock: bedrock && {
@@ -568,9 +1013,33 @@ export function expandCustomModelEnvRefs(model: CustomModel): CustomModel {
         expandSettingsEnvVarRefs
       ),
     },
+    azure: model.azure && {
+      ...model.azure,
+      endpoint:
+        model.azure.endpoint === undefined
+          ? undefined
+          : expandSettingsEnvVarRefs(model.azure.endpoint),
+    },
   };
   Object.defineProperty(expanded, UNEXPANDED_CUSTOM_MODEL, { value: model });
   return expanded;
+}
+
+/**
+ * {@link resolveAzureCustomModel} for resolved settings. The result keeps the
+ * hidden pre-expansion model (the authored `azure` row) so persistence never
+ * writes expanded secrets or the derived fields.
+ */
+export function resolveAzureCustomModelForRuntime(
+  model: CustomModel
+): CustomModel | undefined {
+  const resolved = resolveAzureCustomModel(model);
+  if (!resolved || resolved === model) return resolved;
+  const source: ExpandedCustomModel = model;
+  Object.defineProperty(resolved, UNEXPANDED_CUSTOM_MODEL, {
+    value: source[UNEXPANDED_CUSTOM_MODEL] ?? model,
+  });
+  return resolved;
 }
 
 /**
@@ -740,6 +1209,17 @@ export function normalizeGeneralSettings(
 ): Record<string, unknown> {
   const parsed = { ...input };
 
+  // Deprecated input key: older persisted settings still use blockOnMcpLoad.
+  // Converted for reads only. A save must keep blockOnMcpLoad in settings.json
+  // until the supported CLI floor reads blockOnStartupLoad: an older CLI that
+  // shares the file reads only the old key (LEGACY_STARTUP_LOAD_WIRE).
+  if (parsed.blockOnMcpLoad !== undefined) {
+    if (parsed.blockOnStartupLoad === undefined) {
+      parsed.blockOnStartupLoad = parsed.blockOnMcpLoad;
+    }
+    delete parsed.blockOnMcpLoad;
+  }
+
   const hasLegacySessionFields = LEGACY_SESSION_FIELDS.some(
     (field) => parsed[field] !== undefined
   );
@@ -822,6 +1302,357 @@ export function parseGeneralSettingsSection(
   }
 
   return parsed.data as GeneralSettings;
+}
+
+/** A wrapper checks the same value as the schema it holds. */
+function unwrapSchema(schema: z.ZodTypeAny): z.ZodTypeAny {
+  if (schema instanceof z.ZodOptional || schema instanceof z.ZodNullable) {
+    return unwrapSchema(schema.unwrap());
+  }
+  if (schema instanceof z.ZodDefault) {
+    return unwrapSchema(schema.removeDefault());
+  }
+  if (schema instanceof z.ZodCatch) return unwrapSchema(schema.removeCatch());
+  if (schema instanceof z.ZodEffects) return unwrapSchema(schema.innerType());
+  return schema;
+}
+
+/**
+ * Where a general settings issue is, in the keys the schema declares. The
+ * entry names of a map are written by the user (a trusted folder is named by
+ * its path on disk), so each is reported as `*`, and the path ends where the
+ * schema stops naming keys.
+ */
+function generalSettingsKeyPath(path: ReadonlyArray<string | number>): string {
+  const keys: string[] = [];
+  let schema: z.ZodTypeAny = GeneralSettingsSchema;
+  for (const segment of path) {
+    schema = unwrapSchema(schema);
+    if (schema instanceof z.ZodRecord) {
+      keys.push('*');
+      schema = schema.valueSchema;
+    } else if (schema instanceof z.ZodArray && typeof segment === 'number') {
+      keys.push(String(segment));
+      schema = schema.element;
+    } else if (schema instanceof z.ZodObject && typeof segment === 'string') {
+      const shape: z.ZodRawShape = schema.shape;
+      const member = Object.hasOwn(shape, segment) ? shape[segment] : undefined;
+      if (!member) break;
+      keys.push(segment);
+      schema = member;
+    } else {
+      break;
+    }
+  }
+  return keys.join('.');
+}
+
+/**
+ * What an issue says, without the value it is about. Zod's own message quotes
+ * an enum value it rejects, and these descriptions are logged.
+ */
+function describeGeneralSettingsIssue(issue: z.ZodIssue): string {
+  switch (issue.code) {
+    case z.ZodIssueCode.invalid_type:
+      return `expected ${issue.expected}, received ${issue.received}`;
+    case z.ZodIssueCode.invalid_enum_value:
+      return `expected one of ${issue.options.join(', ')}`;
+    case z.ZodIssueCode.too_big:
+      return `expected at most ${issue.maximum}`;
+    case z.ZodIssueCode.too_small:
+      return `expected at least ${issue.minimum}`;
+    default:
+      return issue.code;
+  }
+}
+
+function formatGeneralSettingsIssue(issue: z.ZodIssue): string {
+  const keyPath = generalSettingsKeyPath(issue.path);
+  const description = describeGeneralSettingsIssue(issue);
+  return keyPath ? `${keyPath}: ${description}` : description;
+}
+
+/** A value the schema rejects, and the map, group or list that holds it. */
+interface InvalidValue extends InvalidGeneralValue<string | number> {
+  container: Record<string, unknown> | unknown[];
+}
+
+/**
+ * The value an issue reports. A required member that is missing has no value
+ * of its own, so the value that lacks it is reported instead.
+ */
+function findInvalidValue(
+  settings: Record<string, unknown>,
+  issue: z.ZodIssue
+): InvalidValue | undefined {
+  let container: unknown = settings;
+  let found: InvalidValue | undefined;
+  for (const [depth, segment] of issue.path.entries()) {
+    let key: string | number;
+    let value: unknown;
+    if (Array.isArray(container)) {
+      if (typeof segment !== 'number') break;
+      key = segment;
+      value = container[segment];
+    } else if (isObjectRecord(container)) {
+      key = String(segment);
+      value = container[key];
+    } else {
+      break;
+    }
+    if (value === undefined) break;
+    found = { container, path: issue.path.slice(0, depth), key, value };
+    // An element of a list has no name to find it by once the list changes,
+    // so an issue inside one is reported as the element.
+    if (Array.isArray(container)) break;
+    container = value;
+  }
+  return found;
+}
+
+/**
+ * Removes the value each issue reports from `settings`, and returns where each
+ * was. `places` holds, for a list that lost elements, where the remaining ones
+ * are in the list as it was first read, and is kept from one call to the next.
+ */
+function removeInvalidValues({
+  settings,
+  issues,
+  places,
+}: {
+  settings: Record<string, unknown>;
+  issues: readonly z.ZodIssue[];
+  places: Map<unknown[], number[]>;
+}): Array<Pick<InvalidValue, 'path' | 'key'>> {
+  const invalid = new Map<InvalidValue['container'], InvalidValue[]>();
+  for (const issue of issues) {
+    const value = findInvalidValue(settings, issue);
+    if (!value) continue;
+    const values = invalid.get(value.container) ?? [];
+    if (values.every(({ key }) => key !== value.key)) values.push(value);
+    invalid.set(value.container, values);
+  }
+  const removed: Array<Pick<InvalidValue, 'path' | 'key'>> = [];
+  for (const [container, values] of invalid) {
+    if (!Array.isArray(container)) {
+      for (const { path, key } of values) {
+        delete container[String(key)];
+        removed.push({ path, key });
+      }
+      continue;
+    }
+    const place = places.get(container) ?? container.map((_, index) => index);
+    places.set(container, place);
+    // From the end, so removing one element does not move the next.
+    for (const { path, key } of values.sort(
+      (a, b) => Number(b.key) - Number(a.key)
+    )) {
+      const index = Number(key);
+      container.splice(index, 1);
+      const [first = index] = place.splice(index, 1);
+      removed.push({ path, key: first });
+    }
+  }
+  return removed;
+}
+
+function valueAt(
+  settings: unknown,
+  path: ReadonlyArray<string | number>
+): unknown {
+  let value = settings;
+  for (const key of path) {
+    if (Array.isArray(value) && typeof key === 'number') {
+      value = value[key];
+    } else if (isObjectRecord(value) && Object.hasOwn(value, key)) {
+      value = value[String(key)];
+    } else {
+      return undefined;
+    }
+  }
+  return value;
+}
+
+/**
+ * Reads the general settings a person or a tool wrote to settings.json. One
+ * value the schema rejects does not make its valid neighbors unreadable: it is
+ * left out, and reported in `invalidKeys` and `invalidValues`. The custom
+ * models in `settings` are not read: the file reader admits them by rules
+ * older than the schema's, and the ones it admitted are passed in.
+ */
+export function parseAuthoredGeneralSettings({
+  settings,
+  customModels,
+  settingsPath,
+}: {
+  settings: Readonly<Record<string, unknown>>;
+  customModels?: GeneralSettings['customModels'];
+  settingsPath: string;
+}): AuthoredGeneralSettings {
+  // A copy each time: normalizing moves legacy fields into nested records.
+  const normalized = () =>
+    normalizeGeneralSettings(
+      structuredClone({ ...settings, customModels: undefined })
+    );
+  const valid = normalized();
+  const invalidKeys = new Set<string>();
+  const removed: Array<Pick<InvalidValue, 'path' | 'key'>> = [];
+  const places = new Map<unknown[], number[]>();
+  let parsed = GeneralSettingsSectionSchema.safeParse(valid);
+  // Until the schema rejects nothing: removing a required member can leave
+  // its parent invalid in turn.
+  while (!parsed.success) {
+    const { issues } = parsed.error;
+    const values = removeInvalidValues({ settings: valid, issues, places });
+    if (values.length === 0) {
+      throwSchemaError(
+        'authored settings',
+        'general',
+        settingsPath,
+        issues.map(formatGeneralSettingsIssue)
+      );
+    }
+    for (const issue of issues) {
+      invalidKeys.add(generalSettingsKeyPath(issue.path));
+    }
+    removed.push(...values);
+    parsed = GeneralSettingsSectionSchema.safeParse(valid);
+  }
+  const file = removed.length > 0 ? normalized() : {};
+  return {
+    general: { ...(parsed.data as GeneralSettings), customModels },
+    invalidKeys: [...invalidKeys],
+    invalidValues: removed.map(({ path, key }) => ({
+      path: path.map(String),
+      key,
+      value: valueAt(file, [...path, key]),
+    })),
+  };
+}
+
+/**
+ * The general settings an update is about to write, with the values put back
+ * that its updater was not shown because the schema rejects them. An update
+ * that rewrites a map, a group or a list from what it was shown leaves such a
+ * value out without having chosen to: the value is kept as settings.json
+ * holds it, unless the update set that member itself.
+ */
+export function keepInvalidGeneralValues({
+  general,
+  update,
+  raw,
+  invalidValues,
+}: {
+  /** What the update writes: its settings, merged over settings.json. */
+  general: GeneralSettings;
+  update: NonNullable<SettingsUpdate['general']>;
+  /** The general settings as settings.json holds them. */
+  raw: Readonly<Record<string, unknown>>;
+  invalidValues: readonly InvalidGeneralValue[];
+}): GeneralSettings {
+  if (invalidValues.length === 0) return general;
+  const kept = { ...general };
+  const copied = new Set<string>();
+  // An outer value before the values inside it, and a list from its start, so
+  // that each element goes back where it was.
+  const ordered = [...invalidValues].sort(
+    (a, b) =>
+      a.path.length - b.path.length ||
+      (typeof a.key === 'number' && typeof b.key === 'number'
+        ? a.key - b.key
+        : 0)
+  );
+  for (const [position, { path, key }] of ordered.entries()) {
+    const [setting] = path;
+    // A setting of its own is not inside anything an update rewrites: the
+    // update either leaves it or replaces it.
+    if (setting === undefined) continue;
+    const value = valueAt(raw, [...path, key]);
+    const set = valueAt(update, path);
+    if (
+      value === undefined ||
+      (typeof key === 'number'
+        ? !Array.isArray(set)
+        : !isObjectRecord(set) || Object.hasOwn(set, key))
+    ) {
+      continue;
+    }
+    // Copied once, so that neither the settings given nor the update change.
+    if (!copied.has(setting)) {
+      Reflect.set(kept, setting, structuredClone(Reflect.get(kept, setting)));
+      copied.add(setting);
+    }
+    const holder = valueAt(kept, path);
+    if (Array.isArray(holder) && typeof key === 'number') {
+      // The file can hold the same invalid element more than once, and the
+      // update can hold some of them already.
+      const held = ordered
+        .slice(0, position + 1)
+        .filter(
+          (other) =>
+            isDeepStrictEqual(other.path, path) &&
+            isDeepStrictEqual(valueAt(raw, [...other.path, other.key]), value)
+        ).length;
+      const written = holder.filter((element) =>
+        isDeepStrictEqual(element, value)
+      ).length;
+      if (written < held) holder.splice(Math.min(key, holder.length), 0, value);
+    } else if (isObjectRecord(holder)) {
+      holder[String(key)] = value;
+    }
+  }
+  return kept;
+}
+
+/**
+ * Rejects general settings a save is about to write that the schema would not
+ * read back from settings.json. `invalidValues` are the values the file
+ * already holds that the schema rejects: a save that leaves one where the
+ * file has it did not bring it, so it is saved. A value put back beside what
+ * an update wrote is checked with it: together they can break a rule of the
+ * list or the map that holds them, which the save would have brought.
+ */
+export function assertValidGeneralSettingsUpdate({
+  updated,
+  invalidValues,
+  settingsPath,
+}: {
+  updated: Readonly<Record<string, unknown>>;
+  invalidValues: readonly InvalidGeneralValue[];
+  settingsPath: string;
+}): void {
+  // A copy: normalizing moves legacy fields into nested records.
+  const settings = normalizeGeneralSettings(structuredClone(updated));
+  const parsed = GeneralSettingsSectionSchema.safeParse(settings);
+  if (parsed.success) return;
+  // Each value the file holds accounts for one place in the update.
+  const places = new Map<InvalidGeneralValue, string>();
+  const issues = parsed.error.issues.filter((issue) => {
+    const invalid = findInvalidValue(settings, issue);
+    if (!invalid) return true;
+    const place = JSON.stringify([...invalid.path, invalid.key]);
+    const held = invalidValues.find(
+      (candidate) =>
+        (places.get(candidate) ?? place) === place &&
+        isDeepStrictEqual(candidate.path, invalid.path) &&
+        // An element of a list is the same element at any place in it.
+        (typeof candidate.key === 'number'
+          ? typeof invalid.key === 'number'
+          : candidate.key === invalid.key) &&
+        isDeepStrictEqual(candidate.value, invalid.value)
+    );
+    if (!held) return true;
+    places.set(held, place);
+    return false;
+  });
+  if (issues.length > 0) {
+    throwSchemaError(
+      'settings update',
+      'general',
+      settingsPath,
+      issues.map(formatGeneralSettingsIssue)
+    );
+  }
 }
 
 export function parseMcpSettingsSection(

@@ -10,9 +10,9 @@ import {
   ResponseError503ServiceUnavailable,
 } from '@factory/logging/errors';
 
+import { parseJsonResponse } from '../common/parse-response';
 import { authRequest } from './client';
 import { getCustomerPremOrigin } from './config';
-import { parseJsonResponse } from '../common/parse-response';
 
 import type { AuthedUserProfile, RuntimeAuthConfig } from '../common/types';
 

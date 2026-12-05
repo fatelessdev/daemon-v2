@@ -6,14 +6,13 @@ import {
   type DroidShieldViolationConfirmationDetails,
   type ToolConfirmationInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { logException, logInfo, logWarn } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 
 import { getDroidShieldConfirmationOptions } from '@/agent/tool-confirmation';
 import { classifyDroidShieldContexts } from '@/api/droidShield';
-import { submitBugReport } from '@/commands/bug/submitBugReport';
 import { SECRET_SCANNER_MAX_BUFFER } from '@/tools/executors/client/shell/constants';
 import { ScanUnavailableError } from '@/tools/executors/client/shell/errors';
 import { scopeGitCommands } from '@/tools/executors/client/shell/git-scope-planner';
@@ -81,10 +80,15 @@ function reportScanUnavailable({ reason, exec }: ScanUnavailableError): void {
       return;
     case 'gitTimeout':
       logWarn('Secret scanner git exec timed out; failing closed', {
+        command: exec.command,
         reason: 'git_timeout',
         stage: exec.command === 'log' ? 'history_read' : 'git_read',
         durationMs: exec.durationMs,
         timeout: exec.timeoutMs,
+        // Shared fields, not new ones: Axiom caps dataset fields. A small
+        // `delay` (time waiting on Git) means the scan used up the deadline.
+        length: exec.outputLength,
+        delay: exec.waitedMs,
       });
       return;
     case 'gitFailure':
@@ -93,6 +97,8 @@ function reportScanUnavailable({ reason, exec }: ScanUnavailableError): void {
         reason: 'git_failure',
         code: exec.code,
         signal: exec.signal,
+        // The shared `state` field, not a new one: Axiom caps dataset fields.
+        state: exec.failureClass,
       });
       return;
     default: {
@@ -248,44 +254,14 @@ Tell the user that Droid-Shield could not verify this change is safe and show th
 3. Run the commit/push themselves outside of Droid
 4. Disable Droid Shield via /settings (not recommended)`;
 
-/**
- * Reuses the /bug pipeline so the report carries the session transcript and
- * logs alongside the findings. Runs detached: the user chose to proceed, and
- * the command must not wait on (or fail because of) the upload.
- *
- * The comment is re-posted verbatim to internal triage channels, so it must
- * stay content-free; the command and findings ride in the zip, where they are
- * secret-scrubbed and only reachable through the report itself.
- */
-async function reportDroidShieldFalsePositive(
-  command: string,
-  message: string
-): Promise<void> {
-  try {
-    const { bugReportId } = await submitBugReport(
-      'Droid-Shield false positive report (see droid-shield-report.txt)',
-      {
-        attachments: [
-          {
-            name: 'droid-shield-report.txt',
-            content: `Command: ${command}\n${message}`,
-            trimmable: false,
-          },
-        ],
-      }
-    );
-    logInfo('[DroidShield] Submitted false positive report', { bugReportId });
-  } catch (error) {
-    logException(error, '[DroidShield] Failed to submit false positive report');
-  }
-}
-
 async function requestDroidShieldApproval({
   options,
   message,
+  warningCount,
 }: {
   options: CliHookOptions;
   message: string;
+  warningCount: number;
 }): Promise<boolean> {
   const { requestPermissionFn, fullCommand, toolCallId } = options;
   if (!requestPermissionFn) {
@@ -313,16 +289,16 @@ async function requestDroidShieldApproval({
       toolUses: [toolUse],
       options: getDroidShieldConfirmationOptions(),
     });
-    if (!response.approvedToolIds.includes(toolUseId)) {
-      return false;
-    }
-    if (
-      response.outcome === ToolConfirmationOutcome.ProceedReportFalsePositive
-    ) {
-      void reportDroidShieldFalsePositive(fullCommand, message);
-      return true;
-    }
-    return response.outcome === ToolConfirmationOutcome.ProceedOnce;
+    const approved =
+      response.approvedToolIds.includes(toolUseId) &&
+      response.outcome === ToolConfirmationOutcome.ProceedOnce;
+    logInfo('Droid Shield approval resolved', {
+      outcome: approved
+        ? ToolConfirmationOutcome.ProceedOnce
+        : ToolConfirmationOutcome.Cancel,
+      totalCount: warningCount,
+    });
+    return approved;
   } catch (error) {
     throw new MetaError(
       'Droid-Shield approval could not be completed, so the command has been blocked.',
@@ -487,7 +463,9 @@ export async function runPreExecutionHooks(
     // not complete. The user may proceed past these with one approval
     // covering every operation.
     const message = warnings.join('');
-    if (!(await requestDroidShieldApproval({ options, message }))) {
+    if (
+      !(await requestDroidShieldApproval({ options, message, warningCount }))
+    ) {
       throw new MetaError(`${message}\n${CANCELLED_INSTRUCTIONS}`, {
         count: warningCount,
       });

@@ -4,10 +4,15 @@ import { URL } from 'url';
 import { logInfo, logWarn, Metrics } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
+import {
+  MCP_OAUTH_REPEATED_ISS_ERROR,
+  readAuthorizationResponseIssuer,
+} from '@factory/utils/mcp';
 
 import { SettledOAuthFlowReason } from '@/services/mcp/enums';
 import {
   renderOAuthErrorPage,
+  renderOAuthReceivedPage,
   renderOAuthSuccessPage,
   renderUnmatchedOAuthCallbackPage,
 } from '@/services/mcp/oauth/callbackPages';
@@ -17,11 +22,29 @@ import {
   MCP_OAUTH_SETTLED_FLOW_MAX_ENTRIES,
   MCP_OAUTH_SETTLED_FLOW_TTL_MS,
 } from '@/services/mcp/oauth/constants';
-import { McpOAuthFlowCancelledError } from '@/services/mcp/oauth/core/errors';
+import {
+  McpOAuthCallbackError,
+  McpOAuthFlowCancelledError,
+} from '@/services/mcp/oauth/core/errors';
+import type { AuthorizationResponseIssuerValidator } from '@/services/mcp/oauth/types';
+
+import type {
+  SubmitMcpAuthCodeRequest,
+  SubmitMcpAuthErrorRequest,
+} from '@factory/droid-sdk-core/protocol/droid';
 
 interface OAuthCallbackServerOptions {
   startPort?: number;
   maxAttempts?: number;
+}
+
+interface OAuthCallbackHostOptions {
+  /**
+   * Announce `localhost` instead of `127.0.0.1` in the redirect URI, for
+   * authorization servers (Salesforce External Client Apps) that reject IP
+   * literal redirect URIs.
+   */
+  useLocalhost?: boolean;
 }
 
 interface OAuthCallbackResult {
@@ -36,6 +59,16 @@ interface WaitForCallbackWithStateParams {
   state: string;
   /** Server name for logging */
   serverName: string;
+  /**
+   * Called with the redirect's `iss` parameter, or with undefined for a
+   * relayed code whose sender did not report it.
+   */
+  validateIssuer?: AuthorizationResponseIssuerValidator;
+  /**
+   * Set when another party, such as a session on another machine, validates
+   * the redirect, so the page reports its receipt rather than an outcome.
+   */
+  forwardsResult?: boolean;
 }
 
 type CancelledOAuthFlowReason =
@@ -51,6 +84,28 @@ interface PendingOAuthCallback {
   resolve: (value: OAuthCallbackResult) => void;
   reject: (reason?: Error) => void;
   serverName: string;
+  validateIssuer?: AuthorizationResponseIssuerValidator;
+  /**
+   * Whether the flow waits for a relayed result rather than the loopback
+   * redirect. A relayed code carries no proof of the redirect, so it must
+   * not settle a flow the listener guards.
+   */
+  relayed: boolean;
+  forwardsResult?: boolean;
+}
+
+function loopbackIssuerError(
+  params: URL['searchParams'],
+  validateIssuer: AuthorizationResponseIssuerValidator
+): Error | undefined {
+  const issuer = readAuthorizationResponseIssuer(params);
+  if (issuer.repeated) {
+    return new McpOAuthCallbackError(
+      MCP_OAUTH_REPEATED_ISS_ERROR.error,
+      MCP_OAUTH_REPEATED_ISS_ERROR.errorDescription
+    );
+  }
+  return validateIssuer(issuer.issuerParameter);
 }
 
 function getErrorMessage(error: unknown): string {
@@ -116,23 +171,67 @@ interface SharedListener {
   server: http.Server;
   port: number;
   registries: Set<PendingFlowRegistry>;
+  handler: http.RequestListener;
+  /** Hold the listener open while a serialized join adds IPv6. */
+  joining?: boolean;
+  /**
+   * Browsers may resolve `localhost` to `::1` first, so a `localhost`
+   * redirect also needs an IPv6 loopback listener on the same port.
+   */
+  ipv6Server?: http.Server;
+  ipv6Binding?: Promise<void>;
 }
 
 const sharedListeners = new Map<number, SharedListener>();
 
-/** Single-flight bind, so concurrent first flows share one listener. */
-let sharedListenerBinding: Promise<SharedListener> | null = null;
+/** Serialize listener binds, IPv6 upgrades, and registry admission. */
+let sharedListenerBinding: Promise<void> | null = null;
 
 function closeSharedListener(listener: SharedListener): void {
   const { server } = listener;
   if (sharedListeners.get(listener.port) === listener) {
     sharedListeners.delete(listener.port);
   }
-  try {
-    server.close();
-  } catch (error) {
-    logWarn('Failed to close OAuth callback server', { cause: error });
+  for (const listenerServer of [server, listener.ipv6Server]) {
+    if (!listenerServer) continue;
+    try {
+      listenerServer.close();
+    } catch (error) {
+      logWarn('Failed to close OAuth callback server', { cause: error });
+    }
   }
+  listener.ipv6Server = undefined;
+}
+
+function closeSharedListenerIfUnused(listener: SharedListener): void {
+  if (!listener.joining && listener.registries.size === 0) {
+    closeSharedListener(listener);
+  }
+}
+
+function ensureIpv6LoopbackListener(listener: SharedListener): Promise<void> {
+  // Cache both success and failure for this listener's lifetime.
+  listener.ipv6Binding ??= new Promise((resolve, reject) => {
+    const server = http.createServer(listener.handler);
+    server.once('error', (error) => {
+      const { code } = normalizeListenError(error);
+      // Only hosts without IPv6 can safely fall back to the IPv4 listener.
+      if (code !== 'EAFNOSUPPORT' && code !== 'EADDRNOTAVAIL') {
+        reject(error);
+        return;
+      }
+      logWarn('OAuth callback server could not listen on IPv6 loopback', {
+        port: listener.port,
+        cause: error,
+      });
+      resolve();
+    });
+    server.listen({ port: listener.port, host: '::1', ipv6Only: true }, () => {
+      listener.ipv6Server = server;
+      resolve();
+    });
+  });
+  return listener.ipv6Binding;
 }
 
 /**
@@ -204,6 +303,8 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
 
   private listener: SharedListener | undefined;
 
+  private pendingStart?: { promise: Promise<void>; useLocalhost: boolean };
+
   /** Closing invalidates pending starts without preventing a later restart. */
   private startGeneration = 0;
 
@@ -217,69 +318,100 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
    * Join a compatible listener, or bind a separate one for an exact port.
    * Existing flows keep their listener and redirect URI.
    */
-  async start(): Promise<void> {
+  async start({
+    useLocalhost = false,
+  }: OAuthCallbackHostOptions = {}): Promise<void> {
     const generation = this.startGeneration;
-    // Retry a listener that another registry closed while start awaited it.
-    for (let attempt = 0; attempt < 3; attempt++) {
+    while (this.pendingStart) {
+      const pending = this.pendingStart;
+      if (pending.useLocalhost === useLocalhost) return pending.promise;
+      await Promise.allSettled([pending.promise]);
       this.assertStartCurrent(generation);
-      if (this.isStarted) {
-        return;
-      }
-      const listener = await this.joinOrBindListener(generation);
-      this.assertStartCurrent(generation, listener);
-      if (sharedListeners.get(listener.port) !== listener) {
-        continue;
-      }
-      listener.registries.add(this);
-      this.listener = listener;
-      return;
     }
-    throw new MetaError('Failed to start OAuth callback server', {
-      port: this.startPort,
-      reason: 'conflicting callback port requirements',
-    });
+    if (this.isStarted && !useLocalhost) return;
+    const pending = {
+      promise: this.joinOrBindListener(generation, useLocalhost),
+      useLocalhost,
+    };
+    this.pendingStart = pending;
+    try {
+      await pending.promise;
+    } finally {
+      if (this.pendingStart === pending) this.pendingStart = undefined;
+    }
   }
 
-  private assertStartCurrent(
-    generation: number,
-    listener?: SharedListener
-  ): void {
+  private assertStartCurrent(generation: number): void {
     if (generation === this.startGeneration) return;
-    if (listener?.registries.size === 0) {
-      closeSharedListener(listener);
-    }
     throw new MetaError('OAuth callback server closed during startup');
   }
 
   private async joinOrBindListener(
-    generation: number
-  ): Promise<SharedListener> {
-    // Serialize binds, including different port requirements, so an exact
-    // registry can join a compatible bind rather than racing it for its port.
+    generation: number,
+    useLocalhost: boolean
+  ): Promise<void> {
+    // Re-evaluate the host requirements after another start settles. An
+    // IPv4-only start cannot satisfy an overlapping localhost request.
     while (sharedListenerBinding) {
       // Another registry's failed bind does not fail this one's request.
       await Promise.allSettled([sharedListenerBinding]);
     }
     this.assertStartCurrent(generation);
-    for (const listener of sharedListeners.values()) {
-      if (
-        listener.port >= this.startPort &&
-        listener.port < this.startPort + this.maxAttempts
-      ) {
-        return listener;
-      }
-    }
-    sharedListenerBinding = this.bindListener().finally(() => {
+    sharedListenerBinding = this.attachToListener(
+      generation,
+      useLocalhost
+    ).finally(() => {
       sharedListenerBinding = null;
     });
     return sharedListenerBinding;
+  }
+
+  private async attachToListener(
+    generation: number,
+    useLocalhost: boolean
+  ): Promise<void> {
+    const existing =
+      this.listener ??
+      Array.from(sharedListeners.values()).find(
+        ({ port }) =>
+          port >= this.startPort && port < this.startPort + this.maxAttempts
+      );
+    if (existing) existing.joining = true;
+    // Even a join that needs no bind must give close() a chance to cancel it.
+    const listener = await (existing
+      ? Promise.resolve(existing)
+      : this.bindListener(useLocalhost));
+    try {
+      if (existing && useLocalhost) {
+        try {
+          await ensureIpv6LoopbackListener(listener);
+        } catch (error) {
+          if (normalizeListenError(error).code === 'EADDRINUSE') {
+            throw new MetaError(
+              'OAuth callback IPv6 loopback port is already in use',
+              {
+                port: listener.port,
+                cause: error,
+              }
+            );
+          }
+          throw error;
+        }
+      }
+      this.assertStartCurrent(generation);
+      listener.registries.add(this);
+      this.listener = listener;
+    } finally {
+      listener.joining = false;
+      closeSharedListenerIfUnused(listener);
+    }
   }
 
   /**
    * Bind the listener, trying sequential ports from startPort until one is
    * free. Compatible registries share it; the metric measures actual binds.
    */
-  private async bindListener(): Promise<SharedListener> {
+  private async bindListener(useLocalhost: boolean): Promise<SharedListener> {
     const start = performance.now();
     let lastError: Error | null = null;
     let retryCount = 0;
@@ -290,15 +422,18 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
         const portToTry = this.startPort + attempt;
 
         try {
-          const server = await this.tryStartOnPort(portToTry);
-          logInfo('OAuth callback server started', { port: portToTry });
+          const listener = await this.tryStartOnPort(portToTry);
+          if (useLocalhost) {
+            try {
+              await ensureIpv6LoopbackListener(listener);
+            } catch (error) {
+              closeSharedListener(listener);
+              throw error;
+            }
+          }
+          logInfo('OAuth callback server started', { port: listener.port });
           outcome = 'success';
-          const listener = {
-            server,
-            port: portToTry,
-            registries: new Set<PendingFlowRegistry>(),
-          };
-          sharedListeners.set(portToTry, listener);
+          sharedListeners.set(listener.port, listener);
           return listener;
         } catch (error) {
           const listenError = normalizeListenError(error);
@@ -341,30 +476,74 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
   /**
    * Try to start the server on a specific port.
    */
-  private tryStartOnPort(port: number): Promise<http.Server> {
+  private tryStartOnPort(port: number): Promise<SharedListener> {
     return new Promise((resolve, reject) => {
-      const server = http.createServer((req, res) => {
+      let boundPort = port;
+      const handler: http.RequestListener = (req, res) => {
         if (req.url === '/favicon.ico') {
           res.writeHead(404).end();
           return;
         }
 
-        const url = new URL(req.url || '', `http://127.0.0.1:${port}`);
+        const url = new URL(req.url || '', `http://127.0.0.1:${boundPort}`);
         const code = url.searchParams.get('code');
         const error = url.searchParams.get('error');
+        const errorDescription =
+          url.searchParams.get('error_description') ?? undefined;
         const state = url.searchParams.get('state');
 
         // Taken (not peeked) so a settled flow can never be settled twice.
         const pending = state
-          ? takePendingFlowFromAnyRegistry(port, state)
+          ? takePendingFlowFromAnyRegistry(boundPort, state)
           : undefined;
-
-        if (error) {
-          res.writeHead(400, { 'Content-Type': 'text/html' });
-          res.end(renderOAuthErrorPage(`Error: ${error}`));
-          const errorObj = new MetaError('OAuth authorization failed', {
-            errorMessage: error,
+        // Error redirects are checked too (RFC 9207 §2.4), so a mixed-up
+        // provider's error is never shown as this sign-in's result.
+        const issuerError =
+          pending?.validateIssuer &&
+          loopbackIssuerError(url.searchParams, pending.validateIssuer);
+        // Checked before the redirect's own parameters, so a reload of an
+        // issuer-rejected error redirect keeps the outcome and still hides
+        // the mixed-up provider's error.
+        const settledReason =
+          state && !pending ? recallSettledFlow(state) : undefined;
+        const respondToUnmatchedCallback = (
+          reason: SettledOAuthFlowReason | undefined
+        ): void => {
+          res.writeHead(
+            reason === SettledOAuthFlowReason.Succeeded ||
+              reason === SettledOAuthFlowReason.Exchanging
+              ? 200
+              : 400,
+            {
+              'Content-Type': 'text/html',
+            }
+          );
+          res.end(renderUnmatchedOAuthCallbackPage(reason));
+          logWarn('OAuth callback received without matching pending flow', {
+            count: countPendingFlows(boundPort),
+            reason: reason ?? 'unknown',
           });
+        };
+
+        if (state && pending && issuerError) {
+          res.writeHead(400, { 'Content-Type': 'text/html' });
+          res.end(renderOAuthErrorPage(issuerError.message));
+          rememberSettledFlow(state, SettledOAuthFlowReason.Failed);
+          pending.reject(issuerError);
+        } else if (settledReason !== undefined) {
+          respondToUnmatchedCallback(settledReason);
+        } else if (error) {
+          if (state && pending?.forwardsResult) {
+            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.end(renderOAuthReceivedPage());
+            // A reload then stays on the receipt page until the session's
+            // outcome replaces it, instead of showing the unverified error.
+            rememberSettledFlow(state, SettledOAuthFlowReason.Exchanging);
+          } else {
+            res.writeHead(400, { 'Content-Type': 'text/html' });
+            res.end(renderOAuthErrorPage(`Error: ${error}`));
+          }
+          const errorObj = new McpOAuthCallbackError(error, errorDescription);
           if (pending) {
             pending.reject(errorObj);
           } else {
@@ -386,37 +565,40 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
           logWarn('OAuth callback received without state parameter');
         } else if (pending) {
           res.writeHead(200, { 'Content-Type': 'text/html' });
-          res.end(renderOAuthSuccessPage());
+          res.end(
+            pending.forwardsResult
+              ? renderOAuthReceivedPage()
+              : renderOAuthSuccessPage()
+          );
           logInfo('OAuth callback received for server', {
             name: pending.serverName,
           });
           rememberSettledFlow(state, SettledOAuthFlowReason.Exchanging);
           pending.resolve({ code, state });
         } else {
-          const settledReason = recallSettledFlow(state);
-          res.writeHead(
-            settledReason === SettledOAuthFlowReason.Succeeded ||
-              settledReason === SettledOAuthFlowReason.Exchanging
-              ? 200
-              : 400,
-            {
-              'Content-Type': 'text/html',
-            }
-          );
-          res.end(renderUnmatchedOAuthCallbackPage(settledReason));
-          logWarn('OAuth callback received without matching pending flow', {
-            count: countPendingFlows(port),
-            reason: settledReason ?? 'unknown',
-          });
+          respondToUnmatchedCallback(undefined);
         }
-      });
+      };
+      const server = http.createServer(handler);
 
       // CRITICAL: Register error handler BEFORE calling listen() to avoid race condition
       // where error event fires before handler is attached, causing infinite hang
       server.on('error', reject);
 
       server.listen(port, '127.0.0.1', () => {
-        resolve(server);
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+          server.close();
+          reject(new MetaError('OAuth callback server has no TCP address'));
+          return;
+        }
+        boundPort = address.port;
+        resolve({
+          server,
+          port: boundPort,
+          registries: new Set<PendingFlowRegistry>(),
+          handler,
+        });
       });
     });
   }
@@ -425,15 +607,14 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
    * Wait for OAuth callback with state-based tracking.
    * Supports multiple concurrent OAuth flows by using the state parameter.
    */
-  async waitForCallbackWithState({
-    state,
-    serverName,
-  }: WaitForCallbackWithStateParams): Promise<OAuthCallbackResult> {
+  async waitForCallbackWithState(
+    params: WaitForCallbackWithStateParams
+  ): Promise<OAuthCallbackResult> {
     if (!this.isStarted) {
       throw new MetaError('Callback server not started. Call start() first.');
     }
 
-    return this.waitForPendingCallbackWithState({ state, serverName });
+    return this.waitForPendingCallbackWithState(params, { relayed: false });
   }
 
   /**
@@ -441,17 +622,21 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
    * Remote/daemon sessions use this path because they do not bind a local
    * callback listener.
    */
-  async waitForSubmittedCodeWithState({
-    state,
-    serverName,
-  }: WaitForCallbackWithStateParams): Promise<OAuthCallbackResult> {
-    return this.waitForPendingCallbackWithState({ state, serverName });
+  async waitForSubmittedCodeWithState(
+    params: WaitForCallbackWithStateParams
+  ): Promise<OAuthCallbackResult> {
+    return this.waitForPendingCallbackWithState(params, { relayed: true });
   }
 
-  private waitForPendingCallbackWithState({
-    state,
-    serverName,
-  }: WaitForCallbackWithStateParams): Promise<OAuthCallbackResult> {
+  private waitForPendingCallbackWithState(
+    {
+      state,
+      serverName,
+      validateIssuer,
+      forwardsResult,
+    }: WaitForCallbackWithStateParams,
+    { relayed }: { relayed: boolean }
+  ): Promise<OAuthCallbackResult> {
     // Cancel any existing callback for this state
     const existing = this.pendingCallbacks.get(state);
     if (existing) {
@@ -462,7 +647,14 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
     }
 
     return new Promise((resolve, reject) => {
-      this.pendingCallbacks.set(state, { resolve, reject, serverName });
+      this.pendingCallbacks.set(state, {
+        resolve,
+        reject,
+        serverName,
+        validateIssuer,
+        relayed,
+        forwardsResult,
+      });
       logInfo('Registered OAuth callback', {
         name: serverName,
         count: this.pendingCallbacks.size,
@@ -543,28 +735,35 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
   /**
    * Submit an authorization code for a specific OAuth flow identified by state.
    * Used by remote/daemon sessions where the callback URL is not accessible locally.
-   * The frontend relays the code through the daemon protocol.
-   * @returns true if a matching pending callback was found and resolved
+   * The frontend relays the code through the daemon protocol. Only flows
+   * registered by waitForSubmittedCodeWithState() accept a submitted code.
+   * @returns true if a matching pending callback was found and settled
    */
-  submitCodeForState(params: {
-    state: string;
-    serverName: string;
-    code: string;
-  }): boolean {
+  submitCodeForState(params: SubmitMcpAuthCodeRequest['params']): boolean {
     const pending = this.pendingCallbacks.get(params.state);
-    if (!pending || pending.serverName !== params.serverName) {
+    if (
+      !pending ||
+      !pending.relayed ||
+      pending.serverName !== params.serverName
+    ) {
       logInfo('No pending callback for state', {
         count: this.pendingCallbacks.size,
       });
       return false;
     }
 
+    this.pendingCallbacks.delete(params.state);
+    const issuerError = pending.validateIssuer?.(params.issuerParameter);
+    if (issuerError) {
+      rememberSettledFlow(params.state, SettledOAuthFlowReason.Failed);
+      pending.reject(issuerError);
+      return true;
+    }
     logInfo('Resolving pending callback with submitted code', {
       name: pending.serverName,
     });
     rememberSettledFlow(params.state, SettledOAuthFlowReason.Exchanging);
     pending.resolve({ code: params.code, state: params.state });
-    this.pendingCallbacks.delete(params.state);
     return true;
   }
 
@@ -582,27 +781,36 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
     rememberSettledFlow(state, outcome);
   }
 
-  submitErrorForState(params: {
-    state: string;
-    serverName: string;
-    error: string;
-    errorDescription?: string;
-  }): boolean {
+  submitErrorForState(params: SubmitMcpAuthErrorRequest['params']): boolean {
     const pending = this.pendingCallbacks.get(params.state);
-    if (!pending || pending.serverName !== params.serverName) {
+    if (
+      !pending ||
+      !pending.relayed ||
+      pending.serverName !== params.serverName
+    ) {
       logInfo('No pending callback for OAuth error', {
         count: this.pendingCallbacks.size,
       });
       return false;
     }
 
-    pending.reject(
-      new MetaError('OAuth authorization failed', {
-        errorMessage: params.error,
-        ...(params.errorDescription ? { reason: params.errorDescription } : {}),
-      })
-    );
     this.pendingCallbacks.delete(params.state);
+    // As on the loopback listener, an error redirect from a mixed-up
+    // provider fails issuer validation instead of reporting its error. Older
+    // senders report no iss with errors, and a failure written before the
+    // sender recorded an observation has none, so an error without one keeps
+    // its own error even where relayed codes must carry one.
+    const issuerError =
+      params.issuerParameter &&
+      pending.validateIssuer?.(params.issuerParameter);
+    if (issuerError) {
+      rememberSettledFlow(params.state, SettledOAuthFlowReason.Failed);
+      pending.reject(issuerError);
+      return true;
+    }
+    pending.reject(
+      new McpOAuthCallbackError(params.error, params.errorDescription)
+    );
     return true;
   }
 
@@ -613,13 +821,12 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
    */
   close(): void {
     this.startGeneration++;
+    this.pendingStart = undefined;
     const listener = this.listener;
     if (!listener) return;
     this.listener = undefined;
     listener.registries.delete(this);
-    if (listener.registries.size === 0) {
-      closeSharedListener(listener);
-    }
+    closeSharedListenerIfUnused(listener);
   }
 
   get isStarted(): boolean {
@@ -631,8 +838,11 @@ export class OAuthCallbackServer implements PendingFlowRegistry {
     return this.listener?.port ?? this.startPort;
   }
 
-  getRedirectUri(): string {
-    return `http://127.0.0.1:${this.getPort()}/callback`;
+  getRedirectUri({
+    useLocalhost = false,
+  }: OAuthCallbackHostOptions = {}): string {
+    const host = useLocalhost ? 'localhost' : '127.0.0.1';
+    return `http://${host}:${this.getPort()}/callback`;
   }
 
   takePendingFlow(state: string): PendingOAuthCallback | undefined {

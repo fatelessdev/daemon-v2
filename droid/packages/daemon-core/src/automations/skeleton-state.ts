@@ -23,6 +23,7 @@ import type { PendingRetryInfo } from './types';
 interface SkeletonState {
   statuses: Map<string, AutomationStatus>;
   runHistory: Map<string, AutomationRunRecord[]>;
+  /** Runs in flight: run id -> automation id. */
   currentRuns: Map<string, string>;
   degradedReasons: Map<string, string>;
   pendingRetries: Map<string, PendingRetryInfo>;
@@ -118,7 +119,6 @@ export function descriptorToRuntimeState(
   const automationStatus = status ?? getAutomationStatus(descriptor.id);
   const runs = skeletonState.runHistory.get(descriptor.id) ?? [];
   const lastRun = runs[0];
-  const currentRunId = skeletonState.currentRuns.get(descriptor.id);
 
   const isPaused = automationStatus === AutomationStatus.Paused;
   const nextRunAt = computeNextRunISO(descriptor.config.schedule, isPaused);
@@ -147,8 +147,7 @@ export function descriptorToRuntimeState(
     nextRunAt,
     lastRunId: lastRun?.runId,
     lastRunStatus: lastRun?.status,
-    isRunning: currentRunId !== undefined,
-    currentRunId,
+    isRunning: [...skeletonState.currentRuns.values()].includes(descriptor.id),
     structure: {
       hasHeartbeat: descriptor.structure.hasHeartbeat,
       hasVisual: descriptor.structure.hasVisual,

@@ -28,13 +28,17 @@ import {
   ATTR_SERVICE_VERSION,
 } from '@opentelemetry/semantic-conventions';
 
+import { AggregatedMetricKind } from '../metrics/enums';
+import { AggregatedMetricsSink, MetricLabels } from '../metrics/types';
+import {
+  ConsentGatedMetricExporter,
+  withConsentCheckedHeaders,
+} from './ConsentGatedMetricExporter';
 import {
   PRODUCT_METRIC_ALLOWED_ATTRIBUTES,
   PRODUCT_METRIC_PER_EVENT_ONLY_ATTRIBUTES,
 } from './constants';
 import { ProductOtelClientOptions } from './types';
-import { AggregatedMetricKind } from '../metrics/enums';
-import { AggregatedMetricsSink, MetricLabels } from '../metrics/types';
 
 import type {
   Attributes,
@@ -88,16 +92,22 @@ export class ProductOtelClient implements AggregatedMetricsSink {
 
     const exporterConfig: OTLPMetricExporterOptions = {
       url: getMetricsUrl(options.endpoint),
-      headers: options.headers ?? {},
+      headers: withConsentCheckedHeaders(
+        async () => options.headers ?? {},
+        options.getConsent
+      ),
       timeoutMillis: DEFAULT_EXPORTER_TIMEOUT_MS,
       // Delta temporality: each export carries only the interval's new
       // values, matching the per-event stream's additive semantics.
       temporalityPreference: AggregationTemporalityPreference.DELTA,
     };
-    const baseExporter =
+    // Also drops the final batch the reader exports while shutting down,
+    // which a consent withdrawal triggers.
+    const exporter = new ConsentGatedMetricExporter(
       options.createExporter?.(exporterConfig) ??
-      new OTLPMetricExporter(exporterConfig);
-    const exporter = options.wrapExporter?.(baseExporter) ?? baseExporter;
+        new OTLPMetricExporter(exporterConfig),
+      options.getConsent
+    );
 
     const resource = resourceFromAttributes({
       [ATTR_SERVICE_NAME]: options.serviceName,

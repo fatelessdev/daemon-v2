@@ -3,7 +3,7 @@ import {
   ApiProvider,
   ModelProvider,
 } from '@factory/droid-sdk-core/protocol/llm';
-import { logWarn } from '@factory/logging';
+import { logWarnOnce } from '@factory/logging';
 
 import type { ProviderFamilyKey } from './types';
 
@@ -61,11 +61,19 @@ export function resolveProviderRoutingProviders({
     const disallowedProviders = rawConfiguredProviders.filter(
       (provider) => !registryProvidersSet.has(provider)
     );
-    logWarn('[LLM] Routing config returned providers not in model registry', {
-      modelId,
-      modelProvider,
-      reason: `configured=${rawConfiguredProviders.join(',')}, registry=${registryProviders.join(',')}, disallowed=${disallowedProviders.join(',')}`,
-    });
+    // Routing resolves on every request, and the drift lasts until the
+    // config changes, so each model and drift is reported once per process.
+    // The key sorts a copy so reordered configs with the same drift share it.
+    const driftKey = [...new Set(disallowedProviders)].sort().join(',');
+    logWarnOnce(
+      `provider-routing-drift:${modelProvider}:${modelId ?? ''}:${driftKey}`,
+      '[LLM] Routing config returned providers not in model registry',
+      {
+        modelId,
+        modelProvider,
+        reason: `configured=${rawConfiguredProviders.join(',')}, registry=${registryProviders.join(',')}, disallowed=${disallowedProviders.join(',')}`,
+      }
+    );
   }
 
   const filteredConfiguredProviders = filterProviders(

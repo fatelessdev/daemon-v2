@@ -230,6 +230,24 @@ export function isAgentBrowserCommand(command: string): boolean {
   return false;
 }
 
+// Factory's skill opens with this line. While AGENT_BROWSER_SESSION is
+// non-empty, shells skip its `$(…)` fallback, so it changes no agent-browser
+// setting. Only a leading copy is dropped, because an earlier statement in the
+// same command could have unset the variable.
+const SESSION_DEFAULT_EXPORT =
+  /^\s*export\s+AGENT_BROWSER_SESSION="\$\{AGENT_BROWSER_SESSION:-\$\(agent-browser\s+session\s+id(?:\s+--(?:scope|prefix)\s+[\w-]+)*\)\}"\s*(?:;|&&|\n)/;
+
+/**
+ * `command` without a leading skill export that cannot change `session`.
+ * @public
+ */
+export function withoutSessionDefaultExport(
+  command: string,
+  session: string | undefined
+): string {
+  return session ? command.replace(SESSION_DEFAULT_EXPORT, '') : command;
+}
+
 function* agentBrowserInvocations(command: string) {
   let segmentStart = 0;
 
@@ -265,6 +283,38 @@ function unquote(word: string): string {
     (word.startsWith("'") && word.endsWith("'"))
     ? word.slice(1, -1)
     : word;
+}
+
+/**
+ * Whether every agent-browser call in `command` is `read <url>`, which
+ * fetches the page over HTTP instead of reading it from the browser.
+ */
+export function readsUrlsOnly(command: string): boolean {
+  const invocations = [...agentBrowserInvocations(command)];
+  return (
+    invocations.length > 0 &&
+    invocations.every(({ words }) => {
+      const remaining = words.values();
+      let subcommand = remaining.next().value ?? '';
+      // Only skip output flags, never a connection or session option.
+      while (
+        /^--(?:json|debug|content-boundaries)$/.test(unquote(subcommand))
+      ) {
+        subcommand = remaining.next().value ?? '';
+      }
+      if (unquote(subcommand) !== 'read') return false;
+      for (const rawWord of remaining) {
+        // Redirections and their filenames are shell syntax, not read's URL.
+        // Check the raw word so quoted or escaped operators remain arguments.
+        if (/^(?:\d*|&)[<>]/.test(rawWord)) {
+          if (/^(?:\d*|&)(?:>>?|<<?|<>|>\|)$/.test(rawWord)) remaining.next();
+          continue;
+        }
+        return /^[^-]/.test(unquote(rawWord));
+      }
+      return false;
+    })
+  );
 }
 
 /** Which browser a command line drives when Factory may apply its defaults. */

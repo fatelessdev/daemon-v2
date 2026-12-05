@@ -39,6 +39,8 @@ export enum TranscriptSyncReason {
 /** What a session's shared folder is like, as its notices tell the model. */
 export enum SharedFolderStateKind {
   Available = 'available',
+  /** A directory on the machine every agent of the workstream runs on. */
+  Local = 'local',
   /** The server refused the folder, or the organization turned it off. */
   Off = 'off',
   /** A folder the model was told about is no longer attached. */
@@ -90,6 +92,38 @@ export enum DocSyncOutcome {
   Restored = 'restored',
   /** Deleted on the server between the listing and the read. */
   Gone = 'gone',
+}
+
+/**
+ * Why a local copy left something out or kept something the server no
+ * longer listed. Counted, never with paths, in the copy's incompleteness log.
+ */
+export enum LocalCopyGap {
+  /** Differs only by letter case from a path the copy already holds. */
+  CaseCollision = 'case_collision',
+  ReadFailed = 'read_failed',
+  WriteFailed = 'write_failed',
+  /** The downloaded bytes did not match the file's recorded size and SHA-256. */
+  FileMismatch = 'file_mismatch',
+  /** Waiting to download again a file that failed its size and SHA-256 check. */
+  FileRetryPending = 'file_retry_pending',
+  /** Prem predates images and PDFs, so only text documents were listed. */
+  TextOnlyListing = 'text_only_listing',
+  /** Listing entries this CLI could not read, from a newer server. */
+  OmittedListingEntries = 'omitted_listing_entries',
+  /** Copies kept because an incomplete listing could not say they were deleted. */
+  KeptUnlisted = 'kept_unlisted',
+  /** Documents skipped on Windows because it can't store their paths. */
+  NonPortablePath = 'non_portable_path',
+  /** Documents not written because their path is also a folder of other documents. */
+  PathConflict = 'path_conflict',
+  InvalidSessionId = 'invalid_session_id',
+}
+
+/** Which of a space's local copies a copy log line is about. */
+export enum LocalCopyKind {
+  Documents = 'documents',
+  Transcripts = 'transcripts',
 }
 
 /** What one sync did to one transcript of the copy. */

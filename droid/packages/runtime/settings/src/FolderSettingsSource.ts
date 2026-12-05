@@ -2,20 +2,30 @@ import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import path from 'path';
 
+import { MetaError } from '@factory/logging/errors';
 import { assertAuthoredSettings } from '@factory/utils/settings';
 
+import { CROSS_FILE_HOOK_WRITE_UNSUPPORTED_REASON } from './constants';
+import { SettingsHookFileKind } from './enums';
 import { FactorySettingsFolder } from './FactorySettingsFolder';
-import { trackFileWatcher, untrackFileWatcher } from './fileWatchers';
+import {
+  fileIdentity,
+  trackFileWatcher,
+  untrackFileWatcher,
+} from './fileWatchers';
 
 import type {
+  HookPreferences,
+  HooksFileRead,
   LoadedSettingsFolder,
   RawAuthoredSettingsPatch,
   RawSettingsMutationOptions,
   RawSettingsMutationResult,
   SettingsFolder,
   SettingsFolderFactory,
+  SettingsJsonRead,
 } from './types';
-import type { Settings, AuthoredSettings } from '@factory/common/settings';
+import type { AuthoredSettings, Settings } from '@factory/common/settings';
 
 function directoryExistsSync(dirPath: string): boolean {
   try {
@@ -35,10 +45,13 @@ function directoryExistsSync(dirPath: string): boolean {
  * subscribers present at that moment.
  */
 interface SharedSettingsFolder {
+  readonly folderPath: string;
   readonly folder: SettingsFolder;
   readonly subscribers: Set<() => void>;
   /** Stops the folder's watcher for every subscriber at once. */
   readonly watcher: { close(): void };
+  /** The root's `fileIdentity` when the watcher last started. */
+  identity: string;
   users: number;
 }
 
@@ -70,7 +83,14 @@ function getSharedFolder(
         folder.stopWatching();
       },
     };
-    shared = { folder, subscribers, watcher, users: 0 };
+    shared = {
+      folderPath: key,
+      folder,
+      subscribers,
+      watcher,
+      identity: '',
+      users: 0,
+    };
     byPath.set(key, shared);
   }
   shared.users += 1;
@@ -78,13 +98,14 @@ function getSharedFolder(
 }
 
 function subscribeToSharedFolder(
-  { folder, subscribers, watcher }: SharedSettingsFolder,
+  shared: SharedSettingsFolder,
   onChange: () => void
 ): void {
-  if (subscribers.has(onChange)) return;
-  subscribers.add(onChange);
-  if (subscribers.size === 1 && trackFileWatcher(watcher)) {
-    folder.startWatching();
+  if (shared.subscribers.has(onChange)) return;
+  shared.subscribers.add(onChange);
+  if (shared.subscribers.size === 1 && trackFileWatcher(shared.watcher)) {
+    shared.identity = fileIdentity(shared.folderPath);
+    shared.folder.startWatching();
   }
 }
 
@@ -144,7 +165,9 @@ export class FolderSettingsSource extends EventEmitter {
     if (this.cache) return this.cache;
 
     if (!directoryExistsSync(this.folderPath)) {
-      this.cache = { effective: {}, layers: [] };
+      // A watching folder reports its own creation.
+      if (this.watchingEnabled) this.ensureFolder();
+      this.cache = { effective: {}, layers: [], hookFiles: [] };
       return this.cache;
     }
 
@@ -155,15 +178,20 @@ export class FolderSettingsSource extends EventEmitter {
       loaded = await folder.loadWithLayers();
     } else {
       const effective = await folder.load();
+      const filePath = path.join(this.folderPath, 'settings.json');
       loaded = {
         effective,
-        layers: [
-          {
-            kind: 'settings',
-            filePath: path.join(this.folderPath, 'settings.json'),
-            settings: effective,
-          },
-        ],
+        layers: [{ kind: 'settings', filePath, settings: effective }],
+        hookFiles: effective.hooks
+          ? [
+              {
+                kind: SettingsHookFileKind.Settings,
+                filePath,
+                hooks: effective.hooks,
+                shadowed: {},
+              },
+            ]
+          : [],
       };
     }
     if (epoch === this.cacheEpoch) {
@@ -178,14 +206,38 @@ export class FolderSettingsSource extends EventEmitter {
     await folder.persist(data);
   }
 
-  async persistUnderSettingsLock(data: AuthoredSettings): Promise<void> {
+  async persistUnderSettingsLock(
+    data: AuthoredSettings,
+    hooksFile: HooksFileRead,
+    localPreferences?: HookPreferences
+  ): Promise<void> {
     assertAuthoredSettings(data);
     const folder = this.ensureFolder();
-    await (folder.persistUnderSettingsLock?.(data) ?? folder.persist(data));
+    if (folder.persistUnderSettingsLock) {
+      await folder.persistUnderSettingsLock(data, hooksFile, localPreferences);
+    } else if (localPreferences) {
+      throw new MetaError(
+        'This settings folder cannot write across its settings files',
+        {
+          path: this.folderPath,
+          reason: CROSS_FILE_HOOK_WRITE_UNSUPPORTED_REASON,
+        }
+      );
+    } else {
+      await folder.persist(data);
+    }
   }
 
   async readSettingsJsonRaw(): Promise<Record<string, unknown>> {
     return this.ensureFolder().readSettingsJsonRaw();
+  }
+
+  async readSettingsJson(): Promise<SettingsJsonRead | undefined> {
+    return await this.ensureFolder().readSettingsJson();
+  }
+
+  async readHooksFile(): Promise<HooksFileRead> {
+    return await this.ensureFolder().readHooksFile();
   }
 
   async patchSettingsJsonRaw(
@@ -229,6 +281,7 @@ export class FolderSettingsSource extends EventEmitter {
   startWatching(): void {
     this.watchingEnabled = true;
     if (this.folder) subscribeToSharedFolder(this.folder, this.onFolderChange);
+    else this.ensureFolder();
   }
 
   stopWatching(): void {
@@ -241,6 +294,25 @@ export class FolderSettingsSource extends EventEmitter {
   invalidate(): void {
     this.cache = null;
     this.cacheEpoch += 1;
+  }
+
+  /**
+   * Restarts the shared watcher, and notifies its subscribers, when the root
+   * is no longer the directory the watcher started on. An ancestor renamed
+   * away takes the watched directories with it and leaves nothing to report
+   * a replacement created at the old path.
+   */
+  rewatchIfReplaced(): void {
+    const shared = this.folder;
+    if (!shared || shared.subscribers.size === 0) return;
+    const identity = fileIdentity(shared.folderPath);
+    if (identity === shared.identity) return;
+    // Refused, and closed, once the process closed its watchers to exit.
+    if (!trackFileWatcher(shared.watcher)) return;
+    shared.identity = identity;
+    shared.folder.stopWatching();
+    shared.folder.startWatching();
+    for (const onChange of shared.subscribers) onChange();
   }
 
   reset(): void {

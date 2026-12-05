@@ -52,6 +52,18 @@ export class BoundedExpiringMap<V> {
     this.entries.set(key, { value, expiresAt });
   }
 
+  /**
+   * Whether writing `key` would keep every unexpired entry, for a map whose
+   * entries must not be evicted to make room.
+   */
+  hasRoomFor(key: string): boolean {
+    const now = Date.now();
+    for (const [existingKey, existing] of this.entries) {
+      if (existing.expiresAt <= now) this.entries.delete(existingKey);
+    }
+    return this.entries.has(key) || this.entries.size < this.maxEntries;
+  }
+
   delete(key: string): boolean {
     return this.entries.delete(key);
   }

@@ -18,11 +18,11 @@ import {
   writeSettingsFile,
 } from '@factory/runtime/settings/user-settings-files';
 import { getErrorCode } from '@factory/utils/errors';
+import { isRecord } from '@factory/utils/json';
+
+import { PENDING_ELICITATION_MAX_AGE_MS } from '../constants/constants';
 
 import type { PendingDaemonRequestStore } from '../handlers/pending-daemon-request-store';
-
-/** Discard a persisted request older than this rather than resurrect a stale prompt. */
-const MAX_PERSISTED_REQUEST_AGE_MS = 24 * 60 * 60 * 1000;
 
 type PersistedElicitationRequest = ReturnType<
   PendingDaemonRequestStore['getPendingElicitationRequests']
@@ -35,10 +35,6 @@ interface PersistedElicitationRequestsFile {
 
 function getPersistedRequestsPath(): string {
   return resolveUserSettingsFilePath(PENDING_ELICITATION_REQUESTS_FILE_NAME);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isPersistedElicitationRequest(
@@ -159,7 +155,7 @@ export async function restorePendingElicitationRequests(
       );
       continue;
     }
-    if (now - candidate.createdAt > MAX_PERSISTED_REQUEST_AGE_MS) {
+    if (now - candidate.createdAt > PENDING_ELICITATION_MAX_AGE_MS) {
       logInfo(
         '[Daemon] Pending elicitation discarding stale persisted request',
         {

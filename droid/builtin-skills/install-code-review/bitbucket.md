@@ -122,14 +122,7 @@ Only proceed when ALL pass.
 
 ## Step 3 (Bitbucket): Determine Scope
 
-Use AskUser. On Cloud, say "workspace-wide"; on Data Center, say "project-wide":
-
-```text
-1. [question] What scope do you want to set up Droid for?
-[topic] Scope
-[option] Single repository
-[option] Multiple repositories (workspace-wide or project-wide)
-```
+Use AskUser, header `Scope`: "What scope do you want to set up Droid for?" Context: the repository found in Step 0, or that there is none. Options: **Single repository**; **Multiple repositories (workspace-wide)** on Cloud, or **Multiple repositories (project-wide)** on Data Center.
 
 - If **Single repository**: from the repository located in Step 0, run `git remote get-url origin 2>/dev/null` and parse it. Cloud: `https://bitbucket.org/{ws}/{repo}.git` or `git@bitbucket.org:{ws}/{repo}.git`. Data Center: `https://{host}/scm/{project}/{repo}.git` or `ssh://git@{host}:7999/{project}/{repo}.git`. Confirm with the user, then get the default branch:
   - Cloud: `bbcurl "{cloud_api}/repositories/{ws}/{repo}" | python3 -c "import sys,json; print((json.load(sys.stdin).get('mainbranch') or {}).get('name'))"`
@@ -155,15 +148,7 @@ Use AskUser to ask which project. If the list is empty, the user is not a projec
 
 ### 4b. Choose the CI system (Data Center only)
 
-Use AskUser:
-
-```text
-1. [question] Which CI system builds pull requests for these repositories?
-[topic] CI-system
-[option] Jenkins (Bitbucket Branch Source plugin)
-[option] Bamboo (plan branches for pull requests)
-[option] Another CI system
-```
+Use AskUser, header `CI-system`: "Which CI system builds pull requests for these repositories?" Context: Data Center has no built-in CI, so the review runs on the CI system that builds pull requests. Options: **Jenkins** (Bitbucket Branch Source plugin); **Bamboo** (plan branches for pull requests); **Another CI system**.
 
 - **Jenkins**: the setup commits a `Jenkinsfile` to each repository. A Jenkins admin must also configure Jenkins ("Jenkins setup" below).
 - **Bamboo**: the setup commits `bamboo-specs/bamboo.yml` to each repository. A Bamboo admin must also configure Bamboo ("Bamboo setup" below).
@@ -178,24 +163,9 @@ List repositories with the pager (Conventions).
 - Cloud `{list_url}`: `https://api.bitbucket.org/2.0/repositories/{ws}?pagelen=100`. If the user picked a project in 4a, append `&q=project.key%3D%22{project_key}%22`.
 - Data Center `{list_url}`: `{dc}/rest/api/1.0/projects/{project}/repos?limit=100`.
 
-Use AskUser:
+Use AskUser, header `Repos`: "Which repositories should Droid be enabled on?" Context: how many repositories the list has. Options: **All repositories**; **Filter by pattern**; **Let me select manually**.
 
-```text
-1. [question] Which repositories should Droid be enabled on?
-[topic] Repo-selection
-[option] All repositories
-[option] Filter by pattern
-[option] Let me select manually
-```
-
-Do not ask about archived Data Center repositories. They are read-only, so skip them and list them as skipped in the summary. If the selection includes forks, use AskUser:
-
-```text
-1. [question] Found Y forked repositories. These are usually copies of other projects. Include them in Droid review?
-[topic] Forks
-[option] Yes, include forks
-[option] No, exclude forks
-```
+Do not ask about archived Data Center repositories. They are read-only, so skip them and list them as skipped in the summary. If the selection includes forks, use AskUser, header `Forks`: "Include the Y forked repositories in Droid review?" Context: forks are usually copies of other projects. Options: **Yes, include forks**; **No, exclude forks**.
 
 Get each selected repository's default branch:
 
@@ -204,14 +174,7 @@ Get each selected repository's default branch:
 
 A repository with no default branch (`None` in the Cloud list, or `404` from the Data Center call) is empty and cannot take the file. Skip it and list it as skipped (empty) in the summary, so the rest of the rollout continues.
 
-Then check which repositories already have the review. For each one, get the default branch head and fetch the CI file at it (Step 9, "Get the default branch head" and "Check whether a file exists"): `bitbucket-pipelines.yml` on Cloud, `Jenkinsfile` for Jenkins, `bamboo-specs/bamboo.yml` for Bamboo. A repository already has the review if the file contains `droid-review.sh`, or, on Cloud, an `import:` line ending in `:droid-review`. If any do, use AskUser:
-
-```text
-1. [question] X repositories already have the Droid review configured. What do you want to do?
-[topic] Existing-config
-[option] Skip repositories that already have it
-[option] Update their configuration
-```
+Then check which repositories already have the review. For each one, get the default branch head and fetch the CI file at it (Step 9, "Get the default branch head" and "Check whether a file exists"): `bitbucket-pipelines.yml` on Cloud, `Jenkinsfile` for Jenkins, `bamboo-specs/bamboo.yml` for Bamboo. A repository already has the review if the file contains `droid-review.sh`, or, on Cloud, an `import:` line ending in `:droid-review`. If any do, use AskUser, header `Existing`: "X repositories already have the Droid review configured. What do you want to do?" Context: which repositories. Options: **Skip repositories that already have it**; **Update their configuration**.
 
 ## Step 5 (Bitbucket): Check Permissions
 
@@ -230,35 +193,15 @@ Which repositories to probe:
 
 > "You are not an admin of {repositories}. You can still proceed, but a repository admin will need to add the CI credentials, enable Pipelines (Cloud), and merge the pull request in those repositories."
 
-Use AskUser:
-
-```text
-1. [question] Continue without admin permissions?
-[topic] Permissions
-[option] Yes, continue anyway
-[option] No, cancel
-```
+Use AskUser, header `Permissions`: "Continue without admin permissions?" Context: the message above. Options: **Yes, continue anyway**; **No, cancel**.
 
 ## Step 6 (Bitbucket): Review Options
 
-Use AskUser:
+Use AskUser with these questions, in one call. Each context says what the setting does:
 
-```text
-1. [question] Enable automatic code review on pull requests?
-[topic] Auto-review
-[option] Yes
-[option] No
-
-2. [question] Enable automatic security review on pull requests?
-[topic] Security-review
-[option] Yes
-[option] No
-
-3. [question] Review depth for automatic reviews?
-[topic] Review-depth
-[option] deep (thorough)
-[option] shallow (fast, cost-effective)
-```
+1. Header `Auto-review`: "Enable automatic code review on pull requests?" Options: **Yes**; **No**.
+2. Header `Security`: "Enable automatic security review on pull requests?" Options: **Yes**; **No**.
+3. Header `Review-depth`: "Review depth for automatic reviews?" Options: **deep** (thorough); **shallow** (fast, cost-effective).
 
 Automatic code review must be enabled, because it is what this setup installs. If the user answers No, tell them: "Automatic code review is what this setup installs on Bitbucket. Choose Yes to continue, or cancel."
 
@@ -296,25 +239,11 @@ Creating Cloud access tokens needs repository, project, or workspace admin. A Cl
 
 ### Cloud: Pipelines variables
 
-Ask which credential the job uses. Tell the user that an access token works, but each run reposts the tracking comment and deletes the earlier one, so every run sends a new notification. If they want one comment updated in place, recommend the service account's API token with `read:user:bitbucket`.
-
-```text
-1. [question] Which credential should the review job use to post comments?
-[topic] Job-credential
-[option] An access token in DROID_BITBUCKET_TOKEN (recommended)
-[option] A service account's email and API token
-```
+Use AskUser, header `Credential`: "Which credential should the review job use to post comments?" Context: an access token works, but each run reposts the tracking comment and deletes the earlier one, so every run sends a new notification; for one comment updated in place, recommend the service account's API token with `read:user:bitbucket`. Options: **An access token in DROID_BITBUCKET_TOKEN (recommended)**; **A service account's email and API token**.
 
 `{job_secrets}` is `DROID_BITBUCKET_TOKEN` for the first answer, and `DROID_BITBUCKET_USERNAME` and `DROID_BITBUCKET_API_TOKEN` for the second. Below, "the secrets" means `FACTORY_API_KEY` and `{job_secrets}`; check, add, and secure each of them.
 
-Ask where to store the secrets:
-
-```text
-1. [question] Where should FACTORY_API_KEY and the Bitbucket credential be stored? Workspace variables apply to every repository in the workspace.
-[topic] Variable-Scope
-[option] Workspace variables (all repositories inherit them)
-[option] Repository variables (set on each repository)
-```
+Use AskUser, header `Variables`: "Where should FACTORY_API_KEY and the Bitbucket credential be stored?" Context: workspace variables apply to every repository in the workspace. Options: **Workspace variables** (all repositories inherit them); **Repository variables** (set on each repository).
 
 Shared pipelines (Step 8, Option C) run with the consuming repository's variables plus workspace variables, so workspace variables are the usual choice for a workspace-wide rollout.
 
@@ -332,14 +261,7 @@ bash -c 'read -rsp "Value for {name}: " V; echo; V="$V" python3 -c "import json,
 
 `201` means it was created. `409` means the key already exists. Wait for the user to confirm, then re-check.
 
-With workspace variables, also check every selected repository's own variables (the repository `{variables_url}`), in parallel. A repository variable overrides a workspace variable with the same name, so a stale value from an earlier setup would still be used. If any repository has a variable named like one of the secrets, list those repositories and use AskUser:
-
-```text
-1. [question] {N} repositories have their own variables with the same names as the workspace secrets, and those override the workspace values. What do you want to do?
-[topic] Overrides
-[option] Keep the repository variables
-[option] I will delete them, then re-check
-```
+With workspace variables, also check every selected repository's own variables (the repository `{variables_url}`), in parallel. A repository variable overrides a workspace variable with the same name, so a stale value from an earlier setup would still be used. If any repository has a variable named like one of the secrets, use AskUser, header `Overrides`: "{N} repositories have their own variables with the same names as the workspace secrets, and those override the workspace values. What do you want to do?" Context: those repositories and variable names. Options: **Keep the repository variables**; **I will delete them, then re-check**.
 
 For the second answer, tell the user to delete them in Repository settings > Pipelines > Repository variables, wait for them to confirm, and re-check.
 
@@ -365,59 +287,22 @@ Bamboo masks variables whose names contain `secret`, and exposes them to scripts
 
 ## Step 8 (Bitbucket): Choose Distribution Strategy
 
-For a single repository, skip the strategy question and use the single-repository steps in Step 9. For multiple repositories, explain the options in one short message, then use AskUser.
+For a single repository, skip the strategy question and use the single-repository steps in Step 9. For multiple repositories:
 
-**Cloud:** sharing a pipeline configuration across repositories is a Bitbucket Cloud **Premium** feature; on Free and Standard plans, the import files cannot run the review. Use AskUser first:
+**Cloud:** sharing a pipeline configuration across repositories is a Bitbucket Cloud **Premium** feature; on Free and Standard plans, the import files cannot run the review. Use AskUser first, header `Plan`: "Is the {ws} workspace on the Bitbucket Cloud Premium plan?" Context: why the plan matters. Options: **Yes, Premium**; **No, Free or Standard**; **Not sure**.
 
-```text
-1. [question] Is the {ws} workspace on the Bitbucket Cloud Premium plan?
-[topic] Plan
-[option] Yes, Premium
-[option] No, Free or Standard
-[option] Not sure
-```
-
-Offer the shared pipeline only for **Yes, Premium**. Otherwise show only Open PRs and Direct commit, and say that the shared pipeline needs Premium (for **Not sure**, the plan is shown in Workspace settings > Plan details).
+Then use AskUser, header `Strategy`: "How should Droid be added to these repositories?" Options: **Shared pipeline (recommended)** (Premium only: one central definition; each repository imports it); **Open PRs** (opens a pull request in each repository); **Direct commit** (commits to each repository's default branch). Offer the shared pipeline only for **Yes, Premium**; otherwise offer only Open PRs and Direct commit, and the context says that the shared pipeline needs Premium (for **Not sure**, the plan is shown in Workspace settings > Plan details). The context gives these trade-offs:
 
 - **Shared pipeline (recommended on Premium):** the review step lives once in a central repository in the workspace. Each repository gets a three-line `bitbucket-pipelines.yml` that imports it, and a change to the central file reaches every repository on its next pull request build.
 - **Open PRs or Direct commit:** the full review step goes into each repository's `bitbucket-pipelines.yml`. Later changes need another run.
 
-```text
-1. [question] How should Droid be added to these repositories?
-[topic] Strategy
-[option] Shared pipeline (Premium only, recommended: one central definition; each repository imports it)
-[option] Open PRs (opens a pull request in each repository)
-[option] Direct commit (commits to each repository's default branch)
-```
+With the shared pipeline, also use AskUser, header `Import`: "How should the import file be added to each repository?" Options: **Open PRs**; **Direct commit**.
 
-With the shared pipeline, also ask how to add the import file to each repository:
+**Data Center** (Jenkins or Bamboo): use AskUser, header `Strategy`: "How should the CI file be added to these repositories?" Context: what each option does. Options: **Open PRs** (opens a pull request in each repository); **Direct commit** (commits to each repository's default branch).
 
-```text
-1. [question] How should the import file be added to each repository?
-[topic] Import-delivery
-[option] Open PRs
-[option] Direct commit
-```
+Then, for single and multiple repositories alike, use AskUser, header `Enforcement`: "Require a successful Droid review before a pull request can merge?" Options: **No, reviews are advisory**; **Yes, require a successful review run**. The context explains: enforcement makes a pull request wait for a successful review run before it can merge. It proves the review ran; it does not block on the review's findings. A Factory outage or a missing secret then blocks merges until fixed. On Cloud, enforcement requires the **Premium** plan with "Prevent a merge with unresolved merge checks" turned on. On Free and Standard plans, merge checks are only shown, and a pull request can still merge.
 
-**Data Center** (Jenkins or Bamboo):
-
-```text
-1. [question] How should the CI file be added to these repositories?
-[topic] Strategy
-[option] Open PRs (opens a pull request in each repository)
-[option] Direct commit (commits to each repository's default branch)
-```
-
-Then, for single and multiple repositories alike, ask about enforcement. Explain first: enforcement makes a pull request wait for a successful review run before it can merge. It proves the review ran; it does not block on the review's findings. A Factory outage or a missing secret then blocks merges until fixed. On Cloud, enforcement requires the **Premium** plan with "Prevent a merge with unresolved merge checks" turned on. On Free and Standard plans, merge checks are only shown, and a pull request can still merge. Tell Cloud users this before they answer.
-
-```text
-1. [question] Require a successful Droid review before a pull request can merge?
-[topic] Enforcement
-[option] No, reviews are advisory
-[option] Yes, require a successful review run
-```
-
-On Cloud, tell the user before they answer that the Cloud merge check counts successful builds and cannot require the Droid build by name (see "Merge check (Cloud, enforcement only)"). On Data Center, the required build names the `droid-review` key, so only the review's own result counts.
+On Cloud, the context also says that the Cloud merge check counts successful builds and cannot require the Droid build by name (see "Merge check (Cloud, enforcement only)"). On Data Center, the required build names the `droid-review` key, so only the review's own result counts.
 
 If yes, set `BUILD_STATUS=true` and `REVIEW_DRAFTS=true` in the review job's inputs ("Pipeline and CI Templates (Bitbucket)"). The job then posts a build status with the key `droid-review`. `REVIEW_DRAFTS=true` is required with enforcement: a skipped draft posts a successful status, and a draft marked ready without a new push would keep it, so the pull request could merge without a review.
 
@@ -448,14 +333,7 @@ Fix the plan until it prints `ok`, and describe it in the confirmation. While ex
 
 ### Confirm
 
-Before executing, use AskUser to confirm. Describe exactly what will be created or modified, in how many repositories, with which strategy, and whether enforcement is on:
-
-```text
-1. [question] Ready to proceed? Here is what will happen: [description]
-[topic] Confirm
-[option] Yes, go ahead
-[option] No, cancel
-```
+Before executing, tell the user exactly what will be created or modified, in how many repositories, with which strategy, and whether enforcement is on. Then use AskUser, header `Confirm`: "Ready to proceed with these changes?" Options: **Yes, go ahead**; **No, cancel**.
 
 ### Write files without shell expansion
 
@@ -568,14 +446,7 @@ Ask every question for the repository before its first commit, including "Shared
 2. If it does not, use the full template from "Pipeline and CI Templates (Bitbucket)".
 3. If it already contains the review and the user chose to update it (4c), replace the installed review instead of adding a second one, and leave everything else as it is:
    - **Cloud `bitbucket-pipelines.yml`:** in each `pull-requests` pattern, replace the step whose script runs `droid-review.sh` (normally named `Droid code review`, but match the invocation, not the name) with the template's step.
-   - **Cloud `import:` ending in `:droid-review`:** leave this repository's file as it is. Its settings live in the central repository the import names (`{central_repo}:{central_branch}:droid-review`). Use AskUser once for all such repositories:
-
-     ```text
-     1. [question] {N} repositories import the shared Droid pipeline from {central_repo}. Apply the chosen settings to the shared definition? This changes the review for every repository that imports it.
-     [topic] Shared-update
-     [option] Yes, update the shared definition
-     [option] No, leave it as it is
-     ```
+   - **Cloud `import:` ending in `:droid-review`:** leave this repository's file as it is. Its settings live in the central repository the import names (`{central_repo}:{central_branch}:droid-review`). Use AskUser once for all such repositories, header `Shared`: "Apply the chosen settings to the shared definition in {central_repo}? This changes the review for every repository that imports it, including repositories outside this rollout." Context: {N} repositories import it, so this changes the review for every repository that imports it. Options: **Yes, update the shared definition**; **No, leave it as it is**.
 
      Other repositories can import the same definition, so never turn off its status reporting: if it has `BUILD_STATUS=true`, keep `BUILD_STATUS=true` and `REVIEW_DRAFTS=true` in it even when the user chose no enforcement, and only relax this rollout's own restrictions ("Advisory updates"). Tell the user this in the confirmation.
 
@@ -689,12 +560,7 @@ For each selected repository, run the Cloud single-repository steps, then print 
 
 ### Cloud Option C: Shared pipeline
 
-1. Use AskUser to ask for the central repository name:
-   ```text
-   1. [question] Name for the central repository that holds the shared Droid pipeline?
-   [topic] Repo-name
-   [option] droid-pipelines
-   ```
+1. Use AskUser, header `Repo-name`: "Name for the central repository that holds the shared Droid pipeline?" Options: **droid-pipelines (Recommended)**; **Another name** (type it).
 2. Check whether it exists: `bbcurl -o /dev/null -w '%{http_code}\n' "{cloud_api}/repositories/{ws}/{central_repo}"`. If it does not (`404`), create it as a private repository. Bitbucket Cloud requires a project; use the project from 4a, or ask the user for one:
    `bbcurl -X POST -H 'Content-Type: application/json' --data '{"scm": "git", "is_private": true, "project": {"key": "{project_key}"}, "description": "Shared Factory Droid review pipeline"}' "{cloud_api}/repositories/{ws}/{central_repo}"`
 3. Build the central `bitbucket-pipelines.yml` from "Shared pipeline: central repository". The central file holds no secrets.
@@ -810,24 +676,9 @@ When an installed review is updated with enforcement off, the job stops posting 
 
 - Cloud: run step 1 of "Merge check (Cloud, enforcement only)". The restriction counts successful builds, so a minimum that counted the review can no longer be met.
 
-If either finds something and the check printed `True`, use AskUser:
+If either finds something and the check printed `True`, use AskUser, header `Enforcement`: "{repo} still requires a Droid review build to merge, but the review will no longer report one. What do you want to do?" Context: what the lookup found. Options: **Remove the requirement**; **Keep enforcement on**.
 
-```text
-1. [question] {repo} still requires a Droid review build to merge, but the review will no longer report one. What do you want to do?
-[topic] Old-enforcement
-[option] Remove the requirement
-[option] Keep enforcement on
-```
-
-If either finds something and the check printed `False`, the setup could not confirm that the old configuration posted the status, so list what it found and use AskUser:
-
-```text
-1. [question] {repo} has a merge requirement that may count the Droid review build. This setup could not confirm that the old configuration posted it, so the requirement may already be unmet or may count other builds. What do you want to do?
-[topic] Old-enforcement
-[option] Remove the requirement
-[option] Keep enforcement on
-[option] Leave it as it is
-```
+If either finds something and the check printed `False`, use AskUser, header `Enforcement`: "{repo} has a merge requirement that may count the Droid review build. What do you want to do?" Context: what the lookup found, and that this setup could not confirm that the old configuration posted the status, so the requirement may already be unmet or may count other builds. Options: **Remove the requirement**; **Keep enforcement on**; **Leave it as it is**.
 
 For **Leave it as it is**, change nothing and list the repository in the summary.
 
@@ -870,15 +721,7 @@ Display a results table:
 | Skipped    | Z     | already configured (user chose to skip), archived, or empty |
 | Failed     | W     | repository names and error reasons                          |
 
-If any repositories failed, use AskUser:
-
-```text
-1. [question] {W} repositories failed. Retry with a different strategy?
-[topic] Retry
-[option] Retry failed repositories with direct commit
-[option] Retry failed repositories with PRs
-[option] Skip, I'll handle them manually
-```
+If any repositories failed, use AskUser, header `Retry`: "{W} repositories failed. Retry with a different strategy?" Context: which repositories failed, and why. Options: **Retry failed repositories with direct commit**; **Retry failed repositories with PRs**; **Skip, I'll handle them manually**.
 
 Remind the user of anything still missing: the secrets from Step 7 (if they were not confirmed), the Jenkins or Bamboo setup steps, Pipelines or enforcement still pending (a repository admin must finish them, or rerun this setup after the setup pull request merges), and **Prevent a merge with unresolved merge checks** on Cloud Premium. Without both secrets, the job fails with `Missing FACTORY_API_KEY` or `Missing Bitbucket credentials.`
 

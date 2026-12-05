@@ -12,35 +12,39 @@ import {
   getBudgetedVisibleRowCount,
   getWindowedListSlice,
 } from '@/components/common/getWindowedListSlice';
+import { getMenuContentWidth } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { usePluginBackend } from '@/components/plugin/pluginBackend';
 import {
   buildMarketplaceDisplayNames,
+  getPluginSearchTabChromeRows,
   isPluginManaged,
   pluginDisabledStatusLabel,
   pluginToggleWriteScope,
   sanitizePluginText,
   scopeShortLabel,
 } from '@/components/plugin/pluginDisplay';
-import { PluginListRow } from '@/components/plugin/PluginListRow';
-import type { InstalledPluginStatus } from '@/components/plugin/types';
+import {
+  fitTextToRows,
+  getPluginTabTextRows,
+  PluginListRow,
+  PluginTabMessage,
+} from '@/components/plugin/PluginListRow';
+import type {
+  InstalledPluginStatus,
+  PluginLoadWarningInfo,
+} from '@/components/plugin/types';
 import { KeypressLayer } from '@/contexts/enums';
 import type { InstalledPluginInfo } from '@/hooks/types';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
+import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { plainChar } from '@/keyboard/keyEventMatcher';
 
-import type {
-  FailedPluginInstall,
-  PluginLoadWarning,
-} from '@factory/runtime/plugins';
+import type { FailedPluginInstall } from '@factory/runtime/plugins';
 import type { TFunction } from 'i18next';
 
 // Fallback visible-row count when rendered outside a pane (no height budget).
 const VISIBLE_COUNT = STANDARD_MENU_VISIBLE_ROW_COUNT;
-// Rows the frame + this tab's search header consume around the list (outer
-// container/tab-bar chrome + search input + margins, with slack for the scope
-// header rows woven into the list), subtracted from the pane budget.
-const INSTALLED_TAB_CHROME_ROWS = 12;
 const MIN_INSTALLED_TAB_ROWS = 3;
 
 type InstalledPluginListItem = InstalledPluginStatus & {
@@ -59,6 +63,9 @@ type MenuOption =
       blocked: boolean;
     } & InstalledPluginListItem)
   | { type: 'header'; label: string }
+  // The blank row above a header, windowed like any row so the visible-row
+  // budget counts it only while it is on screen.
+  | { type: 'spacer'; label: string }
   | { type: 'failed'; failed: FailedPluginInstall };
 
 interface InstalledTabProps {
@@ -96,7 +103,8 @@ function failedPluginDisplayValues(
 function menuRowKey(option: MenuOption): string {
   switch (option.type) {
     case 'header':
-      return `header:${option.label}`;
+    case 'spacer':
+      return `${option.type}:${option.label}`;
     case 'failed':
       return `failed:${option.failed.pluginId}:${option.failed.scope}`;
     case 'plugin':
@@ -106,6 +114,10 @@ function menuRowKey(option: MenuOption): string {
       return exhaustiveCheck;
     }
   }
+}
+
+function isSelectableOption(option: MenuOption): boolean {
+  return option.type !== 'header' && option.type !== 'spacer';
 }
 
 function pluginBadge(plugin: InstalledPluginListItem, t: TFunction) {
@@ -129,22 +141,30 @@ export function InstalledTab({
 }: InstalledTabProps) {
   const { t } = useTranslation();
   const backend = usePluginBackend();
+  const { width: terminalWidth } = useTerminalDimensions();
   // Cap the visible rows to the pane's height budget so the list scrolls
   // internally instead of overflowing the terminal.
   const visibleCount = getBudgetedVisibleRowCount({
     paneHeight,
-    chromeRows: INSTALLED_TAB_CHROME_ROWS,
+    // Header spacing is a windowed spacer row, so it needs no slack here.
+    chromeRows: getPluginSearchTabChromeRows(paneHeight),
     fallbackRows: VISIBLE_COUNT,
     minRows: MIN_INSTALLED_TAB_ROWS,
   });
   const [plugins, setPlugins] = useState<InstalledPluginListItem[]>([]);
   const [failedPlugins, setFailedPlugins] = useState<FailedPluginInstall[]>([]);
   const [pluginWarnings, setPluginWarnings] = useState<
-    Map<string, PluginLoadWarning[]>
+    Map<string, PluginLoadWarningInfo[]>
   >(new Map());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  // A notice belongs to the row and filter it was raised on and is dropped
+  // once either changes.
+  const [raisedNotice, setRaisedNotice] = useState<{
+    text: string;
+    rowKey: string;
+    searchQuery: string;
+  } | null>(null);
   const [toggling, setToggling] = useState(false);
 
   const loadPlugins = async ({ silent = false } = {}) => {
@@ -240,10 +260,8 @@ export function InstalledTab({
     });
 
     if (filteredFailedPlugins.length > 0) {
-      options.push({
-        type: 'header',
-        label: t('common:plugins.failedToInstallHeader'),
-      });
+      const label = t('common:plugins.failedToInstallHeader');
+      options.push({ type: 'spacer', label }, { type: 'header', label });
       filteredFailedPlugins.forEach((failed) => {
         options.push({ type: 'failed', failed });
       });
@@ -251,17 +269,13 @@ export function InstalledTab({
 
     return options;
   }, [plugins, failedPlugins, pluginWarnings, searchQuery, t]);
-  const hasSelectableOptions = menuOptions.some(
-    (option) => option.type !== 'header'
-  );
+  const hasSelectableOptions = menuOptions.some(isSelectableOption);
 
-  const firstSelectableOption = menuOptions.find(
-    (option) => option.type !== 'header'
-  );
+  const firstSelectableOption = menuOptions.find(isSelectableOption);
 
   const { selectedIndex } = useMenuListSelection({
     rows: menuOptions,
-    isSelectable: (option) => option.type !== 'header',
+    isSelectable: isSelectableOption,
     rowKey: menuRowKey,
     anchorKey: firstSelectableOption ? menuRowKey(firstSelectableOption) : null,
     onSelect: (selected) => {
@@ -290,12 +304,15 @@ export function InstalledTab({
     enableCharKeys: false,
   });
 
+  const raiseNotice = (option: MenuOption, text: string) =>
+    setRaisedNotice({ text, rowKey: menuRowKey(option), searchQuery });
+
   const toggleSelectedPlugin = async (
     option: Extract<MenuOption, { type: 'plugin' }>
   ) => {
     const enabled = !option.active;
     setToggling(true);
-    setNotice(null);
+    setRaisedNotice(null);
     try {
       const result = await backend.setPluginEnabled(
         option.id,
@@ -305,14 +322,15 @@ export function InstalledTab({
       if (result.success) {
         await loadPlugins({ silent: true });
       } else {
-        setNotice(result.error ?? t('common:plugins.unknownError'));
+        raiseNotice(option, result.error ?? t('common:plugins.unknownError'));
       }
     } catch (err) {
       logException(
         err,
         enabled ? 'Failed to enable plugin' : 'Failed to disable plugin'
       );
-      setNotice(
+      raiseNotice(
+        option,
         enabled
           ? t('common:plugins.failedToEnable')
           : t('common:plugins.failedToDisable')
@@ -329,7 +347,7 @@ export function InstalledTab({
       const option = menuOptions[selectedIndex];
       if (!toggling && option?.type === 'plugin') {
         if (isPluginManaged(option.managed, option.entry.scope)) {
-          setNotice(t('common:plugins.managedToggleNotice'));
+          raiseNotice(option, t('common:plugins.managedToggleNotice'));
         } else {
           void toggleSelectedPlugin(option);
         }
@@ -342,52 +360,75 @@ export function InstalledTab({
     { isActive: hasSelectableOptions, layer: KeypressLayer.Navigation }
   );
 
+  const selectedOption = menuOptions[selectedIndex];
+  const noticeIsCurrent =
+    raisedNotice !== null &&
+    selectedOption !== undefined &&
+    raisedNotice.rowKey === menuRowKey(selectedOption) &&
+    raisedNotice.searchQuery === searchQuery;
+  if (raisedNotice !== null && !noticeIsCurrent) setRaisedNotice(null);
+  const notice = noticeIsCurrent ? raisedNotice.text : null;
+  const bodyRows = paneHeight === undefined ? undefined : visibleCount;
+
   if (loading) {
     return (
-      <Text color={COLORS.text.muted}>
-        {t('common:plugins.loadingInstalledPlugins')}
-      </Text>
+      <PluginTabMessage
+        message={t('common:plugins.loadingInstalledPlugins')}
+        rows={bodyRows}
+      />
     );
   }
 
   if (error) {
     return (
-      <Text color={COLORS.error}>
-        {t('common:plugins.errorPrefix', { error })}
-      </Text>
+      <PluginTabMessage
+        message={t('common:plugins.errorPrefix', { error })}
+        color={COLORS.error}
+        rows={bodyRows}
+      />
     );
   }
 
   if (plugins.length === 0 && failedPlugins.length === 0) {
     return (
-      <Box flexDirection="column">
-        <Text color={COLORS.text.muted}>
-          {t('common:plugins.noPluginsInstalled')}
-        </Text>
-        <Box marginTop={1}>
-          <Text color={COLORS.text.muted}>
-            {t('common:plugins.browseHint')}
-          </Text>
-        </Box>
-      </Box>
+      <PluginTabMessage
+        message={t('common:plugins.noPluginsInstalled')}
+        hint={t('common:plugins.browseHint')}
+        rows={bodyRows}
+      />
     );
   }
 
+  // The notice takes every list row but one, and the gap above it goes first
+  // when the pane cannot spare a row for it.
+  const noticeRows =
+    notice === null
+      ? 0
+      : paneHeight === undefined
+        ? getPluginTabTextRows(notice, terminalWidth)
+        : Math.min(
+            Math.max(0, visibleCount - 1),
+            getPluginTabTextRows(notice, terminalWidth)
+          );
+  const listRowBudget =
+    paneHeight === undefined ? visibleCount : visibleCount - noticeRows;
+  const showNoticeGap =
+    noticeRows > 0 && (paneHeight === undefined || listRowBudget >= 2);
+  const listRows = showNoticeGap ? listRowBudget - 1 : listRowBudget;
   const { windowStart, visibleItems: visibleSlice } = getWindowedListSlice({
     items: menuOptions,
     selectedIndex,
-    visibleCount,
+    visibleCount: listRows,
     anchorRow:
-      selectedIndex < visibleCount
-        ? selectedIndex
-        : Math.floor(visibleCount / 2),
+      selectedIndex < listRows ? selectedIndex : Math.floor(listRows / 2),
   });
 
   if (searchQuery.trim().length > 0 && !hasSelectableOptions) {
     return (
-      <Text color={COLORS.text.muted}>
-        {t('common:plugins.noPluginsMatch', { query: searchQuery })}
-      </Text>
+      <PluginTabMessage
+        message={t('common:plugins.noPluginsMatch', { query: searchQuery })}
+        rows={bodyRows}
+      />
     );
   }
 
@@ -397,10 +438,16 @@ export function InstalledTab({
         const globalIndex = windowStart + index;
         const isSelected = globalIndex === selectedIndex;
 
+        if (option.type === 'spacer') {
+          return <Text key={`spacer-${index}`}> </Text>;
+        }
+
         if (option.type === 'header') {
           return (
-            <Box key={`header-${index}`} marginTop={1}>
-              <Text color={COLORS.text.muted}>{option.label}</Text>
+            <Box key={`header-${index}`}>
+              <Text color={COLORS.text.muted} wrap="truncate-end">
+                {option.label}
+              </Text>
             </Box>
           );
         }
@@ -458,9 +505,18 @@ export function InstalledTab({
           />
         );
       })}
-      {notice !== null && (
-        <Box marginTop={1}>
-          <Text color={COLORS.warning}>{notice}</Text>
+      {notice !== null && noticeRows > 0 && (
+        <Box marginTop={showNoticeGap ? 1 : 0}>
+          <Text color={COLORS.warning}>
+            {paneHeight === undefined
+              ? notice
+              : fitTextToRows({
+                  prefix: '',
+                  text: notice,
+                  width: getMenuContentWidth(terminalWidth),
+                  maxRows: noticeRows,
+                })}
+          </Text>
         </Box>
       )}
     </Box>

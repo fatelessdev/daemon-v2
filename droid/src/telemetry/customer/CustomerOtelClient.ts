@@ -54,21 +54,28 @@ import {
 
 import {
   CUSTOMER_TELEMETRY_FORMATS,
+  TELEMETRY_METRIC_PREFIX_REGEX,
   UNRESOLVABLE_ENV_VAR_SIGIL_REGEX_SOURCE,
 } from '@factory/common/settings';
-import { ClientType } from '@factory/common/shared';
-import { logError, logException, logInfo } from '@factory/logging';
+import { ClientType, FactoryTelemetryConsent } from '@factory/common/shared';
+import { logError, logException, logInfo, logWarn } from '@factory/logging';
+import { ConsentGatedMetricExporter } from '@factory/logging/node';
 import {
   expandSettingsEnvVarRefs,
   findUnresolvedEnvVarRefs,
+  type OrgSettingsSourceRef,
 } from '@factory/runtime/settings';
+import { resolveFactoryOtlpEndpoint } from '@factory/utils/environment';
 
-import { getRuntimeAuthConfig } from '@/environment';
+import { getDaemonMachineType, getRuntimeAuthConfig } from '@/environment';
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
-import { ExitDestination } from '@/services/exitCourier/enums';
+import {
+  ExitDestination,
+  ExitEnvelopeKind,
+} from '@/services/exitCourier/enums';
+import type { CustomerSinkSource } from '@/services/exitCourier/types';
 import { AGENT_TRACER_NAME } from '@/telemetry/agent/constants';
 import { getFactoryTelemetryConsent } from '@/telemetry/consent';
-import { ConsentGatedMetricExporter } from '@/telemetry/ConsentGatedMetricExporter';
 import { AttributeEnhancingExporter } from '@/telemetry/customer/AttributeEnhancingExporter';
 import {
   CUSTOMER_METER_NAME,
@@ -81,12 +88,13 @@ import {
 import { buildCustomerResource } from '@/telemetry/customer/customerResourceAttributes';
 import { CustomerResourceMetricExporter } from '@/telemetry/customer/CustomerResourceMetricExporter';
 import { CustomerResourceSpanExporter } from '@/telemetry/customer/CustomerResourceSpanExporter';
+import { FactorySkillMetricExporter } from '@/telemetry/customer/FactorySkillMetricExporter';
 import { FanOutExporter } from '@/telemetry/customer/FanOutExporter';
 import { isAggregateGranularity } from '@/telemetry/customer/granularity';
+import { MetricNamePrefixExporter } from '@/telemetry/customer/MetricNamePrefixExporter';
 import { ScopeFilteringMetricExporter } from '@/telemetry/customer/ScopeFilteringMetricExporter';
 import { ScopeRoutingSpanProcessor } from '@/telemetry/customer/ScopeRoutingSpanProcessor';
 import type { CustomerTelemetryFormat } from '@/telemetry/customer/types';
-import { FactoryTelemetryConsent } from '@/telemetry/enums';
 import { GENAI_METER_NAME } from '@/telemetry/genai/constants';
 import { GenAiSpanExporter } from '@/telemetry/genai/GenAiSpanExporter';
 import type { GenAiSpanExporterOptions } from '@/telemetry/genai/types';
@@ -103,7 +111,6 @@ import type { SpanProcessor } from '@opentelemetry/sdk-trace-node';
 interface CustomerOtelClientConfig {
   serviceName: ClientType;
   serviceVersion: string;
-  deploymentEnv: string;
   /** Factory's own collector. Not configurable via managed settings. */
   endpoint: string;
   /** Headers for Factory's own collector. */
@@ -281,6 +288,36 @@ function resolveTelemetryFormat(
   return DEFAULT_CUSTOMER_TELEMETRY_FORMAT;
 }
 
+let hasWarnedInvalidMetricPrefix = false;
+
+/**
+ * Prefix for metric names on the customer leg, or undefined for none. The
+ * org-managed `telemetry.metricPrefix` is authoritative;
+ * OTEL_TELEMETRY_METRIC_PREFIX applies only when the org leaves it unset. An
+ * invalid value from either source exports unprefixed names rather than
+ * names the collector may reject, and an org value, including the empty
+ * string that clears a saved prefix, never falls through to the env,
+ * mirroring {@link resolveTelemetryFormat}. Only the character rule is
+ * checked here: the schema's length cap is write policy that may be raised.
+ */
+function resolveMetricPrefix(
+  managed: TelemetrySettings | undefined
+): string | undefined {
+  const fromOrg = managed?.metricPrefix;
+  const source = fromOrg !== undefined ? 'org' : 'env';
+  const prefix = fromOrg ?? process.env.OTEL_TELEMETRY_METRIC_PREFIX?.trim();
+  if (!prefix) return undefined;
+  if (TELEMETRY_METRIC_PREFIX_REGEX.test(prefix)) return prefix;
+  if (!hasWarnedInvalidMetricPrefix) {
+    hasWarnedInvalidMetricPrefix = true;
+    logWarn(
+      '[CustomerOtelClient] Ignoring invalid customer metric prefix: it must start with a letter and contain only letters, digits, "_", ".", "-" or "/".',
+      { source }
+    );
+  }
+  return undefined;
+}
+
 /**
  * Where the CLI's model calls go, for `server.address` / `server.port` on
  * mapped chat spans. Host and port are separate semconv keys, so the port is
@@ -303,15 +340,15 @@ function resolveModelServerOptions(): GenAiSpanExporterOptions {
   }
 }
 
-// Default OTEL collector endpoint (Cloud Run)
-const DEFAULT_CUSTOMER_OTEL_ENDPOINT =
-  process.env.FACTORY_ENV === 'production'
-    ? 'https://otel-collector-123358924663.us-central1.run.app'
-    : 'https://otel-collector-dev-i2uucsj4hq-uc.a.run.app';
+// Read at module load: release builds define FACTORY_ENV at bundle time.
+const IS_PRODUCTION_BUILD = process.env.FACTORY_ENV === 'production';
 
 /** Factory's own collector, which takes the `droid.*` metric catalog. */
 export function resolveFactoryCollectorEndpoint(): string {
-  return process.env.OTEL_CUSTOMER_ENDPOINT || DEFAULT_CUSTOMER_OTEL_ENDPOINT;
+  return resolveFactoryOtlpEndpoint({
+    isProduction: IS_PRODUCTION_BUILD,
+    factoryEndpoint: process.env.OTEL_CUSTOMER_ENDPOINT,
+  });
 }
 
 /**
@@ -395,8 +432,8 @@ function isSameSink(endpoint: string, otherEndpoint: string): boolean {
  * Whether the customer endpoint is a sink of its own. One that resolves to
  * Factory's collector never gets an exporter of its own, so when Factory
  * telemetry is disabled it counts as no sink at all. Every same-sink decision
- * goes through here so the constructor, the pipeline builders, and enable()
- * cannot drift.
+ * goes through here so the constructor, the pipeline builders, enable(), and
+ * {@link resolveCustomerExportSink} cannot drift.
  */
 function hasDistinctCustomerSink(
   customerEndpoint: string | undefined,
@@ -515,10 +552,9 @@ function isCustomerSinkUsable(
 
 /**
  * The customer collector and its headers, or undefined without a usable
- * one. The exit courier resolves it again at delivery for what an exiting
- * process spooled, so no collector credential is written to disk.
+ * one.
  */
-export function resolveCustomerSink(
+function resolveCustomerSink(
   managed: TelemetrySettings | undefined
 ): { endpoint: string; headers: Record<string, string> } | undefined {
   const endpoint = resolveCustomerEndpoint(managed);
@@ -527,6 +563,40 @@ export function resolveCustomerSink(
   return isCustomerSinkUsable(endpoint, headers)
     ? { endpoint, headers }
     : undefined;
+}
+
+/**
+ * Where a customer batch may be sent under `managed`: the sink
+ * {@link resolveCustomerSink} resolves, and nowhere when the organization
+ * has switched telemetry off or when that sink resolves to Factory's
+ * collector, which counts as no customer sink. The exit courier resolves it
+ * at delivery for what an exiting process spooled, so no collector
+ * credential is written to disk.
+ */
+export function resolveCustomerExportSink(
+  managed: TelemetrySettings | undefined
+): ReturnType<typeof resolveCustomerSink> {
+  if (managed?.enabled === false) return undefined;
+  const sink = resolveCustomerSink(managed);
+  return hasDistinctCustomerSink(
+    sink?.endpoint,
+    resolveFactoryCollectorEndpoint()
+  )
+    ? sink
+    : undefined;
+}
+
+/**
+ * What configures the sink {@link resolveCustomerSink} resolves from
+ * `managed`: the source of the org settings holding that block, null when
+ * nothing names it, or the environment without one. A request spooled at
+ * exit is sealed with it, and delivered only where it resolves the same.
+ */
+export function resolveCustomerSinkSource(
+  managed: TelemetrySettings | undefined,
+  orgSettingsSource: OrgSettingsSourceRef | null
+): CustomerSinkSource | null {
+  return managed ? orgSettingsSource : { kind: 'environment' };
 }
 
 /**
@@ -576,6 +646,9 @@ export class CustomerOtelClient {
 
   private managedTelemetry: TelemetrySettings | undefined;
 
+  /** {@link resolveCustomerSinkSource} of what this client was built on. */
+  private readonly sinkSource: CustomerSinkSource | null;
+
   private meterProvider: MeterProvider | null = null;
 
   private tracerProvider: NodeTracerProvider | null = null;
@@ -606,8 +679,17 @@ export class CustomerOtelClient {
    * precedence over the OTEL_* environment variables. Callers must source this
    * from the Org settings level only (see
    * `SettingsService.getOrgTelemetrySettings`), never from merged settings.
+   * @param orgSettingsSource - The source of those org settings, from the
+   * same read; null when nothing names it.
    */
-  constructor(managedTelemetry?: TelemetrySettings) {
+  constructor(
+    managedTelemetry?: TelemetrySettings,
+    orgSettingsSource: OrgSettingsSourceRef | null = null
+  ) {
+    this.sinkSource = resolveCustomerSinkSource(
+      managedTelemetry,
+      orgSettingsSource
+    );
     const factoryTelemetryDisabled = readFactoryTelemetryDisabled(false);
 
     // Resolved once here rather than per-exporter: the customer sink is read
@@ -625,7 +707,6 @@ export class CustomerOtelClient {
     this.config = {
       serviceName: ClientType.CLI,
       serviceVersion: process.env.CLI_VERSION || 'unknown',
-      deploymentEnv: process.env.FACTORY_ENV || 'localhost',
       endpoint: factoryEndpoint,
       headers: parseHeaderString(process.env.OTEL_CUSTOMER_HEADERS),
       customerEndpoint: customerSink?.endpoint,
@@ -657,19 +738,24 @@ export class CustomerOtelClient {
   /**
    * Processor for the organization's own collector, the only sink that
    * receives spans verbatim and the only one allowed to see message content.
-   * `customerResource` re-stamps the batch with OTEL_RESOURCE_ATTRIBUTES when
-   * the operator set them. Under the `genai` format the agent trace is
+   * `customerResource` re-stamps the batch with execution machine type and
+   * any operator resource attributes. Under the `genai` format the agent trace is
    * projected onto the GenAI conventions on the way out.
    */
   private static buildCustomerTraceProcessor(
     url: string,
     headers: Record<string, string>,
     customerResource: Resource | undefined,
-    format: CustomerTelemetryFormat
+    format: CustomerTelemetryFormat,
+    source: CustomerSinkSource | null
   ): BatchSpanProcessor {
     let exporter = createSpoolableTraceExporter(
       { url, headers, timeoutMillis: DEFAULT_EXPORTER_TIMEOUT_MS },
-      ExitDestination.CustomerTraces
+      {
+        kind: ExitEnvelopeKind.CustomerHttp,
+        destination: ExitDestination.CustomerTraces,
+        source,
+      }
     );
     // Resource re-stamp innermost, GenAI mapping around it: the mapper falls
     // back to the raw span when a projection throws, and the re-stamp has to
@@ -717,7 +803,8 @@ export class CustomerOtelClient {
       const resource = resourceFromAttributes(attributes);
       const customerResource = buildCustomerResource(
         resource,
-        this.managedTelemetry
+        this.managedTelemetry,
+        getDaemonMachineType()
       );
 
       const buildPipelines = (): void => {
@@ -765,7 +852,10 @@ export class CustomerOtelClient {
           // not cumulative totals. Prevents re-sending same commits/PRs repeatedly.
           temporalityPreference: AggregationTemporalityPreference.DELTA,
         },
-        ExitDestination.FactoryMetrics
+        {
+          kind: ExitEnvelopeKind.Http,
+          destination: ExitDestination.FactoryMetrics,
+        }
       );
 
       // Factory's catalog is frozen on the `droid.*` mirror, so its leg drops
@@ -773,7 +863,10 @@ export class CustomerOtelClient {
       // must leave what Factory receives byte-identical.
       exporters.push(
         new ScopeFilteringMetricExporter(
-          new ConsentGatedMetricExporter(factoryExporter),
+          new ConsentGatedMetricExporter(
+            new FactorySkillMetricExporter(factoryExporter),
+            getFactoryTelemetryConsent
+          ),
           [GENAI_METER_NAME]
         )
       );
@@ -789,21 +882,29 @@ export class CustomerOtelClient {
           timeoutMillis: DEFAULT_EXPORTER_TIMEOUT_MS,
           temporalityPreference: AggregationTemporalityPreference.DELTA,
         },
-        ExitDestination.CustomerMetrics
+        {
+          kind: ExitEnvelopeKind.CustomerHttp,
+          destination: ExitDestination.CustomerMetrics,
+          source: this.sinkSource,
+        }
       );
       // The two surfaces replace each other rather than stack: `genai` swaps
       // the `droid.*` mirror for `gen_ai.*`. The `legacy` exclusion is
       // defensive — nothing initializes the GenAI recorder in that format.
       const genAiFormat = format === 'genai';
+      const metricPrefix = resolveMetricPrefix(this.managedTelemetry);
+      const namedCustomerExporter = metricPrefix
+        ? new MetricNamePrefixExporter(customerExporter, metricPrefix)
+        : customerExporter;
       exporters.push(
         new ScopeFilteringMetricExporter(
           customerResource
             ? new CustomerResourceMetricExporter(
-                customerExporter,
+                namedCustomerExporter,
                 customerResource,
                 { managedTelemetry: this.managedTelemetry }
               )
-            : customerExporter,
+            : namedCustomerExporter,
           genAiFormat ? [CUSTOMER_METER_NAME] : [GENAI_METER_NAME]
         )
       );
@@ -902,7 +1003,8 @@ export class CustomerOtelClient {
           getTracesUrl(customerEndpoint),
           this.config.customerHeaders,
           customerResource,
-          format
+          format,
+          this.sinkSource
         ),
         legacyFormat ? LEGACY_EVENTS_TRACER_NAME : AGENT_TRACER_NAME
       ),
@@ -1009,6 +1111,10 @@ export class CustomerOtelClient {
 
   public isEnabled(): boolean {
     return this.config.enabled;
+  }
+
+  public isAggregateGranularity(): boolean {
+    return isAggregateGranularity(this.managedTelemetry);
   }
 
   /**

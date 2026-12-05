@@ -8,19 +8,35 @@ import { z } from 'zod';
 
 import {
   AgentTurnResultKind,
+  convertMessageEventToFactoryDroidMessage,
+  DeferredToolsLoadedEventSchema,
   type AgentTurnOutcomeEvent,
   type DroidMessageEvent,
+  type MessageReactionEvent,
 } from '@factory/common/session';
 import { SessionSummaryEventSchema } from '@factory/common/session/summary';
-import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { type ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import {
+  applyMessageReactionChange,
+  FactoryDroidMessageSchema,
+  foldMessageReactionChanges,
+  isMessageReactionEmojiLimitReached,
+  isReactableMessage,
+  MessageReactionAction,
+  MessageRole,
+  SystemNoticeKind,
+  type MessageReaction,
+  type MessageReactionChange,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { escapeJsonLineSeparators } from '@factory/droid-sdk-core/protocol/shared';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import {
   withFileLockSync,
   withFileLockSyncSection,
-} from '@factory/runtime/auth';
+} from '@factory/runtime/file-lock';
 import {
+  mayContainJsonString,
   mergeAgentTurnOutcomeRecord,
   openTranscriptForRead,
   parseAgentTurnOutcomeRecord,
@@ -28,34 +44,34 @@ import {
   parseTranscriptMessageRecordBuffer,
   SessionPathReadError,
   visitTranscriptRecordBuffers,
+  visitTranscriptRecordBuffersFromHandle,
   visitTranscriptRecordBuffersReverseFromHandle,
   type AgentTurnOutcomeRecord,
 } from '@factory/runtime/session-paths';
 import {
   getErrorCode,
   isUnsupportedDirectoryFsyncErrno,
+  isWindowsSharingViolation,
 } from '@factory/utils/errors/errorCode';
 import { canonicalJsonStringify } from '@factory/utils/json';
 import { isSessionVisibleForActiveOrg } from '@factory/utils/session';
 
-import type { DroidSessionEvent } from '@/services/types';
+import {
+  PersistedAgentTurnOutcomeSchema,
+  PersistedMessageReactionEventSchema,
+} from '@/services/schemas';
+import type {
+  DroidSessionEvent,
+  MessageReactionAppendOutcome,
+} from '@/services/types';
 import { toKnownAgentTurnCompletionReason } from '@/utils/agentTurnCompletion';
+import { SessionMessageConflictError } from '@/utils/errors';
 
 const MAX_AGENT_TURN_OUTCOME_BYTES = 1024 * 1024;
 const TRANSCRIPT_METADATA_RECORD_MAX_BYTES = 1024 * 1024;
 const TRANSCRIPT_REVERSE_SCAN_CHUNK_BYTES = 64 * 1024;
 const TRANSCRIPT_SCAN_CHUNK_BYTES = 1024 * 1024;
-const AGENT_TURN_OUTCOME_RECORD_TYPE = Buffer.from('"agent_turn_outcome"');
-const JSON_UNICODE_ESCAPE = Buffer.from('\\u');
-
-/**
- * Cheap byte test for whether a record can spell a JSON string literal. Unicode
- * escapes can spell any literal, so escaped records still go through
- * JSON.parse. Key order and whitespace do not affect this test.
- */
-function mayContainJsonString(record: Buffer, literal: Buffer): boolean {
-  return record.includes(literal) || record.includes(JSON_UNICODE_ESCAPE);
-}
+const MESSAGE_RECORD_TYPE = Buffer.from('"message"');
 
 function decodeTranscriptRecord(record: Buffer): string {
   const end = record.at(-1) === 0x0d ? record.length - 1 : record.length;
@@ -83,6 +99,37 @@ function transcriptRecordMatch<T extends { type: string }>(
   };
 }
 
+/** The type of a record that holds no message. */
+type TranscriptMetadataRecordType = Exclude<
+  DroidSessionEvent['type'],
+  'message'
+>;
+
+/** What the readers of bounded metadata look for: a record of one type. */
+function transcriptRecordOfType(
+  recordType: TranscriptMetadataRecordType
+): TranscriptRecordMatch<{ type: TranscriptMetadataRecordType }> {
+  return transcriptRecordMatch(
+    recordType,
+    z.object({ type: z.literal(recordType) }).passthrough()
+  );
+}
+
+/**
+ * A turn's receipt, whatever else it holds: what the receipt scan folds and
+ * what the message index records.
+ */
+const AGENT_TURN_OUTCOME_RECORD = transcriptRecordMatch(
+  'agent_turn_outcome',
+  PersistedAgentTurnOutcomeSchema
+);
+
+/** A load of deferred tools, which the message index collects. */
+const DEFERRED_TOOLS_LOADED_RECORD = transcriptRecordMatch(
+  'deferred_tools_loaded',
+  DeferredToolsLoadedEventSchema
+);
+
 /** Decode one record of the matched type, or null for other or torn records. */
 function selectTranscriptRecord<T extends { type: string }>(
   record: Buffer,
@@ -101,6 +148,18 @@ function selectTranscriptRecord<T extends { type: string }>(
     return null;
   }
   return parsed.data;
+}
+
+const ATTENTION_REQUEST_RECORD = transcriptRecordOfType('attention_request');
+const ATTENTION_REQUEST_LITERAL = ATTENTION_REQUEST_RECORD.literal.toString();
+
+/** Whether one transcript line records the session's doc request. */
+export function isAttentionRequestLine(line: string): boolean {
+  // Checked on the string first, so a fork copies no line that can't match.
+  return (
+    line.includes(ATTENTION_REQUEST_LITERAL) &&
+    selectTranscriptRecord(Buffer.from(line), ATTENTION_REQUEST_RECORD) !== null
+  );
 }
 
 /**
@@ -139,21 +198,47 @@ type PersistedMessageSummary = {
   | { fingerprint?: undefined; record: string }
 );
 
-type MessageIndexCacheEntry = {
-  size: number;
-  mtimeMs: number;
-  lastMessageId?: string;
-  messageCount: number;
-  maxSeq?: number;
-  messagesById: Map<string, PersistedMessageSummary[]>;
-};
-
 type TranscriptRevision = {
   dev: bigint;
   ino: bigint;
   size: bigint;
   mtimeNs: bigint;
   ctimeNs: bigint;
+};
+
+function isSameTranscriptRevision(
+  left: TranscriptRevision,
+  right: TranscriptRevision
+): boolean {
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+type MessageIndexCacheEntry = {
+  revision: TranscriptRevision;
+  lastMessageId?: string;
+  messageCount: number;
+  maxSeq?: number;
+  messagesById: Map<string, PersistedMessageSummary[]>;
+  /** The turn id of every receipt record, whatever else the receipt holds. */
+  outcomeTurnIds: Set<string>;
+  /**
+   * The selector of every tool a load record names, each at its first
+   * position in the file. This is the session's loaded set: no other record
+   * adds to it or takes from it.
+   */
+  loadedDeferredTools: Set<string>;
+  /**
+   * Per model and saved reasoning level, the level the latest notice of an
+   * organization step-down says runs instead. An answer the model gave at
+   * the saved level since removes it: the rule was lifted in between.
+   */
+  notifiedReasoningEffortStepDowns: Map<string, ReasoningEffort>;
 };
 
 type MissingAgentTurnOutcomesCacheEntry = {
@@ -194,10 +279,13 @@ function openRegularTranscriptSync(
       getOptionalOpenFlag('O_NOFOLLOW') +
       getOptionalOpenFlag('O_NONBLOCK')
   );
-  if (!fs.fstatSync(descriptor).isFile()) {
-    fs.closeSync(descriptor);
-    throw new MetaError('Session transcript is not a regular file');
+  let isFile = false;
+  try {
+    isFile = fs.fstatSync(descriptor).isFile();
+  } finally {
+    if (!isFile) fs.closeSync(descriptor);
   }
+  if (!isFile) throw new MetaError('Session transcript is not a regular file');
   return descriptor;
 }
 
@@ -208,7 +296,8 @@ function openTranscriptForReadSync(sessionPath: string): number {
 function writeCompleteBufferSync(
   descriptor: number,
   buffer: Buffer,
-  position?: number
+  position?: number,
+  onProgress?: (written: number) => void
 ): void {
   let offset = 0;
   while (offset < buffer.length) {
@@ -226,6 +315,7 @@ function writeCompleteBufferSync(
       throw new MetaError('Failed to write the complete session transcript');
     }
     offset += written;
+    onProgress?.(offset);
   }
 }
 
@@ -502,11 +592,7 @@ export async function claimSessionOrganization(
       );
       if (!failure) return;
       const code = getErrorCode(failure.renameError);
-      if (
-        process.platform !== 'win32' ||
-        (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY') ||
-        attempt >= 10
-      ) {
+      if (!isWindowsSharingViolation(failure.renameError) || attempt >= 10) {
         throw failure.renameError;
       }
       logWarn(
@@ -601,12 +687,12 @@ function latestRecordMemoKey(
 /** The memo, when it was taken from this file and the file has not shrunk. */
 function memoForFile(
   memo: LatestRecordMemo | undefined,
-  stat: fs.BigIntStats
+  file: TranscriptRevision
 ): LatestRecordMemo | undefined {
   return memo !== undefined &&
-    memo.dev === stat.dev &&
-    memo.ino === stat.ino &&
-    memo.scannedBytes <= Number(stat.size)
+    memo.dev === file.dev &&
+    memo.ino === file.ino &&
+    memo.scannedBytes <= Number(file.size)
     ? memo
     : undefined;
 }
@@ -640,16 +726,14 @@ function memoBytesUnchanged(
  */
 function rememberLatestRecord(
   key: string,
-  before: fs.BigIntStats,
-  after: fs.BigIntStats,
+  before: TranscriptRevision,
+  after: TranscriptRevision,
   tail: Buffer,
   record: RememberedRecord | undefined
 ): void {
   const size = Number(before.size);
   if (
-    after.size !== before.size ||
-    after.mtimeNs !== before.mtimeNs ||
-    after.ctimeNs !== before.ctimeNs ||
+    !isSameTranscriptRevision(before, after) ||
     tail.length !== Math.min(size, LATEST_RECORD_MEMO_GUARD_BYTES) ||
     (tail.length > 0 && tail.at(-1) !== 0x0a)
   ) {
@@ -725,12 +809,9 @@ export function readLastTranscriptRecordSync({
   recordType,
 }: {
   sessionPath: string;
-  recordType: DroidSessionEvent['type'];
+  recordType: TranscriptMetadataRecordType;
 }): string | null {
-  const match = transcriptRecordMatch(
-    recordType,
-    z.object({ type: z.literal(recordType) }).passthrough()
-  );
+  const match = transcriptRecordOfType(recordType);
   const memoKey = latestRecordMemoKey('sync', sessionPath, recordType);
   let descriptor: number | undefined;
   try {
@@ -1035,36 +1116,19 @@ function collectAgentTurnOutcome(
   turnIds: ReadonlySet<string>,
   found: Map<string, AgentTurnOutcomeScanResult>
 ): void {
-  if (!mayContainJsonString(record, AGENT_TURN_OUTCOME_RECORD_TYPE)) return;
-  let value: unknown;
-  try {
-    value = JSON.parse(decodeTranscriptRecord(record));
-  } catch {
-    // Historical transcripts can contain malformed unrelated lines.
-    return;
-  }
-  if (
-    !value ||
-    typeof value !== 'object' ||
-    !('type' in value) ||
-    value.type !== 'agent_turn_outcome' ||
-    !('turnId' in value) ||
-    typeof value.turnId !== 'string' ||
-    !turnIds.has(value.turnId)
-  ) {
-    return;
-  }
-  const previous = found.get(value.turnId);
+  const receipt = selectTranscriptRecord(record, AGENT_TURN_OUTCOME_RECORD);
+  if (!receipt || !turnIds.has(receipt.turnId)) return;
+  const previous = found.get(receipt.turnId);
   if (previous instanceof Error) return;
   let persisted: AgentTurnOutcomeRecord;
   try {
-    persisted = mergeAgentTurnOutcomeRecord(previous?.persisted, value);
+    persisted = mergeAgentTurnOutcomeRecord(previous?.persisted, receipt);
   } catch (error) {
     if (!(error instanceof SessionPathReadError)) throw error;
-    found.set(value.turnId, error);
+    found.set(receipt.turnId, error);
     return;
   }
-  found.set(value.turnId, {
+  found.set(receipt.turnId, {
     persisted,
     event: toAgentTurnOutcomeEvent(persisted),
   });
@@ -1095,37 +1159,28 @@ async function scanAgentTurnOutcomeEvents(
   return found;
 }
 
+function toTranscriptRevision(stat: fs.BigIntStats): TranscriptRevision {
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+  };
+}
+
 function readRegularTranscriptRevisionSync(
   sessionPath: string
 ): TranscriptRevision | undefined {
   try {
     const stat = fs.lstatSync(sessionPath, { bigint: true });
     if (!stat.isFile()) return undefined;
-    return {
-      dev: stat.dev,
-      ino: stat.ino,
-      size: stat.size,
-      mtimeNs: stat.mtimeNs,
-      ctimeNs: stat.ctimeNs,
-    };
+    return toTranscriptRevision(stat);
   } catch {
     // Revision checks only enable reuse. The transcript scan remains the
     // authority for missing-file and unsafe-path behavior.
     return undefined;
   }
-}
-
-function isSameTranscriptRevision(
-  left: TranscriptRevision,
-  right: TranscriptRevision
-): boolean {
-  return (
-    left.dev === right.dev &&
-    left.ino === right.ino &&
-    left.size === right.size &&
-    left.mtimeNs === right.mtimeNs &&
-    left.ctimeNs === right.ctimeNs
-  );
 }
 
 function cacheMissingAgentTurnOutcomes({
@@ -1236,12 +1291,33 @@ function repairTranscriptTail(sessionPath: string): void {
   }
 }
 
-/** Append one JSONL record and return it as written, without the newline. */
+type TranscriptWrite = 'failed' | 'unflushed' | 'fsynced';
+
+/**
+ * A close error after an unflushed write is thrown, since close may be the
+ * first report of that write's deferred error; otherwise it is logged. Never
+ * retried: after a failed close the descriptor number may name another file.
+ */
+function closeTranscriptDescriptor(
+  descriptor: number,
+  write: TranscriptWrite
+): void {
+  try {
+    fs.closeSync(descriptor);
+  } catch (error) {
+    if (write === 'unflushed') throw error;
+    logWarn('Failed to close session transcript', { cause: error });
+  }
+}
+
+/** Append one JSONL record and return it as written: alone, and as its line. */
 function appendSessionEvent(params: {
   sessionPath: string;
   event: unknown;
   fsync: boolean;
-}): string {
+  /** The write failed after the complete JSON record reached the file. */
+  onWritten?: () => void;
+}): { record: string; line: Buffer } {
   const record = escapeJsonLineSeparators(JSON.stringify(params.event));
   const serialized = Buffer.from(`${record}\n`);
   const descriptor = fs.openSync(
@@ -1252,18 +1328,30 @@ function appendSessionEvent(params: {
       getOptionalOpenFlag('O_NONBLOCK'),
     0o600
   );
+  let write: TranscriptWrite = 'failed';
   try {
     if (!fs.fstatSync(descriptor).isFile()) {
       throw new MetaError('Session transcript is not a regular file');
     }
-    writeCompleteBufferSync(descriptor, serialized);
+    let written = 0;
+    try {
+      writeCompleteBufferSync(descriptor, serialized, undefined, (bytes) => {
+        written = bytes;
+      });
+    } catch (error) {
+      // Without its newline, tail repair completes the record on the next
+      // append, which then finds it already written.
+      if (written === serialized.length - 1) params.onWritten?.();
+      throw error;
+    }
     if (params.fsync) {
       fs.fsyncSync(descriptor);
     }
+    write = params.fsync ? 'fsynced' : 'unflushed';
   } finally {
-    fs.closeSync(descriptor);
+    closeTranscriptDescriptor(descriptor, write);
   }
-  return record;
+  return { record, line: serialized };
 }
 
 /** Parse one persisted transcript value when it is a message event. */
@@ -1358,6 +1446,44 @@ export function readTranscriptRecordId(record: Buffer): string | undefined {
   return undefined;
 }
 
+const TOOL_RESULT_ID_KEY = Buffer.from('"tool_use_id"');
+
+/**
+ * Whether `test` holds for the tool call id a tool result in one JSON
+ * record names, read as the record spells it (escapes kept), without
+ * parsing the record. The key never matches inside a string value, where
+ * its quotes are escaped.
+ */
+export function someTranscriptToolResultId(
+  record: Buffer,
+  test: (id: string) => boolean
+): boolean {
+  const skipWhitespace = (from: number) => {
+    let cursor = from;
+    while (cursor < record.length && isJsonWhitespace(record[cursor]!)) {
+      cursor += 1;
+    }
+    return cursor;
+  };
+  for (
+    let key = record.indexOf(TOOL_RESULT_ID_KEY);
+    key !== -1;
+    key = record.indexOf(TOOL_RESULT_ID_KEY, key + TOOL_RESULT_ID_KEY.length)
+  ) {
+    let cursor = skipWhitespace(key + TOOL_RESULT_ID_KEY.length);
+    if (record[cursor] !== 0x3a) continue;
+    cursor = skipWhitespace(cursor + 1);
+    if (record[cursor] !== 0x22) continue;
+    const valueStart = cursor + 1;
+    cursor = valueStart;
+    while (cursor < record.length && record[cursor] !== 0x22) {
+      cursor += record[cursor] === 0x5c ? 2 : 1;
+    }
+    if (test(record.toString('utf8', valueStart, cursor))) return true;
+  }
+  return false;
+}
+
 function messageFingerprint(
   event: Pick<DroidMessageEvent, 'message' | 'tokens' | 'compactionSummaryId'>
 ): string {
@@ -1397,75 +1523,157 @@ function summaryFingerprint(summary: PersistedMessageSummary): string {
 }
 
 /**
- * Stamped with the revision read before the scan: a record another writer
- * appends while the scan runs leaves the file newer than the stamp, so the
- * next read rebuilds instead of trusting an index that may lack the record.
+ * `revision` is the one read before the scan that fills the index: a record
+ * another writer appends while the scan runs leaves the file newer than the
+ * stamp, so the next read rebuilds instead of trusting an index that may lack
+ * the record.
  */
-function buildMessageIndexSync(
-  sessionPath: string,
-  revision: Pick<fs.Stats, 'size' | 'mtimeMs'>
+function emptyMessageIndex(
+  revision: TranscriptRevision
 ): MessageIndexCacheEntry {
-  const messagesById = new Map<string, PersistedMessageSummary[]>();
-  let lastMessageId: string | undefined;
-  let messageCount = 0;
-  let maxSeq: number | undefined;
-  for (const record of iterateTranscriptRecordBuffersSync(sessionPath)) {
-    const event = parsePersistedMessageRecord(record);
-    if (!event) continue;
-    const summaries = messagesById.get(event.id) ?? [];
-    summaries.push(
-      summarizeMessageEvent(event, { fingerprint: messageFingerprint(event) })
-    );
-    messagesById.set(event.id, summaries);
-    lastMessageId = event.id;
-    messageCount += 1;
-    if (event.seq !== undefined) {
-      maxSeq = Math.max(maxSeq ?? -1, event.seq);
-    }
-  }
   return {
-    size: revision.size,
-    mtimeMs: revision.mtimeMs,
-    ...(lastMessageId ? { lastMessageId } : {}),
-    messageCount,
-    ...(maxSeq !== undefined ? { maxSeq } : {}),
-    messagesById,
+    revision,
+    messageCount: 0,
+    messagesById: new Map(),
+    outcomeTurnIds: new Set(),
+    loadedDeferredTools: new Set(),
+    notifiedReasoningEffortStepDowns: new Map(),
   };
 }
 
-function readIndexedMessageSummarySync(
-  sessionPath: string
-): MessageIndexCacheEntry {
-  const stat = fs.lstatSync(sessionPath);
-  if (!stat.isFile()) {
-    throw new MetaError('Session transcript is not a regular file');
+/** Index a record that holds no message: a receipt, or a load. */
+function indexMetadataRecord(
+  index: MessageIndexCacheEntry,
+  record: Buffer
+): void {
+  const receipt = selectTranscriptRecord(record, AGENT_TURN_OUTCOME_RECORD);
+  if (receipt) {
+    index.outcomeTurnIds.add(receipt.turnId);
+    return;
   }
-  const cached = messageIndexCache.get(sessionPath);
-  if (cached?.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
-    return cached;
+  const load = selectTranscriptRecord(record, DEFERRED_TOOLS_LOADED_RECORD);
+  for (const selector of load?.tools ?? []) {
+    index.loadedDeferredTools.add(selector);
   }
-  const index = buildMessageIndexSync(sessionPath, stat);
+}
+
+const notifiedReasoningEffortStepDownKey = (
+  modelId: string,
+  requested: string
+): string => `${requested} ${modelId}`;
+
+function indexReasoningEffortStepDown(
+  index: MessageIndexCacheEntry,
+  { message }: DroidMessageEvent
+): void {
+  const notified = index.notifiedReasoningEffortStepDowns;
+  if (message.noticeKind === SystemNoticeKind.ReasoningEffortDisabled) {
+    // A record scanned from the file has not been through the message
+    // schema, which reads a level a newer writer added as absent.
+    const stepDown =
+      FactoryDroidMessageSchema.shape.reasoningEffortStepDown.parse(
+        message.reasoningEffortStepDown
+      );
+    if (!stepDown?.requested) return;
+    const key = notifiedReasoningEffortStepDownKey(
+      stepDown.modelId,
+      stepDown.requested
+    );
+    // A notice without a running level named one this reader cannot
+    // compare, so it replaces the earlier one with nothing.
+    if (stepDown.used) notified.set(key, stepDown.used);
+    else notified.delete(key);
+  } else if (
+    message.role === MessageRole.Assistant &&
+    message.modelId &&
+    message.reasoningEffort
+  ) {
+    notified.delete(
+      notifiedReasoningEffortStepDownKey(
+        message.modelId,
+        message.reasoningEffort
+      )
+    );
+  }
+}
+
+/**
+ * Whether `record` is a message, which is then in the index. A receipt's
+ * turn id and a load's tools are recorded too.
+ */
+function indexMessageRecord(
+  index: MessageIndexCacheEntry,
+  record: Buffer
+): boolean {
+  const event = parsePersistedMessageRecord(record);
+  if (!event) {
+    indexMetadataRecord(index, record);
+    return false;
+  }
+  const summaries = index.messagesById.get(event.id) ?? [];
+  summaries.push(
+    summarizeMessageEvent(event, { fingerprint: messageFingerprint(event) })
+  );
+  index.messagesById.set(event.id, summaries);
+  index.lastMessageId = event.id;
+  index.messageCount += 1;
+  if (event.seq !== undefined) {
+    index.maxSeq = Math.max(index.maxSeq ?? -1, event.seq);
+  }
+  indexReasoningEffortStepDown(index, event);
+  return true;
+}
+
+function cacheMessageIndex(
+  sessionPath: string,
+  index: MessageIndexCacheEntry
+): void {
   messageIndexCache.delete(sessionPath);
   messageIndexCache.set(sessionPath, index);
   if (messageIndexCache.size > MAX_MESSAGE_INDEX_CACHE_ENTRIES) {
     const oldest = messageIndexCache.keys().next().value as string | undefined;
     if (oldest) messageIndexCache.delete(oldest);
   }
+}
+
+function readIndexedMessageSummarySync(
+  sessionPath: string
+): MessageIndexCacheEntry {
+  const stat = fs.lstatSync(sessionPath, { bigint: true });
+  if (!stat.isFile()) {
+    throw new MetaError('Session transcript is not a regular file');
+  }
+  const revision = toTranscriptRevision(stat);
+  const cached = messageIndexCache.get(sessionPath);
+  if (cached && isSameTranscriptRevision(cached.revision, revision)) {
+    return cached;
+  }
+  const index = emptyMessageIndex(revision);
+  for (const record of iterateTranscriptRecordBuffersSync(sessionPath)) {
+    indexMessageRecord(index, record);
+  }
+  cacheMessageIndex(sessionPath, index);
   return index;
 }
 
-function updateMessageIndexAfterAppend({
-  sessionPath,
-  index,
-  event,
-  record,
-}: {
-  sessionPath: string;
-  index: MessageIndexCacheEntry;
-  event: DroidMessageEvent;
-  record: string;
-}): void {
-  const stat = fs.lstatSync(sessionPath);
+/**
+ * The deferred tools a transcript's load records name, by selector, in the
+ * order the file first names each. Reads no transcript contents when the
+ * message index is at the file's revision (one lstat and a copy of the
+ * selectors), as it is after an executing load's scan and after this
+ * process's own appends; otherwise it builds the index, as the next message
+ * append would.
+ */
+export function readLoadedDeferredToolsSync(sessionPath: string): string[] {
+  return [...readIndexedMessageSummarySync(sessionPath).loadedDeferredTools];
+}
+
+/** Add a message this process just appended to its index. */
+function indexAppendedMessage(
+  index: MessageIndexCacheEntry,
+  event: DroidMessageEvent,
+  record: string
+): void {
   const summary = summarizeMessageEvent(event, { record });
   const summaries = index.messagesById.get(event.id) ?? [];
   summaries.push(summary);
@@ -1475,17 +1683,455 @@ function updateMessageIndexAfterAppend({
   if (event.seq !== undefined) {
     index.maxSeq = Math.max(index.maxSeq ?? -1, event.seq);
   }
+  indexReasoningEffortStepDown(index, event);
   // Replace the retained record with its digest once the append has returned,
   // so the index never holds a session's transcript text for long.
   void setImmediate().then(() => summaryFingerprint(summary));
-  messageIndexCache.delete(sessionPath);
-  messageIndexCache.set(sessionPath, {
-    size: stat.size,
-    mtimeMs: stat.mtimeMs,
-    lastMessageId: index.lastMessageId,
-    messageCount: index.messageCount,
-    ...(index.maxSeq !== undefined ? { maxSeq: index.maxSeq } : {}),
-    messagesById: index.messagesById,
+}
+
+/**
+ * The cached index when it was stamped at the transcript's current revision.
+ * A caller that appends next repairs the tail first, so its record starts its
+ * own line. Any doubt or failure returns nothing: the next message append
+ * rebuilds from disk, and a receipt check scans.
+ */
+function readCurrentMessageIndexSync(
+  sessionPath: string
+): MessageIndexCacheEntry | undefined {
+  const index = messageIndexCache.get(sessionPath);
+  if (!index) return undefined;
+  const revision = readRegularTranscriptRevisionSync(sessionPath);
+  if (!revision || !isSameTranscriptRevision(revision, index.revision)) {
+    return undefined;
+  }
+  return index;
+}
+
+/**
+ * Of `turnIds`, those whose receipt has to be read from the transcript: the
+ * ones a current index holds a receipt record for, or all of them without one.
+ */
+function turnIdsToReadBack(
+  index: MessageIndexCacheEntry | undefined,
+  turnIds: Iterable<string>
+): Set<string> {
+  return new Set(
+    index
+      ? [...turnIds].filter((turnId) => index.outcomeTurnIds.has(turnId))
+      : turnIds
+  );
+}
+
+/**
+ * Runs, in one pass that yields between reads, the whole-transcript scans the
+ * synchronous readers otherwise run in one step each: it builds the message
+ * index, and leaves {@link readLastTranscriptRecordSync}'s memo of the newest
+ * `recordType` record. Reads nothing when both are there for this file,
+ * or the path holds no regular file, which the readers report. Keeps what it
+ * found only when the transcript is at the same revision after the pass: a
+ * transcript that changed meanwhile is scanned by whoever changed it or by
+ * its next reader.
+ */
+export async function loadTranscriptReaderCaches({
+  sessionPath,
+  recordType,
+}: {
+  sessionPath: string;
+  recordType: TranscriptMetadataRecordType;
+}): Promise<void> {
+  const revision = readRegularTranscriptRevisionSync(sessionPath);
+  if (!revision) return;
+  const cached = messageIndexCache.get(sessionPath);
+  const indexed =
+    cached !== undefined && isSameTranscriptRevision(cached.revision, revision);
+  const memoKey = latestRecordMemoKey('sync', sessionPath, recordType);
+  if (indexed && memoForFile(latestRecordMemos.get(memoKey), revision)) return;
+  const index = emptyMessageIndex(revision);
+  const match = transcriptRecordOfType(recordType);
+  const found: { newest?: RememberedRecord } = {};
+  let tail: Buffer;
+  try {
+    const handle = await openTranscriptForRead(sessionPath);
+    try {
+      await visitTranscriptRecordBuffersFromHandle(
+        handle,
+        (record, { offset }) => {
+          if (!indexed && indexMessageRecord(index, record)) return;
+          if (
+            record.length <= TRANSCRIPT_METADATA_RECORD_MAX_BYTES &&
+            selectTranscriptRecord(record, match) !== null
+          ) {
+            found.newest = toRememberedRecord(offset, record);
+          }
+        }
+      );
+      tail = await readBytesBefore(
+        handle,
+        Number(revision.size),
+        LATEST_RECORD_MEMO_GUARD_BYTES
+      );
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    // The next synchronous reader scans the transcript itself and reports. A
+    // transcript deleted meanwhile reads as empty, as for every visitor.
+    if (getErrorCode(error) !== 'ENOENT') {
+      logWarn('Failed to scan the transcript for its synchronous readers', {
+        cause: error,
+      });
+    }
+    return;
+  }
+  const scanned = readRegularTranscriptRevisionSync(sessionPath);
+  if (!scanned || !isSameTranscriptRevision(scanned, revision)) return;
+  if (!indexed) cacheMessageIndex(sessionPath, index);
+  rememberLatestRecord(memoKey, revision, scanned, tail, found.newest);
+}
+
+/**
+ * Put the transcript on a record boundary so the record about to be appended
+ * starts its own line. Upkeep never costs the record: a tail that cannot be
+ * repaired leaves the append exactly as it was before this module kept the
+ * index, and the next message append rebuilds from disk.
+ */
+function repairTailForMetadataAppendSync(sessionPath: string): boolean {
+  try {
+    repairTranscriptTail(sessionPath);
+    return true;
+  } catch (error) {
+    logWarn('Failed to repair the transcript tail for message index upkeep', {
+      cause: error,
+    });
+    return false;
+  }
+}
+
+/**
+ * Carry an index that was current before this process appended `appended`
+ * past those lines: `message`, when the append was one, joins the index, and
+ * a receipt or a load among other lines is recorded. The new revision is
+ * trusted only when that append is the transcript's sole change: the same
+ * file, grown by exactly those bytes. Anything else, a peer's lockless write
+ * included, leaves the old stamp, which no longer matches, so the next reader
+ * rebuilds.
+ */
+function carryMessageIndexSync(
+  sessionPath: string,
+  index: MessageIndexCacheEntry,
+  appended: readonly Buffer[],
+  message?: { event: DroidMessageEvent; record: string }
+): void {
+  const appendedBytes = appended.reduce(
+    (bytes, line) => bytes + line.length,
+    0
+  );
+  const revision = readRegularTranscriptRevisionSync(sessionPath);
+  if (
+    !revision ||
+    revision.dev !== index.revision.dev ||
+    revision.ino !== index.revision.ino ||
+    revision.size !== index.revision.size + BigInt(appendedBytes)
+  ) {
+    return;
+  }
+  if (message) {
+    indexAppendedMessage(index, message.event, message.record);
+  } else {
+    for (const line of appended) indexMetadataRecord(index, line);
+  }
+  cacheMessageIndex(sessionPath, { ...index, revision });
+}
+
+/**
+ * Every message record spells its `"message"` type, so a line that cannot
+ * spell it holds no message on any line a rebuild reads from it.
+ */
+function holdsNoMessage(line: Buffer): boolean {
+  return !mayContainJsonString(line, MESSAGE_RECORD_TYPE);
+}
+
+/**
+ * Append without creating the file. A record appended to a path that holds
+ * no transcript would start a file with no `session_start`, which no reader
+ * can load and nothing would ever clean up.
+ */
+function appendToExistingTranscriptSync(
+  sessionPath: string,
+  bytes: Buffer
+): void {
+  let descriptor: number;
+  try {
+    descriptor = openRegularTranscriptSync(
+      sessionPath,
+      fs.constants.O_APPEND + fs.constants.O_WRONLY
+    );
+  } catch (error) {
+    if (getErrorCode(error) !== 'ENOENT') throw error;
+    throw new MetaError('Session transcript is missing', { cause: error });
+  }
+  let write: TranscriptWrite = 'failed';
+  try {
+    writeCompleteBufferSync(descriptor, bytes);
+    write = 'unflushed';
+  } finally {
+    closeTranscriptDescriptor(descriptor, write);
+  }
+}
+
+const MESSAGE_REACTION_RECORD_MATCH =
+  transcriptRecordMatch<MessageReactionEvent>(
+    'message_reaction',
+    PersistedMessageReactionEventSchema
+  );
+
+/**
+ * Every reaction change the transcript records, in order, and, when
+ * `messageId` is given, the last message record with that id, in one
+ * blocking pass. A torn or unreadable reaction line is skipped.
+ */
+function readMessageReactionEventsSync(
+  sessionPath: string,
+  messageId?: string
+): { events: MessageReactionEvent[]; message?: DroidMessageEvent } {
+  const events: MessageReactionEvent[] = [];
+  const messageIdJson =
+    messageId === undefined ? undefined : JSON.stringify(messageId);
+  const messageIdLiteral =
+    messageIdJson === undefined ? undefined : Buffer.from(messageIdJson);
+  // readTranscriptRecordId returns the id as written, escapes included.
+  const writtenMessageId = messageIdJson?.slice(1, -1);
+  let message: DroidMessageEvent | undefined;
+  for (const record of iterateTranscriptRecordBuffersSync(sessionPath)) {
+    const event = selectTranscriptRecord(record, MESSAGE_REACTION_RECORD_MATCH);
+    if (event) {
+      events.push(event);
+      continue;
+    }
+    if (
+      messageIdLiteral &&
+      mayContainJsonString(record, messageIdLiteral) &&
+      mayContainJsonString(record, MESSAGE_RECORD_TYPE) &&
+      readTranscriptRecordId(record) === writtenMessageId
+    ) {
+      message = parsePersistedMessageRecord(record) ?? message;
+    }
+  }
+  return { events, ...(message && { message }) };
+}
+
+/** Every reaction change the transcript records, in order. */
+export async function readMessageReactionEvents(
+  sessionPath: string
+): Promise<MessageReactionEvent[]> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await openTranscriptForRead(sessionPath);
+  } catch (error) {
+    if (getErrorCode(error) === 'ENOENT') return [];
+    throw error;
+  }
+  const events: MessageReactionEvent[] = [];
+  try {
+    await visitTranscriptRecordBuffersFromHandle(handle, (record) => {
+      const event = selectTranscriptRecord(
+        record,
+        MESSAGE_REACTION_RECORD_MATCH
+      );
+      if (event) events.push(event);
+    });
+  } finally {
+    await handle.close();
+  }
+  return events;
+}
+
+/**
+ * Every reaction the transcript's messages carry, in the order they were
+ * added, or `undefined` when the transcript records no reaction change,
+ * which tells a transcript that never had reactions from one whose reactions
+ * were all removed.
+ */
+export async function readMessageReactions(
+  sessionPath: string
+): Promise<MessageReaction[] | undefined> {
+  const events = await readMessageReactionEvents(sessionPath);
+  return events.length > 0 ? foldMessageReactionChanges(events) : undefined;
+}
+
+function messageReactionKey({
+  messageId,
+  emoji,
+  userId,
+}: MessageReaction): string {
+  return JSON.stringify([messageId, emoji, userId]);
+}
+
+/**
+ * The changes that turn the reactions `from` into the reactions `to`: the
+ * reactions taken back, then the reactions added, each in the order it was
+ * added. A reaction whose name changed is taken back and added again, since
+ * re-adding a reaction keeps its first name.
+ */
+export function getMessageReactionChanges(
+  from: readonly MessageReaction[],
+  to: readonly MessageReaction[]
+): MessageReactionChange[] {
+  const fromByKey = new Map(
+    from.map((reaction) => [messageReactionKey(reaction), reaction])
+  );
+  const toByKey = new Map(
+    to.map((reaction) => [messageReactionKey(reaction), reaction])
+  );
+  const isShownBy = (
+    reaction: MessageReaction,
+    other: ReadonlyMap<string, MessageReaction>
+  ) => {
+    const match = other.get(messageReactionKey(reaction));
+    return match !== undefined && match.name === reaction.name;
+  };
+  return [
+    ...from
+      .filter((reaction) => !isShownBy(reaction, toByKey))
+      .map((reaction) => ({
+        action: MessageReactionAction.Remove,
+        ...reaction,
+      })),
+    ...to
+      .filter((reaction) => !isShownBy(reaction, fromByKey))
+      .map((reaction) => ({ action: MessageReactionAction.Add, ...reaction })),
+  ];
+}
+
+const ForkMessageRecordIdSchema = z.object({
+  type: z.literal('message'),
+  id: z.string(),
+});
+
+/**
+ * What a fork appends to the lines it copied so the messages it kept carry
+ * their source's current reactions, including ones people added or took back
+ * after the cut, and messages it left behind carry none. The copied reaction
+ * lines stay where they were, so only reactions the fork's own history does
+ * not already show are new to it. A copied reaction whose name the source has
+ * since changed is taken back and added again, since re-adding a reaction
+ * keeps its first name. `reactions` is what the fork then carries.
+ */
+export function getForkMessageReactionChanges({
+  forkedLines,
+  sourceReactions,
+}: {
+  forkedLines: readonly string[];
+  sourceReactions: readonly MessageReaction[];
+}): { changes: MessageReactionChange[]; reactions: MessageReaction[] } {
+  if (
+    sourceReactions.length === 0 &&
+    !forkedLines.some((line) => line.includes('message_reaction'))
+  ) {
+    return { changes: [], reactions: [] };
+  }
+  const copiedEvents: MessageReactionEvent[] = [];
+  const messageIds = new Set<string>();
+  for (const line of forkedLines) {
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const reaction = MESSAGE_REACTION_RECORD_MATCH.schema.safeParse(value);
+    if (reaction.success) {
+      copiedEvents.push(reaction.data);
+      continue;
+    }
+    const message = ForkMessageRecordIdSchema.safeParse(value);
+    if (message.success) messageIds.add(message.data.id);
+  }
+  const changes = getMessageReactionChanges(
+    foldMessageReactionChanges(copiedEvents),
+    sourceReactions.filter((reaction) => messageIds.has(reaction.messageId))
+  );
+  return {
+    changes,
+    reactions: foldMessageReactionChanges([...copiedEvents, ...changes]),
+  };
+}
+
+function appendMetadataRecordUnderLockSync(
+  sessionPath: string,
+  record: string,
+  repaired: boolean
+): void {
+  const bytes = Buffer.from(`${escapeJsonLineSeparators(record)}\n`);
+  const keepsIndex =
+    holdsNoMessage(bytes) && bytes.indexOf(0x0a) === bytes.length - 1;
+  const index =
+    keepsIndex && repaired
+      ? readCurrentMessageIndexSync(sessionPath)
+      : undefined;
+  appendToExistingTranscriptSync(sessionPath, bytes);
+  if (index) carryMessageIndexSync(sessionPath, index, [bytes]);
+}
+
+/**
+ * Append one serialized record under the transcript lock. A record that holds
+ * no message (todo, compaction or transcript-sync state) and is one line keeps
+ * the message index current, so the next message append does not rebuild it.
+ */
+export function appendTranscriptMetadataRecordSync(
+  sessionPath: string,
+  record: string
+): void {
+  withFileLockSync(`${sessionPath}.events.lock`, () => {
+    appendMetadataRecordUnderLockSync(
+      sessionPath,
+      record,
+      repairTailForMetadataAppendSync(sessionPath)
+    );
+  });
+}
+
+/**
+ * Check a reaction change against the transcript and append it, under the
+ * transcript lock so two people reacting at once cannot both pass the
+ * emoji cap. A change that changes nothing appends nothing.
+ */
+export function appendMessageReactionToTranscriptSync(params: {
+  sessionPath: string;
+  event: MessageReactionEvent;
+}): MessageReactionAppendOutcome {
+  const { sessionPath, event } = params;
+  return withFileLockSync(`${sessionPath}.events.lock`, () => {
+    const repaired = repairTailForMetadataAppendSync(sessionPath);
+    const { events, message } = readMessageReactionEventsSync(
+      sessionPath,
+      event.messageId
+    );
+    if (
+      !message ||
+      !isReactableMessage(convertMessageEventToFactoryDroidMessage(message))
+    ) {
+      return { kind: 'not_reactable' };
+    }
+    const reactions = foldMessageReactionChanges(events);
+    if (
+      event.action === MessageReactionAction.Add &&
+      isMessageReactionEmojiLimitReached(
+        reactions,
+        event.messageId,
+        event.emoji
+      )
+    ) {
+      return { kind: 'emoji_limit' };
+    }
+    const next = applyMessageReactionChange(reactions, event);
+    if (!next) return { kind: 'unchanged', reactions, events };
+    appendMetadataRecordUnderLockSync(
+      sessionPath,
+      JSON.stringify(event),
+      repaired
+    );
+    return { kind: 'changed', reactions: next, events: [...events, event] };
   });
 }
 
@@ -1496,13 +2142,15 @@ function fsyncTranscript(sessionPath: string): void {
       getOptionalOpenFlag('O_NOFOLLOW') +
       getOptionalOpenFlag('O_NONBLOCK')
   );
+  let write: TranscriptWrite = 'failed';
   try {
     if (!fs.fstatSync(descriptor).isFile()) {
       throw new MetaError('Session transcript is not a regular file');
     }
     fs.fsyncSync(descriptor);
+    write = 'fsynced';
   } finally {
-    fs.closeSync(descriptor);
+    closeTranscriptDescriptor(descriptor, write);
   }
 }
 
@@ -1520,6 +2168,39 @@ export function hasTranscriptMessageSync(
   );
 }
 
+/**
+ * The level the transcript's latest notice says runs on `modelId` in place
+ * of a disabled `requested`, unless the model has answered at `requested`
+ * since. Read from the index the append path dedupes against, which holds
+ * every record: a notice ahead of a compaction anchor still counts.
+ */
+export function readNotifiedReasoningEffortStepDownSync(
+  sessionPath: string,
+  modelId: string,
+  requested: ReasoningEffort
+): ReasoningEffort | undefined {
+  return fs.existsSync(sessionPath)
+    ? readIndexedMessageSummarySync(
+        sessionPath
+      ).notifiedReasoningEffortStepDowns.get(
+        notifiedReasoningEffortStepDownKey(modelId, requested)
+      )
+    : undefined;
+}
+
+/**
+ * The seq of the next message of a transcript whose `messageCount` messages
+ * carry seqs up to `maxSeq`. Derived, never counted in memory: the max()
+ * over what the file already holds keeps it strictly increasing across
+ * legacy lines written by older binaries and across fork prefix copies.
+ */
+export function nextMessageSeq(
+  maxSeq: number | undefined,
+  messageCount: number
+): number {
+  return Math.max((maxSeq ?? -1) + 1, messageCount);
+}
+
 export function appendMessageEventToTranscriptSync(params: {
   sessionPath: string;
   event: DroidMessageEvent;
@@ -1527,6 +2208,8 @@ export function appendMessageEventToTranscriptSync(params: {
   organizationIdToClaim?: string;
   additionalOrganizationIds?: readonly string[];
   airgapEnabled?: boolean;
+  /** The write failed after the event reached the file; see appendSessionEvent. */
+  onWritten?: (event: DroidMessageEvent) => void;
 }): { event: DroidMessageEvent; appended: boolean } {
   const hasRequestedParent = Object.hasOwn(params.event, 'parentId');
   const requested = parsePersistedMessageEvent(params.event);
@@ -1555,7 +2238,7 @@ export function appendMessageEventToTranscriptSync(params: {
           summaryFingerprint(summary) !== requestedFingerprint ||
           (hasRequestedParent && summary.parentId !== requested.parentId)
         ) {
-          throw new MetaError('Conflicting session message');
+          throw new SessionMessageConflictError();
         }
       }
       if (params.fsync) fsyncTranscript(params.sessionPath);
@@ -1575,30 +2258,23 @@ export function appendMessageEventToTranscriptSync(params: {
     const parentId = hasRequestedParent
       ? requested.parentId
       : index.lastMessageId;
-    // seq is derived, never counted in memory: the max() over what the file
-    // already holds keeps it strictly increasing across legacy lines written
-    // by older binaries and across fork prefix copies.
     // The desktop optimistic read (apps/desktop/src/main/readSessionFile.ts)
     // reads only the newest stamped rows and depends on two properties kept
     // here: stamped seqs never decrease in file order, and an id already in
     // the file is never appended again (the check above predates stamping).
-    const seq = Math.max((index.maxSeq ?? -1) + 1, index.messageCount);
+    const seq = nextMessageSeq(index.maxSeq, index.messageCount);
     const event: DroidMessageEvent = {
       ...requested,
       seq,
       ...(parentId ? { parentId } : {}),
     };
-    const record = appendSessionEvent({
+    const { record, line } = appendSessionEvent({
       sessionPath: params.sessionPath,
       event,
       fsync: params.fsync ?? false,
+      onWritten: () => params.onWritten?.(event),
     });
-    updateMessageIndexAfterAppend({
-      sessionPath: params.sessionPath,
-      index,
-      event,
-      record,
-    });
+    carryMessageIndexSync(params.sessionPath, index, [line], { event, record });
     return { event, appended: true };
   });
 }
@@ -1623,10 +2299,11 @@ export async function appendAgentTurnOutcomesToTranscript(params: {
 
   withFileLockSync(`${params.sessionPath}.events.lock`, () => {
     repairTranscriptTail(params.sessionPath);
+    const index = readCurrentMessageIndexSync(params.sessionPath);
     const missing: AgentTurnOutcomeRecord[] = [];
     const existingOutcomes = scanAgentTurnOutcomeEventsSync(
       params.sessionPath,
-      new Set(outcomesByTurnId.keys())
+      turnIdsToReadBack(index, outcomesByTurnId.keys())
     );
     for (const outcome of outcomesByTurnId.values()) {
       const existing = existingOutcomes.get(outcome.turnId);
@@ -1639,14 +2316,19 @@ export async function appendAgentTurnOutcomesToTranscript(params: {
       }
       missing.push(outcome);
     }
+    const appended: Buffer[] = [];
     for (const outcome of missing) {
-      appendSessionEvent({
+      const { line } = appendSessionEvent({
         sessionPath: params.sessionPath,
         event: outcome,
         fsync: false,
       });
+      appended.push(line);
     }
     fsyncTranscript(params.sessionPath);
+    if (index && appended.length > 0) {
+      carryMessageIndexSync(params.sessionPath, index, appended);
+    }
   });
 }
 
@@ -1760,20 +2442,55 @@ export async function readAgentTurnOutcomeTurnIdsFromTranscript(params: {
 }
 
 /**
- * Blocking check for one turn's completion evidence, for a caller that must
- * not yield: during exit a lagging event loop can hold an async scan past the
- * transcript freeze.
+ * Blocking {@link readAgentTurnOutcomeTurnIdsFromTranscript}, for a caller
+ * that must not yield: during exit a lagging event loop can hold an async
+ * scan past the transcript freeze. It reads the transcript once at most, and
+ * not at all for turns already known missing at its current revision.
  */
-export function hasAgentTurnOutcomeInTranscriptSync(params: {
+export function readAgentTurnOutcomeTurnIdsFromTranscriptSync({
+  sessionPath,
+  turnIds,
+}: {
   sessionPath: string;
-  turnId: string;
-}): boolean {
-  const outcome = scanAgentTurnOutcomeEventsSync(
-    params.sessionPath,
-    new Set([params.turnId])
-  ).get(params.turnId);
-  if (outcome instanceof Error) throw outcome;
-  return outcome !== undefined;
+  turnIds: ReadonlySet<string>;
+}): Set<string> {
+  const revision = readRegularTranscriptRevisionSync(sessionPath);
+  const cached = missingAgentTurnOutcomesCache.get(sessionPath);
+  const knownMissing =
+    revision && cached && isSameTranscriptRevision(revision, cached.revision)
+      ? cached.turnIds
+      : undefined;
+  const turnIdsToScan = new Set(
+    [...turnIds].filter((turnId) => !knownMissing?.has(turnId))
+  );
+  const recorded = new Set<string>();
+  if (turnIdsToScan.size === 0) return recorded;
+
+  const outcomes = scanAgentTurnOutcomeEventsSync(
+    sessionPath,
+    turnIdsToReadBack(readCurrentMessageIndexSync(sessionPath), turnIdsToScan)
+  );
+  const afterRevision = readRegularTranscriptRevisionSync(sessionPath);
+  if (
+    revision &&
+    afterRevision &&
+    isSameTranscriptRevision(revision, afterRevision)
+  ) {
+    cacheMissingAgentTurnOutcomes({
+      sessionPath,
+      revision,
+      scannedTurnIds: turnIdsToScan,
+      outcomes,
+    });
+  } else {
+    // Another process wrote during the scan, so its misses prove nothing.
+    missingAgentTurnOutcomesCache.delete(sessionPath);
+  }
+  for (const [turnId, outcome] of outcomes) {
+    if (outcome instanceof Error) throw outcome;
+    recorded.add(turnId);
+  }
+  return recorded;
 }
 
 export async function readAgentTurnOutcomeFromTranscript(params: {

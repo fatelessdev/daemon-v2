@@ -1,11 +1,38 @@
+import {
+  EnvironmentVariableKeySchema,
+  RESERVED_COMPUTER_ENVIRONMENT_KEYS,
+} from '@factory/common/api/v0/computers';
+import { COMPUTER_DESKTOP_MAX_CLIPBOARD_TEXT_LENGTH } from '@factory/common/computerDesktop';
+
 // Lowercase alphanumeric + hyphens, starts with letter, max 63 chars
 const COMPUTER_NAME_REGEX = /^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
 const DEFAULT_COMPUTER_NAME = 'my-computer';
 
+export function isValidEnvKey(key: string): boolean {
+  return (
+    EnvironmentVariableKeySchema.safeParse(key).success &&
+    !RESERVED_COMPUTER_ENVIRONMENT_KEYS.includes(key)
+  );
+}
+
 /** True when `port` is an integer in the valid TCP range (1-65535). */
 export function isValidLocalhostPort(port: number): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Whether `text` is clipboard text to sync between this device and a
+ * computer's desktop, in either direction: a non-empty string within the
+ * length cap. An empty clipboard is nothing to sync, not an instruction to
+ * clear the other side's clipboard.
+ */
+export function isComputerDesktopClipboardText(text: unknown): text is string {
+  return (
+    typeof text === 'string' &&
+    text.length > 0 &&
+    text.length <= COMPUTER_DESKTOP_MAX_CLIPBOARD_TEXT_LENGTH
+  );
 }
 
 export function validateComputerName(name: string): string | null {

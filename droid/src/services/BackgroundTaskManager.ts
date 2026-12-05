@@ -10,7 +10,11 @@ import {
 } from '@factory/runtime/json-store';
 
 import { BackgroundTaskStatus } from '@/hooks/enums';
-import { isProcessAlive } from '@/utils/process-utils';
+import {
+  classifySignalSendFailure,
+  isPidGone,
+  judgeProcessTreeSend,
+} from '@/utils/process-utils';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
 // eslint-disable-next-line factory/types-file-organization
@@ -216,8 +220,13 @@ class BackgroundTaskManagerImpl {
     }
   }
 
+  /**
+   * Whether a task's process is proven gone. Only a probe that reported
+   * `ESRCH` says so: a refused or unreadable probe leaves the task Running
+   * rather than declaring dead a process this process may not inspect.
+   */
   private isProcessRunning(pid: number): boolean {
-    return isProcessAlive(pid);
+    return !isPidGone(pid);
   }
 
   /**
@@ -264,7 +273,7 @@ class BackgroundTaskManagerImpl {
       return false;
     }
 
-    if (!this.isProcessRunning(task.pid)) {
+    if (isPidGone(task.pid)) {
       this.updateTaskStatus(taskId, BackgroundTaskStatus.Error);
       return false;
     }
@@ -272,19 +281,20 @@ class BackgroundTaskManagerImpl {
     return new Promise((resolve) => {
       treeKill(task.pid, 'SIGTERM', (err) => {
         if (err) {
-          const errCode = (err as NodeJS.ErrnoException).code;
-          if (errCode === 'ESRCH' || errCode === 'ENOENT') {
-            this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);
-            resolve(true);
-            return;
+          // A `taskkill` failure carries a numeric exit status on Windows, so
+          // the target's own liveness, not the sender's code, is what says
+          // whether anything went wrong.
+          const verdict = judgeProcessTreeSend(task.pid, err);
+          if (verdict === 'failed') {
+            logWarn('[BackgroundTaskManager] Failed to send SIGTERM', {
+              taskId,
+              pid: task.pid,
+              signal: 'SIGTERM',
+              ...classifySignalSendFailure(err),
+            });
           }
-          logWarn('[BackgroundTaskManager] Failed to send SIGTERM', {
-            taskId,
-            pid: task.pid,
-            error: err.message,
-          });
           this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);
-          resolve(false);
+          resolve(verdict === 'target-gone');
           return;
         }
 
@@ -292,23 +302,21 @@ class BackgroundTaskManagerImpl {
           if (this.isProcessRunning(task.pid)) {
             treeKill(task.pid, 'SIGKILL', (killErr) => {
               if (killErr) {
-                const killErrCode = (killErr as NodeJS.ErrnoException).code;
-                if (killErrCode === 'ESRCH' || killErrCode === 'ENOENT') {
-                  this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);
-                  resolve(true);
-                  return;
+                const verdict = judgeProcessTreeSend(task.pid, killErr);
+                if (verdict === 'failed') {
+                  logWarn('[BackgroundTaskManager] Failed to send SIGKILL', {
+                    taskId,
+                    pid: task.pid,
+                    signal: 'SIGKILL',
+                    ...classifySignalSendFailure(killErr),
+                  });
                 }
-                logWarn('[BackgroundTaskManager] Failed to send SIGKILL', {
-                  taskId,
-                  pid: task.pid,
-                  error: killErr.message,
-                });
                 this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);
-                resolve(false);
-              } else {
-                this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);
-                resolve(true);
+                resolve(verdict === 'target-gone');
+                return;
               }
+              this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);
+              resolve(true);
             });
           } else {
             this.updateTaskStatus(taskId, BackgroundTaskStatus.Stopped);

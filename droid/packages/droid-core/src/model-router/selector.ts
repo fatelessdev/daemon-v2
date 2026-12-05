@@ -40,21 +40,65 @@ function toOption(
 }
 
 /**
- * Caller must hand over a policy-allowed candidate so the agent
- * never lands on an out-of-policy model on a fallback path.
+ * The decision for a turn routed without a classifier verdict (no
+ * classifier allowed, classifier failed, classification skipped, or no
+ * candidate scored). Caller must hand over policy-allowed candidates so the
+ * agent never lands on an out-of-policy model on a fallback path. The first
+ * candidate is the pick unless a vision turn would land on it while a later
+ * one reads images; the rest follow in order, once per model, so a failure
+ * of the pick can still rotate. Behind a lead that reads images, image-blind
+ * retries are dropped on every turn: `hasImages` misses nested tool-result
+ * images, and a blind retry promoted once a tool returns a screenshot is
+ * primed back to the first vision candidate, the model that just failed,
+ * without the healthy vision retries behind it. A lead that reads no images
+ * keeps them all, since any of them serves the turn as well.
+ *
+ * The reason reads off the same lead. A pool of one is a forced outcome
+ * whatever the branch, and org policy outranks the fallback label; a lead an
+ * image moved off the first candidate is vision_required; anything wider fell
+ * back to the first candidate.
  */
-export function buildFallbackOptions(
-  reason: string,
-  fallback: CandidateModel
-): ModelOption[] {
-  return [
-    {
-      modelId: fallback.modelId,
-      reasoningEffort: fallback.reasoningEffort,
-      rank: 0,
-      rationale: reason,
-    },
-  ];
+export function buildFallbackDecision({
+  rationale,
+  candidates,
+  requiresVision = false,
+}: {
+  rationale: string;
+  candidates: readonly CandidateModel[];
+  requiresVision?: boolean;
+}): Selection {
+  const [first, ...rest] = candidates;
+  if (first === undefined)
+    return { options: [], reason: RoutingReason.Default };
+  const lead =
+    requiresVision && !first.supportsImages
+      ? (rest.find((candidate) => candidate.supportsImages) ?? first)
+      : first;
+  const options: ModelOption[] = [];
+  for (const candidate of [lead, ...rest]) {
+    if (
+      candidate !== lead &&
+      lead.supportsImages &&
+      !candidate.supportsImages
+    ) {
+      continue;
+    }
+    if (options.some(({ modelId }) => modelId === candidate.modelId)) continue;
+    options.push({
+      modelId: candidate.modelId,
+      reasoningEffort: candidate.reasoningEffort,
+      rank: options.length,
+      rationale,
+    });
+  }
+  if (candidates.length === 1) {
+    return { options, reason: RoutingReason.OrgPolicy };
+  }
+  return {
+    options,
+    reason:
+      lead === first ? RoutingReason.Default : RoutingReason.VisionRequired,
+  };
 }
 
 /**
@@ -96,20 +140,6 @@ function selectPrimary(
 }
 
 /**
- * Admin-facing reason for a pick made without a classifier verdict (no
- * classifier allowed, classifier failed, or classification skipped). A pool
- * of one is a forced outcome whatever the branch, and org policy outranks
- * the fallback label; anything wider fell back to the first candidate.
- */
-export function resolveFallbackRoutingReason(
-  candidates: readonly CandidateModel[]
-): RoutingReason {
-  return candidates.length === 1
-    ? RoutingReason.OrgPolicy
-    : RoutingReason.Default;
-}
-
-/**
  * Admin-facing reason for the primary `selectPrimary` chose, read off the
  * same scored list so it cannot disagree with the pick:
  *
@@ -138,6 +168,7 @@ function resolveSelectionReason(
   const blindOnImageTurn = (s: ScoredCandidate): boolean =>
     signals.hasImages && !s.candidate.supportsImages;
   if (
+    primary.candidate.supportsImages &&
     scored.some(
       (s) =>
         blindOnImageTurn(s) &&
@@ -178,16 +209,12 @@ class DefaultModelSelector implements ModelSelector {
     const picked = selectPrimary(scored);
 
     if (!picked) {
-      const [first] = candidates;
-      const reason = resolveFallbackRoutingReason(candidates);
-      if (!first) return { options: [], reason };
-      return {
-        options: buildFallbackOptions(
-          'No candidate met any score — falling back to first candidate',
-          first
-        ),
-        reason,
-      };
+      return buildFallbackDecision({
+        rationale:
+          'No candidate met any score — falling back to the first candidate that can take this turn',
+        candidates,
+        requiresVision: signals.hasImages,
+      });
     }
 
     const { primary, fallbacks } = picked;

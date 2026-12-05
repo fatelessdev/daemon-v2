@@ -77,16 +77,26 @@ export const ConfigPluginReferenceSchema = z
     pluginId: z.string().min(1).max(256),
     source: pluginSourceSchema,
     version: z.string().min(1).max(128),
+    // An unpinned external plugin's own commit. The marketplace `sha` only
+    // attests to which source it lists, and `version` names this commit.
+    externalCommit: z
+      .string()
+      .regex(/^[a-f0-9]{40}$/)
+      .optional(),
     enabled: z.boolean(),
   })
   .strict()
-  .superRefine(({ source, version }, ctx) => {
+  .superRefine(({ source, version, externalCommit }, ctx) => {
     if (
       source.source === 'npm'
-        ? version !== source.version
+        ? version !== source.version || externalCommit !== undefined
         : source.source === 'local' ||
-          !/^(?:[a-f0-9]{12}|[a-f0-9]{40})$/i.test(version) ||
-          !source.sha?.toLowerCase().startsWith(version.toLowerCase())
+          !source.sha ||
+          (externalCommit
+            ? !/^[a-f0-9]{12}(?:-[a-f0-9]{8})?$/.test(version) ||
+              !externalCommit.startsWith(version.slice(0, 12))
+            : !/^(?:[a-f0-9]{12}|[a-f0-9]{40})$/i.test(version) ||
+              !source.sha.toLowerCase().startsWith(version.toLowerCase()))
     ) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

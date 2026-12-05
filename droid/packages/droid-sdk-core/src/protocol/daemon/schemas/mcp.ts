@@ -1,6 +1,5 @@
 import z from 'zod';
 
-import { DaemonDroidMethod, McpConfigSource } from './enums';
 import {
   AddMcpServerRequestParamsSchema,
   AuthenticateMcpServerRequestParamsSchema,
@@ -16,12 +15,15 @@ import {
   McpServerStatus,
   McpToolInfoSchema,
   RemoveMcpServerRequestParamsSchema,
+  SubmitMcpAuthCodeRequestParamsSchema,
+  SubmitMcpAuthErrorRequestParamsSchema,
   ToggleMcpServerRequestParamsSchema,
   ToggleMcpToolRequestParamsSchema,
 } from '../../droid';
 import { McpOAuthConfigSchema, McpOAuthOptionsSchema } from '../../settings';
 import { JsonRpcBaseRequestSchema } from '../../shared';
 import { filterInvalidArrayEntries } from '../../shared/schemas';
+import { DaemonDroidMethod, McpConfigSource } from './enums';
 
 // MCP Server Config Schema (matches @factory/mcp)
 const McpStdioServerConfigSchema = z.object({
@@ -211,29 +213,18 @@ export const DaemonListMcpServersResultSchema =
   ListMcpServersResultSchema.extend({});
 
 // SUBMIT_MCP_AUTH_CODE - relay OAuth auth code from frontend to CLI for remote sessions
-const DaemonSubmitMcpAuthCodeRequestParamsSchema = z.object({
-  sessionId: z.string(),
-  serverName: z.string(),
-  code: z.string(),
-  state: z.string(),
-});
-
 export const DaemonSubmitMcpAuthCodeRequestSchema =
   JsonRpcBaseRequestSchema.extend({
     method: z.literal(DaemonDroidMethod.SUBMIT_MCP_AUTH_CODE),
-    params: DaemonSubmitMcpAuthCodeRequestParamsSchema,
+    params: SubmitMcpAuthCodeRequestParamsSchema.extend({
+      sessionId: z.string(),
+    }),
   });
-
-const DaemonSubmitMcpAuthErrorRequestParamsSchema = z.object({
-  sessionId: z.string(),
-  serverName: z.string(),
-  error: z.string(),
-  errorDescription: z.string().optional(),
-  state: z.string(),
-});
 
 export const DaemonSubmitMcpAuthErrorRequestSchema =
   JsonRpcBaseRequestSchema.extend({
     method: z.literal(DaemonDroidMethod.SUBMIT_MCP_AUTH_ERROR),
-    params: DaemonSubmitMcpAuthErrorRequestParamsSchema,
+    params: SubmitMcpAuthErrorRequestParamsSchema.extend({
+      sessionId: z.string(),
+    }),
   });

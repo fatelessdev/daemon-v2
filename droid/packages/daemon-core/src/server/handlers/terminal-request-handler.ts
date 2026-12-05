@@ -29,24 +29,54 @@ import {
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
+import { TerminalSpawnFailureReason } from '../../terminal/enums';
+import { InvalidTerminalDimensionsError } from '../../terminal/errors';
+import {
+  getTerminalSpawnFailureReason,
+  TerminalManager,
+} from '../../terminal/terminal-manager';
+import {
+  getSharedSessionScope,
+  isSharedSessionViewer,
+} from '../auth/shared-session';
 import {
   createInternalErrorResponse,
   createMethodNotFoundResponse,
 } from '../envelope-helpers';
 import { BaseRequestHandler } from './base-request-handler';
-import { TerminalManager } from '../../terminal/terminal-manager';
 
 import type { ConnectionCleanupHook, IAuthedDaemonConnection } from '../types';
 import type { BaseResponse } from './types';
 
 const ORPHAN_CLEANUP_INTERVAL_MS = 30 * 60 * 1000;
 
+const TERMINAL_SPAWN_FAILURE_MESSAGES: Record<
+  TerminalSpawnFailureReason,
+  string
+> = {
+  [TerminalSpawnFailureReason.MissingShell]:
+    'Could not start terminal because the configured shell was not found. Install a supported shell or check your SHELL setting.',
+  [TerminalSpawnFailureReason.PtySpawnFailed]:
+    'Could not start terminal because the system terminal (PTY) failed to initialize. Check system PTY availability and permissions, then try again.',
+};
+
+interface TerminalRequestHandlerOptions {
+  /** A loaded session's working directory, where members' shells start. */
+  getSessionCwd: (sessionId: string) => string | undefined;
+}
+
 export class TerminalRequestHandler extends BaseRequestHandler {
   private readonly terminalManager: TerminalManager;
 
-  constructor(terminalManager: TerminalManager) {
+  private readonly getSessionCwd: TerminalRequestHandlerOptions['getSessionCwd'];
+
+  constructor(
+    terminalManager: TerminalManager,
+    { getSessionCwd }: TerminalRequestHandlerOptions
+  ) {
     super();
     this.terminalManager = terminalManager;
+    this.getSessionCwd = getSessionCwd;
 
     this.terminalManager.on(
       DaemonTerminalEvent.DATA,
@@ -128,14 +158,34 @@ export class TerminalRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * Builds the connection-cleanup hook that schedules PTY teardown when a
-   * daemon connection disconnects. Returned to the capability so it can be
-   * registered with the toolbox via `setConnectionCleanup`.
+   * Builds the connection-cleanup hook that releases a daemon connection's
+   * terminals when it may no longer hold them. Returned to the capability so
+   * it can be registered with the toolbox via `setConnectionCleanup`.
+   *
+   * A connection that disconnects leaves its PTYs a grace period, in which
+   * the client can reconnect and list them. A member connection that a
+   * re-verify made a viewer's stays open, and a viewer may not list
+   * terminals, so its PTYs are closed at once. They are all its member's:
+   * a member connection is attached only to terminals it created or, as an
+   * orphan of the same member, adopted.
    */
   buildConnectionCleanup(): ConnectionCleanupHook {
     return (connection) => {
       const terminalIds = this.terminalManager.unregisterClient(connection);
       if (terminalIds.length === 0) {
+        return;
+      }
+      if (TerminalRequestHandler.isViewerConnection(connection)) {
+        logInfo(
+          '[Daemon] Closing the terminals of a member who is now a viewer',
+          {
+            count: terminalIds.length,
+          }
+        );
+        for (const terminalId of terminalIds) {
+          this.terminalManager.removeTerminalAssociations(terminalId);
+          this.terminalManager.closeTerminal(terminalId);
+        }
         return;
       }
       logInfo(
@@ -159,9 +209,23 @@ export class TerminalRequestHandler extends BaseRequestHandler {
   }
 
   /**
+   * Whether the connection is a shared session viewer's. Read whenever it
+   * matters, never stored, because a re-verify changes a member's role in
+   * place.
+   */
+  private static isViewerConnection(
+    connection: IAuthedDaemonConnection
+  ): boolean {
+    const sharedSession = getSharedSessionScope(connection.user);
+    return sharedSession !== undefined && isSharedSessionViewer(sharedSession);
+  }
+
+  /**
    * Fans out a JSON-RPC notification to every open client associated with the
-   * given terminal. Skips clients whose socket is closed;
-   * short-circuits when the terminal has no associated clients.
+   * given terminal. Skips clients whose socket is closed, and a viewer's:
+   * a shell's output is not a viewer's to read, even in the moment between
+   * the re-verify that demoted its member and the release of its terminals.
+   * Short-circuits when the terminal has no associated clients.
    */
   private broadcast(
     terminalId: string,
@@ -173,7 +237,10 @@ export class TerminalRequestHandler extends BaseRequestHandler {
     }
 
     for (const client of clients) {
-      if (client.isOpen()) {
+      if (
+        client.isOpen() &&
+        !TerminalRequestHandler.isViewerConnection(client)
+      ) {
         client.sendMessage(notification);
       }
     }
@@ -246,6 +313,39 @@ export class TerminalRequestHandler extends BaseRequestHandler {
         };
       }
 
+      if (error instanceof InvalidTerminalDimensionsError) {
+        logWarn('[Daemon] Invalid dimensions supplied to terminal request', {
+          method: request.method,
+          requestId: request.id,
+          reason: `${error.cols}x${error.rows}`,
+        });
+        return {
+          type: 'response',
+          id: request.id,
+          error: {
+            code: JsonRpcErrorCode.INVALID_PARAMS,
+            message: error.message,
+          },
+        };
+      }
+
+      const spawnFailureReason = getTerminalSpawnFailureReason(error);
+      if (spawnFailureReason !== undefined) {
+        logException(error, '[Daemon] Failed to start terminal session', {
+          method: request.method,
+          requestId: request.id,
+          code: JsonRpcErrorCode.INTERNAL_ERROR,
+        });
+        return {
+          type: 'response',
+          id: request.id,
+          error: {
+            code: JsonRpcErrorCode.INTERNAL_ERROR,
+            message: TERMINAL_SPAWN_FAILURE_MESSAGES[spawnFailureReason],
+          },
+        };
+      }
+
       logException(
         error,
         '[Daemon] JSON-RPC handler error (terminal request)',
@@ -264,7 +364,24 @@ export class TerminalRequestHandler extends BaseRequestHandler {
     context: IAuthedDaemonConnection,
     params: unknown
   ): Promise<CreateTerminalResult> {
-    const typedParams = DaemonCreateTerminalRequestParamsSchema.parse(params);
+    const parsedParams = DaemonCreateTerminalRequestParamsSchema.parse(params);
+    const sharedSession = getSharedSessionScope(context.user);
+    const memberCwd = sharedSession
+      ? this.getSessionCwd(sharedSession.sessionId)
+      : undefined;
+    if (sharedSession && !memberCwd) {
+      throw new MetaError('Shared session has no loaded working directory', {
+        sessionId: sharedSession.sessionId,
+      });
+    }
+    const memberUserId = sharedSession && context.user.operator?.userId;
+    const typedParams = memberCwd
+      ? {
+          ...parsedParams,
+          cwd: memberCwd,
+          ...(memberUserId && { memberUserId }),
+        }
+      : parsedParams;
 
     const created = await this.terminalManager.createTerminal(typedParams);
     if (!created) {
@@ -367,9 +484,25 @@ export class TerminalRequestHandler extends BaseRequestHandler {
     // When a client reconnects after page refresh, re-associate ALL orphaned terminals
     // with this client. This handles the case where a user has multiple sessions open
     // (e.g., sessions 1, 2, 3) and refreshes the page. When they reconnect to any session,
-    // all their terminals across all sessions should be restored.
-    const allTerminals = this.terminalManager.listTerminals();
-    for (const terminal of allTerminals) {
+    // all their terminals across all sessions should be restored. A shared-session
+    // member's terminal goes back only to that member, never to the account.
+    const sharedSession = getSharedSessionScope(context.user);
+    const memberUserId = sharedSession
+      ? context.user.operator?.userId
+      : undefined;
+    const adoptableTerminals = sharedSession
+      ? this.terminalManager.listTerminalsForSession(sharedSession.sessionId)
+      : this.terminalManager.listTerminals();
+    for (const terminal of adoptableTerminals) {
+      const terminalMemberUserId = this.terminalManager.getTerminal(
+        terminal.id
+      )?.memberUserId;
+      if (
+        terminalMemberUserId !== memberUserId ||
+        (sharedSession && memberUserId === undefined)
+      ) {
+        continue;
+      }
       const owners = this.terminalManager.getClientsForTerminal(terminal.id);
       if (owners.size === 0) {
         // Terminal is orphaned (no owners), re-associate it with this client

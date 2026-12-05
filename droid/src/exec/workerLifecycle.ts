@@ -1,3 +1,7 @@
+import {
+  DroidServerMethod,
+  type ClientRequest,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { MetaError } from '@factory/logging/errors';
 
 import { WorkerShutdownMode } from '@/exec/enums';
@@ -10,6 +14,15 @@ import { WorkerShutdownMode } from '@/exec/enums';
  * the worker's owning process disappeared.
  */
 export class WorkerLifecycle {
+  /** Requests the worker has read and not finished, by identity. */
+  private readonly openRequests = new Set<ClientRequest>();
+
+  /**
+   * Of those, the ones not yet marked answered. Only the answers `answer` is
+   * called for mark one: a close's, and the error of a request that failed.
+   */
+  private readonly unansweredRequests = new Set<ClientRequest>();
+
   private activeRequestTask: Promise<void> | undefined;
 
   private shutdownTask: Promise<void> | undefined;
@@ -31,6 +44,40 @@ export class WorkerLifecycle {
   /** Aborts once the owning process is gone and no response can be read. */
   get ownerLossSignal(): AbortSignal {
     return this.ownerLossController.signal;
+  }
+
+  get hasOpenRequests(): boolean {
+    return this.openRequests.size > 0;
+  }
+
+  /**
+   * Whether an unload the worker agreed to has not been answered: it is
+   * closing its session.
+   */
+  get isUnloading(): boolean {
+    for (const request of this.unansweredRequests) {
+      if (request.method === DroidServerMethod.UNLOAD_SESSION) return true;
+    }
+    return false;
+  }
+
+  open(request: ClientRequest): void {
+    this.openRequests.add(request);
+    this.unansweredRequests.add(request);
+  }
+
+  /**
+   * Record that a request's answer is being written. Called before the
+   * write, so whoever reads the answer finds the state it implies. The
+   * request stays open until `settle`: its handler may still be running.
+   */
+  answer(request: ClientRequest): void {
+    this.unansweredRequests.delete(request);
+  }
+
+  settle(request: ClientRequest): void {
+    this.openRequests.delete(request);
+    this.unansweredRequests.delete(request);
   }
 
   setActiveRequest(task: Promise<void>): void {

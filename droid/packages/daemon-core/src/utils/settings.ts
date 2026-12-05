@@ -3,13 +3,18 @@ import * as fsPromises from 'fs/promises';
 import * as path from 'path';
 
 import { OutputStyle } from '@factory/common/cli';
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import {
+  DEFAULT_MAX_DAEMON_SESSIONS,
+  FactoryFeatureFlags,
+  MAX_DAEMON_SESSIONS,
+} from '@factory/common/feature-flags';
 import {
   CURRENT_COMPACTION_MODEL,
   type CustomModel,
   DEFAULT_GENERAL_SETTINGS,
   DEFAULT_WORKTREE_AUTO_DELETE_LIMIT,
   type GeneralSettings,
+  GeneralSettingsSchema,
   LEGACY_FACTORY_DEFAULT_COMPACTION_MODEL,
   type MissionModelSettings,
   type RoutedModelVisibilityPolicy,
@@ -19,27 +24,36 @@ import {
 } from '@factory/common/settings';
 import {
   type DaemonGetDefaultSettingsResult,
+  DaemonGetDefaultSettingsResultSchema,
   type DaemonSessionDefaultsManagementMap,
   type DaemonUpdateSessionDefaultsRequestParams,
   type DaemonUpdateSessionDefaultsResult,
+  recordModelProviderChoices,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
-import { logWarn } from '@factory/logging';
+import { AnthropicConversationCacheMode } from '@factory/droid-sdk-core/protocol/shared';
+import { logWarn, logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getCachedPremBaseHost } from '@factory/runtime/auth';
-import { getFlag } from '@factory/runtime/feature-flags';
+import { getFlag, readDynamicConfig } from '@factory/runtime/feature-flags';
 import {
   buildOutputStyleCatalog,
+  canLatestModelAliasUseCustomModel,
   isBuiltInOutputStyle,
   outputStyleOriginRequiresFolderTrust,
   shouldSyncCloudConfig,
   shouldPullCloudItems,
+  findHooksDisabledLevel,
   mergeHierarchyWithChain,
   resolveChatGptPlanDefaultModel,
+  resolveSessionDefaultSettings,
   SettingsManager,
   SettingsOrigin,
+  allowsSubagentModelOverrides,
   getImageModelCatalog,
+  getPolicyAllowedSubagentSetting,
+  isObjectRecord,
   waitForConnectedModelProvidersSync,
   type SettingsHierarchyLevel,
 } from '@factory/runtime/settings';
@@ -58,36 +72,61 @@ import {
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import {
   dedupeModelIds,
+  FUSION_PRESET,
   getLegacyModelStatus,
+  isAvailableInCLI,
   isCustomModelID,
   isDroidCoreModel,
+  isLatestModelAlias,
   isRouterModel,
   MISSION_ORCHESTRATOR_MODEL,
   MISSION_VALIDATION_WORKER_MODEL,
+  resolveAirgapStartingModel,
   resolveDefaultCoreModel,
+  resolveDefaultFactoryModel,
+  resolveFirstAllowedModel,
+  resolveModelId,
+  resolveRouterModelFallback,
 } from '@factory/utils/llm';
 import {
+  findCustomModel,
+  getCustomModelCatalogId,
   isRecognizedModelId,
+  resolveCanonicalModelIdForRead,
+  resolveHardDeprecatedModelFallbackCore,
+  resolveLatestModelAliasForRead,
   resolveSelectableModel,
 } from '@factory/utils/models';
+import { validateModelAccess } from '@factory/utils/models/policy';
 import {
   MISSION_SETTING_KEYS,
   MISSION_WORKER_ROLES,
   missionWorkerRoleModelKey,
   missionWorkerRoleReasoningKey,
   resolveRoutedModelVisibility,
+  SUBAGENT_INHERIT_MODEL,
   SUBAGENT_SETTING_KEYS,
   SUBAGENT_TIERS,
   subagentModelKey,
   subagentReasoningKey,
 } from '@factory/utils/settings';
 
-import { resolveDaemonModelCatalog } from '../models/catalog';
+import {
+  resolveDaemonModelCatalog,
+  resolveOrganizationAutoModelCandidates,
+} from '../models/catalog';
 import {
   applyLegacyModelUpgradesToGeneral,
+  hasLegacyModelCandidate,
   hasLegacyModelDefaultCandidate,
+  resolveLegacyModelUpgrade,
   resolveLegacyModelUpgradesForGeneral,
 } from '../models/legacy-upgrades';
+import { getApiClient } from '../services/ApiClient';
+import { refreshDaemonSettingsRead } from './settings-read';
+
+import type { SessionRuntimeSettings } from '../droid/types';
+import type { LegacyModelUpgradeCatalog } from '../models/legacy-upgrades';
 
 // Each org policy load may take up to 15s, and an org that blocks the
 // replacement keeps the legacy default anyway, so the defaults read gives up
@@ -195,10 +234,12 @@ function readOrgRoutedModelVisibility(
 
 function buildManagementMap({
   resolvedHierarchy,
+  resolvedGeneral,
   availableImageGenerationModelIds,
   routedModelVisibilityUsersChoose,
 }: {
   resolvedHierarchy: SettingsHierarchyLevel[];
+  resolvedGeneral: GeneralSettings;
   availableImageGenerationModelIds: readonly string[];
   /** Whether the resolved org policy hands the pick toggle to the user. */
   routedModelVisibilityUsersChoose: boolean;
@@ -223,7 +264,6 @@ function buildManagementMap({
     'compactionTokenLimitPerModel',
     'compactionModel',
     'compactionThresholdCheckEnabled',
-    'enableOneHourAnthropicCaching',
     'specSaveDir',
     'worktreeDirectory',
     'worktreeAutoDeleteLimit',
@@ -268,6 +308,7 @@ function buildManagementMap({
     'includeCoAuthoredByDroid',
     'enableDroidShield',
     'outputStyle',
+    'anthropicConversationCacheMode',
   ] as const) {
     management[key] = toManagedControlInfo(
       getManagedControlSource(
@@ -283,14 +324,10 @@ function buildManagementMap({
       entry.level === SettingsLevel.Org &&
       entry.settings.general?.allowManagedHooksOnly === true
   );
+  // An org `false` controls only org hooks, so it leaves the toggle to the user.
   management.hooksDisabled = managedHooksOnly
     ? { disabled: true, source: SettingsLevel.Org }
-    : toManagedControlInfo(
-        getManagedControlSource(
-          hierarchy,
-          (entry) => entry.settings.hooks?.hooksDisabled !== undefined
-        )
-      );
+    : toManagedControlInfo(findHooksDisabledLevel(hierarchy) ?? null);
   // Soft default like the mission orchestrator model: an org value is a
   // default the user may override, so it does not disable the picker.
   management.imageGenerationModel = toManagementInfo(
@@ -304,13 +341,29 @@ function buildManagementMap({
   management.compactionModelMode = management.compactionModel;
   const subagent: NonNullable<DaemonSessionDefaultsManagementMap['subagent']> =
     {};
+  const subagentOverridesAllowed = allowsSubagentModelOverrides(hierarchy);
   for (const key of SUBAGENT_SETTING_KEYS) {
-    const source = getSourceByPrecedence(
-      hierarchy,
-      (entry) =>
-        entry.settings.general?.subagentModelSettings?.[key] !== undefined
-    );
-    subagent[key] = toManagementInfo(source);
+    // A locked org tier wins the generic merge, so it locks the picker too.
+    subagent[key] = subagentOverridesAllowed
+      ? toManagementInfo(
+          getSourceByPrecedence(
+            hierarchy,
+            (entry) =>
+              entry.settings.general !== undefined &&
+              getPolicyAllowedSubagentSetting(
+                entry.settings.general,
+                key,
+                resolvedGeneral
+              ) !== undefined
+          )
+        )
+      : toManagedControlInfo(
+          getManagedControlSource(
+            hierarchy,
+            (entry) =>
+              entry.settings.general?.subagentModelSettings?.[key] !== undefined
+          )
+        );
   }
   management.subagent = subagent;
 
@@ -352,6 +405,10 @@ function readUserSessionVisibleOrganizationIds(
     .general?.sessionVisibleOrganizationIds;
 }
 
+const REASONING_EFFORTS: ReadonlySet<unknown> = new Set(
+  Object.values(ReasoningEffort)
+);
+
 function clampReasoningForModel(
   availableModels: NonNullable<
     DaemonGetDefaultSettingsResult['availableModels']
@@ -359,12 +416,32 @@ function clampReasoningForModel(
   modelId: string | undefined,
   effort: ReasoningEffort | undefined
 ): ReasoningEffort | undefined {
-  if (!modelId || !effort) return effort;
-  const model = availableModels.find((candidate) => candidate.id === modelId);
-  if (!model) return effort;
-  return model.supportedReasoningEfforts.includes(effort)
-    ? effort
-    : model.defaultReasoningEffort;
+  if (effort === undefined) return undefined;
+  const model = modelId
+    ? availableModels.find((candidate) => candidate.id === modelId)
+    : undefined;
+  if (model) {
+    return model.supportedReasoningEfforts.includes(effort)
+      ? effort
+      : model.defaultReasoningEffort;
+  }
+  // Settings are read unvalidated, so the effort can be a value outside the
+  // enum. With no model to check it against, it is not one to keep or to
+  // write back.
+  return REASONING_EFFORTS.has(effort) ? effort : undefined;
+}
+
+function legacyModelUpgradeCatalog(
+  availableModels: NonNullable<
+    DaemonGetDefaultSettingsResult['availableModels']
+  >
+) {
+  return {
+    isSelectable: (modelId: string) =>
+      availableModels.some((model) => model.id === modelId && !model.disabled),
+    clampReasoningEffort: (modelId: string, effort: ReasoningEffort) =>
+      clampReasoningForModel(availableModels, modelId, effort),
+  } satisfies LegacyModelUpgradeCatalog;
 }
 
 /**
@@ -390,30 +467,38 @@ function withLegacyModelUpgrades(
       ...(general?.legacyModelOverrides ?? []),
       ...(acknowledgedModelId === undefined ? [] : [acknowledgedModelId]),
     ]),
-    catalog: {
-      isSelectable: (modelId) =>
-        availableModels.some(
-          (model) => model.id === modelId && !model.disabled
-        ),
-      clampReasoningEffort: (modelId, effort) =>
-        clampReasoningForModel(availableModels, modelId, effort),
-    },
+    catalog: legacyModelUpgradeCatalog(availableModels),
   });
   return applyLegacyModelUpgradesToGeneral(general, upgrades);
+}
+
+/**
+ * Mirror the CLI's read of a saved id it does not offer (a retired model the
+ * registry still names): an alias spelling of a CLI model starts on that
+ * model, anything else on the default.
+ */
+function resolveKnownModelIdForRead(
+  modelId: string,
+  defaultModelId: string
+): string {
+  const canonical = resolveModelId(modelId);
+  return canonical !== undefined && isAvailableInCLI(canonical)
+    ? canonical
+    : defaultModelId;
 }
 
 function resolveSelectableModelId(
   modelId: string | undefined,
   availableModels: readonly AnnotatedAvailableModel[],
-  customModels: readonly CustomModel[] | undefined,
-  factoryModelsSelectable: boolean
+  options: {
+    customModels: readonly CustomModel[] | undefined;
+    factoryModelsSelectable: boolean;
+    isAliasCustomModelAllowed: (customModel: CustomModel) => boolean;
+  }
 ): string | undefined {
   if (modelId === undefined) return undefined;
   if (availableModels.length === 0) return modelId;
-  return resolveSelectableModel(modelId, availableModels, {
-    customModels,
-    factoryModelsSelectable,
-  })?.id;
+  return resolveSelectableModel(modelId, availableModels, options)?.id;
 }
 
 /** Router models are chosen through `current-model`, never pinned. */
@@ -423,6 +508,24 @@ function isSupportedCompactionModel(modelId: string): boolean {
     isCustomModelID(modelId) ||
     (!isRouterModel(modelId) && isRecognizedModelId(modelId, []))
   );
+}
+
+/**
+ * `modelId` as the catalog lists it now. A client that fetched the catalog
+ * before an upgrade can still send a legacy row by its stored id, which the
+ * catalog now replaces with the id that runs the row.
+ */
+function toListedModelId(
+  modelId: string,
+  availableModels: readonly AnnotatedAvailableModel[],
+  getCustomModels: () => readonly CustomModel[]
+): string {
+  if (availableModels.some((model) => model.id === modelId)) return modelId;
+  const customModels = getCustomModels();
+  const customModel = customModels.find((model) => model.id === modelId);
+  return customModel
+    ? getCustomModelCatalogId(customModel, customModels)
+    : modelId;
 }
 
 function assertSelectableDefaultModel(
@@ -492,6 +595,74 @@ function resolveImageGenerationDefaults(
 }
 
 /**
+ * The org's model for each subagent tier, which clients need even while a
+ * user value overrides it, to offer and label the "Org default" choice.
+ * None while the org locks its tiers, and a model the policy blocks is left
+ * out, as the resolver skips it too.
+ * `legacyModelOverrides` is set only under an authoritative org policy, when
+ * the hierarchy's upgrade layer moves a legacy tier model to its successor.
+ */
+function resolveSubagentModelFallbacks(
+  hierarchy: SettingsHierarchyLevel[],
+  resolvedGeneral: GeneralSettings,
+  customModels: CustomModel[],
+  availableModels: NonNullable<
+    DaemonGetDefaultSettingsResult['availableModels']
+  >,
+  factoryModelsSelectable: boolean,
+  legacyModelOverrides: readonly string[] | undefined
+): DaemonGetDefaultSettingsResult['subagentModelFallbacks'] {
+  if (!allowsSubagentModelOverrides(hierarchy)) return undefined;
+  const orgGeneral = hierarchy.find(
+    (entry) => entry.level === SettingsLevel.Org
+  )?.settings.general;
+  const fallbacks: NonNullable<
+    DaemonGetDefaultSettingsResult['subagentModelFallbacks']
+  > = {};
+  for (const tier of SUBAGENT_TIERS) {
+    const modelKey = subagentModelKey(tier);
+    const storedOrgModel =
+      orgGeneral &&
+      getPolicyAllowedSubagentSetting(orgGeneral, modelKey, resolvedGeneral);
+    // A latest alias is named by the model it runs now, which policy may hold
+    // back from the alias's newest model.
+    const pinnedOrgModel =
+      storedOrgModel !== undefined && isLatestModelAlias(storedOrgModel)
+        ? resolveSelectableModel(storedOrgModel, availableModels, {
+            customModels,
+            factoryModelsSelectable,
+            fallbackToFirstAvailable: false,
+            isAliasCustomModelAllowed: (customModel) =>
+              canLatestModelAliasUseCustomModel(hierarchy, customModel),
+          })?.id
+        : storedOrgModel;
+    const orgModel =
+      pinnedOrgModel !== undefined && legacyModelOverrides !== undefined
+        ? (resolveLegacyModelUpgrade({
+            modelId: pinnedOrgModel,
+            reasoningEffort: undefined,
+            legacyModelOverrides,
+            catalog: legacyModelUpgradeCatalog(availableModels),
+          })?.toModelId ?? pinnedOrgModel)
+        : pinnedOrgModel;
+    if (
+      orgModel !== undefined &&
+      orgModel !== SUBAGENT_INHERIT_MODEL &&
+      isRecognizedModelId(orgModel, customModels)
+    ) {
+      fallbacks[modelKey] = {
+        id: orgModel,
+        name:
+          availableModels.find((model) => model.id === orgModel)?.displayName ??
+          orgModel,
+        source: SettingsLevel.Org,
+      };
+    }
+  }
+  return Object.keys(fallbacks).length > 0 ? fallbacks : undefined;
+}
+
+/**
  * Custom output styles that apply wherever a session runs. Project and folder
  * styles need the session's folder to be trusted, which the CLI decides, so
  * they are left out rather than offered and then silently ignored. Styles
@@ -548,6 +719,43 @@ function resolveMissionModelSettings(
 }
 
 /**
+ * The settings.json edits that record provider choices in choice order. The
+ * writer compares values, not key order, so a re-chosen key is removed and
+ * appended again to move it to the newest end; keys the cap or validation
+ * drops are removed. Sibling choices keep their text and comments.
+ */
+function modelProviderChoiceEdits(
+  stored: unknown,
+  updates: Readonly<Record<string, string | null>>
+): { path: string[]; value: unknown }[] {
+  if (!isObjectRecord(stored)) {
+    return [
+      {
+        path: ['modelProviderChoices'],
+        value: recordModelProviderChoices(undefined, updates),
+      },
+    ];
+  }
+  const recorded = recordModelProviderChoices(stored, updates);
+  const removed = Object.keys(stored).filter(
+    (key) => !Object.hasOwn(recorded, key) || Object.hasOwn(updates, key)
+  );
+  const appended = Object.keys(recorded).filter((key) =>
+    Object.hasOwn(updates, key)
+  );
+  return [
+    ...removed.map((key) => ({
+      path: ['modelProviderChoices', key],
+      value: undefined,
+    })),
+    ...appended.map((key) => ({
+      path: ['modelProviderChoices', key],
+      value: recorded[key],
+    })),
+  ];
+}
+
+/**
  * The user's Droid Core model while it is still selectable, plus the model
  * used without a preference, both limited to enabled Droid Core models.
  */
@@ -572,90 +780,408 @@ function resolveDroidCoreModelDefaults(
   };
 }
 
+async function waitForLegacyDefaultsOrgPolicy(
+  settingsManager: SettingsManager
+): Promise<boolean> {
+  try {
+    await withTimeout(
+      settingsManager.waitForOrgSettingsHydration(),
+      LEGACY_DEFAULTS_ORG_POLICY_WAIT_MS
+    );
+    return settingsManager.isOrgPolicyAuthoritative();
+  } catch (error) {
+    if (!isTimeoutError(error)) throw error;
+    logWarn('[Daemon] Org policy is still loading; serving legacy defaults', {
+      timeout: LEGACY_DEFAULTS_ORG_POLICY_WAIT_MS,
+    });
+    return false;
+  }
+}
+
 /**
- * Gets the default settings for new sessions.
- * Uses SettingsManager for properly resolved and typed settings.
- * Includes a resolution chain tracking how each setting was resolved.
+ * Stored settings as a client can read them. A settings file can hold a value
+ * of the wrong type, which is read as the file has it, and a client rejects
+ * the whole answer over one such value. That value is left out: an entry of a
+ * map or of a list alone, any other value with its field.
  */
-export async function getDefaultSettings(
-  cwd?: string
+function withoutUnreadableValues(
+  defaults: Partial<DaemonGetDefaultSettingsResult>
+): Partial<DaemonGetDefaultSettingsResult> {
+  const answer = { ...defaults };
+  const fields = new Set<string>();
+  let parsed = DaemonGetDefaultSettingsResultSchema.safeParse(answer);
+  if (parsed.success) return defaults;
+  while (!parsed.success) {
+    // The entries to leave out of each field, or none to leave out the field.
+    const rejected = new Map<string, Set<string | number> | undefined>();
+    for (const {
+      path: [field, entry],
+    } of parsed.error.issues) {
+      const value: unknown =
+        typeof field === 'string' ? Reflect.get(answer, field) : undefined;
+      // A field that is absent has nothing to leave out.
+      if (typeof field !== 'string' || value === undefined) continue;
+      const isEntry = Array.isArray(value)
+        ? typeof entry === 'number'
+        : isObjectRecord(value) &&
+          typeof entry === 'string' &&
+          Object.hasOwn(value, entry);
+      const entries = rejected.has(field)
+        ? rejected.get(field)
+        : new Set<string | number>();
+      rejected.set(
+        field,
+        isEntry && entry !== undefined ? entries?.add(entry) : undefined
+      );
+    }
+    // Nothing left to leave out: the answer goes out as it was read.
+    if (rejected.size === 0) return defaults;
+    for (const [field, entries] of rejected) {
+      const value: unknown = Reflect.get(answer, field);
+      let kept: unknown;
+      if (entries && Array.isArray(value)) {
+        kept = value.filter((_, index) => !entries.has(index));
+      } else if (entries && isObjectRecord(value)) {
+        kept = Object.fromEntries(
+          Object.entries(value).filter(([key]) => !entries.has(key))
+        );
+      }
+      Reflect.set(answer, field, kept);
+      fields.add(field);
+    }
+    parsed = DaemonGetDefaultSettingsResultSchema.safeParse(answer);
+  }
+  logWarnOnce(
+    'daemon-defaults-unreadable-values',
+    '[Daemon] Default settings hold values a client cannot read, which the answer leaves out',
+    { keys: [...fields] }
+  );
+  return answer;
+}
+
+/** The legacy models the user has acknowledged: only the user level holds them. */
+function readUserLegacyModelOverrides(
+  hierarchy: SettingsHierarchyLevel[]
+): string[] {
+  return (
+    hierarchy.find((entry) => entry.level === SettingsLevel.User)?.settings
+      .general?.legacyModelOverrides ?? []
+  );
+}
+
+/**
+ * The defaults that are settings as they are stored, for which no model is
+ * resolved. A read that fails further on still answers with these.
+ */
+async function readStoredDefaults(
+  manager: SettingsManager,
+  hierarchy: SettingsHierarchyLevel[],
+  settings: ReturnType<typeof mergeHierarchyWithChain>['settings']
+): Promise<Partial<DaemonGetDefaultSettingsResult>> {
+  const compactionModel =
+    settings.general?.compactionModel ?? CURRENT_COMPACTION_MODEL;
+  // Unreadable consent is unknown, not an opt-out: both fields stay omitted
+  // so clients fall back on the state reader's own error status instead of
+  // telling the user to enable Cloud config sync.
+  let consent: Pick<
+    DaemonGetDefaultSettingsResult,
+    'cloudConfigSync' | 'cloudItemPull'
+  > = {};
+  try {
+    const rawUserSettings = await manager.readUserSettingsJsonRaw();
+    consent = {
+      cloudConfigSync: shouldSyncCloudConfig(
+        rawUserSettings.cloudConfigSync,
+        settings.general?.cloudConfigSync
+      ),
+      cloudItemPull: shouldPullCloudItems(
+        rawUserSettings.cloudItemPull,
+        settings.general?.cloudItemPull
+      ),
+    };
+  } catch (error) {
+    // Malformed user settings must not hide valid defaults from other levels.
+    logWarn('[Daemon] Could not read device preference sync consent', {
+      errorName: error instanceof Error ? error.name : 'unknown',
+    });
+  }
+  return withoutUnreadableValues({
+    legacyModelOverrides: readUserLegacyModelOverrides(hierarchy),
+    specSaveDir: settings.general?.specSaveDir,
+    compactionTokenLimit: settings.general?.compactionTokenLimit,
+    compactionTokenLimitPerModel:
+      settings.general?.compactionTokenLimitPerModel,
+    compactionModel,
+    compactionThresholdCheckEnabled:
+      settings.general?.compactionThresholdCheckEnabled ?? true,
+    anthropicConversationCacheMode:
+      settings.general?.anthropicConversationCacheMode ??
+      AnthropicConversationCacheMode.FiveMinutes,
+    // Older clients can only render the former two-state model choice.
+    compactionModelMode:
+      compactionModel === CURRENT_COMPACTION_MODEL
+        ? CURRENT_COMPACTION_MODEL
+        : 'factory-default',
+    cloudSessionSync: settings.general?.cloudSessionSync ?? true,
+    ...consent,
+    routedModelVisibilityEnabled: resolveRoutedModelVisibility({
+      organization: readOrgRoutedModelVisibility(hierarchy),
+      userEnabled: settings.general?.showRoutedModel,
+    }).enabled,
+    worktreeDirectory: settings.general?.worktreeDirectory,
+    worktreeAutoDeleteLimit:
+      settings.general?.worktreeAutoDeleteLimit ??
+      DEFAULT_WORKTREE_AUTO_DELETE_LIMIT,
+    subagentAutonomyLevel: settings.general?.subagentAutonomyLevel,
+    includeCoAuthoredByDroid:
+      settings.general?.includeCoAuthoredByDroid ?? true,
+    enableDroidShield: settings.general?.enableDroidShield ?? false,
+    hooksDisabled: settings.hooks?.hooksDisabled ?? false,
+    outputStyle: settings.general?.outputStyle ?? OutputStyle.Default,
+    missionSettings: resolveMissionModelSettings(
+      settings.general?.missionModelSettings
+    ),
+    // Always reported, empty included, so clients know this daemon stores
+    // provider choices and stop using their local fallback.
+    modelProviderChoices: recordModelProviderChoices(
+      settings.general?.modelProviderChoices
+    ),
+    subagentModelSettings: settings.general?.subagentModelSettings,
+    missionOrchestratorModel: settings.general?.missionOrchestratorModel,
+  });
+}
+
+async function readDefaultSettings(
+  cwd: string | undefined,
+  onFailure: 'empty' | 'throw'
 ): Promise<DaemonGetDefaultSettingsResult> {
   // A client creating a session right after startup (a new computer)
   // reconciles its chosen model against this catalog.
   await waitForConnectedModelProvidersSync();
   let settingsManager: SettingsManager | undefined;
+  let readStored:
+    | (() => Promise<Partial<DaemonGetDefaultSettingsResult>>)
+    | undefined;
   try {
-    // Re-read the latest settings from disk: the CLI (separate process) may
-    // have updated settings.json since the daemon started. Deliberately not
-    // refresh(): that also tears down the folder watchers, drops the
-    // org-settings and dynamic-config caches (re-issuing a managed-settings
-    // fetch per new session), and emits the global settings-changed event
-    // meant for plugin install/uninstall.
-    //
-    // The flip side is deliberate too: the org-managed snapshot is
-    // process-lifetime here, so org changes to missionPolicy,
-    // cloudSessionSync, and session defaults reach a running daemon only on
-    // restart or an explicit refetchOrgSettings(). Bounding that staleness
-    // (TTL or poller) is CLI-2098.
-    settingsManager =
+    const manager =
       cwd === undefined
         ? SettingsManager.getInstance()
         : SettingsManager.createForWorkingDirectory(cwd);
-    settingsManager.invalidateResolvedCache();
-    let hierarchy = await settingsManager.getSettingsHierarchyWithAttribution();
+    settingsManager = manager;
+    await refreshDaemonSettingsRead(manager);
+    let hierarchy = await manager.getSettingsHierarchyWithAttribution();
     let { settings, resolutionChain } = mergeHierarchyWithChain(hierarchy);
-    // The hierarchy's legacy-model upgrade layer only applies under an
-    // authoritative org policy, and clients keep this answer for the
-    // new-session composer. Right after daemon startup the policy is usually
-    // still loading, so wait for it rather than hand out a legacy model that
-    // nothing would correct.
-    if (
-      hasLegacyModelDefaultCandidate({
-        hierarchy,
-        general: settings.general,
-      }) &&
-      !settingsManager.isOrgPolicyAuthoritative()
-    ) {
-      try {
-        await withTimeout(
-          settingsManager.waitForOrgSettingsHydration(),
-          LEGACY_DEFAULTS_ORG_POLICY_WAIT_MS
-        );
-      } catch (error) {
-        if (!isTimeoutError(error)) throw error;
-        logWarn(
-          '[Daemon] Org policy is still loading; serving legacy defaults',
-          { timeout: LEGACY_DEFAULTS_ORG_POLICY_WAIT_MS }
-        );
-      }
-      hierarchy = await settingsManager.getSettingsHierarchyWithAttribution();
-      ({ settings, resolutionChain } = mergeHierarchyWithChain(hierarchy));
-    }
-    const customModels = settings.general?.customModels ?? [];
-
-    const modelPolicy = settings.general?.modelPolicy;
-    const { models: availableModels, resolutionEvents: modelEvents } =
+    // Reads the settings as they are when it is called: they are read again
+    // below.
+    readStored = async () =>
+      await readStoredDefaults(manager, hierarchy, settings);
+    let hasAuthoritativeModelPolicy = manager.isOrgPolicyAuthoritative();
+    let { models: availableModels, resolutionEvents: modelEvents } =
       await resolveDaemonModelCatalog({
-        customModels,
-        modelPolicy,
+        customModels: settings.general?.customModels ?? [],
+        modelPolicy: settings.general?.modelPolicy,
+        organizationAutoModelCandidates:
+          resolveOrganizationAutoModelCandidates(hierarchy),
         includeDisabled: true,
       });
     // The catalog request waits on feature flags, so a model flag committed
     // meanwhile can make a replacement selectable. Re-read so the upgrade
     // layer agrees with the catalog returned alongside it.
     if (
+      hasAuthoritativeModelPolicy &&
       hasLegacyModelDefaultCandidate({ hierarchy, general: settings.general })
     ) {
-      hierarchy = await settingsManager.getSettingsHierarchyWithAttribution();
+      hierarchy = await manager.getSettingsHierarchyWithAttribution();
       ({ settings, resolutionChain } = mergeHierarchyWithChain(hierarchy));
     }
-    const sessionDefaults = settings.general?.sessionDefaultSettings;
-    const { interactionMode, autonomyLevel } =
-      resolveInteractionSettingsWithLegacyFallback({
-        interactionMode: sessionDefaults?.interactionMode,
-        autonomyLevel: sessionDefaults?.autonomyLevel,
-        autonomyMode: sessionDefaults?.autonomyMode,
+
+    const resolveHardDeprecation = (modelId: string) =>
+      resolveHardDeprecatedModelFallbackCore(modelId, {
+        getFlag,
+        isCandidateAvailable: (candidate) =>
+          availableModels.some((model) => model.id === candidate),
+        isCandidateAllowed:
+          legacyModelUpgradeCatalog(availableModels).isSelectable,
       });
+    const isAliasCustomModelAllowed = (customModel: CustomModel) =>
+      canLatestModelAliasUseCustomModel(hierarchy, customModel);
+    const resolveSessionModelDefaults = () => {
+      const sessionDefaults = settings.general?.sessionDefaultSettings;
+      const customModels = settings.general?.customModels ?? [];
+      const factoryModelsSelectable = !manager.hasNoFactoryModelEntitlement();
+      const catalog = legacyModelUpgradeCatalog(availableModels);
+      const planDefault =
+        sessionDefaults?.model === undefined
+          ? resolveChatGptPlanDefaultModel(
+              customModels,
+              catalog.isSelectable,
+              factoryModelsSelectable
+            )
+          : undefined;
+      const modelId = resolveSelectableModelId(
+        sessionDefaults?.model ?? planDefault?.modelId,
+        availableModels,
+        { customModels, factoryModelsSelectable, isAliasCustomModelAllowed }
+      );
+      const factoryDefaultModelId = resolveDefaultFactoryModel(
+        new Set(availableModels.map((model) => model.id))
+      );
+      const requestedModelId =
+        sessionDefaults?.model ?? planDefault?.modelId ?? factoryDefaultModelId;
+      const airgapEnabled =
+        getApiClient()?.getRuntimeAuthConfig().airgapEnabled ?? false;
+      const resolveNamedModel = (id: string | undefined) => {
+        if (id === undefined) return undefined;
+        const canonical = resolveCanonicalModelIdForRead(id, customModels);
+        const selectable = resolveSelectableModel(canonical, availableModels, {
+          customModels,
+          factoryModelsSelectable,
+          fallbackToFirstAvailable: false,
+          isAliasCustomModelAllowed,
+        })?.id;
+        if (selectable !== undefined) return selectable;
+        // Hard deprecation hides a still-known CLI id from the catalog.
+        // Keep it until the session migration stage, unless policy denies it.
+        if (
+          isAvailableInCLI(canonical) &&
+          !availableModels.some((model) => model.id === canonical) &&
+          resolveHardDeprecation(canonical) !== null &&
+          validateModelAccess({
+            model: { id: canonical },
+            policy: settings.general?.modelPolicy,
+            airgapEnabled,
+          }).allowed
+        ) {
+          return canonical;
+        }
+        return undefined;
+      };
+      const requestedModelForRead = resolveLatestModelAliasForRead(
+        resolveCanonicalModelIdForRead(requestedModelId, customModels),
+        {
+          pinLatestModelAlias: resolveNamedModel,
+          getDefaultModelId: () => factoryDefaultModelId,
+        }
+      );
+      // The CLI starts a saved id it does not offer on the Factory default (or
+      // on its canonical spelling when that is a CLI model) before any policy
+      // fallback, so the org default does not apply here.
+      const knownRequestedModelId =
+        isAvailableInCLI(requestedModelForRead) ||
+        isCustomModelID(requestedModelForRead)
+          ? requestedModelForRead
+          : resolveKnownModelIdForRead(
+              requestedModelForRead,
+              factoryDefaultModelId
+            );
+      const orgDefaultModelId = resolveNamedModel(
+        hierarchy.find((entry) => entry.level === SettingsLevel.Org)?.settings
+          .general?.sessionDefaultSettings?.model
+      );
+      // A hard-deprecated org default is hidden from the catalog, so offer its
+      // registered replacement to keep the org default ahead of ours.
+      const orgDefaultFallbackId =
+        orgDefaultModelId === undefined
+          ? undefined
+          : (resolveHardDeprecation(orgDefaultModelId)?.fallbackModelId ??
+            orgDefaultModelId);
+      const resolveFirstAllowed = (isAllowed: (id: string) => boolean) =>
+        resolveFirstAllowedModel({
+          orgDefaultModelId: orgDefaultFallbackId,
+          factoryDefaultModelId,
+          customModels,
+          isAllowed: (id) => catalog.isSelectable(id) && isAllowed(id),
+        });
+      // A router the policy allows but that cannot run now degrades like the
+      // CLI's session migration; a policy-denied one takes the policy fallback.
+      const resolveRouterFallback = (routerModelId: string) =>
+        isRouterModel(routerModelId) &&
+        validateModelAccess({
+          model: { id: routerModelId },
+          policy: settings.general?.modelPolicy,
+          airgapEnabled,
+        }).allowed
+          ? resolveRouterModelFallback(routerModelId, {
+              isRouterSelectable: (id) => resolveNamedModel(id) === id,
+              resolveConcreteFallback: () =>
+                resolveFirstAllowed((id) => !isRouterModel(id)) ??
+                factoryDefaultModelId,
+            })
+          : undefined;
+      const startingModelId =
+        (airgapEnabled
+          ? resolveAirgapStartingModel({
+              configuredModelId: sessionDefaults?.model,
+              customModels,
+              isAllowed: catalog.isSelectable,
+            })
+          : undefined) ??
+        resolveNamedModel(knownRequestedModelId) ??
+        resolveRouterFallback(knownRequestedModelId) ??
+        // Auto is kept when configured, never chosen as an airgap fallback.
+        resolveFirstAllowed((id) => !airgapEnabled || !isRouterModel(id)) ??
+        knownRequestedModelId;
+      // An upgrade layer may have clamped its model's effort; other models
+      // must still inherit the base effort the user asked for.
+      const baseSessionDefaults = mergeHierarchyWithChain(
+        hierarchy.filter(
+          (entry) => entry.origin !== SettingsOrigin.LegacyModelUpgrade
+        )
+      ).settings.general?.sessionDefaultSettings;
+      return {
+        modelId,
+        startingModelId,
+        newSessionReasoningEffort:
+          baseSessionDefaults?.reasoningEffort ??
+          planDefault?.reasoningEffort ??
+          DEFAULT_GENERAL_SETTINGS.sessionDefaultSettings?.reasoningEffort,
+        legacyModelOverrides: readUserLegacyModelOverrides(hierarchy),
+        customModels,
+        factoryModelsSelectable,
+        planDefault,
+      };
+    };
+    let modelDefaults = resolveSessionModelDefaults();
+    // Saved aliases and implicit defaults can resolve to legacy concrete ids
+    // outside the hierarchy's upgrade layer. All slots share one wait budget.
+    if (
+      !hasAuthoritativeModelPolicy &&
+      (hasLegacyModelDefaultCandidate({
+        hierarchy,
+        general: settings.general,
+      }) ||
+        (availableModels.length > 0 &&
+          hasLegacyModelCandidate(
+            [modelDefaults.startingModelId],
+            modelDefaults.legacyModelOverrides
+          )))
+    ) {
+      if (await waitForLegacyDefaultsOrgPolicy(manager)) {
+        hasAuthoritativeModelPolicy = true;
+        hierarchy = await manager.getSettingsHierarchyWithAttribution();
+        ({ settings, resolutionChain } = mergeHierarchyWithChain(hierarchy));
+        ({ models: availableModels, resolutionEvents: modelEvents } =
+          await resolveDaemonModelCatalog({
+            customModels: settings.general?.customModels ?? [],
+            modelPolicy: settings.general?.modelPolicy,
+            organizationAutoModelCandidates:
+              resolveOrganizationAutoModelCandidates(hierarchy),
+            includeDisabled: true,
+          }));
+        modelDefaults = resolveSessionModelDefaults();
+      }
+    }
+    const sessionDefaults = settings.general?.sessionDefaultSettings;
+    const maxAutonomyLevel = settings.general?.maxAutonomyLevel;
+    const { interactionMode, autonomyLevel } =
+      resolveInteractionSettingsWithLegacyFallback(
+        {
+          interactionMode: sessionDefaults?.interactionMode,
+          autonomyLevel: sessionDefaults?.autonomyLevel,
+          autonomyMode: sessionDefaults?.autonomyMode,
+        },
+        maxAutonomyLevel
+      );
     const autonomyMode = resolveLegacyCompatibleAutonomyMode({
       interactionMode,
       autonomyLevel,
@@ -664,33 +1190,60 @@ export async function getDefaultSettings(
 
     const { factoryDir: projectFactoryDir } = findProjectFactoryWithinGit(cwd);
 
-    const compactionModel =
-      settings.general?.compactionModel ?? CURRENT_COMPACTION_MODEL;
-
-    const factoryModelsSelectable =
-      !settingsManager.hasNoFactoryModelEntitlement();
-    const planDefault =
-      sessionDefaults?.model === undefined
-        ? resolveChatGptPlanDefaultModel(
-            customModels,
-            (id) =>
-              availableModels.some(
-                (model) => model.id === id && !model.disabled
-              ),
-            factoryModelsSelectable
-          )
-        : undefined;
-    const modelId = resolveSelectableModelId(
-      sessionDefaults?.model ?? planDefault?.modelId,
-      availableModels,
+    const {
+      modelId,
+      startingModelId,
+      newSessionReasoningEffort,
+      legacyModelOverrides,
       customModels,
-      factoryModelsSelectable
-    );
+      factoryModelsSelectable,
+      planDefault,
+    } = modelDefaults;
+    // Already-upgraded concrete ids have no further upgrade; saved aliases
+    // must pass through the same concrete-model decision as session creation.
+    const startingModelUpgrade = hasAuthoritativeModelPolicy
+      ? resolveLegacyModelUpgrade({
+          modelId: startingModelId,
+          reasoningEffort: newSessionReasoningEffort,
+          legacyModelOverrides,
+          catalog: legacyModelUpgradeCatalog(availableModels),
+        })
+      : undefined;
+    const upgradedStartingModelId =
+      startingModelUpgrade?.toModelId ?? startingModelId;
+    const newSessionModelId =
+      resolveHardDeprecation(upgradedStartingModelId)?.fallbackModelId ??
+      upgradedStartingModelId;
+    // Clients start on this answer, so a custom default it no longer names
+    // has already been replaced; record that without the model id.
+    const authoredModel = resolveSessionDefaultSettings(hierarchy)?.model;
+    if (
+      authoredModel !== undefined &&
+      isCustomModelID(authoredModel) &&
+      resolveCanonicalModelIdForRead(authoredModel, customModels) !== modelId
+    ) {
+      const reason = findCustomModel(authoredModel, customModels)
+        ? 'policy_denied'
+        : 'missing';
+      logWarnOnce(
+        `custom-model-fallback:defaults:${reason}`,
+        '[Daemon] Custom model fallback',
+        {
+          reason,
+          source: 'authored',
+          surface: 'daemon_defaults',
+          tier:
+            modelId === undefined && !isCustomModelID(newSessionModelId ?? '')
+              ? 'factory-default'
+              : 'other-allowed',
+          isEnabled: getFlag(FactoryFeatureFlags.UnifiedModelFallbacks),
+        }
+      );
+    }
     const specModeModelId = resolveSelectableModelId(
       sessionDefaults?.specModeModel,
       availableModels,
-      customModels,
-      factoryModelsSelectable
+      { customModels, factoryModelsSelectable, isAliasCustomModelAllowed }
     );
     const droidCoreModels = resolveDroidCoreModelDefaults(
       settings.general?.droidCoreModel,
@@ -703,104 +1256,64 @@ export async function getDefaultSettings(
       organization: readOrgRoutedModelVisibility(hierarchy),
       userEnabled: settings.general?.showRoutedModel,
     });
-    // Unreadable consent is unknown, not an opt-out: both fields stay omitted
-    // so clients fall back on the state reader's own error status instead of
-    // telling the user to enable Cloud config sync.
-    let consent: Pick<
-      DaemonGetDefaultSettingsResult,
-      'cloudConfigSync' | 'cloudItemPull'
-    > = {};
-    try {
-      const rawUserSettings = await settingsManager.readUserSettingsJsonRaw();
-      consent = {
-        cloudConfigSync: shouldSyncCloudConfig(
-          rawUserSettings.cloudConfigSync,
-          settings.general?.cloudConfigSync
-        ),
-        cloudItemPull: shouldPullCloudItems(
-          rawUserSettings.cloudItemPull,
-          settings.general?.cloudItemPull
-        ),
-      };
-    } catch (error) {
-      // Malformed user settings must not hide valid defaults from other levels.
-      logWarn('[Daemon] Could not read device preference sync consent', {
-        errorName: error instanceof Error ? error.name : 'unknown',
-      });
-    }
     return {
+      ...(await readStored()),
       autonomyMode,
       interactionMode,
       autonomyLevel,
-      maxAutonomyLevel: settings.general?.maxAutonomyLevel,
-      availableAutonomyLevels: getAllowedAutonomyLevels(
-        settings.general?.maxAutonomyLevel
-      ),
+      maxAutonomyLevel,
+      availableAutonomyLevels: getAllowedAutonomyLevels(maxAutonomyLevel),
       modelId,
+      // A default model changed by a client that predates Fusion leaves the
+      // flag behind; it applies only while the lead is still the default.
+      ...(sessionDefaults?.fusion === true &&
+      modelId === FUSION_PRESET.lead.modelId
+        ? { fusion: true }
+        : {}),
+      // A plan fallback is computed only when no model is saved.
+      ...(planDefault !== undefined && modelId !== undefined
+        ? { isPlanDefaultModel: true }
+        : {}),
       reasoningEffort: clampReasoningForModel(
         availableModels,
         modelId,
         sessionDefaults?.reasoningEffort ?? planDefault?.reasoningEffort
       ),
-      specSaveDir: settings.general?.specSaveDir,
+      newSessionModelId,
+      newSessionReasoningEffort,
       specModeModelId,
       specModeReasoningEffort: clampReasoningForModel(
         availableModels,
         specModeModelId,
         sessionDefaults?.specModeReasoningEffort
       ),
-      compactionTokenLimit: settings.general?.compactionTokenLimit,
-      compactionTokenLimitPerModel:
-        settings.general?.compactionTokenLimitPerModel,
-      compactionModel,
-      compactionThresholdCheckEnabled:
-        settings.general?.compactionThresholdCheckEnabled ?? true,
-      enableOneHourAnthropicCaching:
-        settings.general?.enableOneHourAnthropicCaching ?? false,
-      // Older clients can only render the former two-state model choice.
-      compactionModelMode:
-        compactionModel === CURRENT_COMPACTION_MODEL
-          ? CURRENT_COMPACTION_MODEL
-          : 'factory-default',
-      cloudSessionSync: settings.general?.cloudSessionSync ?? true,
-      ...consent,
       configSyncCwd: cwd,
       userPreferencesSyncAvailable,
       userPreferencesAutoSyncAvailable: userPreferencesSyncAvailable,
       userPreferencesResolutionAvailable: userPreferencesSyncAvailable,
-      routedModelVisibilityEnabled: routedModelVisibility.enabled,
-      worktreeDirectory: settings.general?.worktreeDirectory,
-      worktreeAutoDeleteLimit:
-        settings.general?.worktreeAutoDeleteLimit ??
-        DEFAULT_WORKTREE_AUTO_DELETE_LIMIT,
-      subagentAutonomyLevel: settings.general?.subagentAutonomyLevel,
-      includeCoAuthoredByDroid:
-        settings.general?.includeCoAuthoredByDroid ?? true,
-      enableDroidShield: settings.general?.enableDroidShield ?? true,
-      hooksDisabled: settings.hooks?.hooksDisabled ?? false,
-      outputStyle: settings.general?.outputStyle ?? OutputStyle.Default,
       availableOutputStyles: getAvailableOutputStyles(hierarchy),
       management: buildManagementMap({
         resolvedHierarchy: hierarchy,
+        resolvedGeneral: settings.general ?? {},
         availableImageGenerationModelIds: getImageModelCatalog(
           hierarchy,
           settings.general ?? {}
         ).map((row) => row.id),
         routedModelVisibilityUsersChoose: routedModelVisibility.usersChoose,
       }),
-      missionOrchestratorModel: settings.general?.missionOrchestratorModel,
       missionOrchestratorReasoningEffort:
         settings.general?.missionOrchestratorReasoningEffort,
-      missionSettings: resolveMissionModelSettings(
-        settings.general?.missionModelSettings
-      ),
       ...droidCoreModels,
-      subagentModelSettings: settings.general?.subagentModelSettings,
+      subagentModelFallbacks: resolveSubagentModelFallbacks(
+        hierarchy,
+        settings.general ?? {},
+        customModels,
+        availableModels,
+        factoryModelsSelectable,
+        hasAuthoritativeModelPolicy ? legacyModelOverrides : undefined
+      ),
       sessionVisibleOrganizationIds:
         readUserSessionVisibleOrganizationIds(hierarchy),
-      legacyModelOverrides:
-        hierarchy.find((entry) => entry.level === SettingsLevel.User)?.settings
-          .general?.legacyModelOverrides ?? [],
       availableModels,
       ...resolveImageGenerationDefaults(settings.general, hierarchy),
       specSavePresets: {
@@ -810,12 +1323,35 @@ export async function getDefaultSettings(
       resolutionChain: [...resolutionChain, ...modelEvents],
     };
   } catch (error) {
-    if (cwd !== undefined) throw error;
+    if (onFailure === 'throw') throw error;
     logWarn('[Daemon] Failed to get default settings', { cause: error });
-    return {};
+    if (!readStored) return {};
+    // A client replaces what it shows with this answer. With none of the
+    // stored settings in it, a preference just saved would show as unset.
+    try {
+      return await readStored();
+    } catch (storedError) {
+      logWarn('[Daemon] Failed to read the stored default settings', {
+        cause: storedError,
+      });
+      return {};
+    }
   } finally {
     if (cwd !== undefined) settingsManager?.dispose();
   }
+}
+
+/**
+ * Gets the default settings for new sessions.
+ * Uses SettingsManager for properly resolved and typed settings.
+ * Includes a resolution chain tracking how each setting was resolved.
+ * A read without a directory that fails answers with the stored settings it
+ * resolves no model for, or with none when the settings cannot be read.
+ */
+export async function getDefaultSettings(
+  cwd?: string
+): Promise<DaemonGetDefaultSettingsResult> {
+  return await readDefaultSettings(cwd, cwd === undefined ? 'empty' : 'throw');
 }
 
 /**
@@ -829,8 +1365,9 @@ export async function getWorktreeDefaults(): Promise<{
 }> {
   try {
     const settingsManager = SettingsManager.getInstance();
-    // Disk-intent re-read; see getDefaultSettings for why not refresh().
-    settingsManager.invalidateResolvedCache();
+    // Session-list handlers call this, and worktree settings do not need a
+    // fresh org policy, so this skips the org re-pull.
+    await refreshDaemonSettingsRead(settingsManager, { skipOrgRefresh: true });
     const hierarchy =
       await settingsManager.getSettingsHierarchyWithAttribution();
     const { settings } = mergeHierarchyWithChain(hierarchy);
@@ -850,9 +1387,57 @@ export async function getWorktreeDefaults(): Promise<{
 }
 
 /**
+ * Most live sessions this daemon may host. The ceiling is the one it was
+ * launched with (`droid daemon --max-sessions`), which replaces the
+ * organization's, or else the organization's from the `max_daemon_sessions`
+ * dynamic config. The user's `maxDaemonSessions` setting lowers either one
+ * and never raises it. Re-reads settings from disk so an edit applies to the
+ * next session start.
+ */
+export async function getMaxDaemonSessions(
+  launchCeiling?: number
+): Promise<number> {
+  const ceiling =
+    launchCeiling ??
+    readDynamicConfig(MAX_DAEMON_SESSIONS)?.max_sessions ??
+    DEFAULT_MAX_DAEMON_SESSIONS;
+  try {
+    const settingsManager = SettingsManager.getInstance();
+    const general = settingsManager.readUserGeneralSettings();
+    // The shared loader normalizes without validating, so a mistyped or
+    // out-of-range limit still arrives here, and a limit of 0 would refuse
+    // every start.
+    const userLimit = GeneralSettingsSchema.shape.maxDaemonSessions.safeParse(
+      general?.maxDaemonSessions
+    );
+    if (!userLimit.success) {
+      logWarn(
+        '[Daemon] Ignoring an invalid maxDaemonSessions; using the ceiling',
+        {
+          reason: userLimit.error.issues
+            .map((issue) => issue.message)
+            .join('; '),
+        }
+      );
+      return ceiling;
+    }
+    return Math.min(ceiling, userLimit.data ?? ceiling);
+  } catch (error) {
+    logWarn(
+      '[Daemon] Failed to get the settings manager or user path; using the session ceiling',
+      {
+        cause: error,
+      }
+    );
+    return ceiling;
+  }
+}
+
+/**
  * Organizations whose local sessions stay visible alongside the connection's
- * active one. Empty unless the ShowCrossOrgSessions flag is on; read failures
- * fail closed to active-org-only scoping.
+ * active one. Only validated user settings may widen visibility. A disabled
+ * flag, unreadable user value, or failure to get the manager or user path
+ * keeps active-org-only scoping.
  */
 export async function getSessionVisibleOrganizationIds(): Promise<
   readonly string[]
@@ -862,14 +1447,26 @@ export async function getSessionVisibleOrganizationIds(): Promise<
   }
   try {
     const settingsManager = SettingsManager.getInstance();
-    // Disk-intent re-read; see getDefaultSettings for why not refresh().
-    settingsManager.invalidateResolvedCache();
-    const hierarchy =
-      await settingsManager.getSettingsHierarchyWithAttribution();
-    return readUserSessionVisibleOrganizationIds(hierarchy) ?? [];
+    const general = settingsManager.readUserGeneralSettings();
+    const visibleOrganizations =
+      GeneralSettingsSchema.shape.sessionVisibleOrganizationIds.safeParse(
+        general?.sessionVisibleOrganizationIds
+      );
+    if (!visibleOrganizations.success) {
+      logWarn(
+        '[Daemon] Ignoring an invalid sessionVisibleOrganizationIds; using active-org-only visibility',
+        {
+          reason: visibleOrganizations.error.issues
+            .map((issue) => issue.message)
+            .join('; '),
+        }
+      );
+      return [];
+    }
+    return visibleOrganizations.data ?? [];
   } catch (error) {
     logWarn(
-      '[Daemon] Failed to read the session visible organizations setting',
+      '[Daemon] Failed to get the settings manager or user path; using active-org-only visibility',
       {
         cause: error,
       }
@@ -878,12 +1475,11 @@ export async function getSessionVisibleOrganizationIds(): Promise<
   }
 }
 
-/** Read whether background daemon work may mirror session state to the API. */
-export async function isCloudSessionSyncEnabled(): Promise<boolean> {
+async function readCloudSessionSync(
+  settingsManager: SettingsManager
+): Promise<boolean> {
   try {
-    const settingsManager = SettingsManager.getInstance();
-    // Disk-intent re-read; see getDefaultSettings for why not refresh().
-    settingsManager.invalidateResolvedCache();
+    await refreshDaemonSettingsRead(settingsManager);
     const hierarchy =
       await settingsManager.getSettingsHierarchyWithAttribution();
     const { settings } = mergeHierarchyWithChain(hierarchy);
@@ -893,6 +1489,38 @@ export async function isCloudSessionSyncEnabled(): Promise<boolean> {
       cause: error,
     });
     return true;
+  }
+}
+
+/**
+ * Read whether background daemon work may mirror session state to the API.
+ * With `cwd`, that directory's project and folder settings can also turn it
+ * off, and with `runtimeSettings` the session's own overlay, which its
+ * worker reads as a level of the same hierarchy. The daemon-wide manager is
+ * still asked, because it holds the org policy the daemon re-pulls, where a
+ * scoped manager reads only the policy's disk snapshot.
+ */
+export async function isCloudSessionSyncEnabled(
+  cwd?: string,
+  runtimeSettings?: SessionRuntimeSettings
+): Promise<boolean> {
+  if (!(await readCloudSessionSync(SettingsManager.getInstance()))) {
+    return false;
+  }
+  if (cwd === undefined && runtimeSettings === undefined) return true;
+  // The directory is read as saved, not normalised: the worker's own read
+  // is scoped to it as written.
+  const scopedManager = SettingsManager.createForWorkingDirectory(
+    cwd ?? process.cwd(),
+    runtimeSettings?.path,
+    runtimeSettings === undefined
+      ? undefined
+      : { runtimeSettingsAuthority: runtimeSettings.authority }
+  );
+  try {
+    return await readCloudSessionSync(scopedManager);
+  } finally {
+    scopedManager.dispose();
   }
 }
 
@@ -1028,8 +1656,8 @@ function buildSubagentSettingsPatch(
     const modelKey = subagentModelKey(tier);
     const reasoningKey = subagentReasoningKey(tier);
 
-    // Resetting a tier clears any pinned model/reasoning so it inherits the
-    // spawning session's model.
+    // Resetting a tier clears the user's model/reasoning overrides, so the next
+    // default applies: the org tier default when set, else the session model.
     if (tiersToInherit.has(tier)) {
       result[modelKey] = undefined;
       result[reasoningKey] = undefined;
@@ -1039,16 +1667,31 @@ function buildSubagentSettingsPatch(
     const nextModel = patch?.[modelKey];
     const nextReasoning = patch?.[reasoningKey];
 
+    // An explicit inherit outranks an org tier default; the tier then follows
+    // the session's reasoning too, so any pinned level is cleared.
+    if (nextModel === SUBAGENT_INHERIT_MODEL) {
+      result[modelKey] = SUBAGENT_INHERIT_MODEL;
+      result[reasoningKey] = undefined;
+      continue;
+    }
+
     if (nextModel !== undefined) {
       result[modelKey] = nextModel;
     }
 
     if (nextReasoning !== undefined || nextModel !== undefined) {
+      // A saved user model the policy blocks does not run (the resolver skips
+      // it), so the effective tier model is the one to clamp against.
+      const latestModel = latestStored?.[modelKey];
+      const latestModelBlocked = availableModels.some(
+        (model) => model.id === latestModel && model.disabled
+      );
       const tierModel =
         nextModel ??
-        (currentDefaults.management?.subagent?.[modelKey]?.disabled
+        (currentDefaults.management?.subagent?.[modelKey]?.disabled ||
+        latestModelBlocked
           ? stored?.[modelKey]
-          : (latestStored?.[modelKey] ?? stored?.[modelKey])) ??
+          : (latestModel ?? stored?.[modelKey])) ??
         fallbackModel;
       const tierEffort =
         nextReasoning ??
@@ -1124,23 +1767,103 @@ async function resolveAndValidateSpecSaveDir(
   return { specSaveDir: trimmed };
 }
 
-export async function updateSessionDefaults(
+// The session defaults a save stores as sent, and the one that only names
+// what to clear. A value for any other one is checked against the defaults the
+// daemon reads first, merged with them, or is a map its sender built from them.
+const DEFAULTS_SAVED_AS_SENT: ReadonlySet<string> = new Set<
+  keyof DaemonUpdateSessionDefaultsRequestParams
+>([
+  'anthropicConversationCacheMode',
+  'cloudConfigSync',
+  'cloudItemPull',
+  'cloudSessionSync',
+  'compactionModel',
+  'compactionModelMode',
+  'compactionThresholdCheckEnabled',
+  'compactionTokenLimit',
+  'enableDroidShield',
+  'hooksDisabled',
+  'includeCoAuthoredByDroid',
+  'modelProviderChoices',
+  'routedModelVisibilityEnabled',
+  'runInWorktree',
+  'specSaveDir',
+  'subagentAutonomyLevel',
+  'subagentInheritTiers',
+  'worktreeAutoDeleteLimit',
+  'worktreeDirectory',
+]);
+
+/** Whether a save needs the defaults read first. Clearing a setting does not. */
+function dependsOnDefaults(
   params: DaemonUpdateSessionDefaultsRequestParams
+): boolean {
+  const { outputStyle, missionModelSettings, ...rest } = params;
+  return (
+    (outputStyle !== undefined && !isBuiltInOutputStyle(outputStyle)) ||
+    // The two mission flags are stored as sent; a role's model or effort is not.
+    Object.entries(missionModelSettings ?? {}).some(
+      ([name, value]) =>
+        value !== undefined &&
+        name !== 'skipScrutiny' &&
+        name !== 'skipUserTesting'
+    ) ||
+    Object.entries(rest).some(
+      ([name, value]) =>
+        value !== undefined &&
+        value !== null &&
+        !DEFAULTS_SAVED_AS_SENT.has(name)
+    )
+  );
+}
+
+export async function updateSessionDefaults(
+  request: DaemonUpdateSessionDefaultsRequestParams
 ): Promise<DaemonUpdateSessionDefaultsResult> {
   if (
-    params.compactionModel !== undefined &&
-    !isSupportedCompactionModel(params.compactionModel)
+    request.compactionModel !== undefined &&
+    !isSupportedCompactionModel(request.compactionModel)
   ) {
     throw new MetaError('Compaction model is not supported', {
-      modelId: params.compactionModel,
+      modelId: request.compactionModel,
     });
   }
 
   const settingsManager = SettingsManager.getInstance();
-  const currentDefaults = await getDefaultSettings();
+  // A failed read stops a save that depends on it. Built on no settings, it
+  // would replace stored values its sender was never shown, such as the
+  // per-model limits.
+  const needsDefaults = dependsOnDefaults(request);
+  const currentDefaults = await readDefaultSettings(
+    undefined,
+    needsDefaults ? 'throw' : 'empty'
+  );
   const availableModels = currentDefaults.availableModels ?? [];
-  if (params.modelId !== undefined) {
+  const hierarchy = await settingsManager.getSettingsHierarchyWithAttribution();
+  const isAliasCustomModelAllowed = (customModel: CustomModel) =>
+    canLatestModelAliasUseCustomModel(hierarchy, customModel);
+  let customModels: readonly CustomModel[] | undefined;
+  const getCustomModels = () => {
+    customModels ??=
+      mergeHierarchyWithChain(hierarchy).settings.general?.customModels ?? [];
+    return customModels;
+  };
+  const listModelId = (modelId: string) =>
+    toListedModelId(modelId, availableModels, getCustomModels);
+  const params: DaemonUpdateSessionDefaultsRequestParams = {
+    ...request,
+    ...(typeof request.modelId === 'string' && {
+      modelId: listModelId(request.modelId),
+    }),
+    ...(typeof request.specModeModelId === 'string' && {
+      specModeModelId: listModelId(request.specModeModelId),
+    }),
+  };
+  if (params.modelId !== null && params.modelId !== undefined) {
     assertSelectableDefaultModel(params.modelId, availableModels);
+  }
+  if (params.fusion === true) {
+    assertSelectableDefaultModel(FUSION_PRESET.lead.modelId, availableModels);
   }
   if (params.specModeModelId !== null && params.specModeModelId !== undefined) {
     assertSelectableDefaultModel(params.specModeModelId, availableModels);
@@ -1268,8 +1991,12 @@ export async function updateSessionDefaults(
       : (resolveSelectableModelId(
           latestSessionDefaults?.model,
           availableModels,
-          latestGeneral?.customModels,
-          !settingsManager.hasNoFactoryModelEntitlement()
+          {
+            customModels: latestGeneral?.customModels,
+            factoryModelsSelectable:
+              !settingsManager.hasNoFactoryModelEntitlement(),
+            isAliasCustomModelAllowed,
+          }
         ) ?? currentDefaults.modelId);
     const latestSpecModeModelId = currentDefaults.management?.specModeModelId
       ?.disabled
@@ -1277,8 +2004,12 @@ export async function updateSessionDefaults(
       : (resolveSelectableModelId(
           latestSessionDefaults?.specModeModel,
           availableModels,
-          latestGeneral?.customModels,
-          !settingsManager.hasNoFactoryModelEntitlement()
+          {
+            customModels: latestGeneral?.customModels,
+            factoryModelsSelectable:
+              !settingsManager.hasNoFactoryModelEntitlement(),
+            isAliasCustomModelAllowed,
+          }
         ) ?? currentDefaults.specModeModelId);
     const latestDefaults = {
       ...currentDefaults,
@@ -1289,8 +2020,16 @@ export async function updateSessionDefaults(
       interactionMode:
         latestSessionDefaults?.interactionMode ??
         currentDefaults.interactionMode,
-      autonomyLevel:
-        latestSessionDefaults?.autonomyLevel ?? currentDefaults.autonomyLevel,
+      // The user level's own level, uncapped: currentDefaults carries the
+      // capped default, and this write must keep what the user set.
+      autonomyLevel: resolveInteractionSettingsWithLegacyFallback(
+        {
+          interactionMode: latestSessionDefaults?.interactionMode,
+          autonomyLevel: latestSessionDefaults?.autonomyLevel,
+          autonomyMode: latestSessionDefaults?.autonomyMode,
+        },
+        undefined
+      ).autonomyLevel,
       specModeModelId: latestSpecModeModelId,
       specModeReasoningEffort:
         latestSessionDefaults?.specModeReasoningEffort ??
@@ -1308,9 +2047,25 @@ export async function updateSessionDefaults(
       latestGeneral
     );
     const sessionDefaultSettings: Partial<SessionDefaultSettings> = {};
-    const currentModel = params.modelId ?? latestDefaults.modelId;
+    const currentModel =
+      params.modelId === null
+        ? undefined
+        : (params.modelId ?? latestDefaults.modelId);
 
-    if (params.modelId !== undefined) {
+    if (params.fusion === true) {
+      sessionDefaultSettings.model = FUSION_PRESET.lead.modelId;
+      sessionDefaultSettings.reasoningEffort = clampReasoningForModel(
+        availableModels,
+        FUSION_PRESET.lead.modelId,
+        params.reasoningEffort ?? FUSION_PRESET.lead.reasoningEffort
+      );
+      sessionDefaultSettings.fusion = true;
+    } else if (params.modelId === null) {
+      sessionDefaultSettings.model = undefined;
+      if (params.reasoningEffort !== undefined) {
+        sessionDefaultSettings.reasoningEffort = params.reasoningEffort;
+      }
+    } else if (params.modelId !== undefined) {
       sessionDefaultSettings.model = params.modelId;
       sessionDefaultSettings.reasoningEffort = clampReasoningForModel(
         availableModels,
@@ -1324,7 +2079,17 @@ export async function updateSessionDefaults(
         params.reasoningEffort
       );
     }
+    // Another default model leaves Fusion; an effort change sets its lead's.
+    if (
+      params.fusion === false ||
+      (params.fusion !== true && params.modelId !== undefined)
+    ) {
+      sessionDefaultSettings.fusion = undefined;
+    }
 
+    const changesInteraction =
+      params.interactionMode !== undefined ||
+      params.autonomyLevel !== undefined;
     const nextInteractionMode =
       params.interactionMode ?? latestDefaults.interactionMode;
     const nextAutonomyLevel =
@@ -1332,12 +2097,13 @@ export async function updateSessionDefaults(
     if (params.interactionMode !== undefined) {
       sessionDefaultSettings.interactionMode = params.interactionMode;
     }
-    if (params.autonomyLevel !== undefined) {
-      sessionDefaultSettings.autonomyLevel = params.autonomyLevel;
+    // A level kept only in the legacy autonomyMode would not survive a change
+    // to Spec, which that field cannot pair with a level.
+    if (changesInteraction && nextAutonomyLevel !== undefined) {
+      sessionDefaultSettings.autonomyLevel = nextAutonomyLevel;
     }
     if (
-      (params.interactionMode !== undefined ||
-        params.autonomyLevel !== undefined) &&
+      changesInteraction &&
       nextInteractionMode !== undefined &&
       nextAutonomyLevel !== undefined
     ) {
@@ -1391,9 +2157,10 @@ export async function updateSessionDefaults(
               params.compactionThresholdCheckEnabled,
           }
         : {}),
-      ...(params.enableOneHourAnthropicCaching !== undefined
+      ...(params.anthropicConversationCacheMode !== undefined
         ? {
-            enableOneHourAnthropicCaching: params.enableOneHourAnthropicCaching,
+            anthropicConversationCacheMode:
+              params.anthropicConversationCacheMode,
           }
         : {}),
       ...(params.cloudSessionSync !== undefined
@@ -1443,6 +2210,17 @@ export async function updateSessionDefaults(
         : {}),
     })
   );
+  const { modelProviderChoices } = params;
+  if (modelProviderChoices !== undefined) {
+    await settingsManager.mutateUserSettingsJsonRaw((raw) => ({
+      patch: {},
+      edits: modelProviderChoiceEdits(
+        raw.modelProviderChoices,
+        modelProviderChoices
+      ),
+      result: undefined,
+    }));
+  }
 
   return {
     success: true,

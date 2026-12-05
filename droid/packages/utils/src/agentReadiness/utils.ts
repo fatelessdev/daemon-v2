@@ -17,8 +17,8 @@ import {
 } from '@factory/common/agentReadiness';
 import { logWarn } from '@factory/logging';
 
-import { CriterionStatus } from './enums';
 import { mean } from '../stats';
+import { CriterionStatus } from './enums';
 
 import type { MissionRepoInspection, MissionRepoInspectionDeps } from './types';
 import type {
@@ -263,13 +263,72 @@ export function summarizeReadinessScore(
 
 /**
  * Strips credentials (username, password, tokens) from a git remote URL.
- * Only sanitizes HTTP/HTTPS URLs where embedded auth is a credential leak risk.
- * SSH URLs (both git@... and ssh://git@...) are returned as-is since their
- * userinfo is a functional SSH user, not a secret credential.
+ * Default mode only sanitizes HTTP/HTTPS embedded authentication.
+ * By default SSH userinfo and identity suffixes retain their legacy semantics.
+ * Repository identity mode removes all userinfo, query and fragment from network
+ * remotes before canonicalization. Local paths retain literal suffix characters.
+ * Text-preserving mode removes known HTTP(S) userinfo without URL parsing,
+ * trimming, normalization or diagnostics; other source text stays unchanged.
+ * The default and repository-identity modes return '' for an invalid remote.
  */
-export function sanitizeGitRemoteUrl(url: string): string {
+export function sanitizeGitRemoteUrl(
+  url: string,
+  {
+    repositoryIdentity = false,
+    preserveText = false,
+  }:
+    | { repositoryIdentity?: boolean; preserveText?: false }
+    | { repositoryIdentity?: false; preserveText: true } = {}
+): string {
   if (!url) return '';
+  if (preserveText) {
+    // URL parsers skip leading C0 controls and spaces before the scheme.
+    // Last @ in the authority ends userinfo, including malformed HTTP input.
+    // Backslash is an HTTP authority delimiter, not part of credentials.
+    let prefixLength = 0;
+    while (
+      prefixLength < url.length &&
+      (url.charCodeAt(prefixLength) <= 0x20 ||
+        /\s/.test(url[prefixLength] ?? ''))
+    ) {
+      prefixLength++;
+    }
+    return (
+      url.slice(0, prefixLength) +
+      url.slice(prefixLength).replace(/^(https?:\/\/)[^/\\?#]*@/i, '$1')
+    );
+  }
   const trimmed = url.trim();
+  if (repositoryIdentity) {
+    if (/^(?:\/(?!\/)|\.{1,2}\/|[a-z]:[\\/])/i.test(trimmed))
+      return trimmed.replace(/\/+$/, '');
+    const identity = trimmed.split(/[?#]/, 1)[0] ?? '';
+    const scp = identity.match(/^[^/@\s]+@(\[[^\]]+\]|[^:/\s]+):(.+)$/);
+    const remote = scp ? `ssh://${scp[1]}/${scp[2]}` : identity;
+    if (!/^[a-z][a-z\d+.-]*:\/\//i.test(remote)) {
+      // An unrecognized userinfo-bearing form cannot prove credential safety.
+      return remote.includes('@') ? '' : remote.replace(/\/+$/, '');
+    }
+    try {
+      const parsed = new URL(remote);
+      if (parsed.protocol === 'file:')
+        return parsed.pathname.replace(/\/+$/, '');
+      if (!parsed.hostname) return '';
+      if (
+        (parsed.protocol === 'ssh:' || parsed.protocol === 'git+ssh:') &&
+        parsed.port === '22'
+      )
+        parsed.port = '';
+      // Credentials and suffixes never participate in a repository's identity.
+      return `https://${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`;
+    } catch (error) {
+      // Do not retain a parser error: its message can contain the raw credential.
+      logWarn('Failed to parse repository identity', {
+        errorName: error instanceof Error ? error.name : typeof error,
+      });
+      return '';
+    }
+  }
   if (!/^https?:\/\//i.test(trimmed)) {
     return trimmed;
   }
@@ -282,7 +341,9 @@ export function sanitizeGitRemoteUrl(url: string): string {
     }
     return trimmed;
   } catch (err) {
-    logWarn('Failed to parse URL for sanitization', { cause: err });
+    logWarn('Failed to parse URL for sanitization', {
+      errorName: err instanceof Error ? err.name : typeof err,
+    });
     // Unparseable input (e.g. a space in the host) still gets echoed back in
     // errors, so drop anything that looks like HTTP(S) userinfo.
     return trimmed.replace(/^(https?:\/\/)[^/?#]*@/i, '$1');
@@ -407,6 +468,42 @@ export function decodeReadinessRepoId(decodedOnce: string): string {
 }
 
 /**
+ * The repo URL to filter a readiness detail page's reports by, or `undefined`
+ * when its id is a report id (the link to a report without a repo URL). Every
+ * repo URL form (HTTPS, SSH, a path-derived `owner/repo`) contains a `/`, and
+ * report ids never do.
+ */
+export function getReadinessRepoUrlFilter(repoId: string): string | undefined {
+  return repoId.includes('/') ? repoId : undefined;
+}
+
+/**
+ * The normalized form of a readiness repo id or stored repo URL. normalizeRepoUrl
+ * strips `.git` before trailing slashes, so they are trimmed first for
+ * `repo.git/` to reach the same canonical key as `repo`.
+ */
+export function normalizeReadinessRepoUrl(repoUrl: string): string {
+  return normalizeRepoUrl(repoUrl.trim().replace(/\/+$/, ''));
+}
+
+/**
+ * Whether a report belongs to a readiness detail page id. Repo URLs compare
+ * by normalized form, so a report stored before URLs were normalized on write
+ * still matches its other spellings.
+ */
+export function isReportForReadinessRepoId(
+  report: Pick<FactoryAgentReadinessReport, 'repoUrl' | 'reportId'>,
+  repoId: string
+): boolean {
+  if (report.reportId === repoId) return true;
+  const normalizedRepoId = normalizeReadinessRepoUrl(repoId);
+  return (
+    normalizedRepoId !== '' &&
+    normalizeReadinessRepoUrl(report.repoUrl ?? '') === normalizedRepoId
+  );
+}
+
+/**
  * Extract the owner/repo path from a repository URL for comparison.
  * Handles various formats: HTTPS, SSH, with/without .git suffix.
  * Returns lowercase for case-insensitive comparison.
@@ -516,8 +613,12 @@ export function getLatestReportsByRepo(
     if (!normalizedUrl) continue;
 
     const existing = repoMap.get(normalizedUrl);
-    // Keep the report with the most recent createdAt timestamp
-    if (!existing || report.createdAt > existing.createdAt) {
+    // Keep the most recent report; one with an unknown evaluation time never
+    // displaces a dated one.
+    if (
+      !existing ||
+      (report.createdAt ?? -Infinity) > (existing.createdAt ?? -Infinity)
+    ) {
       repoMap.set(normalizedUrl, report);
     }
   }

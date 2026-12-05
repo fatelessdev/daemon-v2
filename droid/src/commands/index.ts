@@ -9,8 +9,13 @@ import { syncSlashCommandCatalogFromRegistry } from '@/commands/commandCatalog';
 import { SlashCommandSource } from '@/commands/enums';
 import { commandRegistry } from '@/commands/registry';
 import { getBuiltInSlashCommandMenuGroup } from '@/commands/slashCommandMenuGroups';
-import { areMissionsHidden } from '@/feature-flags/service';
-import { isMissionsV2TuiFlagEnabled } from '@/services/mission/missionV2Access';
+import {
+  areMissionsHidden,
+  isTuiFullscreenAvailable,
+} from '@/feature-flags/service';
+import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
+import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
+import { isMissionsV2TuiEnabled } from '@/services/mission/missionV2Access';
 
 const builtinCommands = getBuiltinCommands();
 
@@ -25,14 +30,13 @@ function registerBuiltinCommand(name: SlashCommandName): void {
 /**
  * Commands that ship behind a feature flag. Flags are not primed at module
  * load, so these are registered by the entrypoints once the flag values are
- * known (see {@link registerConnectorsSlashCommand},
- * {@link registerExperimentsSlashCommand}, and
- * {@link registerMissionsSlashCommand}).
+ * known (see {@link registerConnectorsSlashCommand}
+ * and {@link registerFlagGatedSlashCommands}).
  */
 const FLAG_GATED_COMMANDS = new Set<SlashCommandName>([
   SlashCommandName.Connectors,
-  SlashCommandName.Experiments,
   SlashCommandName.Missions,
+  SlashCommandName.Tui,
   SlashCommandName.Workstreams,
 ]);
 
@@ -58,60 +62,71 @@ export function registerConnectorsSlashCommand(): void {
   syncSlashCommandCatalogFromRegistry();
 }
 
-/** Expose `/experiments` after tool hydration confirms its rollout flag. */
-export function registerExperimentsSlashCommand(): void {
-  registerBuiltinCommand(SlashCommandName.Experiments);
-  syncSlashCommandCatalogFromRegistry();
-}
-
-const registeredMissionsCommands = new Set<SlashCommandName>();
-let missionsGateSubscribed = false;
-
 /** Returns whether the registry changed. */
-function syncMissionsCommand(
+function syncFlagGatedCommand(
   name: SlashCommandName,
   shouldRegister: boolean
 ): boolean {
-  if (shouldRegister === registeredMissionsCommands.has(name)) return false;
+  const { name: commandName } = builtinCommands[name];
+  const registered =
+    commandRegistry.getSourceCommand(
+      SlashCommandSource.Builtin,
+      commandName
+    ) !== undefined;
+  if (shouldRegister === registered) return false;
   if (shouldRegister) {
     registerBuiltinCommand(name);
-    registeredMissionsCommands.add(name);
   } else {
-    commandRegistry.unregister(
-      SlashCommandSource.Builtin,
-      builtinCommands[name].name
-    );
-    registeredMissionsCommands.delete(name);
+    commandRegistry.unregister(SlashCommandSource.Builtin, commandName);
   }
   return true;
 }
 
-function syncMissionsSlashCommands(): void {
+function syncFlagGatedSlashCommands(): void {
   const missionsShown = !areMissionsHidden();
-  const missionsChanged = syncMissionsCommand(
+  const missionsChanged = syncFlagGatedCommand(
     SlashCommandName.Missions,
     missionsShown
   );
-  const workstreamsChanged = syncMissionsCommand(
+  const workstreamsChanged = syncFlagGatedCommand(
     SlashCommandName.Workstreams,
-    missionsShown && isMissionsV2TuiFlagEnabled()
+    isMissionsV2TuiEnabled()
   );
-  if (missionsChanged || workstreamsChanged) {
+  const tuiChanged = syncFlagGatedCommand(
+    SlashCommandName.Tui,
+    isTuiFullscreenAvailable()
+  );
+  if (missionsChanged || workstreamsChanged || tuiChanged) {
     syncSlashCommandCatalogFromRegistry();
   }
 }
 
 /**
+ * One flag subscription per command registry, created in the registry
+ * owner's context so each commit reaches that owner's registry. It shares the
+ * scoped registry's 'agent' lifecycle: a folder change re-hydrates without a
+ * second subscription, and disposal releases it with the registry. The host
+ * process subscribes for the process registry on its first hydration, not at
+ * load, so a commit before hydration cannot expose a gated command.
+ */
+const flagGateSubscriptionDescriptor = createAgentServiceDescriptor({
+  name: 'FlagGatedSlashCommandSubscription',
+  lifecycle: 'agent',
+  create: () => subscribeFeatureFlagChanges(syncFlagGatedSlashCommands),
+  dispose: (unsubscribe) => unsubscribe(),
+});
+let hostFlagGateSubscription: (() => void) | undefined;
+
+/**
  * Expose `/missions` after tool hydration resolves flags, unless the
- * `hide_missions` gate removes it, and `/workstreams` (the same picker) while
- * the Workstreams tab is also on (`missions_v2_tui`). Keep both in step with
- * the gates as later flag commits (the background refresh, an organization
- * switch) change them. Left unregistered, a name resolves like any unknown
+ * `hide_missions` gate removes it. `/workstreams` uses `missions_v2_tui`
+ * independently, and `/tui` the fullscreen gate as read at startup. Keep
+ * these in step with later flag commits (the background refresh, an organization switch). Left unregistered, a name resolves like any unknown
  * command in autocomplete, `/help`, and submission.
  */
-export function registerMissionsSlashCommand(): void {
-  syncMissionsSlashCommands();
-  if (missionsGateSubscribed) return;
-  missionsGateSubscribed = true;
-  subscribeFeatureFlagChanges(syncMissionsSlashCommands);
+export function registerFlagGatedSlashCommands(): void {
+  syncFlagGatedSlashCommands();
+  if (!getAgentScopedService(flagGateSubscriptionDescriptor)) {
+    hostFlagGateSubscription ??= flagGateSubscriptionDescriptor.create();
+  }
 }

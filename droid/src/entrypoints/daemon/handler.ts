@@ -10,10 +10,13 @@ import path from 'path';
 
 import { CommanderError } from 'commander';
 
+import { ComputerProviderType } from '@factory/common/api/v0/computers';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { RelayCloseCode, ServiceName } from '@factory/common/shared';
 import { DaemonCore } from '@factory/daemon-core';
 import {
+  DAEMON_READY_MESSAGE_TYPE,
+  DAEMON_TEARDOWN_BUDGET_MS,
   LOCAL_MACHINE_ID,
   MachineType,
 } from '@factory/droid-sdk-core/protocol/daemon';
@@ -22,29 +25,41 @@ import {
   resolveEnvAsPositiveInt,
 } from '@factory/environment';
 import { logException, logInfo, logWarn } from '@factory/logging';
-import { MetaError } from '@factory/logging/errors';
+import { isFetchError, MetaError } from '@factory/logging/errors';
 import { SpanAttribute } from '@factory/logging/tracing';
 import { StartupPhase } from '@factory/logging/tracing/startup';
-import { getCustomerPremOrigin } from '@factory/runtime/auth';
+import {
+  AuthStatusState,
+  getAuthStatus,
+  getCustomerPremOrigin,
+  isConfiguredApiKeyDenied,
+} from '@factory/runtime/auth';
 import { getFactoryHome } from '@factory/runtime/cli';
 import { hasComputerRegistration } from '@factory/runtime/computer';
 import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
 import { getHostIdentityService } from '@factory/runtime/host';
 import {
   loadShellEnvironment,
-  isFactorydCgroupIsolationAdmitted,
+  resolveFactorydToolsIsolation,
   SHELL_ENV_FROM_PARENT_ENV_VAR,
   SHELL_ENV_TIMEOUT_MS,
 } from '@factory/runtime/shell';
 import { UpdateOutcome } from '@factory/updater';
 import { getFactoryDirName } from '@factory/utils/environment';
+import { findErrorCause, getErrorKind } from '@factory/utils/errors';
+import { sleep } from '@factory/utils/time';
 
 import packageJson from '../../../package.json';
 import { BackendClient } from '@/api/BackendClient';
+import { getApiRejection } from '@/api/schemas';
+import { materializeBunPtyLibrary } from '@/embed-native-libs';
 import { daemonBootstrapProgress } from '@/entrypoints/daemon/bootstrapProgress';
 import {
   DAEMON_BOOTSTRAP_STEP_TIMEOUT_MS,
-  DAEMON_READY_MESSAGE_TYPE,
+  DAEMON_IPC_DISCONNECTED_ERROR_CODE,
+  DAEMON_STARTED_LOG_MESSAGE,
+  PERMANENT_AUTH_REJECTION_DETAILS,
+  REMOTE_ACCESS_MISSING_CREDENTIAL_EXIT_DELAY_MS,
 } from '@/entrypoints/daemon/constants';
 import { DaemonListenMode } from '@/entrypoints/daemon/enums';
 import {
@@ -62,20 +77,18 @@ import {
   getRuntimeAuthConfig,
   getEnv,
   getDaemonCgroupIsolationOverride,
+  getDaemonCgroupReserveOverride,
   getDaemonMachineType,
 } from '@/environment';
 import { isReleaseBuild } from '@/environmentResolution';
 import { getI18n } from '@/i18n';
 import type { McpCatalogPrewarmCounts } from '@/mcp/types';
-import {
-  failCurrentInProcessAgent,
-  setAgentEnvironmentVariable,
-} from '@/runtime/agent/AgentRuntimeScope';
+import { setAgentEnvironmentVariable } from '@/runtime/agent/AgentRuntimeScope';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import { prepareWholeProcessDescendantLaunch } from '@/sandbox/wholeProcessDescendantLaunch';
 import {
   discoverConfigInstructions,
-  pullConfigurations,
+  createConfigPullStartup,
 } from '@/services/config-sync/ConfigItemService';
 import { resolveDaemonAgentHostFactory } from '@/services/daemon/daemonAgentExecutionConfig';
 import {
@@ -83,9 +96,14 @@ import {
   notifyReady,
   notifyStopping,
 } from '@/services/daemon/notifyReady';
+import { connectSharedSessionPeer } from '@/services/daemon/sharedSessionPeer';
 import { backfillMissionMetadataToCloud } from '@/services/mission/MissionMetadataBackfillService';
 import { shouldRetainSessionForTaskWork } from '@/services/task-invocations/sessionRetention';
-import { getUpdateService } from '@/services/update/getUpdateService';
+import { getAdministratorDistributedOrigin } from '@/services/update/status';
+import {
+  finishUpdateBeforeFailedStartExit,
+  runDaemonIdleUpdate,
+} from '@/services/update/UpdateService';
 import { withBootstrapTimeout } from '@/utils/bootstrapTimeout';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
@@ -101,6 +119,10 @@ import {
   startBackgroundStartupTask,
 } from '@/utils/startupLatency';
 
+import type {
+  CustomModelTestRequest,
+  DaemonCoreConfig,
+} from '@factory/daemon-core';
 import type { ResolvedHostIdentity } from '@factory/droid-sdk-core/protocol/host';
 
 const DAEMON_BOOTSTRAP_STEP = {
@@ -144,6 +166,54 @@ function writeStderr(message: string): void {
     // desktop spawn, but in environments where the fd is closed we'd
     // rather lose the message than crash the process
   }
+}
+
+/**
+ * Whether the start failed because Factory's backend refused this credential
+ * with a 401 no retry clears. Its 401 carries no code, so the detail is the
+ * verdict; any other detail (a missing token, an IdP outage) is not one.
+ */
+function isPermanentAuthRejection(error: unknown): boolean {
+  const refusal = findErrorCause(
+    error,
+    (cause) => isFetchError(cause) && cause.response.status === 401
+  );
+  const detail = getApiRejection(refusal)?.detail;
+  return detail !== undefined && PERMANENT_AUTH_REJECTION_DETAILS.has(detail);
+}
+
+/**
+ * Holds a failed remote-access start that has no usable Factory credential
+ * before it exits, so a service manager that restarts the daemon at once
+ * spaces those restarts out: one with no credential at all, or one the server
+ * refused for good (an API key its identity check denied, or a 401 naming a
+ * dead credential). Someone at a terminal reads the error instead, and a stop
+ * request ends the wait immediately.
+ */
+async function delayExitWithoutUsableCredential(error: unknown): Promise<void> {
+  if (process.stdin.isTTY) return;
+  const config = getRuntimeAuthConfig();
+  const rejected =
+    isConfiguredApiKeyDenied(config) || isPermanentAuthRejection(error);
+  if (!rejected) {
+    // Peeks without refreshing: an expired session that cannot reach auth
+    // reads as Unknown, and a refresh here would repeat the one that just
+    // failed.
+    const status = await getAuthStatus(config);
+    if (status.state !== AuthStatusState.Unauthenticated) return;
+  }
+  writeStderr(
+    getI18n().t(
+      rejected
+        ? 'commands:daemon.remoteAccessWaitingForAcceptedCredential'
+        : 'commands:daemon.remoteAccessWaitingForCredential',
+      { seconds: REMOTE_ACCESS_MISSING_CREDENTIAL_EXIT_DELAY_MS / 1_000 }
+    )
+  );
+  await sleep(
+    REMOTE_ACCESS_MISSING_CREDENTIAL_EXIT_DELAY_MS,
+    getShutdownCoordinator().exitSignal
+  );
 }
 
 /** Convenience wrapper that wires up the daemon bootstrap progress + timeout. */
@@ -279,14 +349,6 @@ function isParentIpcChannelConnected(): boolean {
   return typeof process.send === 'function' && process.connected !== false;
 }
 
-function createParentIpcDisconnectedError(): CommanderError {
-  return new CommanderError(
-    1,
-    'droid.daemon.ipc-disconnected',
-    '--listen ipc parent IPC channel disconnected before daemon startup completed'
-  );
-}
-
 /**
  * Build the daemon's host identity resolver.
  *
@@ -323,12 +385,21 @@ export async function runDaemonAction(
   startup: DaemonStartup
 ): Promise<void> {
   const hostIdentityStartup = startup.hostIdentity;
-  if (options.remoteAccess && getCustomerPremOrigin(getRuntimeAuthConfig())) {
-    throw new CommanderError(
+  const customerPrem = !!getCustomerPremOrigin(getRuntimeAuthConfig());
+  // On a customer deployment only a provisioned OpenCompute computer runs
+  // Relay; its provider is confirmed from Prem once the computer is read.
+  const customerRemoteAccessRefused = () =>
+    new CommanderError(
       1,
       'droid.daemon.customer-remote-access',
       'Customer deployments support local daemons only.'
     );
+  if (
+    options.remoteAccess &&
+    customerPrem &&
+    getDaemonMachineType(getEnv().extras) !== MachineType.Computer
+  ) {
+    throw customerRemoteAccessRefused();
   }
   const ipcOnly = options.listen === DaemonListenMode.Ipc;
   let parentIpcDisconnected = false;
@@ -336,15 +407,6 @@ export async function runDaemonAction(
   let shutdown: ((closeCode?: RelayCloseCode) => Promise<void>) | undefined;
   let idleUpdateInFlight: Promise<UpdateOutcome> | undefined;
   let idleUpdateRestartPending = false;
-
-  const assertParentIpcChannelConnected = (): void => {
-    if (!ipcOnly) {
-      return;
-    }
-    if (parentIpcDisconnected || !isParentIpcChannelConnected()) {
-      throw createParentIpcDisconnectedError();
-    }
-  };
 
   const shutdownAfterParentIpcDisconnect = (): void => {
     parentIpcDisconnected = true;
@@ -356,33 +418,67 @@ export async function runDaemonAction(
     void exitWithCode(0);
   };
 
+  // A parent that leaves after the channel check at entry stops the daemon
+  // however the daemon learns of it, never through the failed-start path:
+  // that path waits for an update so a supervisor's restart runs it, and
+  // nothing restarts a daemon whose parent left.
+  const parentIpcGone = (): boolean => {
+    if (!ipcOnly) return false;
+    if (!parentIpcDisconnected && !isParentIpcChannelConnected()) {
+      shutdownAfterParentIpcDisconnect();
+    }
+    return parentIpcDisconnected;
+  };
+
   const env = getEnv();
   const runtimeAuthConfig = getRuntimeAuthConfig();
   const factoryDir = path.join(getFactoryHome(), getFactoryDirName());
   const logsDir = path.join(factoryDir, 'logs');
+
+  // Before the first terminal request, which is when bun-pty loads it.
+  try {
+    materializeBunPtyLibrary(path.join(factoryDir, 'bin'));
+  } catch (error) {
+    // Errno only. An fs or dlopen error's message repeats the path it failed on.
+    logWarn(
+      "[daemon] Could not use a copy of the bundled terminal library; loading it through Bun's temp directory",
+      { reason: getErrorKind(error) }
+    );
+  }
 
   if (ipcOnly) {
     if (typeof process.send !== 'function') {
       throw new CommanderError(
         1,
         'droid.daemon.ipc-unavailable',
-        '--listen ipc requires the daemon to be spawned with an inherited IPC channel'
+        "The daemon has no IPC channel for --listen ipc. Have the parent process start the droid executable itself with an IPC channel (in Node, 'ipc' in stdio). A wrapper that does not pass the channel on, such as the npm package's JavaScript launcher, causes this error."
       );
     }
-    if (process.connected === false) {
-      throw createParentIpcDisconnectedError();
+    // Bun opens the inherited channel when the first 'disconnect' listener
+    // registers, so connectedness is read only after registering, before
+    // anything yields. A descriptor this process never inherited then reads
+    // as disconnected with no event, so the refusal says the channel was
+    // unavailable rather than that the parent left.
+    process.once('disconnect', shutdownAfterParentIpcDisconnect);
+    removeParentIpcDisconnectListener = () => {
+      process.removeListener('disconnect', shutdownAfterParentIpcDisconnect);
+    };
+    if (!isParentIpcChannelConnected()) {
+      removeParentIpcDisconnectListener();
+      throw new CommanderError(
+        1,
+        DAEMON_IPC_DISCONNECTED_ERROR_CODE,
+        "The IPC channel for --listen ipc was unavailable before the daemon was ready. If the parent process closed the channel on purpose or was stopping, nothing needs to be done. Otherwise, have the parent process start the droid executable itself with an IPC channel (in Node, 'ipc' in stdio)."
+      );
     }
     if (options.remoteAccess) {
+      removeParentIpcDisconnectListener();
       throw new CommanderError(
         1,
         'droid.daemon.ipc-remote-access',
         '--listen ipc cannot be combined with --remote-control'
       );
     }
-    process.once('disconnect', shutdownAfterParentIpcDisconnect);
-    removeParentIpcDisconnectListener = () => {
-      process.removeListener('disconnect', shutdownAfterParentIpcDisconnect);
-    };
   }
 
   logInfo('[daemon] Starting daemon action', {
@@ -412,6 +508,12 @@ export async function runDaemonAction(
             getHostIdentity,
           })
         );
+      if (
+        customerPrem &&
+        computer.providerType !== ComputerProviderType.OpenComputeV1
+      ) {
+        throw customerRemoteAccessRefused();
+      }
       computerProviderType = computer.providerType;
       relay = await runBlockingStartupPhase(StartupPhase.RelayConfig, () =>
         resolveRelayConfig(
@@ -428,6 +530,11 @@ export async function runDaemonAction(
       }
       const registeredComputerId =
         registeredHostIdentity.computerRegistration.computerId;
+      // Before any session or terminal spawns, so every one inherits it.
+      setAgentEnvironmentVariable(
+        EnvironmentVariable.FACTORY_COMPUTER_ID,
+        registeredComputerId
+      );
       hostIdentityStartup.computerContext?.resolve(async () => {
         // Unlike telemetry's last-known-good resolver, overwrite admission
         // requires a fresh registration read and must fail closed.
@@ -443,14 +550,17 @@ export async function runDaemonAction(
       });
     } catch (error) {
       hostIdentityStartup.computerContext?.reject(error);
-      if (error instanceof CommanderError) {
-        writeStderr(error.message);
-        throw error;
-      }
-
-      const message = error instanceof Error ? error.message : String(error);
-      writeStderr(message);
-      throw new CommanderError(1, 'droid.daemon.remote-access', message);
+      const failure =
+        error instanceof CommanderError
+          ? error
+          : new CommanderError(
+              1,
+              'droid.daemon.remote-access',
+              error instanceof Error ? error.message : String(error)
+            );
+      writeStderr(failure.message);
+      await delayExitWithoutUsableCredential(error);
+      throw failure;
     }
   }
 
@@ -495,11 +605,14 @@ export async function runDaemonAction(
       }),
     undefined
   );
-  assertParentIpcChannelConnected();
+  if (parentIpcGone()) return;
 
   // Shutdown resolver - allows the keep-alive promise to resolve on signal
   let shutdownResolver: (() => void) | undefined;
   let isShuttingDown = false;
+  const startConfigPull = createConfigPullStartup(
+    () => !isShuttingDown && !parentIpcDisconnected
+  );
 
   const backendClient = new BackendClient();
   const daemonConfig = {
@@ -512,18 +625,25 @@ export async function runDaemonAction(
     // DroidProcessManager.spawn() resolve the command via resolveDroidCommand().
     droidExecPath: options.droidPath,
     prepareDroidChildLaunch: prepareWholeProcessDescendantLaunch,
-    agentHostFactory: await resolveDaemonAgentHostFactory(),
+    agentHostFactory: resolveDaemonAgentHostFactory(),
     discoverConfigInstructions,
+    startConfigPull,
+    onAuthenticatedConnection: startup.onAuthenticatedConnection,
     areSettingsWritesProhibited,
+    testCustomModel: async (request: CustomModelTestRequest) =>
+      (await import('@/services/daemon/customModelTest')).testCustomModel(
+        request
+      ),
+    connectSharedSessionPeer,
 
     // From CLI environment extras (properly resolved via @factory/environment)
     shell: env.extras.shell,
     homeDir: env.extras.homeDir,
-    softwareFactoryWorkstream: options.softwareFactoryWorkstream,
     machineId,
     machineType,
     scmCredentialMode: env.extras.scmCredentialMode,
     scmCredentialPremOrigin: env.extras.scmCredentialPremOrigin,
+    onScmCredentialsChanged: startup.onScmCredentialsChanged,
     // Not awaited here: terminals and sessions join this promise when they
     // start, off daemon readiness. Sanitize whatever resolves, not only the
     // fallback: a successful loadShellEnvironment() starts from raw
@@ -552,13 +672,14 @@ export async function runDaemonAction(
 
     // CLI version as daemon version
     version: packageJson.version,
-    managedCgroupIsolation: () =>
-      isFactorydCgroupIsolationAdmitted({
+    toolsIsolation: () =>
+      resolveFactorydToolsIsolation({
         providerType: computerProviderType,
         machineType,
         gateEnabled: getFlag(FactoryFeatureFlags.DaemonCgroupIsolation),
         override: getDaemonCgroupIsolationOverride(),
       }),
+    managedCgroupReserveOverride: getDaemonCgroupReserveOverride(),
     // Only a release binary's package version describes the code running;
     // a source checkout carries the last release's number.
     releaseVersion: isReleaseBuild() ? packageJson.version : undefined,
@@ -582,36 +703,48 @@ export async function runDaemonAction(
     // E2E testing: allow bypass token authentication
     testingBypassTokenPassword: runtimeAuthConfig.testingBypassTokenPassword,
 
+    maxSessions: options.maxSessions,
+
     // E2E testing: let the host app resolve an optional droid-session
     // timeout override so daemon-core itself stays env-agnostic. Applies
     // to both Local and Computer machine types.
     sessionTimeoutMsOverride: resolveEnvAsPositiveInt({
       name: EnvironmentVariable.OVERRIDE_DROID_SESSION_TIMEOUT_MS,
     }),
+    heartbeatIntervalMsOverride: resolveEnvAsPositiveInt({
+      name: EnvironmentVariable.FACTORY_DAEMON_HEARTBEAT_INTERVAL_MS,
+    }),
+    checkInDelayMsOverride: resolveEnvAsPositiveInt({
+      name: EnvironmentVariable.FACTORY_WORKSTREAM_CHECK_IN_DELAY_MS,
+    }),
 
     // Delegation is silent from a parent's side: it looks idle for as long as
     // its Task tree works, and again while a finished background child's
     // result is still owed to it. daemon-core cannot see either obligation,
     // so the host answers from the durable Task ledger and transcripts.
-    shouldRetainSessionForCleanup: shouldRetainSessionForTaskWork,
+    shouldRetainSessionForCleanup: async (params) =>
+      (await shouldRetainSessionForTaskWork(params)) === true,
+    canReclaimSession: async (params) =>
+      (await shouldRetainSessionForTaskWork(params)) === false,
 
     // On Computers, stage idle auto-updates, then exit so the supervisor
     // restarts the daemon on the updated binary without racing the bound port.
     // Calls the updater directly (not runConditionalUpdate), so the
     // env/build auto-update gate must be honored here: an idle update
     // restarts the daemon, dropping the relay and any live session streams,
-    // which FACTORY_DROID_AUTO_UPDATE_ENABLED=false exists to prevent.
+    // which FACTORY_DROID_AUTO_UPDATE_ENABLED=false exists to prevent. A
+    // machine Prem did not provision gets Droid from its administrator. A
+    // daemon on parent IPC installs none: no supervisor restarts it, so it
+    // would keep running the old release and stay due for the same install
+    // on every later idle stretch.
     onIdleUpdate:
-      machineType === MachineType.Computer && getEnv().extras.autoUpdateEnabled
+      machineType === MachineType.Computer &&
+      !ipcOnly &&
+      getEnv().extras.autoUpdateEnabled &&
+      getAdministratorDistributedOrigin() === undefined
         ? async (isCurrentlyIdle: () => boolean) => {
             if (!idleUpdateRestartPending) {
-              const update =
-                idleUpdateInFlight ??
-                getUpdateService().runAutoUpdate({
-                  launchUpdatedAsChild: false,
-                  // The supervisor immediately launches the updated daemon.
-                  warmAfterInstall: false,
-                });
+              const update = idleUpdateInFlight ?? runDaemonIdleUpdate();
               idleUpdateInFlight = update;
               let outcome: UpdateOutcome;
               try {
@@ -662,7 +795,7 @@ export async function runDaemonAction(
       logInfo('Parent process gone (PID no longer exists), shutting down...');
       void shutdown?.();
     },
-  };
+  } satisfies DaemonCoreConfig;
   const daemon = await runBlockingStartupPhase(
     StartupPhase.DaemonCoreCreate,
     async () => new DaemonCore(daemonConfig)
@@ -681,18 +814,20 @@ export async function runDaemonAction(
     // Synchronous, before the first await: no connector catalog request may
     // start or publish behind the exit, including while a session is still
     // draining inside daemon.stop(). The shutdown coordinator's hook aborts
-    // the same handle again at exit, after that drain.
+    // the same handle again at exit.
     startup.catalog.abort();
     removeParentIpcDisconnectListener?.();
     removeParentIpcDisconnectListener = undefined;
 
-    logInfo('Shutting down daemon...');
-
-    // Tell systemd we're shutting down so it doesn't treat the imminent
-    // exit as a crash (relevant under Type=notify).
-    if (isSystemdNotifyEnabled()) {
-      await notifyStopping();
-    }
+    // Parent loss (its IPC channel, liveness pipe or PID), an applied idle
+    // update and a crash each log their own cause before calling this. An
+    // exit the shutdown coordinator started, such as a signal or an exit
+    // request, has logged nothing, so this line names its cause.
+    const exitCause = getShutdownCoordinator().exitCause;
+    logInfo(
+      'Shutting down daemon...',
+      exitCause === undefined ? undefined : { reason: exitCause }
+    );
 
     // Resolve the keep-alive promise first
     if (shutdownResolver) {
@@ -701,66 +836,81 @@ export async function runDaemonAction(
       resolver();
     }
 
-    try {
-      await daemon.stop(closeCode);
-    } catch (error) {
+    // Started before any await: stop() ends the core's lifetime
+    // synchronously, so a startup pass that settles while systemd is being
+    // told cannot relaunch the daemon behind this shutdown.
+    const stopped = daemon.stop(closeCode).catch((error: unknown) => {
       logException(error, 'Error stopping daemon');
+    });
+    const teardown = new Promise<void>((resolve) => {
+      const budget = setTimeout(() => {
+        logWarn('[daemon] Teardown did not finish before its deadline', {
+          timeout: DAEMON_TEARDOWN_BUDGET_MS,
+        });
+        resolve();
+      }, DAEMON_TEARDOWN_BUDGET_MS);
+      void (async () => {
+        try {
+          // Tell systemd we're shutting down so it doesn't treat the imminent
+          // exit as a crash (relevant under Type=notify).
+          if (isSystemdNotifyEnabled()) {
+            await notifyStopping();
+          }
+        } finally {
+          await stopped;
+          clearTimeout(budget);
+          resolve();
+        }
+      })();
+    });
+    // The coordinator owns the exit and may already be running it for a
+    // signal; held here, no exit request ends the process mid-drain, and the
+    // budget keeps a stalled stop step from holding it past a supervisor's
+    // SIGTERM grace. A parent IPC disconnect is bounded the same way: the
+    // keep-alive above has resolved, so the CLI's natural exit commits the
+    // process to exiting while this stop still runs.
+    getShutdownCoordinator().deferExit(teardown);
+
+    try {
+      await teardown;
     } finally {
       await exitWithCode(0);
     }
   };
 
-  // Not passed directly: Node hands handlers the signal name, which would
-  // land in the closeCode parameter.
-  const shutdownOnSignal = (): void => {
+  // The coordinator owns the process's signals. The daemon stops whenever the
+  // process commits to exiting, including before this point, whoever asked.
+  // Not passed directly: the listener's event would land in closeCode.
+  const shutdownOnExit = (): void => {
     void shutdown?.();
   };
-  process.on('SIGINT', shutdownOnSignal);
-  process.on('SIGTERM', shutdownOnSignal);
-  process.on('SIGHUP', shutdownOnSignal);
+  const { exitSignal } = getShutdownCoordinator();
+  if (exitSignal.aborted) {
+    shutdownOnExit();
+  } else {
+    exitSignal.addEventListener('abort', shutdownOnExit, { once: true });
+  }
 
-  // Catch unhandled errors in daemon mode to ensure cleanup runs.
-  // Write a concise failure to stderr synchronously so the desktop-side
-  // capture has a useful message even if telemetry fails to flush.
-  // The process-level handler in daemon/run.ts has already routed an
-  // attributable error to its agent; the daemon must keep serving the rest.
-  process.on('uncaughtException', (error) => {
-    if (failCurrentInProcessAgent(error)) return;
-    writeStderr(`[daemon] Uncaught exception: ${formatStartupError(error)}`);
-    logException(error, '[daemon] Uncaught exception in daemon');
+  // run.ts has already written the crash to stderr and the log, and its exit
+  // request has started the stop, by the time it calls this; the flush does
+  // not wait on the stop, so that report reaches telemetry even when stopping
+  // the daemon stalls.
+  startup.onFatalError(async () => {
     try {
-      void CliTelemetryClient.getInstance()
-        .forceFlush()
-        .catch(() => {})
-        .then(() => shutdown());
-    } catch {
-      void shutdown();
+      await CliTelemetryClient.getInstance().forceFlush();
+    } catch (error) {
+      logWarn('[daemon] Telemetry flush before a crash shutdown failed', {
+        cause: error,
+      });
     }
-  });
-  process.on('unhandledRejection', (reason) => {
-    if (failCurrentInProcessAgent(reason)) return;
-    const error = reason instanceof Error ? reason : new Error(String(reason));
-    writeStderr(`[daemon] Unhandled rejection: ${formatStartupError(error)}`);
-    logException(error, '[daemon] Unhandled rejection in daemon');
-    try {
-      void CliTelemetryClient.getInstance()
-        .forceFlush()
-        .catch(() => {})
-        .then(() => shutdown());
-    } catch {
-      void shutdown();
-    }
+    await shutdown();
   });
 
-  if (isShuttingDown || parentIpcDisconnected) return;
+  if (isShuttingDown || parentIpcGone()) return;
 
-  // Sessions consume the cached policy and local files while Pull runs. Its
-  // shared-policy hydration and revision checks must not hold daemon readiness.
-  startBackgroundStartupTask(
-    StartupPhase.DaemonConfigPull,
-    () => pullConfigurations(() => !isShuttingDown && !parentIpcDisconnected),
-    { outcome: (outcome) => outcome }
-  );
+  // Transport readiness stays independent; automation-run workers
+  // join this same Pull at their first turn, without holding initialization.
+  void startConfigPull();
   // Telemetry around `daemon.start()` so we can verify in Axiom that
   // (a) `daemon.start()` resolves only after the relay handshake
   // completes when `--remote-access` is on, and (b) `notifyReady()`
@@ -780,11 +930,13 @@ export async function runDaemonAction(
 
   daemonBootstrapProgress('daemon.start() calling');
   try {
-    assertParentIpcChannelConnected();
     await runBlockingStartupPhase(StartupPhase.DaemonStart, () =>
       daemon.start()
     );
   } catch (err) {
+    // Shutdown makes the start resolve, so this is a real failure even when
+    // shutdown() began first; it is reported, and that shutdown owns the exit.
+    const exitOwned = isShuttingDown;
     isShuttingDown = true;
     removeParentIpcDisconnectListener?.();
     removeParentIpcDisconnectListener = undefined;
@@ -792,28 +944,28 @@ export async function runDaemonAction(
       logInfo(
         'Parent IPC channel disconnected before daemon startup completed, exiting'
       );
-      await exitWithCode(0);
+      if (!exitOwned) await exitWithCode(0);
       return;
     }
     const error = err instanceof Error ? err : new Error(String(err));
     writeStderr(`[daemon] daemon.start() failed: ${formatStartupError(error)}`);
     logException(err, '[daemon] daemon.start() failed');
-    await exitWithCode(1);
+    if (!exitOwned) {
+      await finishUpdateBeforeFailedStartExit();
+      await exitWithCode(1);
+    }
     return;
   }
+  // A start that shutdown() overtook, including one parked behind a factoryd
+  // relaunch, must not report readiness after STOPPING=1.
+  if (isShuttingDown) return;
   const daemonStartDurationMs = Date.now() - daemonStartBeganAt;
   daemonBootstrapProgress(
     ipcOnly
       ? 'daemon.start() completed -- ipc transport ready'
       : 'daemon.start() completed -- health endpoint live'
   );
-  if (ipcOnly && !isParentIpcChannelConnected()) {
-    logInfo(
-      'Parent IPC channel disconnected before daemon ready message, shutting down...'
-    );
-    await shutdown();
-    return;
-  }
+  if (parentIpcGone()) return;
   // Any parent holding an IPC channel learns readiness from this message
   // instead of probing the transport; only an IPC-only daemon depends on the
   // channel staying open.
@@ -906,7 +1058,7 @@ export async function runDaemonAction(
   }
   writeStdout(t('commands:daemon.pressCtrlCToStop'));
 
-  logInfo('Daemon started', {
+  logInfo(DAEMON_STARTED_LOG_MESSAGE, {
     host: ipcOnly ? 'ipc' : (options.unix ?? options.host),
     port: ipcOnly || options.unix ? undefined : listeningPort,
     version: packageJson.version,

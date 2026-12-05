@@ -3,7 +3,11 @@ import {
   TOOL_LLM_ID_EXECUTE,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { MODEL_RESULT_BUDGET_BYTES } from '../../utils/constants';
 import {
+  EXECUTE_BACKGROUND_LOG_CHECK,
   EXECUTE_BACKGROUND_NO_POLL,
   EXECUTE_CLI_TOOL_ID,
   EXECUTE_QUOTING_AND_ARTIFACTS,
@@ -15,9 +19,6 @@ import {
   executeCliWithBackgroundLlmSchema,
   executeCliWithBackgroundSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
-import { MODEL_RESULT_BUDGET_BYTES } from '../../utils/constants';
 
 import type { RiskSubject } from '../../types';
 
@@ -42,14 +43,17 @@ function backgroundProcessGuidance(
 
   return enableBackgroundCompletionWake
     ? `${prefix} The result is injected as a follow-up when the job finishes. ${EXECUTE_BACKGROUND_NO_POLL}`
-    : `${prefix} To check on a background process, wait and read its log in one chained command, and stop it by PID when done.`;
+    : `${prefix} ${EXECUTE_BACKGROUND_LOG_CHECK}`;
 }
 
-export function gitGuidance(includeCoAuthoredByDroid: boolean): string {
+export function gitGuidance(
+  includeCoAuthoredByDroid: boolean,
+  { pushIsMedium = false }: { pushIsMedium?: boolean } = {}
+): string {
   const coAuthorSentence = includeCoAuthoredByDroid
     ? ' Include `Co-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>` in commit messages.'
     : '';
-  return `Git: never push or rewrite published history unless the user asks. Never change or override the configured Git author/committer identity, including via git config, command-scoped -c user.*, or GIT_AUTHOR_*/GIT_COMMITTER_* environment variables. Use the identity already configured by the environment. If Git reports a missing author identity, stop and report an environment configuration failure. Before committing or pushing, review the staged diff and status for unintended changes. Avoid interactive flags (-i) and hook bypasses (--no-verify). Match the style of recent commit messages.${coAuthorSentence} Pass multi-line commit messages through a safe quoting mechanism (on POSIX, a quoted heredoc) rather than embedding raw newlines. If a pre-commit hook modifies files, amend the commit once to include them. When creating a pull request, describe everything the branch adds relative to the base (not just the latest commit) and target the repository's default branch unless told otherwise.`;
+  return `Git: never ${pushIsMedium ? '' : 'push or '}rewrite published history unless the user asks. Never change or override the configured Git author/committer identity, including via git config, command-scoped -c user.*, or GIT_AUTHOR_*/GIT_COMMITTER_* environment variables. Use the identity already configured by the environment. If Git reports a missing author identity, stop and report an environment configuration failure. Before committing or pushing, review the staged diff and status for unintended changes. Avoid interactive flags (-i) and hook bypasses (--no-verify). Match the style of recent commit messages.${coAuthorSentence} Pass multi-line commit messages through a safe quoting mechanism (on POSIX, a quoted heredoc) rather than embedding raw newlines. If a pre-commit hook modifies files, amend the commit once to include them. When creating a pull request, describe everything the branch adds relative to the base (not just the latest commit) and target the repository's default branch unless told otherwise.`;
 }
 
 const POWERSHELL_FILTERING_GUIDANCE =
@@ -83,12 +87,14 @@ export function getExecuteCliDescription({
   includeCoAuthoredByDroid,
   runtimeShell = ExecuteCliRuntimeShell.Unknown,
   enableBackgroundCompletionWake = false,
+  pushIsMedium = false,
 }: {
   includeCoAuthoredByDroid: boolean;
   runtimeShell?: ExecuteCliRuntimeShell;
   enableBackgroundCompletionWake?: boolean;
+  pushIsMedium?: boolean;
 }): string {
-  return `${BASE_DESCRIPTION}\n\n${backgroundProcessGuidance(enableBackgroundCompletionWake)}\n\n${runtimeGuidance(runtimeShell)}\n\n${gitGuidance(includeCoAuthoredByDroid)}\n\n${readToolGuidance()}`;
+  return `${BASE_DESCRIPTION}\n\n${backgroundProcessGuidance(enableBackgroundCompletionWake)}\n\n${runtimeGuidance(runtimeShell)}\n\n${gitGuidance(includeCoAuthoredByDroid, { pushIsMedium })}\n\n${readToolGuidance()}`;
 }
 
 const BASH_DESCRIPTION = getExecuteCliDescription({

@@ -1,3 +1,5 @@
+import { MCP_TOOL_NAME_SEPARATOR } from '@factory/droid-sdk-core/protocol/tools';
+
 import type { McpServerConfig } from '@factory/common/settings';
 
 export function isMcpToolAllowedByConfig(
@@ -5,7 +7,7 @@ export function isMcpToolAllowedByConfig(
   toolName: string,
   config?: McpServerConfig
 ): boolean {
-  const llmToolName = `${serverName}___${toolName}`;
+  const llmToolName = `${serverName}${MCP_TOOL_NAME_SEPARATOR}${toolName}`;
   const isToolMatch = (configuredToolName: string) =>
     configuredToolName === toolName || configuredToolName === llmToolName;
 

@@ -10,11 +10,11 @@ import {
 import { clampInboxLine, formatInboxSummaryLine } from '@factory/utils/inbox';
 import { formatMissionElapsedTime } from '@factory/utils/mission';
 
-import type { SessionErrorContext } from './types';
 import type {
   PendingAskUserQuestionSummary,
   PendingToolRequestSummary,
 } from '../server/handlers/types';
+import type { SessionErrorContext } from './types';
 
 /**
  * Display text for each inbox item type: the one-line `summary` the queue

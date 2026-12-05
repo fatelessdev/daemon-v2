@@ -8,31 +8,9 @@ import type {
   SlashCommandVisibilityOptions,
 } from '@/commands/types';
 import { getI18n } from '@/i18n';
-import { MachineKind } from '@/services/machines/enums';
 
-const REMOTE_DROID_HIDDEN_COMMANDS_WITH_LOOP: readonly string[] = [
-  ...REMOTE_DROID_HIDDEN_COMMANDS,
-  SlashCommandName.Loop,
-];
-
-/**
- * What a droid on another machine's chat neither suggests nor runs. Loops fire
- * reliably only from a daemon running as `local`, which on a remote droid means
- * a BYOM machine; a machine of unknown kind counts as managed.
- */
-export function getRemoteDroidHiddenCommands(
-  machineKind?: MachineKind
-): readonly string[] {
-  return machineKind === MachineKind.Byom
-    ? REMOTE_DROID_HIDDEN_COMMANDS
-    : REMOTE_DROID_HIDDEN_COMMANDS_WITH_LOOP;
-}
-
-export function isHiddenOnRemoteDroid(
-  commandName: string,
-  machineKind?: MachineKind
-): boolean {
-  return getRemoteDroidHiddenCommands(machineKind).includes(commandName);
+export function isHiddenOnRemoteDroid(commandName: string): boolean {
+  return REMOTE_DROID_HIDDEN_COMMANDS.includes(commandName);
 }
 
 /** Why a command that only acts on this machine is off for a droid on `machine`. */
@@ -40,13 +18,10 @@ export function getRemoteCommandOffMessage(
   commandName: string,
   machine: string
 ): string {
-  const t = getI18n().t;
-  return commandName === SlashCommandName.Loop
-    ? t('commands:loop.remoteUnavailable')
-    : t('common:droidsView.remoteCommandOff', {
-        command: commandName,
-        machine,
-      });
+  return getI18n().t('common:droidsView.remoteCommandOff', {
+    command: commandName,
+    machine,
+  });
 }
 
 export function isSlashCommandVisible(
@@ -54,10 +29,7 @@ export function isSlashCommandVisible(
   options: SlashCommandVisibilityOptions
 ): boolean {
   const { factoryEnv } = options;
-  if (
-    options.isRemoteDroid &&
-    isHiddenOnRemoteDroid(commandName, options.remoteDroidMachineKind)
-  ) {
+  if (options.isRemoteDroid && isHiddenOnRemoteDroid(commandName)) {
     return false;
   }
 
@@ -78,9 +50,25 @@ export function isSlashCommandVisible(
       return factoryEnv !== 'production';
     case 'cost':
       return options.isTokenUsageVisible;
+    case 'answer':
+      return options.hasPendingQueuedQuestions;
     default:
       return true;
   }
+}
+
+/**
+ * Commands Enter submits as typed instead of completing to the highlighted
+ * menu match: the ones this chat hides, and /answer while nothing is pending.
+ * /answer is then out of the menu but still runs, to say nothing is pending.
+ */
+export function getTypedOutHiddenCommands(
+  hiddenCommands: readonly string[] | undefined,
+  hasPendingQueuedQuestions: boolean
+): readonly string[] | undefined {
+  return hasPendingQueuedQuestions
+    ? hiddenCommands
+    : [...(hiddenCommands ?? []), SlashCommandName.Answer];
 }
 
 export function filterVisibleSlashCommands<

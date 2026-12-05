@@ -3,6 +3,8 @@ import { findGitRoot } from '@factory/runtime/shell';
 import { getSlashCommandCatalogSnapshot } from '@/commands/commandCatalogSnapshot';
 import { isCliHostedActionAvailable } from '@/commands/deploymentAvailability';
 import {
+  CTRL_O_TOOLTIP,
+  CTRL_O_TWO_LEVEL_TOOLTIP,
   DROID_HEADER_LOGO,
   DROID_HEADER_LOGO_MINI,
   HEADER_TOOLTIPS,
@@ -49,6 +51,7 @@ import {
   markReadinessHintAsShown,
 } from '@/utils/getReadinessHint/startup';
 import { makeHyperlink } from '@/utils/hyperlinks';
+import { isTwoLevelTranscriptEnabled } from '@/utils/transcriptView';
 
 const LEFT_MARGIN = 2;
 /** Minimum terminal width to show the changelog column. */
@@ -69,7 +72,7 @@ const STATUS_ITEM_GAP = 2;
 const headerSnapshotsByRoot = new Map<string, StartupHeaderSnapshot>();
 const hintMarkedSnapshots = new WeakSet<StartupHeaderSnapshot>();
 
-function getRandomTooltip(): string {
+function pickRandomTooltip(): string {
   const tooltips = areMissionsHidden()
     ? HEADER_TOOLTIPS.filter((tip) => !MISSION_HEADER_TOOLTIPS.includes(tip))
     : HEADER_TOOLTIPS;
@@ -83,6 +86,13 @@ function getRandomTooltip(): string {
     if (randomWeight < 0) return tip;
   }
   return tooltips[tooltips.length - 1];
+}
+
+function getRandomTooltip(): string {
+  const tip = pickRandomTooltip();
+  return tip === CTRL_O_TOOLTIP && isTwoLevelTranscriptEnabled()
+    ? CTRL_O_TWO_LEVEL_TOOLTIP
+    : tip;
 }
 
 function isL1HintCriterion(
@@ -294,7 +304,7 @@ function renderChangelogLines({
   const title: TextStyle = { bold: true, color: COLORS.asciiArt };
   const primary: TextStyle = { bold: true, color: COLORS.text.primary };
   const secondary: TextStyle = { color: COLORS.text.secondary };
-  const dim: TextStyle = { dim: true };
+  const muted: TextStyle = { color: COLORS.text.muted };
   const cliVersion = getCliVersion();
   const version = cliVersion ? `v${cliVersion}` : changelog.version;
   const versionText = ` ${version}${airgapSuffix}`;
@@ -310,7 +320,7 @@ function renderChangelogLines({
     [
       { text: makeHyperlink('Changelog', CHANGELOG_PAGE_URL), style: title },
       { text: `${versionText}${' '.repeat(gap)}`, style: primary },
-      { text: dismissText, style: dim },
+      { text: dismissText, style: muted },
     ],
     [],
     [{ text: t('header.newFeatures'), style: title }],
@@ -358,7 +368,7 @@ function renderChangelogLines({
         ),
       },
       { text: makeHyperlink(seeMoreLabel, CHANGELOG_PAGE_URL), style: title },
-      { text: clickHint, style: dim },
+      { text: clickHint, style: muted },
     ]
   );
   return lines;
@@ -385,7 +395,6 @@ export function renderStartupHeaderLines({
   const dimBold: TextStyle = { color: COLORS.text.secondary, bold: true };
   const boxLabel: TextStyle = { color: COLORS.text.primary, bold: true };
   const devTag: TextStyle = { color: COLORS.asciiArt, bold: true };
-  const statusOk: TextStyle = { color: COLORS.statusActive };
   const statusFail: TextStyle = { color: COLORS.error };
 
   const isHeightCompact = height <= COMPACT_HEADER_MAX_HEIGHT;
@@ -471,29 +480,22 @@ export function renderStartupHeaderLines({
   drawText(grid, nextRow, centerIn(shortcutsLine2), shortcutsLine2, dim);
   nextRow += 2;
 
-  // Status line: Skills (N) ✓  MCPs (N) ✓  Connectors (N) ✓  AGENTS.md ✓
-  const checkMark = ' ✓';
-  const crossMark = ' ✗';
-  // A null count is still loading: show a pending count and no indicator.
-  const countIndicator = (count: number | null): string =>
-    count === null ? '' : count > 0 ? checkMark : crossMark;
-  const mcpHealthy = !snapshot.mcpInfo.hasError && snapshot.mcpInfo.count > 0;
-  const statusItems: Array<{
-    label: string;
-    labelStyle: TextStyle;
-    indicator: string;
-  }> = [
+  // Status line: Skills (N)  MCPs (N)  Connectors (N)  AGENTS.md
+  // This row paints once (raw shell, then Ink <Static>) and stays in
+  // scrollback, so it shows only counts and never a health mark: the footer
+  // owns live MCP health. A null count is still loading and reads "…".
+  const statusItems: Array<{ label: string; labelStyle: TextStyle }> = [
     {
       label: `${t('header.skillsLabel')} (${snapshot.skillsCount ?? '…'})`,
       labelStyle: dimBold,
-      indicator: countIndicator(snapshot.skillsCount),
     },
+    // A config error is known before the daemon reports and also shows on
+    // screens without a footer, so it stays red.
     {
       label: snapshot.mcpInfo.hasError
         ? `${t('header.mcpsLabel')} (!)`
-        : `${t('header.mcpsLabel')} (${snapshot.mcpInfo.count})`,
+        : `${t('header.mcpsLabel')} (${snapshot.mcpInfo.enabledCount})`,
       labelStyle: snapshot.mcpInfo.hasError ? statusFail : dimBold,
-      indicator: mcpHealthy ? checkMark : crossMark,
     },
   ];
   if (snapshot.connectors !== null) {
@@ -502,14 +504,13 @@ export function renderStartupHeaderLines({
         snapshot.connectors.count ?? '…'
       })`,
       labelStyle: dimBold,
-      indicator: countIndicator(snapshot.connectors.count),
     });
   }
-  statusItems.push({
-    label: t('header.agentsMdLabel'),
-    labelStyle: dimBold,
-    indicator: snapshot.hasAgentsMdGuidelines ? checkMark : crossMark,
-  });
+  // Without a mark, an always-shown label could not tell presence from
+  // absence, so the item appears only when guidelines exist.
+  if (snapshot.hasAgentsMdGuidelines) {
+    statusItems.push({ label: t('header.agentsMdLabel'), labelStyle: dimBold });
+  }
 
   // Items that overflow wrap onto the blank row above the status line, so the
   // header height (and the raw-shell/Ink handoff) never changes. Anything that
@@ -517,7 +518,7 @@ export function renderStartupHeaderLines({
   const statusRows: Array<typeof statusItems> = [[]];
   let statusRowWidth = 0;
   for (const item of statusItems) {
-    const itemWidth = displayWidth(item.label) + displayWidth(item.indicator);
+    const itemWidth = displayWidth(item.label);
     const currentRow = statusRows[statusRows.length - 1];
     if (
       currentRow.length > 0 &&
@@ -536,20 +537,12 @@ export function renderStartupHeaderLines({
   statusRows.forEach((rowItems, rowIndex) => {
     const row = firstStatusRow + rowIndex;
     const rowText = rowItems
-      .map(({ label, indicator }) => `${label}${indicator}`)
+      .map(({ label }) => label)
       .join(' '.repeat(STATUS_ITEM_GAP));
     let column = centerIn(rowText);
-    for (const { label, labelStyle, indicator } of rowItems) {
+    for (const { label, labelStyle } of rowItems) {
       drawText(grid, row, column, label, labelStyle);
-      column += displayWidth(label);
-      drawText(
-        grid,
-        row,
-        column,
-        indicator,
-        indicator === checkMark ? statusOk : statusFail
-      );
-      column += displayWidth(indicator) + STATUS_ITEM_GAP;
+      column += displayWidth(label) + STATUS_ITEM_GAP;
     }
   });
 

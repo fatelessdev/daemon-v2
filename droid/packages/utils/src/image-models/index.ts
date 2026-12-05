@@ -1,25 +1,24 @@
 import { ImageModelId } from '@factory/common/api/image-models';
 
 import {
-  DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS,
-  GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS_BY_MODEL,
+  DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS,
+  GENERATE_IMAGE_REFERENCE_CONSTRAINTS_BY_MODEL,
   IMAGE_GENERATION_MODEL_PREFERENCE,
   IMAGE_MODEL_REGISTRY,
   IMAGE_MODEL_TRANSPORT_PROVIDERS,
 } from './constants';
 
 import type {
-  GenerateImageInputImageConstraints,
+  GenerateImageReferenceConstraints,
   ImageModelConfig,
-  ResolveImageGenerationModelIdsOptions,
 } from './types';
+import type { ImageControls } from '@factory/common/api/image-models';
 import type { InferenceRegion } from '@factory/common/shared';
 import type { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 
 export type {
-  GenerateImageInputImageConstraints,
+  GenerateImageReferenceConstraints,
   ImageModelConfig,
-  ResolveImageGenerationModelIdsOptions,
 } from './types';
 
 const IMAGE_MODEL_IDS: ReadonlySet<string> = new Set(
@@ -62,6 +61,22 @@ export function isImageModelAvailableInRegion(
   inferenceRegion: InferenceRegion
 ): boolean {
   return getImageModel(modelId).regions.includes(inferenceRegion);
+}
+
+/**
+ * Whether the model accepts every control set in `controls`. A model that
+ * does not would reject the request or silently ignore the control, so the
+ * `generate_image` chain drops it for that call.
+ */
+export function supportsImageControls(
+  modelId: ImageModelId,
+  controls: ImageControls
+): boolean {
+  const accepted = getImageModel(modelId).controls ?? [];
+  return Object.entries(controls).every(
+    ([control, value]) =>
+      value === undefined || accepted.some((name) => name === control)
+  );
 }
 
 /**
@@ -127,52 +142,26 @@ export function getAvailableImageGenerationModelIds(
 }
 
 /**
- * Resolve the image models the `generate_image` tool drives, in order: the
- * tool uses the first entry and falls back to later entries when a provider
- * refuses a prompt on content-policy grounds or fails.
- *
- * The chain is `availableModelIds` with the preferred model, when it is one
- * of them, moved to the front; a preferred model outside that set (unknown,
- * retired, or disallowed) is ignored. Org-level availability as a whole is
- * governed by the `imageGenerationEnabled` managed setting (which gates tool
- * registration and the LLM proxy), not by per-model feature flags.
- */
-export function resolveImageGenerationModelIds({
-  preferredModelId,
-  availableModelIds,
-}: ResolveImageGenerationModelIdsOptions): ImageModelId[] {
-  const preferred = availableModelIds.find(
-    (modelId) => modelId === preferredModelId
-  );
-  return preferred === undefined
-    ? [...availableModelIds]
-    : [
-        preferred,
-        ...availableModelIds.filter((modelId) => modelId !== preferred),
-      ];
-}
-
-/**
  * Effective reference-image constraints for one `generate_image` call. The
  * same loaded images serve every model in the content-policy fallback chain,
  * so the result is the strictest combination across `modelIds` (media-type
  * intersection, smallest byte cap): a mid-call model switch can never hold
  * images the next model rejects. An empty or unknown chain gets the baseline.
  */
-export function resolveGenerateImageInputImageConstraints(
+export function resolveGenerateImageReferenceConstraints(
   modelIds: readonly ImageModelId[],
   constraintsByModel: Partial<
-    Record<ImageModelId, GenerateImageInputImageConstraints>
-  > = GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS_BY_MODEL
-): GenerateImageInputImageConstraints {
+    Record<ImageModelId, GenerateImageReferenceConstraints>
+  > = GENERATE_IMAGE_REFERENCE_CONSTRAINTS_BY_MODEL
+): GenerateImageReferenceConstraints {
   const constraints = modelIds.map(
     (modelId) =>
       constraintsByModel[modelId] ??
-      DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS
+      DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS
   );
   const [first, ...rest] = constraints;
   if (!first) {
-    return DEFAULT_GENERATE_IMAGE_INPUT_IMAGE_CONSTRAINTS;
+    return DEFAULT_GENERATE_IMAGE_REFERENCE_CONSTRAINTS;
   }
   return rest.reduce(
     (effective, next) => ({

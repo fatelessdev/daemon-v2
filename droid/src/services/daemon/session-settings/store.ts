@@ -20,8 +20,10 @@ export function getCurrentSessionSettingsSnapshot(): SessionSettingsStoreSnapsho
     // the store's modelId ever leaving "auto".
     routedModelId: routed?.modelId ?? null,
     routedReasoningEffort: routed?.reasoningEffort ?? null,
-    interactionMode: sessionService.getInteractionMode(),
-    autonomyLevel: sessionService.getAutonomyLevel(),
+    // The store is what the user edits and what a preserved-settings new
+    // session starts from, so it mirrors the saved autonomy.
+    interactionMode: sessionService.getSavedInteractionMode(),
+    autonomyLevel: sessionService.getSavedAutonomyLevel(),
     specModeModelId: sessionService.hasSpecModeModel()
       ? sessionService.getDisplaySpecModeModel()
       : null,

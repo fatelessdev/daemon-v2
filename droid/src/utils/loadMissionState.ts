@@ -2,10 +2,10 @@ import {
   MissionState,
   type ProgressLogEntry,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { sumTokenUsage } from '@factory/utils/session';
+import { createEmptyTokenUsage, sumTokenUsage } from '@factory/utils/session';
 
 import { getMissionFileService } from '@/services/mission/MissionFileService';
-import { getMissionTokenUsageBySession } from '@/services/mission/missionTokenUsage';
+import { getSessionService } from '@/services/SessionService';
 import { MissionFileErrorType } from '@/utils/enums';
 import type { MissionFileError, MissionStateResult } from '@/utils/types';
 
@@ -60,18 +60,7 @@ function categorizeFileError(
  * Load mission state with detailed error information
  */
 export async function loadMissionStateWithDetails(
-  sessionId: string,
-  cwd?: string,
-  options?: {
-    includeTokenUsage?: boolean;
-    /**
-     * Cache of token usage for completed worker sessions. Completed workers
-     * will not be re-read from disk; only the orchestrator and active workers
-     * are fetched. The caller should persist this across polls and merge
-     * newly completed workers into it after each call.
-     */
-    completedTokenCache?: Record<string, TokenUsage>;
-  }
+  sessionId: string
 ): Promise<MissionStateResult> {
   const missionFileService = getMissionFileService(sessionId);
 
@@ -144,46 +133,19 @@ export async function loadMissionStateWithDetails(
     (f) => f.workerSessionIds ?? []
   );
 
-  // Get token usage
-  // The orchestrator and worker sessions may live in different session
-  // directories (e.g., orchestrator launched from apps/cli while workers use
-  // the repo root). We pass both cwd and the mission's workingDirectory as
-  // fallback candidates so each session is found regardless of which
-  // directory it was created in.
-  //
-  // Perf: use completedTokenCache to avoid re-reading settings files for
-  // workers that have already completed (their token usage won't change).
-  let tokenUsageBySessionId: Record<string, TokenUsage>;
-  if (options?.includeTokenUsage === false) {
-    tokenUsageBySessionId = {};
-  } else {
-    const workerCwd = state?.workingDirectory;
-    const allWorkerIds = allWorkerSessionIds;
-    const cache = options?.completedTokenCache ?? {};
-    const workerStates = derivedWorkerStates;
-
-    // Partition workers into cached (completed + in cache) and uncached
-    const cachedUsage: Record<string, TokenUsage> = {};
-    const uncachedSessionIds: string[] = [sessionId]; // always re-read orchestrator
-    for (const wid of allWorkerIds) {
-      if (workerStates[wid]?.completedAt && cache[wid]) {
-        cachedUsage[wid] = cache[wid];
-      } else {
-        uncachedSessionIds.push(wid);
-      }
+  const tokenUsageSessionIds = new Set([sessionId, ...allWorkerSessionIds]);
+  let tokenUsageBySessionId: Record<string, TokenUsage> = {};
+  try {
+    const sessionService = getSessionService();
+    const usage: Record<string, TokenUsage> = {};
+    for (const id of tokenUsageSessionIds) {
+      usage[id] =
+        sessionService.readSessionInclusiveTokenUsage(id) ??
+        createEmptyTokenUsage();
     }
-
-    try {
-      const freshUsage = await getMissionTokenUsageBySession({
-        sessionIds: uncachedSessionIds,
-        cwd,
-        fallbackCwds: [workerCwd],
-      });
-      tokenUsageBySessionId = { ...cachedUsage, ...freshUsage };
-    } catch {
-      // Token usage is optional - continue without it
-      tokenUsageBySessionId = { ...cachedUsage };
-    }
+    tokenUsageBySessionId = usage;
+  } catch {
+    // Token usage is optional - continue without it
   }
 
   const tokenUsage = sumTokenUsage(Object.values(tokenUsageBySessionId));

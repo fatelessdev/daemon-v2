@@ -53,3 +53,13 @@ export enum ResponsesWsCloseReason {
   /** A turn went too long without progress, as a stalled HTTP stream would. */
   TurnStalled = 'turn stalled',
 }
+
+/**
+ * Kinds of a Chat Completions `reasoning_details` entry. An entry carries its
+ * payload in the field its kind names (`{ type: 'summary', summary }`), which
+ * clients replay and the proxy reads to tell progress from empty entries.
+ */
+export enum ChatCompletionReasoningDetailType {
+  Summary = 'summary',
+  Encrypted = 'encrypted',
+}

@@ -2,7 +2,7 @@ import {
   MissionV2SessionKind,
   SESSION_TAG_BTW_FORK,
 } from '@factory/common/session';
-import { JsonRpcRequestError } from '@factory/daemon-sdk';
+import { DaemonClient, JsonRpcRequestError } from '@factory/daemon-sdk';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
 import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn, Metrics } from '@factory/logging';
@@ -30,10 +30,13 @@ import {
   TEMPLATE_COMPUTER_SYNC_CHECK_MESSAGES,
 } from '@/services/droids-view/constants';
 import {
+  findLocalDroidMatches,
   getDroidsExitImpact,
   getRemoteDaemonMachineId,
   isDroidsViewEnabled,
   mergeElsewhereDroids,
+  readSubagentInvocation,
+  whenDroidsViewFlagLatched,
 } from '@/services/droids-view/droidState';
 import {
   ArchivedComputerOutcome,
@@ -46,7 +49,9 @@ import type {
   ArchivedComputer,
   Droid,
   DroidActionTarget,
+  DroidToOpen,
   DroidsExitImpact,
+  StopDroidOptions,
 } from '@/services/droids-view/types';
 import { MachineReadinessError } from '@/services/machines/errors';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
@@ -58,54 +63,132 @@ import {
 } from '@/services/machines/utils';
 import { syncMissionSessionTitle } from '@/services/mission-v2/session';
 import { getSessionService } from '@/services/SessionService';
+import { TaskGenerationCloseOutcome } from '@/services/task-invocations/enums';
 import {
   cancelActiveTaskDescendants,
   stopTaskInvocation,
 } from '@/services/task-invocations/taskCancellation';
-import { getTaskInvocationByChildSessionId } from '@/services/task-invocations/taskInvocationStore';
+import {
+  getTaskInvocationDescendantIds,
+  isResumableTaskInvocationStatus,
+} from '@/services/task-invocations/taskInvocationStore';
+import { getSessionStateTaskParentId } from '@/utils/sessionBackedTaskState';
+
+/**
+ * Whether the Task ledger lists `id` under `sessionId`'s subagents, finished
+ * ones too; true when it cannot be read, so a switch asking is refused.
+ */
+function isSubagentOf(sessionId: string, id: string): boolean {
+  try {
+    return getTaskInvocationDescendantIds(sessionId).includes(id);
+  } catch (error) {
+    logWarn('[DroidsView] Could not read the subagents a stop closes', {
+      sessionId,
+      cause: error,
+    });
+    return true;
+  }
+}
+
+/**
+ * This machine's sessions that match a filter's search of older droids, from
+ * the session index /sessions lists. Undefined when the index can't be read.
+ */
+export async function searchLocalDroids(
+  query: string
+): Promise<Droid[] | undefined> {
+  try {
+    const sessions = await getSessionService().getAllNonEmptySessions({
+      fetchOutsideCWD: true,
+    });
+    return findLocalDroidMatches(sessions, query);
+  } catch (error) {
+    logWarn('[DroidsView] Could not search the sessions on this machine', {
+      cause: error,
+    });
+    return undefined;
+  }
+}
 
 /**
  * Stops a droid and its subagents. On a subagent, stops only that subagent:
- * a background one is closed like TaskStop does; a foreground one is
- * interrupted, and its parent receives a "stopped by the user" result and
- * keeps going. Like TaskStop, a subagent that could not be stopped does not
- * keep the droid itself running, but the stop is reported as failed.
+ * a background one is closed like TaskStop does, and its parent is told the
+ * user stopped it; a foreground one, or a finished one the user went on
+ * talking to, is interrupted, and its parent keeps going. Like TaskStop, a
+ * subagent that could not be stopped does not keep the droid itself running,
+ * but the stop is reported as failed. The Task ledger names this host's
+ * subagents; session state names those whose ledger lives on another
+ * computer, as the roster lists them, and the Droids view names those another
+ * client started. The whole subtree stays off screen until the stop settles,
+ * and the screen leaves it first.
  */
-export async function stopDroid(droid: DroidActionTarget): Promise<void> {
+export async function stopDroid(
+  droid: DroidActionTarget,
+  { showSession, handsBackQueue = false }: StopDroidOptions
+): Promise<void> {
   const { sessionId } = droid;
   const machineId = getRemoteDaemonMachineId(droid.machineId);
   const adapter = getTuiDaemonAdapter();
-  adapter.setDroidStopping(sessionId, true);
+  const { keepOffScreen } = adapter.screenSwitches;
+  const endStop = adapter.startDroidStop(sessionId, { handsBackQueue });
   try {
-    if (!adapter.isDroidSubagent(sessionId)) {
-      await adapter.interruptSession(sessionId, machineId);
-      const { didAnyStopFail } = await cancelActiveTaskDescendants(sessionId);
-      if (didAnyStopFail) {
-        throw new MetaError('A subagent could not be stopped', { sessionId });
+    const parentSessionId =
+      readSubagentInvocation(sessionId)?.parentSessionId ??
+      getSessionStateTaskParentId(
+        adapter.getSessionStateManager(),
+        sessionId
+      ) ??
+      adapter.getDroidParentSessionId(sessionId);
+    const isSubagent = parentSessionId !== undefined;
+    // A top-level droid is only interrupted, so it stays openable. A subagent
+    // can start, or a finished one resume, while the stop goes on: read live.
+    const closes = (id: string) =>
+      (isSubagent && id === sessionId) || isSubagentOf(sessionId, id);
+    const getCurrentSessionId = () => getSessionService().getCurrentSessionId();
+    await keepOffScreen(closes, getCurrentSessionId, async (onScreen) => {
+      // The screen leaves the session on it when the stop closes it; a stop
+      // whose screen cannot leave cannot go ahead.
+      if (onScreen !== null && closes(onScreen)) {
+        let cause: unknown;
+        const shown = await showSession(parentSessionId ?? sessionId).catch(
+          (error: unknown) => {
+            cause = error;
+            return false;
+          }
+        );
+        if (!shown) {
+          throw new MetaError('The subagent could not be stopped', {
+            sessionId,
+            cause,
+          });
+        }
       }
-      return;
-    }
-    const descendants = await cancelActiveTaskDescendants(sessionId);
-    let invocation: ReturnType<typeof getTaskInvocationByChildSessionId>;
-    try {
-      invocation = getTaskInvocationByChildSessionId(sessionId);
-    } catch (error) {
-      logWarn('[DroidsView] Could not read the subagent invocation', {
-        sessionId,
-        cause: error,
-      });
-    }
-    let didStopFail = false;
-    if (invocation?.runInBackground) {
-      didStopFail = (await stopTaskInvocation(invocation)).didStopFail;
-    } else {
-      await adapter.interruptSession(sessionId, machineId);
-    }
-    if (didStopFail || descendants.didAnyStopFail) {
-      throw new MetaError('The subagent could not be stopped', { sessionId });
-    }
+      if (!isSubagent) {
+        await adapter.interruptSession(sessionId, machineId);
+        const { didAnyStopFail } = await cancelActiveTaskDescendants(sessionId);
+        if (didAnyStopFail) {
+          throw new MetaError('A subagent could not be stopped', { sessionId });
+        }
+        return;
+      }
+      const descendants = await cancelActiveTaskDescendants(sessionId);
+      // A resume during that cleanup can replace the generation to stop.
+      const latest = readSubagentInvocation(sessionId);
+      const stop =
+        latest?.runInBackground &&
+        isResumableTaskInvocationStatus(latest.status)
+          ? await stopTaskInvocation(latest, { stoppedByUser: true })
+          : undefined;
+      // One not closed as a background generation runs as a conversation.
+      if (!stop || stop.outcome === TaskGenerationCloseOutcome.Finished) {
+        await adapter.interruptSession(sessionId, machineId);
+      }
+      if (stop?.didStopFail || descendants.didAnyStopFail) {
+        throw new MetaError('The subagent could not be stopped', { sessionId });
+      }
+    });
   } finally {
-    adapter.setDroidStopping(sessionId, false);
+    endStop();
   }
 }
 
@@ -348,9 +431,14 @@ async function deleteTaskTemplateComputer(
  */
 export async function archiveDroid(
   droid: DroidActionTarget,
-  { running }: { running: boolean }
+  {
+    running,
+    showSession,
+  }: Pick<StopDroidOptions, 'showSession'> & {
+    running: boolean;
+  }
 ): Promise<ArchivedComputer> {
-  if (running) await stopDroid(droid);
+  if (running) await stopDroid(droid, { showSession });
   const machineId = getRemoteDaemonMachineId(droid.machineId);
   const workingBeforeArchive = await isWorkingBeforeArchive(
     droid.sessionId,
@@ -380,7 +468,7 @@ export async function archiveDroid(
       throw new MetaError('Could not archive the droid on the backend', {
         sessionId: droid.sessionId,
         cause: backendError,
-        errorMessage: error.message,
+        errorMessage: error.telemetryMessage,
       });
     }
     getTuiDaemonAdapter().forgetJoinedDroid(droid.sessionId);
@@ -408,6 +496,18 @@ export async function archiveDroidOnDeletedComputer(
     getMachineInventory().forgetComputer(droid.machineId);
   }
   return { outcome: ArchivedComputerOutcome.None };
+}
+
+/**
+ * Restores an archived droid on its machine's daemon, which lists it again
+ * and syncs the backend row. There is no backend-only path: a droid whose
+ * machine can't restore it has nothing to open, so the failure surfaces.
+ */
+export async function unarchiveDroid(droid: DroidActionTarget): Promise<void> {
+  await getTuiDaemonAdapter().unarchiveSession(
+    droid.sessionId,
+    getRemoteDaemonMachineId(droid.machineId)
+  );
 }
 
 /**
@@ -451,6 +551,36 @@ export async function renameDroid(
       droid.sessionId,
       title
     );
+  }
+}
+
+/**
+ * Tells a mission's orchestrator, on its machine, the title a person gave one
+ * of its agents. A rename lands on the agent's own machine, and while the
+ * server stores no titles, the orchestrator's records are how other clients
+ * name the agent. Never fails: the rename stands either way.
+ */
+export async function recordMissionAgentRename({
+  orchestrator,
+  agentSessionId,
+  title,
+}: {
+  orchestrator: DroidActionTarget;
+  agentSessionId: string;
+  title: string;
+}): Promise<void> {
+  try {
+    await getTuiDaemonAdapter().recordMissionAgentTitle(
+      { missionId: orchestrator.sessionId, agentSessionId, title },
+      getRemoteDaemonMachineId(orchestrator.machineId)
+    );
+  } catch (error) {
+    // A daemon from before agent title records can't keep one.
+    if (DaemonClient.isUnsupportedMethodFailure(error)) return;
+    logWarn("[DroidsView] Couldn't tell the orchestrator of an agent rename", {
+      sessionId: agentSessionId,
+      cause: error,
+    });
   }
 }
 
@@ -513,8 +643,9 @@ export async function connectRemoteMachine(
 }
 
 /**
- * Counts an open of a droid, picked in the Droids view or resumed at launch.
- * `startedAt` is the `performance.now()` the open started at.
+ * Counts an open of a droid: picked in the Droids view, resumed at launch, or
+ * opened in place on another machine. `startedAt` is the
+ * `performance.now()` the open started at.
  */
 export function recordDroidOpen(
   outcome: DroidOpenOutcome,
@@ -529,12 +660,21 @@ export function recordDroidOpen(
 }
 
 /**
- * Routes a droid on another machine to that machine before it opens: a
- * mission agent is registered on its machine, and a droid another client
- * started is joined. True when it was joined, so a droid that then doesn't
- * open can be forgotten again.
+ * Readies a droid to load on its machine, once that machine is connected.
+ * An archived droid is restored first, since its daemon refuses to load it.
+ * The droid is then routed to its machine, once the Droids view flag that
+ * routing reads has latched: a mission agent is registered there, and a
+ * droid another client started is joined. Routes nothing when `stillWanted`
+ * turned false meanwhile. True when it was joined, so a droid that then
+ * doesn't open can be forgotten again.
  */
-export function prepareDroidToOpen(droid: Droid): boolean {
+export async function prepareDroidToOpen(
+  droid: DroidToOpen,
+  stillWanted: () => boolean
+): Promise<boolean> {
+  if (droid.archivedAt) await unarchiveDroid(droid);
+  await whenDroidsViewFlagLatched();
+  if (!stillWanted()) return false;
   const adapter = getTuiDaemonAdapter();
   const { sessionId } = droid;
   if (droid.mission?.kind === MissionV2SessionKind.Agent) {

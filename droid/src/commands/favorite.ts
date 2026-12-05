@@ -1,6 +1,7 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo } from '@factory/logging';
 
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { defineCommand } from '@/commands/defineCommand';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
@@ -18,7 +19,7 @@ export const favoriteCommand: SlashCommand = defineCommand({
 
     try {
       const sessionService = getSessionService();
-      const currentSessionId = sessionService.getCurrentSessionId();
+      const currentSessionId = getCommandSessionId(context);
 
       if (!currentSessionId) {
         addEphemeralSystemMessage(

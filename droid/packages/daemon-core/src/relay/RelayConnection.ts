@@ -3,9 +3,8 @@ import {
   DEFAULT_PING_TIMEOUT_MS,
   RelayControlType,
   RelayEnvelopeType,
+  RelayComputerFrameSchema,
   RelayFrameType,
-  RelayPingSchema,
-  RelayPongSchema,
 } from '@factory/common/relay';
 import { RelayCloseCode } from '@factory/common/shared';
 import {
@@ -23,14 +22,23 @@ import { MetaError } from '@factory/logging/errors';
 import { OtelTracing, SpanAttribute, SpanName } from '@factory/logging/tracing';
 import { assertNever } from '@factory/utils/errors';
 import { nextRetryDelay, retry } from '@factory/utils/function';
-import { decodeEnvelope, encodeEnvelope } from '@factory/utils/relay';
+import { encodeEnvelope } from '@factory/utils/relay';
 
+import { DESKTOP_TUNNEL_PORTS } from '../desktop/constants';
+import { isActivityNeutralClientMessage } from '../server/envelope-helpers';
+import { UnauthedDaemonConnection } from '../server/unauthed-daemon-connection';
+import { ServerChannel } from '../transport-protocol/ServerChannel';
+import { MonotonicClock } from '../utils/monotonic-clock';
 import {
+  MAX_PENDING_TUNNEL_BYTES,
+  MAX_TUNNEL_WRITE_BYTES,
   RELAY_DRAIN_RECONNECT_SPREAD_MS,
   RELAY_RECONNECT_BACKOFF,
   RELAY_STARTUP_BACKOFF,
   RESUME_DETECTION_GAP_MS,
   RESUME_PROBE_TIMEOUT_MS,
+  TUNNEL_FRAME_BOOKKEEPING_BYTES,
+  TUNNEL_LINGER_TIMEOUT_MS,
 } from './constants';
 import {
   RelayAdmissionError,
@@ -38,18 +46,17 @@ import {
   RelayCredentialUnavailableError,
 } from './errors';
 import { RelayServerTransport } from './relay-server-transport';
-import { DESKTOP_TUNNEL_PORTS } from '../desktop/constants';
-import { UnauthedDaemonConnection } from '../server/unauthed-daemon-connection';
-import { ServerChannel } from '../transport-protocol/ServerChannel';
-import { MonotonicClock } from '../utils/monotonic-clock';
 
+import type { AuthGateConnection } from '../server/types';
 import type {
   RelayChannelCloseIntent,
   RelayConnectionConfig,
   RelayTransport,
 } from './types';
-import type { AuthGateConnection } from '../server/types';
-import type { TraceContextMeta } from '@factory/droid-sdk-core/protocol/shared';
+import type {
+  TraceContextMeta,
+  TunnelStreamCloseCode,
+} from '@factory/droid-sdk-core/protocol/shared';
 import type { Context, Span } from '@opentelemetry/api';
 import type { Socket } from 'bun';
 
@@ -99,8 +106,6 @@ function relayRetryAfterMs(error: unknown): number | undefined {
 // Retry admission without changing epochs or displacing a live incumbent.
 const INITIAL_ADMISSION_CONFLICT_RETRY_MS = 15_000;
 const INITIAL_ADMISSION_CONFLICT_RETRY_DELAY_MS = 500;
-const MAX_PENDING_TUNNEL_FRAMES = 256;
-const MAX_PENDING_TUNNEL_BYTES = 1024 * 1024;
 
 /**
  * Grace period after a successful reconnect during which the relay may
@@ -127,11 +132,99 @@ interface RelayClientConnection {
   transport: RelayServerTransport;
 }
 
+/**
+ * How a closing tunnel finishes its target socket.
+ *
+ * A finished upload is held, not ended: the kernel holding the last byte is not
+ * the target having read it, and a reply that lands on a closed descriptor
+ * draws a reset that discards whatever the target has not read. Holding means
+ * half-closing once nothing is owed and keeping the socket until the target
+ * closes it or the tunnel is released.
+ */
+type TunnelCloseMode =
+  /**
+   * The client left without a verdict: browser-proxy closes, CLI shutdown, and
+   * every client older than the signal. Bytes still owed after one flush mean
+   * the stream may be short, so it is released at once; otherwise it is held
+   * like a finished one.
+   */
+  | 'flush'
+  /** The client finished its stream: hold it until every byte is written. */
+  | 'linger'
+  /**
+   * Nobody will wait for this tunnel any longer: the daemon is stopping, the
+   * relay link is gone, the target closed, or a held tunnel's deadline passed.
+   * Release it: reset if bytes are still owed, else end, which leaves the
+   * kernel to deliver what it already holds.
+   */
+  | 'end'
+  /** The client reported its forward failed, or this tunnel overflowed: reset now. */
+  | 'reset';
+
 interface PendingTunnelConnection {
   port: number;
   frames: Buffer[];
-  byteLength: number;
-  closed: boolean;
+  /** Sum of `tunnelQueuedBytes` over `frames`, bounded by its budget. */
+  chargedBytes: number;
+}
+
+/**
+ * What one queued write costs its queue: the bytes it carries, or the floor
+ * every entry is charged, whichever is larger, so a budget counted this way
+ * bounds memory rather than payload and no frame size can claim more room than
+ * the budget accounts for.
+ */
+function tunnelQueuedBytes(buffer: Buffer): number {
+  return Math.max(buffer.length, TUNNEL_FRAME_BOOKKEEPING_BYTES);
+}
+
+/**
+ * The bytes of `buffer` the socket refused, as a copy the queue owns.
+ *
+ * A `subarray` would be a view into the frame the socket already accepted, so
+ * retaining one byte would retain its whole frame while the budget counted a
+ * byte. The returned buffer is charged {@link tunnelQueuedBytes} of the
+ * remainder, never of the frame it came from.
+ */
+function refusedBytes(buffer: Buffer, accepted: number): Buffer {
+  return accepted > 0 ? Buffer.from(buffer.subarray(accepted)) : buffer;
+}
+
+/** One write waiting for the target's receive buffer to make room. */
+interface QueuedTunnelWrite {
+  bytes: Buffer;
+  /**
+   * What {@link MAX_TUNNEL_WRITE_BYTES} accounts for this entry. Set when the
+   * write is queued and never recomputed, so the budget over-counts as the
+   * remainder shrinks and can never under-count the memory it bounds.
+   */
+  charge: number;
+}
+
+/**
+ * A live tunnel to the target port, and the bytes the kernel has not taken yet.
+ *
+ * Bun's `socket.write()` returns the bytes it accepted, not the bytes it
+ * buffered: anything beyond the return value is dropped unless the caller keeps
+ * it. A target that reads slower than the relay delivers therefore loses the
+ * tail of an upload unless the remainder is retained here and replayed from the
+ * socket's `drain` handler.
+ */
+interface TunnelTcpConnection {
+  clientId: string;
+  socket: Socket;
+  /** Unaccepted writes, in order. Empty when the socket has room. */
+  pendingWrites: QueuedTunnelWrite[];
+  /** Sum of every queued write's `charge`, bounded by `MAX_TUNNEL_WRITE_BYTES`. */
+  pendingWriteBytes: number;
+  /**
+   * Set while this tunnel outlives its client: from the client's departure
+   * until the target closes the socket or the tunnel is released. Also what
+   * marks it as lingering, for `flushTunnelBytes` and
+   * `abandonLingeringTunnel`. Target traffic never touches it, so a target
+   * that keeps writing cannot extend the deadline.
+   */
+  lingerTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ClientFrameParams {
@@ -164,11 +257,32 @@ export class RelayConnection {
 
   private readonly clientConnections = new Map<string, RelayClientConnection>();
 
-  private readonly tunnelConnections = new Map<string, Socket>();
+  private readonly tunnelConnections = new Map<string, TunnelTcpConnection>();
+
+  /**
+   * Tunnels whose client is gone but whose target socket is still held, owed
+   * bytes or half-closed. They are out of `tunnelConnections`, so no client
+   * can address them and no count includes them; this set is what keeps a
+   * shutdown from leaving their sockets open.
+   */
+  private readonly lingeringTunnels = new Set<TunnelTcpConnection>();
 
   private readonly pendingTunnelConnections = new Map<
     string,
     PendingTunnelConnection
+  >();
+
+  /**
+   * Dials still in flight whose client already left, each with the close it
+   * owes its target once it resolves. The frames parked behind it must still
+   * reach that target: they are already paid for, and dropping them hands the
+   * target a clean FIN on an upload it never received. Nothing keys these
+   * dials by client id, so the relay can announce their id again at once;
+   * this map is what lets a teardown reach them.
+   */
+  private readonly departedDials = new Map<
+    PendingTunnelConnection,
+    TunnelCloseMode
   >();
 
   /** Pending and live desktop tunnels, whose traffic is not user activity. */
@@ -287,9 +401,9 @@ export class RelayConnection {
    * Connects to the relay. Transient failures (DNS hiccups, a relay deploy
    * mid-flight, slow sandbox network bring-up, a browned-out backend behind
    * the relay) are retried until the relay admits the computer, gives a
-   * verdict no retry can change, or `signal` aborts; the rejection then
-   * carries the relay's last answer. Once connected, reconnects run in the
-   * background.
+   * verdict no retry can change, or `signal` aborts, which rejects with its
+   * reason; {@link stop} rejects the same way. Each failed attempt is logged
+   * as it happens. Once connected, reconnects run in the background.
    */
   async start({ signal }: { signal?: AbortSignal } = {}): Promise<void> {
     this.stopped = false;
@@ -308,21 +422,14 @@ export class RelayConnection {
     this.inInitialConnect = true;
     const conflictDeadlineAt = Date.now() + INITIAL_ADMISSION_CONFLICT_RETRY_MS;
     let attempts = 0;
-    let lastFailure: unknown;
     const connectOnce = async (): Promise<void> => {
       attempts += 1;
-      try {
-        await this.connect(startupSignal);
-        if (this.stopped) {
-          throw new MetaError('Relay startup stopped before connecting');
-        }
-        if (!this.isConnected) {
-          throw new MetaError('Relay disconnected before startup completed');
-        }
-      } catch (error) {
-        // An aborted attempt says nothing about the relay.
-        if (!startupSignal.aborted) lastFailure = error;
-        throw error;
+      await this.connect(startupSignal);
+      if (this.stopped) {
+        throw new MetaError('Relay startup stopped before connecting');
+      }
+      if (!this.isConnected) {
+        throw new MetaError('Relay disconnected before startup completed');
       }
     };
     const logRetry = (reason: string) => (error: unknown) => {
@@ -364,18 +471,10 @@ export class RelayConnection {
         });
       }
     } catch (error) {
-      // An abort ends the retries with a bare AbortError, which says less
-      // than the relay's last answer.
-      let failure: unknown = error;
-      if (this.stopped) {
-        failure = new MetaError('Relay startup stopped before connecting', {
-          cause: lastFailure,
-        });
-      } else if (startupSignal.aborted) {
-        failure =
-          lastFailure ??
-          new MetaError('Relay did not answer before the deadline');
-      }
+      // Read before stop(), which aborts startupSignal itself.
+      const failure: unknown = startupSignal.aborted
+        ? startupSignal.reason
+        : error;
       // Prevent a delayed close callback from reviving failed startup after
       // the caller has rejected readiness and begun cleaning up the daemon.
       this.stop();
@@ -393,7 +492,9 @@ export class RelayConnection {
    */
   stop(closeCode?: RelayCloseCode): void {
     this.stopped = true;
-    this.startupAbort?.abort();
+    this.startupAbort?.abort(
+      new MetaError('Relay startup stopped before connecting')
+    );
     this.clearPingTimer();
     this.clearReannounceGraceTimer();
     this.pendingReannounce.clear();
@@ -426,16 +527,37 @@ export class RelayConnection {
     this.closeAllTunnelConnections();
   }
 
-  /** End every live and pending tunnel TCP connection. */
+  /**
+   * Settle every tunnel this connection holds, synchronously: shutdown awaits
+   * this, so nothing here waits on a FIN, a target, or a dial.
+   *
+   * Every tunnel is released the way `end` says, whether its client is still
+   * there or already left: a linger would outlive the connection that owns it.
+   * Running this again changes nothing: the first run empties the live map and
+   * the held set, and a dial still in flight keeps the close it recorded.
+   */
   private closeAllTunnelConnections(): void {
-    for (const clientId of this.tunnelConnections.keys()) {
-      this.closeTunnelConnection(clientId, false);
+    // Snapshot the keys: closing deletes from the map under the iterator.
+    for (const [clientId] of [...this.tunnelConnections]) {
+      this.closeTunnelConnection(clientId, undefined, 'end');
       logInfo('[Relay] Closed tunnel connection', { clientId });
     }
 
-    for (const clientId of this.pendingTunnelConnections.keys()) {
-      this.closeTunnelConnection(clientId, false);
+    for (const [clientId] of [...this.pendingTunnelConnections]) {
+      this.closeTunnelConnection(clientId, undefined, 'end');
       logInfo('[Relay] Closed pending tunnel connection', { clientId });
+    }
+
+    // A dial still in flight settles when it resolves: a recorded reset (an
+    // abort or an overflow) stays one, and any other departure is released
+    // like every tunnel here rather than held.
+    for (const [dial, mode] of this.departedDials) {
+      if (mode !== 'reset') this.departedDials.set(dial, 'end');
+    }
+
+    // No map holds a lingering tunnel, so the loops above cannot reach it.
+    for (const tunnel of [...this.lingeringTunnels]) {
+      this.releaseTunnel(tunnel, 'end');
     }
     this.desktopTunnelClientIds.clear();
   }
@@ -542,6 +664,16 @@ export class RelayConnection {
   }
 
   private handleTransportClose(code: number, reason: string): void {
+    // A socket that died during a VM pause usually reports its close on thaw,
+    // before the late-heartbeat probe can time out, sometimes even before the
+    // late tick runs. Only the live connection's heartbeat counts, and only
+    // once: a failed reconnect has no running timer, and reusing a stale probe
+    // or tick would retry a down relay in a tight loop.
+    const thawed =
+      this.resumeProbeStartedAt !== null ||
+      (this.pingTimer !== null &&
+        Date.now() - this.lastPingTickAt >= RESUME_DETECTION_GAP_MS);
+    this.resumeProbeStartedAt = null;
     this.clearPingTimer();
     this.clearReannounceGraceTimer();
 
@@ -587,13 +719,19 @@ export class RelayConnection {
     // read from the local socket while the transport is down are dropped,
     // and client->daemon frames sent to the relay in the same window are
     // lost, so a preserved tunnel would resume with a silent hole in the
-    // byte stream. End them now so both ends get a clean EOF and
-    // reconnect. The relay mirrors this by closing tunnel clients instead
-    // of re-announcing them on a self-flap reconnect.
+    // byte stream. End them now so both ends see the stream stop and
+    // reconnect; a tunnel still owed bytes is reset instead. The relay
+    // mirrors this by closing tunnel clients instead of re-announcing them on
+    // a self-flap reconnect.
     this.closeAllTunnelConnections();
 
     if (!this.stopped && !this.inInitialConnect) {
       this.config.onStatusChange?.();
+      // The backoff and drain spread pace a relay-wide disconnect. A thawed
+      // daemon rarely belongs to one (only a stall that overlapped a drain
+      // skips its spread, and such stalls seldom line up across daemons), and
+      // the wake that resumed it is waiting on this reconnect.
+      if (thawed) this.reconnectImmediately = true;
       this.scheduleReconnect({
         spreadMs:
           code === RelayCloseCode.RelayShuttingDown
@@ -819,51 +957,30 @@ export class RelayConnection {
   // -- Envelope multiplexing ------------------------------------------------
 
   private handleEnvelope(raw: string): void {
-    // Intercept relay.pong before envelope decoding (it's not a valid envelope).
-    // Pong frames are not counted as activity to avoid keeping idle computers alive.
-    if (raw.includes(RelayControlType.Pong)) {
-      try {
-        if (RelayPongSchema.safeParse(JSON.parse(raw)).success) {
-          this.lastPongAt = Date.now();
-          return;
-        }
-      } catch (err) {
-        // Not JSON -- fall through to normal envelope decoding
-        logWarn('[Relay] Failed to parse pong message', { cause: err });
-      }
-    }
-
-    // Answer relay-initiated pings. Not counted as activity,
-    // same as pong above.
-    if (raw.includes(RelayControlType.Ping)) {
-      let isPing = false;
-      try {
-        isPing = RelayPingSchema.safeParse(JSON.parse(raw)).success;
-      } catch (err) {
-        // Not JSON -- fall through to normal envelope decoding
-        logWarn('[Relay] Failed to parse ping message', { cause: err });
-      }
-      if (isPing) {
-        try {
-          this.transport.send(JSON.stringify({ type: RelayControlType.Pong }));
-        } catch (error) {
-          logException(
-            error,
-            '[Relay] Failed to send pong, closing connection'
-          );
-          this.transport.close();
-        }
-        return;
-      }
-    }
-
-    let envelope;
+    let frame;
     try {
-      envelope = decodeEnvelope(raw);
+      frame = RelayComputerFrameSchema.parse(JSON.parse(raw));
     } catch (error) {
       logException(error, '[Relay] Failed to decode envelope');
       return;
     }
+
+    // Relay pongs and pings are not counted as activity, so they do not keep
+    // idle computers alive.
+    if (frame.type === RelayControlType.Pong) {
+      this.lastPongAt = Date.now();
+      return;
+    }
+    if (frame.type === RelayControlType.Ping) {
+      try {
+        this.transport.send(JSON.stringify({ type: RelayControlType.Pong }));
+      } catch (error) {
+        logException(error, '[Relay] Failed to send pong, closing connection');
+        this.transport.close();
+      }
+      return;
+    }
+    const envelope = frame;
 
     // Opening, streaming, and reconnecting a desktop tunnel are all
     // background work. Only explicit input RPCs should renew its activity.
@@ -879,7 +996,13 @@ export class RelayConnection {
         envelope.type === RelayEnvelopeType.TunnelClientDisconnected) &&
       !this.tunnelConnections.has(envelope.clientId) &&
       !this.pendingTunnelConnections.has(envelope.clientId);
-    if (!isDesktopTunnel && !isClosedTunnel) {
+    // handleClientFrame counts a client frame once decoded, since it may be
+    // a presence report.
+    if (
+      !isDesktopTunnel &&
+      !isClosedTunnel &&
+      envelope.type !== RelayEnvelopeType.ClientFrame
+    ) {
       this.activityClock.update();
     }
 
@@ -923,7 +1046,10 @@ export class RelayConnection {
         break;
       case RelayEnvelopeType.TunnelClientDisconnected:
         this.traceRelayForward(envelope, true, () =>
-          this.handleTunnelClientDisconnected(envelope.clientId)
+          this.handleTunnelClientDisconnected(
+            envelope.clientId,
+            envelope.closeCode
+          )
         );
         break;
       default:
@@ -1038,7 +1164,9 @@ export class RelayConnection {
     const transport = new RelayServerTransport(channel, clientId);
     // This auth-gate identity must survive every live duplicate/re-announcement:
     // DaemonConnectionHandler keys authentication state by the gate object.
-    const gate = new UnauthedDaemonConnection(transport);
+    const gate = new UnauthedDaemonConnection(transport, {
+      isExternalClientConnection: true,
+    });
     this.clientConnections.set(clientId, { channel, gate, transport });
     logInfo('[Relay] Client connected (daemon relay)', { clientId });
   }
@@ -1112,19 +1240,41 @@ export class RelayConnection {
     const pending: PendingTunnelConnection = {
       port,
       frames: [],
-      byteLength: 0,
-      closed: false,
+      chargedBytes: 0,
     };
     this.pendingTunnelConnections.set(clientId, pending);
-    let tunnelSocket: Socket | undefined;
+    let tunnel: TunnelTcpConnection | undefined;
     const isCurrentTunnel = () =>
       this.pendingTunnelConnections.get(clientId) === pending ||
-      (tunnelSocket !== undefined &&
-        this.tunnelConnections.get(clientId) === tunnelSocket);
-    const closeTunnel = () => {
+      (tunnel !== undefined && this.tunnelConnections.get(clientId) === tunnel);
+    // The client learns from the verdict whether the target's stream ended or
+    // broke: a short reply that ends cleanly would look complete to it.
+    const closeTunnel = (verdict: TunnelStreamCloseCode) => {
       // A late callback must not close a replacement using the same clientId.
-      if (!isCurrentTunnel()) return;
-      this.closeTunnelConnection(clientId, true);
+      if (!isCurrentTunnel()) {
+        // The one case that legitimately reaches here with a socket: a target
+        // that closed or errored while this tunnel was finishing a departed
+        // client. The socket is already gone, so only the linger is left.
+        if (tunnel !== undefined) this.abandonLingeringTunnel(tunnel);
+        return;
+      }
+      this.closeTunnelConnection(clientId, verdict, 'end');
+    };
+    const failDial = () => {
+      // No socket was produced, so the parked frames have no adopter and can
+      // never land: discard them rather than leaving an entry that looks like a
+      // duplicate on the next announce. The relay is told, which fails the
+      // client's tunnel instead of leaving it waiting on a port that is closed.
+      // A client that already left was told then, and its id may be someone
+      // else's by now.
+      if (this.departedDials.delete(pending)) return;
+      this.pendingTunnelConnections.delete(clientId);
+      this.desktopTunnelClientIds.delete(clientId);
+      this.sendClientDisconnect(
+        clientId,
+        RelayCloseCode.TunnelStreamAborted,
+        RelayEnvelopeType.TunnelClientDisconnected
+      );
     };
 
     try {
@@ -1146,8 +1296,12 @@ export class RelayConnection {
             if (!this.transport.isConnected) return;
             this.transport.send(envelope);
           },
-          close: () => {
-            closeTunnel();
+          close: (_socket, error) => {
+            closeTunnel(
+              error
+                ? RelayCloseCode.TunnelStreamAborted
+                : RelayCloseCode.TunnelStreamEnded
+            );
             logInfo('[Relay] Tunnel TCP closed', { clientId, port });
           },
           error: (_socket, error) => {
@@ -1155,32 +1309,66 @@ export class RelayConnection {
               clientId,
               port,
             });
-            closeTunnel();
+            closeTunnel(RelayCloseCode.TunnelStreamAborted);
+          },
+          // The target drained its receive buffer: replay what it has not
+          // accepted yet. Verified on Bun 1.4.4: `drain` fires after a refused
+          // write (including a zero-accept one) and re-arms when the write
+          // issued inside `drain` is refused again, but `bun-types` documents
+          // none of that. Were it ever to stop firing, the cost is bounded:
+          // the queue grows to the retention ceiling and the tunnel closes,
+          // so a missed drain cannot hang a connection.
+          drain: () => {
+            // Live or held, this is where the queue drains, and where a held
+            // tunnel half-closes once nothing is owed.
+            if (tunnel === undefined) return;
+            this.flushTunnelBytes(tunnel);
           },
         },
       });
-      tunnelSocket = socket;
 
-      if (
-        pending.closed ||
-        this.pendingTunnelConnections.get(clientId) !== pending
-      ) {
-        socket.end();
-        return;
-      }
-
-      this.pendingTunnelConnections.delete(clientId);
-      this.tunnelConnections.set(clientId, socket);
-      for (const frame of pending.frames) {
-        socket.write(frame);
-      }
-      // Socket callbacks keep `pending` alive for identity checks, so drop
+      const opened: TunnelTcpConnection = {
+        clientId,
+        socket,
+        pendingWrites: [],
+        pendingWriteBytes: 0,
+        lingerTimer: null,
+      };
+      tunnel = opened;
+      // Frames that arrived before the tunnel opened go through the same
+      // backpressure queue as live ones, so a slow target cannot lose them.
+      // The replay cannot overflow the retention ceiling: the pre-connect
+      // buffer is charged the same way and its budget is smaller than the
+      // retention budget, so replaying everything it holds leaves room to
+      // spare.
+      const parked = pending.frames;
+      // Socket callbacks keep `pending` alive for their identity checks, so drop
       // the already-forwarded payload.
       pending.frames = [];
-      pending.byteLength = 0;
-      logInfo('[Relay] Tunnel opened', { clientId, port });
+      pending.chargedBytes = 0;
+      const departure = this.departedDials.get(pending);
+      if (departure !== undefined) {
+        // The client left while this dial was in flight, and the relay may
+        // have given its id to another client since, so nothing here goes by
+        // the id. The parked frames are this tunnel's queue, and the flush
+        // that finishes it the way its own client left is their replay.
+        this.departedDials.delete(pending);
+        for (const bytes of parked) this.enqueueTunnelBytes(opened, bytes);
+        this.finishTunnel(opened, departure);
+        return;
+      }
+      this.pendingTunnelConnections.delete(clientId);
+      this.tunnelConnections.set(clientId, opened);
+      for (const frame of parked) {
+        this.writeTunnelBytes(opened, frame);
+      }
+      // A replay can close the tunnel (a dead socket reports -1), so only
+      // report it open while it still is.
+      if (this.tunnelConnections.get(clientId) === opened) {
+        logInfo('[Relay] Tunnel opened', { clientId, port });
+      }
     } catch (error) {
-      closeTunnel();
+      failDial();
       logException(error, '[Relay] Failed to connect tunnel to port', {
         port,
         clientId,
@@ -1188,40 +1376,128 @@ export class RelayConnection {
     }
   }
 
-  private handleTunnelClientDisconnected(clientId: string): void {
-    if (!this.closeTunnelConnection(clientId, false)) {
+  private handleTunnelClientDisconnected(
+    clientId: string,
+    closeCode: RelayCloseCode | undefined
+  ): void {
+    // The close code is the only evidence: the envelope says nothing else. A
+    // client that reported its forward failed gets the target cut, because a
+    // short upload must not look complete. No code at all proves nothing
+    // either way, so guessing "aborted" there would reset the target on every
+    // such departure and discard bytes the kernel had already accepted.
+    const mode: TunnelCloseMode =
+      closeCode === RelayCloseCode.TunnelStreamEnded
+        ? 'linger'
+        : closeCode === RelayCloseCode.TunnelStreamAborted
+          ? 'reset'
+          : 'flush';
+    if (!this.closeTunnelConnection(clientId, undefined, mode)) {
       logWarn('[Relay] Tunnel disconnect for unknown clientId', { clientId });
       return;
     }
-    logInfo('[Relay] Daemon tunnel client disconnected', { clientId });
+    logInfo('[Relay] Daemon tunnel client disconnected', {
+      clientId,
+      reason: mode,
+    });
   }
 
+  /**
+   * @param relayVerdict tells the relay, and through it the client, how the
+   * target's stream ended; unset when the relay is not to be told.
+   */
   private closeTunnelConnection(
     clientId: string,
-    notifyRelay: boolean
+    relayVerdict: TunnelStreamCloseCode | undefined,
+    mode: TunnelCloseMode
   ): boolean {
-    const socket = this.tunnelConnections.get(clientId);
+    const tunnel = this.tunnelConnections.get(clientId);
     const pending = this.pendingTunnelConnections.get(clientId);
-    if (!socket && !pending) return false;
+    if (!tunnel && !pending) return false;
 
     // Release ownership before end(), which can synchronously report close.
     this.tunnelConnections.delete(clientId);
     this.pendingTunnelConnections.delete(clientId);
     this.desktopTunnelClientIds.delete(clientId);
-    if (pending) {
-      pending.closed = true;
-      pending.frames = [];
-      pending.byteLength = 0;
-    }
-    if (notifyRelay) {
+    if (relayVerdict !== undefined) {
       this.sendClientDisconnect(
         clientId,
-        undefined,
+        relayVerdict,
         RelayEnvelopeType.TunnelClientDisconnected
       );
     }
-    socket?.end();
+    // A dial still in flight is finished by this mode once it resolves.
+    if (pending) this.departedDials.set(pending, mode);
+    if (tunnel) this.finishTunnel(tunnel, mode);
     return true;
+  }
+
+  /**
+   * Finishes a tunnel no client addresses any longer, the way its client
+   * left: a finished stream is held, and so is a silent departure that owes
+   * nothing after one flush; everything else is released.
+   */
+  private finishTunnel(
+    tunnel: TunnelTcpConnection,
+    mode: TunnelCloseMode
+  ): void {
+    if (mode === 'linger' || mode === 'flush') {
+      // Lingering before the flush, so the flush half-closes the socket when
+      // it empties the queue, whether that is now or on a later drain.
+      tunnel.lingerTimer = setTimeout(() => {
+        logWarn(
+          '[Relay] Tunnel linger deadline passed before the target closed',
+          {
+            clientId: tunnel.clientId,
+            length: tunnel.pendingWriteBytes,
+          }
+        );
+        this.releaseTunnel(tunnel, 'end');
+      }, TUNNEL_LINGER_TIMEOUT_MS);
+      tunnel.lingerTimer.unref?.();
+      this.lingeringTunnels.add(tunnel);
+      this.flushTunnelBytes(tunnel);
+      // Still owed after the flush a silent client gets: nothing says the
+      // stream was complete, so it is not held for the rest.
+      if (mode === 'flush' && tunnel.pendingWrites.length > 0) {
+        this.releaseTunnel(tunnel, 'end');
+      }
+      return;
+    }
+
+    this.releaseTunnel(tunnel, mode);
+  }
+
+  /**
+   * Finishes a tunnel nobody will wait for, live or held, after one last flush
+   * (under `reset` it saves nothing, but keeps one accounting rule).
+   *
+   * Bytes still owed, or a tunnel that failed outright, get a reset
+   * (`SO_LINGER` 0): a clean `end()` sends FIN, which makes a short stream
+   * look complete, so a client that left mid-stall would leave the target's
+   * file truncated with no error anywhere. Anything else ends: every byte and
+   * the FIN are the kernel's to deliver after the descriptor closes, and a
+   * reset would discard what the target has not read yet.
+   */
+  private releaseTunnel(
+    tunnel: TunnelTcpConnection,
+    mode: 'end' | 'reset'
+  ): void {
+    // Stop holding first, so this flush cannot half-close a socket it closes.
+    this.abandonLingeringTunnel(tunnel);
+    this.flushTunnelBytes(tunnel);
+    const owed = tunnel.pendingWrites.length > 0;
+    tunnel.pendingWrites = [];
+    tunnel.pendingWriteBytes = 0;
+    if (owed || mode === 'reset') tunnel.socket.terminate();
+    else tunnel.socket.end();
+  }
+
+  /** Stops waiting on a lingering tunnel, leaving its socket to the caller. */
+  private abandonLingeringTunnel(tunnel: TunnelTcpConnection): void {
+    if (tunnel.lingerTimer === null) return;
+    this.lingeringTunnels.delete(tunnel);
+    clearTimeout(tunnel.lingerTimer);
+    tunnel.lingerTimer = null;
   }
 
   // -- Client frame routing --------------------------------------------------
@@ -1230,6 +1506,7 @@ export class RelayConnection {
     const { clientId } = params;
     const connection = this.clientConnections.get(clientId);
     if (!connection) {
+      this.activityClock.update();
       logWarn('[Relay] Frame for unknown clientId (daemon relay)', {
         clientId,
       });
@@ -1242,13 +1519,27 @@ export class RelayConnection {
             data: Buffer.from(params.data, 'base64'),
           }
         : { type: TransportFrameType.Text, data: params.data };
+    let message: string | undefined;
     try {
       const payload = await connection.channel.receiveFrame(frame);
       // Close may win after synchronous decoding but before this continuation.
-      if (payload === undefined || !connection.channel.isOpen()) return;
+      if (payload !== undefined && connection.channel.isOpen()) {
+        message = connection.transport.receive(payload, params.spanContext);
+      }
+    } catch (error) {
+      this.activityClock.update();
+      logException(error, '[Relay] Client frame decode failed');
+      return;
+    }
+    // Every client frame but a presence report counts as activity.
+    if (message === undefined || !isActivityNeutralClientMessage(message)) {
+      this.activityClock.update();
+    }
+    if (message === undefined) return;
+    try {
       await this.config.connectionHandler.handleMessage(
         connection.gate,
-        connection.transport.receive(payload, params.spanContext)
+        message
       );
     } catch (error) {
       logException(error, '[Relay] Client frame processing failed');
@@ -1261,37 +1552,123 @@ export class RelayConnection {
       frameType === RelayFrameType.Binary
         ? Buffer.from(data, 'base64')
         : Buffer.from(data);
+    // A zero-byte frame is a no-op on the wire. Kept, it would only consume a
+    // slot in a budget, and at a queue's head it would stall the flush, which
+    // stops on any zero accept.
+    if (buffer.length === 0) return;
 
-    const tunnelSocket = this.tunnelConnections.get(clientId);
-    if (tunnelSocket) {
-      tunnelSocket.write(buffer);
+    const tunnel = this.tunnelConnections.get(clientId);
+    if (tunnel) {
+      this.writeTunnelBytes(tunnel, buffer);
       return;
     }
 
     const pending = this.pendingTunnelConnections.get(clientId);
     if (pending) {
-      const nextFrameCount = pending.frames.length + 1;
-      const nextByteLength = pending.byteLength + buffer.byteLength;
-      if (
-        nextFrameCount > MAX_PENDING_TUNNEL_FRAMES ||
-        nextByteLength > MAX_PENDING_TUNNEL_BYTES
-      ) {
+      const nextCharge = pending.chargedBytes + tunnelQueuedBytes(buffer);
+      if (nextCharge > MAX_PENDING_TUNNEL_BYTES) {
         logWarn('[Relay] Pending tunnel frame buffer exceeded limit', {
           clientId,
-          count: nextFrameCount,
-          length: nextByteLength,
+          count: pending.frames.length + 1,
+          length: nextCharge,
           port: pending.port,
         });
-        this.closeTunnelConnection(clientId, true);
+        this.closeTunnelConnection(
+          clientId,
+          RelayCloseCode.TunnelStreamAborted,
+          'reset'
+        );
         return;
       }
       pending.frames.push(buffer);
-      pending.byteLength = nextByteLength;
+      pending.chargedBytes = nextCharge;
       return;
     }
 
     logWarn('[Relay] Tunnel frame for unknown clientId (daemon relay)', {
       clientId,
     });
+  }
+
+  /**
+   * Hands the target as much of `buffer` as its receive buffer takes, keeping
+   * the rest queued for {@link flushTunnelBytes}.
+   *
+   * Bun's `write()` reports accepted bytes, not buffered ones: whatever it does
+   * not accept is dropped unless retained here. Once bytes are queued, later
+   * frames join the queue rather than overtaking it, so byte order holds.
+   */
+  private writeTunnelBytes(tunnel: TunnelTcpConnection, buffer: Buffer): void {
+    if (tunnel.pendingWriteBytes > 0) {
+      this.enqueueTunnelBytes(tunnel, buffer);
+      return;
+    }
+
+    const accepted = tunnel.socket.write(buffer);
+    // Bun reports -1 once the socket is closed or shutting down; no drain will
+    // follow, so retaining the bytes would only hold memory for a dead peer.
+    if (accepted < 0) {
+      this.closeTunnelConnection(
+        tunnel.clientId,
+        RelayCloseCode.TunnelStreamAborted,
+        'reset'
+      );
+      return;
+    }
+    if (accepted >= buffer.length) return;
+    this.enqueueTunnelBytes(tunnel, refusedBytes(buffer, accepted));
+  }
+
+  private enqueueTunnelBytes(tunnel: TunnelTcpConnection, bytes: Buffer): void {
+    const charge = tunnelQueuedBytes(bytes);
+    const nextCharge = tunnel.pendingWriteBytes + charge;
+    if (nextCharge > MAX_TUNNEL_WRITE_BYTES) {
+      // The target has stopped reading. Resetting is the only honest outcome:
+      // dropping the tail would silently truncate the stream, and the relay
+      // would already have closed a computer socket this far behind. It is
+      // forced because the refused bytes include this frame: letting the
+      // teardown flush the older queue and then end cleanly would deliver a
+      // stream that is missing it and still look complete.
+      logWarn('[Relay] Tunnel write buffer exceeded limit', {
+        clientId: tunnel.clientId,
+        count: tunnel.pendingWrites.length + 1,
+        length: nextCharge,
+      });
+      this.closeTunnelConnection(
+        tunnel.clientId,
+        RelayCloseCode.TunnelStreamAborted,
+        'reset'
+      );
+      return;
+    }
+    tunnel.pendingWrites.push({ bytes, charge });
+    tunnel.pendingWriteBytes = nextCharge;
+  }
+
+  /**
+   * Replays queued bytes after the target's receive buffer drained, and
+   * half-closes a lingering tunnel once its last byte is in the kernel.
+   */
+  private flushTunnelBytes(tunnel: TunnelTcpConnection): void {
+    while (tunnel.pendingWrites.length > 0) {
+      const head = tunnel.pendingWrites[0]!;
+      const accepted = tunnel.socket.write(head.bytes);
+      if (accepted <= 0) return;
+      if (accepted >= head.bytes.length) {
+        tunnel.pendingWrites.shift();
+        tunnel.pendingWriteBytes -= head.charge;
+        continue;
+      }
+      head.bytes = refusedBytes(head.bytes, accepted);
+      return;
+    }
+    // The kernel holding the last byte is not the target having read it. A
+    // reply that lands on a closed descriptor draws a reset, which discards
+    // whatever the target has not read, so the socket keeps reading until the
+    // target closes it. Only `shutdown()` does that on Bun 1.4.4: it is
+    // `SHUT_WR`, though `bun-types` says it closes both halves; `end()`
+    // closes the descriptor, and `shutdown(true)` stops reading. The
+    // tunnel-write contract harness pins this against real sockets.
+    if (tunnel.lingerTimer !== null) tunnel.socket.shutdown();
   }
 }

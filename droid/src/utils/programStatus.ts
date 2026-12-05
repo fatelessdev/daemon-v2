@@ -3,6 +3,7 @@ import {
   DroidWorkingState,
 } from '@factory/droid-sdk-core/protocol/droid';
 
+import { WorkstreamRunState } from '@/components/workstream-control/enums';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
 import { AgentProcessHostKind } from '@/runtime/agent/enums';
 import {
@@ -67,6 +68,7 @@ export function programStatusStateForTurnCompletion(
     case AgentTurnCompletionReason.PromptRejected:
     case AgentTurnCompletionReason.CompletionPersistenceFailed:
     case AgentTurnCompletionReason.NoApproverAvailable:
+    case AgentTurnCompletionReason.HostResourcesExhausted:
       return ProgramStatusState.Error;
     default: {
       const _exhaustive: never = reason;
@@ -85,11 +87,13 @@ export function deriveProgramStatus({
   questionPending,
   permissionPending,
   lastTurnState,
+  workstream,
 }: {
   workingState: DroidWorkingState;
   questionPending: boolean;
   permissionPending: boolean;
   lastTurnState: ProgramStatusState;
+  workstream?: WorkstreamRunState;
 }): ProgramStatus {
   // AskUser and permission requests share the daemon's confirmation state.
   if (questionPending) {
@@ -104,7 +108,17 @@ export function deriveProgramStatus({
       kind: ProgramStatusBlockedKind.Permission,
     };
   }
-  if (workingState !== DroidWorkingState.Idle) {
+  // A failed lead turn remains visible over worker activity until its next turn.
+  if (workstream !== undefined && lastTurnState === ProgramStatusState.Error) {
+    return { state: ProgramStatusState.Error };
+  }
+  if (workstream === WorkstreamRunState.Waiting) {
+    return { state: ProgramStatusState.Blocked };
+  }
+  if (
+    workingState !== DroidWorkingState.Idle ||
+    workstream === WorkstreamRunState.Running
+  ) {
     return { state: ProgramStatusState.Working };
   }
   return { state: lastTurnState };

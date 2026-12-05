@@ -1,4 +1,3 @@
-import { Box, Text } from 'ink';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -8,7 +7,6 @@ import {
   SettingsManager,
 } from '@factory/runtime/settings';
 
-import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import {
   sanitizedMarketplaceSource,
@@ -16,17 +14,22 @@ import {
   scopeShortLabel,
 } from '@/components/plugin/pluginDisplay';
 import {
-  PluginActionMenuPage,
+  MarketplaceMenuStepPage,
   PluginProgressPage,
   PluginResultPage,
   useDismissKeys,
 } from '@/components/plugin/PluginListRow';
 import type { MissingMarketplaceInfo } from '@/hooks/types';
+import { useEscapeHandler } from '@/hooks/useEscapeHandler';
 
 interface MissingMarketplaceActionsFlowProps {
   missing: MissingMarketplaceInfo;
   onComplete: () => void;
   onCancel: () => void;
+  /** Reports the busy step, during which nothing here handles Esc. */
+  onBusyChange?: (busy: boolean) => void;
+  /** Rows the enclosing pane leaves; undefined outside one. */
+  bodyRows?: number;
 }
 
 type Step = 'menu' | 'adding' | 'result';
@@ -47,6 +50,8 @@ export function MissingMarketplaceActionsFlow({
   missing,
   onComplete,
   onCancel,
+  onBusyChange,
+  bodyRows,
 }: MissingMarketplaceActionsFlowProps) {
   const { t } = useTranslation();
   const displayName = sanitizePluginText(missing.name);
@@ -62,6 +67,7 @@ export function MissingMarketplaceActionsFlow({
 
   const handleAdd = async () => {
     setStep('adding');
+    onBusyChange?.(true);
     setError(null);
 
     const manager = PluginMarketplaceManager.getInstance();
@@ -108,6 +114,7 @@ export function MissingMarketplaceActionsFlow({
       }
     }
     setStep('result');
+    onBusyChange?.(false);
   };
 
   const { selectedIndex } = useMenuListSelection({
@@ -129,30 +136,23 @@ export function MissingMarketplaceActionsFlow({
     isActive: step === 'menu',
   });
 
+  // Overlay, not Navigation: the app's Esc handler, which closes /plugins,
+  // is subscribed ahead of any view opened after the pane.
+  useEscapeHandler(step === 'result' ? onComplete : onCancel, {
+    isActive: step === 'menu' || step === 'result',
+  });
   useDismissKeys(onComplete, step === 'result');
 
   if (step === 'menu') {
     return (
-      <PluginActionMenuPage
+      <MarketplaceMenuStepPage
         title={displayName}
+        source={sanitizedMarketplaceSource(missing.source)}
+        scope={scopeShortLabel(missing.scope, t)}
         labels={ACTION_OPTIONS.map(({ action }) => actionLabelMap[action])}
         selectedIndex={selectedIndex}
-      >
-        <Box marginBottom={1} flexDirection="column">
-          <Text>
-            <Text color={COLORS.text.muted}>
-              {t('common:plugins.marketplaceSourceLabel')}
-            </Text>
-            {sanitizedMarketplaceSource(missing.source)}
-          </Text>
-          <Text>
-            <Text color={COLORS.text.muted}>
-              {t('common:plugins.marketplaceScopeLabel')}
-            </Text>
-            {scopeShortLabel(missing.scope, t)}
-          </Text>
-        </Box>
-      </PluginActionMenuPage>
+        bodyRows={bodyRows}
+      />
     );
   }
 
@@ -161,6 +161,7 @@ export function MissingMarketplaceActionsFlow({
       <PluginProgressPage
         title={displayName}
         text={t('common:marketplace.addingName', { name: displayName })}
+        bodyRows={bodyRows}
       />
     );
   }
@@ -171,6 +172,7 @@ export function MissingMarketplaceActionsFlow({
       success={success}
       successText={t('common:marketplace.successAdd', { name: displayName })}
       errorText={t('common:plugins.failedAction', { error })}
+      bodyRows={bodyRows}
     />
   );
 }

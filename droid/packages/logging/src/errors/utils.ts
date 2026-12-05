@@ -1,5 +1,5 @@
-import { FetchError } from './errors';
 import { UpstreamTransportFailure } from '../enums';
+import { FetchError } from './errors';
 
 function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
   return Boolean(value) && typeof value === 'object';
@@ -145,7 +145,8 @@ function isFactoryBackendUrl(url: string): boolean {
   }
 }
 
-function isDroidCoreLlmRequestError(error: unknown): boolean {
+/** Matches only the explicit LLM-request marker, not general Factory API errors. */
+export function isDroidCoreLlmRequestError(error: unknown): boolean {
   if (!isRecord(error)) return false;
   return error[DROID_CORE_LLM_REQUEST_ERROR_PROPERTY] === true;
 }

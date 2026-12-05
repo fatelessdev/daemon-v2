@@ -1,14 +1,13 @@
-import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 
 import {
   getDroidMachineName,
   getDroidOpeningText,
+  NO_TEMPLATE_NAMES,
   safeErrorText,
 } from '@/components/droids-view/utils';
 import { RemoteResumeError } from '@/entrypoints/tui/errors';
-import type { RemoteStartupResume } from '@/entrypoints/tui/types';
 import { getI18n } from '@/i18n';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import {
@@ -21,16 +20,13 @@ import {
   DroidOpenOutcome,
   DroidOpenPhase,
 } from '@/services/droids-view/enums';
+import { toRemoteDroid } from '@/services/droids-view/RemoteDroidCatalog';
 import { MachineState } from '@/services/machines/enums';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
-import { primeMissionRoster } from '@/services/mission-v2/rosterStores';
+import type { RemoteResume } from '@/services/machines/types';
 
 const STILL_WAKING_INTERVAL_MS = 15_000;
 const DEADLINE_MS = 3 * 60_000;
-
-// Nothing has listed the templates before the TUI mounts, so a computer
-// started from one goes by its own name.
-const NO_TEMPLATE_NAMES: ReadonlyMap<string, string> = new Map();
 
 // The TUI entrypoint redirects console.* to the log file, so lines meant for
 // the terminal go to stderr directly.
@@ -46,13 +42,11 @@ function writeStderr(line: string): void {
  * {@link RemoteResumeError} saying why, for a caller that isn't already
  * exiting to show.
  */
-export async function openRemoteResume(
-  resume: RemoteStartupResume
-): Promise<void> {
+export async function openRemoteResume(resume: RemoteResume): Promise<void> {
   const t = getI18n().t;
   const startedAt = performance.now();
-  const { sessionId, machineId } =
-    resume.kind === 'remote' ? resume.droid : resume;
+  const { row, machineId } = resume;
+  const sessionId = row.id;
   const inventory = getMachineInventory();
   const findMachine = () =>
     inventory.getState().machines.find(({ id }) => id === machineId);
@@ -94,8 +88,6 @@ export async function openRemoteResume(
   // Stops at the first step past the deadline, so a launch already exiting
   // on it doesn't join or load the session.
   const open = async (): Promise<string | undefined> => {
-    if (!findMachine()) await inventory.refresh();
-    if (deadline.signal.aborted) return undefined;
     if (findMachine()?.state !== MachineState.Connected) showPhase();
     const unreachable = await connectRemoteMachine(
       machineId,
@@ -106,35 +98,23 @@ export async function openRemoteResume(
       outcome = DroidOpenOutcome.Unreachable;
       return unreachable;
     }
-    if (deadline.signal.aborted) return undefined;
+    const stillWanted = () => !deadline.signal.aborted;
+    await prepareDroidToOpen(toRemoteDroid(row, machineId), stillWanted);
+    if (!stillWanted()) return undefined;
     phase = DroidOpenPhase.Loading;
     showPhase();
-    const adapter = getTuiDaemonAdapter();
-    if (resume.kind === 'remote') {
-      prepareDroidToOpen(resume.droid);
-    } else {
-      adapter.registerMissionSession(sessionId, machineId);
-      void primeMissionRoster(sessionId, machineId).catch((error: unknown) => {
-        logWarn('[MissionRoster] Could not prime the resumed mission', {
-          errorName: error instanceof Error ? error.name : 'UnknownError',
-        });
-      });
-    }
     try {
       // The TUI shows the loaded session when it mounts, and listens for
       // background reloads of it from then on.
-      await adapter.loadRemoteDroidSession({
+      await getTuiDaemonAdapter().loadRemoteDroidSession({
         sessionId,
         machineId,
         connectMachine: () => inventory.getController(machineId),
       });
     } catch (error) {
-      return t(
-        resume.kind === 'remote'
-          ? 'common:droidsView.openFailed'
-          : 'common:missionRoster.openFailed',
-        { error: safeErrorText(error) }
-      );
+      return t('common:missionRoster.openFailed', {
+        error: safeErrorText(error),
+      });
     }
     outcome = DroidOpenOutcome.Opened;
     return undefined;
@@ -156,17 +136,14 @@ export async function openRemoteResume(
         minutes: DEADLINE_MS / 60_000,
       });
     } else {
-      failure = t('common:droidsView.openFailed', {
+      failure = t('common:missionRoster.openFailed', {
         error: safeErrorText(error),
       });
     }
   } finally {
     stopFollowingMachine();
     clearInterval(stillWaking);
-    // Mission leads never counted as Droids view opens.
-    if (resume.kind === 'remote') {
-      recordDroidOpen(outcome, DroidExecutionLocation.Remote, startedAt);
-    }
+    recordDroidOpen(outcome, DroidExecutionLocation.Remote, startedAt);
   }
   if (failure === undefined) return;
   throw new RemoteResumeError(failure, {

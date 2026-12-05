@@ -87,7 +87,6 @@ function renderProposalResult(
   );
 }
 
-// eslint-disable-next-line factory/constants-file-organization
 export const ProposeMissionTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const title = input.title;

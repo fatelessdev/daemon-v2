@@ -9,28 +9,21 @@ import {
   ConnectionEvent,
   DaemonConnectionManager,
   MultiSessionStateManager,
-  trustedIdentityFromComputerResponse,
+  resolveTrustedIdentityFromComputerResponse,
 } from '@factory/daemon-sdk/session';
-import {
-  MachineType,
-  type DaemonSessionNotificationParams,
-} from '@factory/droid-sdk-core/protocol/daemon';
-import {
-  SessionNotificationType,
-  type AgentTurnCompletionReason,
-} from '@factory/droid-sdk-core/protocol/droid';
+import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getAuthToken } from '@factory/runtime/auth';
 import { getFlag } from '@factory/runtime/feature-flags';
 import { getComputerConnectionInfo } from '@factory/utils/computers';
-import { summarizeSessionToolUsage } from '@factory/utils/session';
 
 import {
   getComputerById,
   getComputerByName,
   listComputers,
 } from '@/api/computer';
+import { getClientRequestAttribution } from '@/api/config';
 import { getRelayActiveOrganizationId } from '@/entrypoints/computer/connection';
 import { getRuntimeAuthConfig } from '@/environment';
 import {
@@ -48,23 +41,17 @@ import {
   ComputerConnectIntent,
   ComputerConnectionPhase,
 } from '@/services/daemon/enums';
-import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
+import {
+  admitUnlessGoingAway,
+  getTuiDaemonAdapter,
+} from '@/services/daemon/TuiDaemonAdapter';
 import type {
   ComputerConnectionStatus,
   ComputerViewDialOptions,
   RemoteLinkHealth,
 } from '@/services/daemon/types';
-import { getSessionService } from '@/services/SessionService';
-import {
-  getTaskInvocationByChildSessionId,
-  getTaskInvocationForChildTurn,
-  updateTaskInvocationResultById,
-} from '@/services/task-invocations/taskInvocationStore';
+import { getCliClientCapabilities } from '@/telemetry/system/cliClientSurface';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
-import {
-  readSessionFinalTextFromState,
-  readSessionTurnFinalTextFromMessages,
-} from '@/utils/sessionStateProgress';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
 import type { Computer } from '@factory/common/api/v0/computers';
@@ -84,6 +71,8 @@ const skipWake: EnsureRunning = async () => ({ wasRestarted: false });
  */
 const REMOTE_CONTROLLER_AGGREGATED_EVENTS = [
   DroidEvent.SessionNotification,
+  DroidEvent.SessionSettingsUpdated,
+  DroidEvent.QueuedMessagesDiscarded,
   DroidEvent.PermissionRequested,
   DroidEvent.PermissionResolved,
   DroidEvent.AskUserRequested,
@@ -123,8 +112,6 @@ export class RemoteComputerDaemonService {
 
   private detachControllerEvents: (() => void) | null = null;
 
-  private unsubscribeTurnStats: (() => void) | null = null;
-
   private unregisterDelegatedConnectionManager: (() => void) | null = null;
 
   private detachConnectionStatus: (() => void) | null = null;
@@ -163,10 +150,10 @@ export class RemoteComputerDaemonService {
   private readonly heldConnections = new Set<string>();
 
   /**
-   * Resolve a Task `machine_name` argument to a computer: exact backend name
-   * lookup first, then a case-insensitive name or id match over the org's
-   * computer list. The list includes unlisted computers, such as those
-   * created from a template, so their delegated sessions stay reachable.
+   * Resolve a computer name or id: exact backend name lookup first, then a
+   * case-insensitive name or id match over the org's computer list. The list
+   * includes unlisted computers, such as those created from a template, so
+   * their delegated sessions stay reachable.
    */
   async resolveComputer(name: string): Promise<Computer | null> {
     const exact = await getComputerByName(name);
@@ -293,8 +280,23 @@ export class RemoteComputerDaemonService {
     const controller = this.manager.getDaemonConnection(computerId);
     return {
       ...controller.getLinkHealth(),
-      version: controller.getMachineInfo()?.droidCLIVersion,
+      version: this.getDaemonVersion(computerId),
     };
+  }
+
+  /**
+   * The release the computer's daemon reported, while this process's link to
+   * it is usable. Passive like {@link getComputerConnectionStatus}.
+   * Undefined for a daemon too old to report one.
+   */
+  getDaemonVersion(computerId: string): string | undefined {
+    if (!this.manager?.hasMachine(computerId)) return undefined;
+    const controller = this.manager.getDaemonConnection(computerId);
+    // The controller keeps its last report after a drop, and the daemon may
+    // come back on another release.
+    return controller.isFullyConnected()
+      ? controller.getMachineInfo()?.droidCLIVersion
+      : undefined;
   }
 
   /**
@@ -380,7 +382,7 @@ export class RemoteComputerDaemonService {
 
   /**
    * A one-shot connection has its own manager and state. Releasing it cannot
-   * disconnect a Task controller retained by this service for the same machine.
+   * disconnect a controller retained by this service for the same machine.
    * Turn completion for this path must be observed outside the CLI connection.
    */
   async openDispatchConnection(
@@ -417,8 +419,6 @@ export class RemoteComputerDaemonService {
     this.dispatchManagers.clear();
     this.unregisterDelegatedConnectionManager?.();
     this.unregisterDelegatedConnectionManager = null;
-    this.unsubscribeTurnStats?.();
-    this.unsubscribeTurnStats = null;
     this.detachControllerEvents?.();
     this.detachControllerEvents = null;
     this.detachConnectionStatus?.();
@@ -446,13 +446,11 @@ export class RemoteComputerDaemonService {
         this.getAdapter().setDelegatedConnectionManager(this.manager);
       // Every controller this manager owns (now and later) feeds the TUI
       // adapter's fan-in, so remote notifications and permission/AskUser
-      // traffic surface exactly like local ones — TaskOutput blocking,
-      // foreground waits, the permission queue, and the AskUser store all
-      // converge without per-controller bridge wiring.
+      // traffic surface exactly like local ones — the permission queue and
+      // the AskUser store converge without per-controller bridge wiring.
       this.detachControllerEvents = this.getAdapter()
         .getControllerEvents()
         .attachManager(this.manager, REMOTE_CONTROLLER_AGGREGATED_EVENTS);
-      this.unsubscribeTurnStats = this.subscribeRemoteTurnStats();
       this.detachConnectionStatus = this.watchConnectionStatus(this.manager);
     }
     return this.manager;
@@ -463,9 +461,15 @@ export class RemoteComputerDaemonService {
       this.getAdapter().handleRemoteConnectionsChanged();
       this.emitConnectionChange();
     };
+    // The daemon reports its version after authenticating, so the status
+    // change that marks the link usable comes before the version is known.
+    // The link itself didn't change, so the adapter has nothing to resync.
+    const emitVersion = () => this.emitConnectionChange();
     const controllers = new Map<string, DaemonSessionController>();
     const unwatch = (machineId: string) => {
-      controllers.get(machineId)?.off(ConnectionEvent.StatusChanged, emit);
+      const controller = controllers.get(machineId);
+      controller?.off(ConnectionEvent.StatusChanged, emit);
+      controller?.off('connectionStatus', emitVersion);
       controllers.delete(machineId);
     };
     const onMachineAdded = (
@@ -475,12 +479,15 @@ export class RemoteComputerDaemonService {
       unwatch(machineId);
       controllers.set(machineId, controller);
       controller.on(ConnectionEvent.StatusChanged, emit);
+      controller.on('connectionStatus', emitVersion);
       this.holdConnectedMachines();
       emit();
     };
     const onMachineRemoved = (machineId: string) => {
       unwatch(machineId);
-      this.heldConnections.delete(machineId);
+      // Keep heldConnections: DaemonConnectionManager preserves holder ref
+      // counts across controller replacement, so our hold stays active until
+      // releaseUnheldConnections() drops it (or destroy() tears down the manager).
       emit();
     };
     manager.on(DroidEvent.MachineAdded, onMachineAdded);
@@ -553,9 +560,15 @@ export class RemoteComputerDaemonService {
         });
       },
       clientType: 'cli',
+      getRequestAttribution: getClientRequestAttribution,
+      admitRequest: admitUnlessGoingAway,
       // The TUI shows no terminal panes, and listing terminals on load also
       // hands this client every terminal a disconnected client left behind.
       supportsTerminalRestoreOnLoad: false,
+      // An agent this process hosts is no client of the sessions it opens.
+      ...(this.ownerScope === undefined && {
+        clientCapabilities: getCliClientCapabilities(),
+      }),
       resolveMachineUrl: (machineId) =>
         Promise.reject(
           new MetaError(
@@ -565,48 +578,6 @@ export class RemoteComputerDaemonService {
         ),
     });
   }
-
-  /**
-   * Record remote children's turn completions from the aggregated stream.
-   * The child's usage lives on the remote machine, so the notification's
-   * cumulative usage is the local source for parent aggregation; scoped to
-   * machines this service's manager owns (local sessions persist their own
-   * stats daemon-side).
-   */
-  private readonly subscribeRemoteTurnStats = bindAgentRuntimeScope(
-    (): (() => void) => {
-      const aggregator = this.getAdapter().getControllerEvents();
-      const handler = bindAgentRuntimeScope(
-        (machineId: string, params: DaemonSessionNotificationParams): void => {
-          if (this.ownerScope && !this.ownerScope.isActive) return;
-          if (!this.manager?.hasMachine(machineId)) {
-            return;
-          }
-          if (
-            params.notification.type !==
-            SessionNotificationType.AGENT_TURN_COMPLETED
-          ) {
-            return;
-          }
-          if (params.notification.cumulativeTokenUsage) {
-            getSessionService().recordRemoteChildInclusiveTokenUsage(
-              params.sessionId,
-              params.notification.cumulativeTokenUsage
-            );
-          }
-          void this.persistRemoteSubagentTurnStats(
-            params.sessionId,
-            params.notification.turnId,
-            params.notification.reason
-          );
-        }
-      );
-      aggregator.on(DroidEvent.SessionNotification, handler);
-      return () => {
-        aggregator.off(DroidEvent.SessionNotification, handler);
-      };
-    }
-  );
 
   private async connectComputer(
     computer: Computer,
@@ -640,7 +611,7 @@ export class RemoteComputerDaemonService {
       callerSignal: signal,
       ...(discover ? { passiveCatalogDiscovery: true } : {}),
       ...(forceFresh ? { forceFresh: true } : {}),
-      trustedIdentity: trustedIdentityFromComputerResponse(
+      ...resolveTrustedIdentityFromComputerResponse(
         computer,
         () => getComputerById(computer.id),
         {
@@ -663,63 +634,6 @@ export class RemoteComputerDaemonService {
     });
 
     return controller;
-  }
-
-  /**
-   * Persist a remote child's tool-use count/duration and final output to the
-   * local invocation store when its turn completes. The child-side durable
-   * writer (persistSubagentTurnStats) runs on the remote machine and writes
-   * to that machine's store — a no-op there, since the invocation record was
-   * created locally at launch — so without this the local record never
-   * receives stats and reloads render remote subagents with no tool-use
-   * count. The final output is captured here because the child's transcript
-   * lives on the remote machine: once the session closes and its client-side
-   * state is removed, this record is the only local source a later
-   * TaskOutput can read. Best-effort: a no-op for sessions without a local
-   * invocation record, and failures must never disrupt notification dispatch.
-   */
-  private async persistRemoteSubagentTurnStats(
-    sessionId: string,
-    promptMessageId: string | undefined,
-    completionReason: AgentTurnCompletionReason
-  ): Promise<void> {
-    try {
-      const invocation = promptMessageId
-        ? getTaskInvocationForChildTurn({
-            childSessionId: sessionId,
-            promptMessageId,
-          })
-        : getTaskInvocationByChildSessionId(sessionId);
-      if (!invocation) {
-        return;
-      }
-      const sessionStateManager = this.getAdapter().getSessionStateManager();
-      const messages = sessionStateManager
-        .getSessionManager(sessionId)
-        ?.getMessages();
-      if (!messages || messages.length === 0) {
-        return;
-      }
-      const summary = summarizeSessionToolUsage(messages);
-      const finalOutput = promptMessageId
-        ? readSessionTurnFinalTextFromMessages(messages, promptMessageId)
-        : readSessionFinalTextFromState({
-            sessionId,
-            sessionStateManager,
-          });
-      await updateTaskInvocationResultById({
-        taskInvocationId: invocation.taskInvocationId,
-        completionReason,
-        toolUseCount: summary.toolUseCount,
-        durationMs: summary.durationMs,
-        ...(finalOutput ? { finalOutput } : {}),
-      });
-    } catch (error) {
-      logWarn(
-        '[RemoteComputerDaemonService] Failed to persist remote subagent turn stats',
-        { sessionId, cause: error }
-      );
-    }
   }
 }
 
