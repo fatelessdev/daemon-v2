@@ -482,3 +482,115 @@ fn open_root(
     root_entries.insert(id.to_owned(), entry);
     threads.entry(id.to_owned()).or_default();
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use proptest::prelude::*;
+    use serde_json::{Value, json};
+
+    use super::{Kind, Message, Outcome, place};
+
+    /// A chat's message as generated: a person's reply to some ids, or the
+    /// lead's call (MessageUser or AskUser) naming a thread or not, with its
+    /// result (none yet, an error, or one naming a thread).
+    #[derive(Debug, Clone)]
+    enum Gen {
+        Person(Vec<usize>),
+        Call { ask: bool, thread: Option<usize>, result: u8, named: Option<usize> },
+    }
+
+    fn id(i: usize) -> String {
+        format!("m{i}")
+    }
+
+    fn chat() -> impl Strategy<Value = Vec<Gen>> {
+        let one = prop_oneof![
+            prop::collection::vec(0usize..10, 0..3).prop_map(Gen::Person),
+            (any::<bool>(), prop::option::of(0usize..10), 0u8..3, prop::option::of(0usize..10))
+                .prop_map(|(ask, thread, result, named)| Gen::Call { ask, thread, result, named }),
+        ];
+        prop::collection::vec(one, 1..10)
+    }
+
+    /// Every placed id with the thread it's in: a root's own id, an entry's
+    /// root.
+    fn homes(placed: &super::Placed) -> Vec<(String, String)> {
+        placed
+            .threads
+            .iter()
+            .flat_map(|t| {
+                t.root.iter().map(|r| (r.id.clone(), t.root_id.clone())).chain(t.entries.iter().map(|e| (e.id.clone(), t.root_id.clone())))
+            })
+            .collect()
+    }
+
+    proptest! {
+        /// Droid's rule (`ChatThreadIndex`: "an id keeps its first
+        /// placement"; messages.ts `resolveChatThreads`): what a chat's
+        /// beginning placed, the whole chat places the same way, so a
+        /// transcript growing turn by turn never moves what it showed. And no
+        /// message sits in two threads, nor both in a thread and in the main
+        /// list as a post.
+        #[test]
+        fn a_growing_chat_never_moves_what_it_placed(chat_gen in chat()) {
+            let blocks: Vec<Vec<Value>> = chat_gen
+                .iter()
+                .enumerate()
+                .map(|(i, g)| match g {
+                    Gen::Person(_) => vec![],
+                    Gen::Call { ask, thread, .. } => {
+                        let mut input = if *ask { json!({"questions": [{"question": "Which?"}]}) } else { json!({"text": format!("post {i}")}) };
+                        if let Some(t) = thread {
+                            input["threadId"] = json!(id(*t));
+                        }
+                        vec![json!({"type": "tool_use", "id": id(i), "name": if *ask { "AskUser" } else { "MessageUser" }, "input": input})]
+                    }
+                })
+                .collect();
+            let ids: Vec<String> = (0..chat_gen.len()).map(id).collect();
+            let messages: Vec<Message> = chat_gen
+                .iter()
+                .enumerate()
+                .map(|(i, g)| Message {
+                    id: &ids[i],
+                    created_at: i as i64 * 1000,
+                    kind: match g {
+                        Gen::Person(to) => Kind::Person { reply_to: to.iter().map(|t| id(*t)).collect(), text: format!("said {i}"), automation: false },
+                        Gen::Call { .. } => Kind::Assistant { blocks: &blocks[i] },
+                    },
+                })
+                .collect();
+            let results: HashMap<String, Outcome> = chat_gen
+                .iter()
+                .enumerate()
+                .filter_map(|(i, g)| match g {
+                    Gen::Call { result: 1, .. } => Some((id(i), (true, "failed".to_owned()))),
+                    Gen::Call { result: 2, named, ask, .. } => Some((
+                        id(i),
+                        (false, if *ask { "queued".to_owned() } else { named.map_or_else(|| json!({"messageId": id(i)}), |n| json!({"messageId": id(i), "threadId": id(n)})).to_string() }),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let result = |call: &str| results.get(call).cloned();
+            let whole = place(&messages, &result, false);
+            let homes_whole: HashMap<String, String> = homes(&whole).into_iter().collect();
+            prop_assert_eq!(homes_whole.len(), homes(&whole).len(), "an id in two threads: {:?}", whole.threads);
+            for moved in &whole.moved {
+                prop_assert!(!whole.posts.contains_key(moved), "{moved} moved and still posted");
+            }
+            for k in 1..messages.len() {
+                let start = place(&messages[..k], &result, false);
+                let homes_start: HashMap<String, String> = homes(&start).into_iter().collect();
+                for placed in &ids[..k] {
+                    prop_assert_eq!(homes_start.get(placed), homes_whole.get(placed), "{}'s thread changed as the chat grew from {} to {}", placed, k, messages.len());
+                    prop_assert_eq!(start.posts.contains_key(placed), whole.posts.contains_key(placed), "{}'s post changed as the chat grew", placed);
+                }
+                prop_assert!(start.moved.is_subset(&whole.moved));
+                prop_assert!(start.dropped.is_subset(&whole.dropped));
+            }
+        }
+    }
+}
